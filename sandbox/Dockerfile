@@ -31,6 +31,7 @@ RUN corepack enable && corepack prepare pnpm@9.15.0 --activate
 ENV DOTNET_CLI_TELEMETRY_OPTOUT=1 \
     DOTNET_NOLOGO=1 \
     npm_config_cache=/cache/npm \
+    pnpm_config_store_dir=/cache/pnpm \
     NUGET_PACKAGES=/cache/nuget
 
 # Point the *musl* loader at /opt/opencode-libs through its own search-path file
@@ -86,5 +87,8 @@ RUN set -eu; \
   echo "CHROME_BIN -> $CHROME"; \
   /usr/local/bin/chrome --version
 ENV CHROME_BIN=/usr/local/bin/chrome
+
+COPY .build/worker-agent.mjs /opt/sdlc-worker/worker-agent.mjs
+LABEL sdlc.compatible="true"
 
 WORKDIR /workspace

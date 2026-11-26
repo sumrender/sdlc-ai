@@ -1,0 +1,264 @@
+import {
+  redactSecrets,
+  RunSpecSchema,
+  WorkerCompletePayloadSchema,
+  WorkerLogBatchSchema,
+  WorkerUploadedArtifactSchema,
+  type ArtifactType,
+  type RunSpec,
+  type WorkerCompletePayload,
+  type WorkerLogEntry,
+  type WorkerLogStream,
+  type WorkerUploadedArtifact,
+} from "@sdlc-ai/shared";
+
+export interface ArtifactUploadInput {
+  name: string;
+  type: ArtifactType;
+  contentType: string;
+  data: Buffer;
+}
+
+export type LogFn = (line: string, stream?: WorkerLogStream) => void;
+
+const DEFAULT_FLUSH_INTERVAL_MS = 500;
+const DEFAULT_MAX_BATCH_SIZE = 50;
+const COMPLETE_MAX_ATTEMPTS = 3;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export async function fetchRunSpec(specUrl: string, runToken: string): Promise<RunSpec> {
+  const response = await fetch(specUrl, {
+    method: "GET",
+    headers: {
+      Authorization: `Bearer ${runToken}`,
+      Accept: "application/json",
+    },
+  });
+  if (!response.ok) {
+    const body = await response.text().catch(() => "");
+    throw new Error(`Failed to fetch RunSpec (${response.status} ${response.statusText}): ${body.slice(0, 500)}`);
+  }
+  const raw: unknown = await response.json();
+  return RunSpecSchema.parse(raw);
+}
+
+export interface LogBatcherOptions {
+  runId: string;
+  logUrl: string;
+  runToken: string;
+  secrets?: readonly string[];
+  flushIntervalMs?: number;
+  maxBatchSize?: number;
+  mirrorToConsole?: boolean;
+}
+
+interface BufferedLog {
+  ts: string;
+  stream: WorkerLogStream;
+  text: string;
+}
+
+/**
+ * Buffers `{ ts, stream, text }` entries, redacts `runToken` + resolved secrets,
+ * and flushes batches conforming to `WorkerLogBatchSchema` every 500ms or 50 lines.
+ */
+export class LogBatcher {
+  private readonly runId: string;
+  private readonly logUrl: string;
+  private readonly runToken: string;
+  private readonly secrets = new Set<string>();
+  private readonly flushIntervalMs: number;
+  private readonly maxBatchSize: number;
+  private readonly mirrorToConsole: boolean;
+
+  private buffer: BufferedLog[] = [];
+  private nextSeq = 0;
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private inFlight: Promise<void> | null = null;
+  private closed = false;
+
+  constructor(options: LogBatcherOptions) {
+    this.runId = options.runId;
+    this.logUrl = options.logUrl;
+    this.runToken = options.runToken;
+    this.flushIntervalMs = options.flushIntervalMs ?? DEFAULT_FLUSH_INTERVAL_MS;
+    this.maxBatchSize = options.maxBatchSize ?? DEFAULT_MAX_BATCH_SIZE;
+    this.mirrorToConsole = options.mirrorToConsole ?? true;
+
+    this.addSecrets([options.runToken, ...(options.secrets ?? [])]);
+
+    this.timer = setInterval(() => {
+      void this.flush();
+    }, this.flushIntervalMs);
+    this.timer.unref?.();
+  }
+
+  addSecrets(values: readonly string[]): void {
+    for (const value of values) {
+      if (value.length > 0) {
+        this.secrets.add(value);
+      }
+    }
+  }
+
+  redact(text: string): string {
+    if (this.secrets.size === 0 || text.length === 0) return text;
+    return redactSecrets(text, [...this.secrets]);
+  }
+
+  push(text: string, stream: WorkerLogStream = "stdout"): void {
+    const clean = this.redact(text);
+    if (this.mirrorToConsole) {
+      const target = stream === "stderr" ? process.stderr : process.stdout;
+      target.write(`${clean}\n`);
+    }
+    if (this.closed) return;
+    this.buffer.push({ ts: new Date().toISOString(), stream, text: clean });
+    if (this.buffer.length >= this.maxBatchSize) {
+      void this.flush();
+    }
+  }
+
+  readonly log: LogFn = (line, stream = "stdout") => {
+    this.push(line, stream);
+  };
+
+  async flush(): Promise<void> {
+    if (this.inFlight) {
+      await this.inFlight;
+      if (this.buffer.length === 0) return;
+    }
+    if (this.buffer.length === 0) return;
+
+    const batchItems = this.buffer.splice(0, this.buffer.length);
+    const entries: WorkerLogEntry[] = batchItems.map((item) => ({
+      seq: this.nextSeq++,
+      stream: item.stream,
+      line: item.text,
+      at: item.ts,
+    }));
+
+    const payload = WorkerLogBatchSchema.parse({
+      runId: this.runId,
+      entries,
+    });
+
+    const run = async (): Promise<void> => {
+      try {
+        const res = await fetch(this.logUrl, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${this.runToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(10_000),
+        });
+        if (!res.ok) {
+          process.stderr.write(`[worker-agent] log flush failed (${res.status})\n`);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        process.stderr.write(`[worker-agent] log flush error: ${this.redact(msg)}\n`);
+      }
+    };
+
+    this.inFlight = run();
+    try {
+      await this.inFlight;
+    } finally {
+      this.inFlight = null;
+    }
+  }
+
+  async close(): Promise<void> {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+    await this.flush();
+    this.closed = true;
+  }
+}
+
+export async function uploadArtifact(
+  spec: Pick<RunSpec, "artifactUploadUrl">,
+  input: ArtifactUploadInput,
+  runToken: string,
+): Promise<WorkerUploadedArtifact> {
+  const form = new FormData();
+  form.append("type", input.type);
+  form.append("name", input.name);
+  form.append("contentType", input.contentType);
+  const blob = new Blob([new Uint8Array(input.data)], { type: input.contentType });
+  form.append("file", blob, input.name);
+
+  const response = await fetch(spec.artifactUploadUrl, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${runToken}`,
+      "X-Artifact-Type": input.type,
+      "X-Artifact-Name": encodeURIComponent(input.name),
+    },
+    body: form,
+  });
+
+  if (!response.ok) {
+    const body = await response.text().catch(() => "");
+    throw new Error(
+      `Failed to upload artifact "${input.name}" (${response.status} ${response.statusText}): ${body.slice(0, 500)}`,
+    );
+  }
+  const raw: unknown = await response.json();
+  return WorkerUploadedArtifactSchema.parse(raw);
+}
+
+export async function postComplete(
+  spec: Pick<RunSpec, "completeUrl">,
+  payload: WorkerCompletePayload,
+  runToken: string,
+): Promise<void> {
+  const validated = WorkerCompletePayloadSchema.parse(payload);
+  const body = JSON.stringify(validated);
+
+  let lastError: Error | null = null;
+  for (let attempt = 1; attempt <= COMPLETE_MAX_ATTEMPTS; attempt += 1) {
+    try {
+      const response = await fetch(spec.completeUrl, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${runToken}`,
+          "Content-Type": "application/json",
+        },
+        body,
+        signal: AbortSignal.timeout(30_000),
+      });
+      if (response.ok) {
+        return;
+      }
+      const errText = await response.text().catch(() => "");
+      const error = new Error(
+        `postComplete failed (${response.status} ${response.statusText}): ${errText.slice(0, 500)}`,
+      );
+      if (response.status >= 400 && response.status < 500 && response.status !== 429) {
+        throw error;
+      }
+      lastError = error;
+    } catch (err) {
+      lastError = err instanceof Error ? err : new Error(String(err));
+      // Do not retry non-retryable 4xx validation errors thrown above.
+      if (lastError.message.startsWith("postComplete failed (4") && !lastError.message.startsWith("postComplete failed (429")) {
+        throw lastError;
+      }
+    }
+
+    if (attempt < COMPLETE_MAX_ATTEMPTS) {
+      await sleep(attempt * 500);
+    }
+  }
+
+  throw lastError ?? new Error("postComplete failed after retries");
+}

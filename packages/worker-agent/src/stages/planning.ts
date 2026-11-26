@@ -1,0 +1,152 @@
+import { PlannerOutputSchema, type PlannerOutput } from "@sdlc-ai/shared";
+import { loadContextText } from "../context.js";
+import { extractJsonBlock } from "../harness/opencode.js";
+import type { StageContext, StageOutcome } from "./common.js";
+
+const PLANNER_ROLE_PROMPT = `
+You are the Planner in an automated software delivery pipeline. You receive a Task for this repository and produce an implementation Plan that a separate Developer agent will execute.
+You are strictly read-only: never modify files. Explore the repository with the read-only commands you are permitted.
+
+Rules:
+- Read the repository's own agent guidelines (AGENTS.md or similar) if present and respect them in the plan.
+- The plan must name the files to change and the concrete changes, in order, including how to verify.
+- You may ask the human operator at most ONE clarifying question, and only when the task is genuinely ambiguous in a way that changes the implementation. Prefer proposing fixed options. If a question is not necessary, set it to null.
+- If you ask a question, the plan may be null; you will be resumed with the answer.
+- Your final message MUST end with a fenced JSON block of this exact shape and nothing after it:
+
+\`\`\`json
+{ "plan": string | null, "question": { "text": string, "options": string[] | null } | null }
+\`\`\`
+`;
+
+const REASK_PROMPT =
+  "Your previous message did not end with a valid fenced JSON block. Reply with ONLY the fenced JSON block of shape " +
+  '{ "plan": string | null, "question": { "text": string, "options": string[] | null } | null } and nothing else.';
+
+function parsePlannerOutput(text: string): PlannerOutput | null {
+  const json = extractJsonBlock(text);
+  if (json === null) return null;
+  const parsed = PlannerOutputSchema.safeParse(json);
+  return parsed.success ? parsed.data : null;
+}
+
+export async function runPlanningStage(ctx: StageContext): Promise<StageOutcome> {
+  const { spec, runToken, repoDir, harness, log, signal } = ctx;
+  const contextText = await loadContextText(repoDir, spec.config.contextFiles, spec.config.components);
+  const basePrompt = spec.agentPrompt ?? "";
+  const fullPrompt = contextText ? `${basePrompt}\n\n${contextText}` : basePrompt;
+
+  const model = spec.model ?? spec.config.agent.models.fast;
+  const timeoutMs = (spec.timeoutSec ?? spec.config.agent.timeoutMin.planning * 60) * 1000;
+
+  let result = await harness.run({
+    runId: spec.runId,
+    repoDir,
+    agentName: "sdlc-planner",
+    agentDescription: "SDLC planner (read-only)",
+    agentRolePrompt: PLANNER_ROLE_PROMPT,
+    permissionMode: "read-only",
+    model,
+    prompt: fullPrompt,
+    llmProxyUrl: spec.llmProxyUrl,
+    runToken,
+    providers: spec.config.agent.providers,
+    timeoutMs,
+    secrets: Object.values(spec.resolvedSecrets),
+    signal,
+    onLine: log,
+  });
+
+  if (result.timedOut) {
+    return {
+      status: "TIMED_OUT",
+      exitCode: result.exitCode,
+      error: "Planner timed out",
+      opencodeSessionId: result.sessionId,
+    };
+  }
+  if (signal.aborted) {
+    return {
+      status: "CANCELLED",
+      exitCode: result.exitCode || 1,
+      error: "Planner cancelled",
+      opencodeSessionId: result.sessionId,
+    };
+  }
+  if (result.exitCode !== 0) {
+    return {
+      status: "FAILED",
+      exitCode: result.exitCode,
+      error: `Planner exited with code ${result.exitCode}`,
+      opencodeSessionId: result.sessionId,
+    };
+  }
+
+  let output = parsePlannerOutput(result.text);
+  if (!output) {
+    log("Planner output was not a valid JSON block; asking once more", "system");
+    result = await harness.run({
+      runId: spec.runId,
+      repoDir,
+      agentName: "sdlc-planner",
+      agentDescription: "SDLC planner (read-only)",
+      agentRolePrompt: PLANNER_ROLE_PROMPT,
+      permissionMode: "read-only",
+      model,
+      prompt: REASK_PROMPT,
+      llmProxyUrl: spec.llmProxyUrl,
+      runToken,
+      providers: spec.config.agent.providers,
+      sessionId: result.sessionId,
+      timeoutMs,
+      secrets: Object.values(spec.resolvedSecrets),
+      signal,
+      onLine: log,
+    });
+    if (result.timedOut) {
+      return {
+        status: "TIMED_OUT",
+        exitCode: result.exitCode,
+        error: "Planner timed out",
+        opencodeSessionId: result.sessionId,
+      };
+    }
+    if (signal.aborted) {
+      return {
+        status: "CANCELLED",
+        exitCode: result.exitCode || 1,
+        error: "Planner cancelled",
+        opencodeSessionId: result.sessionId,
+      };
+    }
+    output = parsePlannerOutput(result.text);
+  }
+
+  if (!output) {
+    return {
+      status: "FAILED",
+      exitCode: result.exitCode || 1,
+      error: "Planner did not return a valid JSON block",
+      opencodeSessionId: result.sessionId,
+    };
+  }
+
+  const hasPlan = Boolean(output.plan && output.plan.trim().length > 0);
+  const hasQuestion = Boolean(output.question && output.question.text.trim().length > 0);
+  if (!hasPlan && !hasQuestion) {
+    return {
+      status: "FAILED",
+      exitCode: 1,
+      error: "Planner returned neither a plan nor a question",
+      opencodeSessionId: result.sessionId,
+    };
+  }
+
+  return {
+    status: "COMPLETED",
+    exitCode: 0,
+    error: null,
+    opencodeSessionId: result.sessionId,
+    planner: output,
+  };
+}

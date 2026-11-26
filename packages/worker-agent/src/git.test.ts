@@ -1,0 +1,220 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { describe, it } from "node:test";
+import { commitAndPush, scanDiffTextForSecrets, scanSecretsInStagedDiff, SecretScanError, setupRepo } from "./git.js";
+
+function initRepo(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sdlc-git-test-"));
+  execFileSync("git", ["init", "-q"], { cwd: dir });
+  execFileSync("git", ["config", "user.name", "Test"], { cwd: dir });
+  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
+  fs.writeFileSync(path.join(dir, "README.md"), "# hello\n", "utf8");
+  execFileSync("git", ["add", "README.md"], { cwd: dir });
+  execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: dir });
+  return dir;
+}
+
+describe("git secret scanning and commitAndPush", () => {
+  it("rejects staged Anthropic/OpenAI keys, AWS keys, GitHub tokens, private keys, and known secrets with redacted details", async () => {
+    const repo = initRepo();
+    try {
+      const anthropicKey = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz123456";
+      const knownSecret = "my-super-secret-value-99";
+      fs.writeFileSync(
+        path.join(repo, "leak.ts"),
+        `export const k = "${anthropicKey}";\nexport const s = "${knownSecret}";\n`,
+        "utf8",
+      );
+      execFileSync("git", ["add", "leak.ts"], { cwd: repo });
+
+      let caught: unknown = null;
+      try {
+        await scanSecretsInStagedDiff(repo, [knownSecret]);
+      } catch (err) {
+        caught = err;
+      }
+      assert.ok(caught instanceof SecretScanError);
+      assert.match(caught.message, /Anthropic\/OpenAI key/);
+      assert.match(caught.message, /known secret value/);
+      assert.equal(caught.message.includes(anthropicKey), false);
+      assert.equal(caught.message.includes(knownSecret), false);
+
+      // Private key header
+      fs.writeFileSync(path.join(repo, "leak.ts"), "-----BEGIN RSA PRIVATE KEY-----\n", "utf8");
+      execFileSync("git", ["add", "leak.ts"], { cwd: repo });
+      await assert.rejects(() => scanSecretsInStagedDiff(repo, []), /private key header/);
+
+      // GitHub token
+      fs.writeFileSync(path.join(repo, "leak.ts"), "const g = 'ghp_1234567890abcdef1234567890abcdef';\n", "utf8");
+      execFileSync("git", ["add", "leak.ts"], { cwd: repo });
+      await assert.rejects(() => scanSecretsInStagedDiff(repo, []), /GitHub token/);
+
+      // Clean change passes
+      fs.writeFileSync(path.join(repo, "leak.ts"), "export const ok = true;\n", "utf8");
+      execFileSync("git", ["add", "leak.ts"], { cwd: repo });
+      await scanSecretsInStagedDiff(repo, [knownSecret]);
+    } finally {
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it("strips .opencode and ephemeral env files before commitAndPush to a bare remote", async () => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "sdlc-git-push-"));
+    const bare = path.join(base, "remote.git");
+    const work = path.join(base, "work");
+    try {
+      execFileSync("git", ["init", "--bare", "-q", bare]);
+      execFileSync("git", ["clone", "-q", bare, work]);
+      execFileSync("git", ["config", "user.name", "SDLC Agent"], { cwd: work });
+      execFileSync("git", ["config", "user.email", "agent@sdlc.local"], { cwd: work });
+      fs.writeFileSync(path.join(work, "index.ts"), "export const a = 1;\n", "utf8");
+      execFileSync("git", ["add", "index.ts"], { cwd: work });
+      execFileSync("git", ["commit", "-q", "-m", "initial"], { cwd: work });
+      execFileSync("git", ["push", "-q", "origin", "HEAD:refs/heads/main"], { cwd: work });
+      execFileSync("git", ["checkout", "-q", "-b", "task/1-feat"], { cwd: work });
+
+      fs.mkdirSync(path.join(work, ".opencode/agent"), { recursive: true });
+      fs.writeFileSync(path.join(work, ".opencode/agent/sdlc-developer.md"), "agent", "utf8");
+      fs.writeFileSync(path.join(work, ".env"), "SECRET=bad\n", "utf8");
+      fs.writeFileSync(path.join(work, "index.ts"), "export const a = 2;\n", "utf8");
+
+      const res = await commitAndPush({
+        branchName: "task/1-feat",
+        message: "Update a",
+        cwd: work,
+        gitProxyUrl: bare,
+        runToken: "tok-123",
+        envFilePaths: [".env"],
+        knownSecrets: ["tok-123"],
+      });
+
+      assert.equal(res.pushed, true);
+      assert.equal(res.noChanges, false);
+      assert.ok(res.headSha && res.headSha.length === 40);
+      assert.equal(fs.existsSync(path.join(work, ".opencode")), false);
+      assert.equal(fs.existsSync(path.join(work, ".env")), false);
+
+      const committedFiles = execFileSync("git", ["show", "--name-only", "--format=", "HEAD"], {
+        cwd: work,
+        encoding: "utf8",
+      })
+        .trim()
+        .split("\n");
+      assert.deepEqual(committedFiles, ["index.ts"]);
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it("allows removing leaked secrets in a diff while catching added sk-proj, gho, github_pat, and AKIA keys", () => {
+    const removalDiff = [
+      "diff --git a/config.ts b/config.ts",
+      "--- a/config.ts",
+      "+++ b/config.ts",
+      "@@ -1 +1 @@",
+      '-export const oldKey = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz123456";',
+      "+export const oldKey = process.env.ANTHROPIC_API_KEY ?? '';",
+    ].join("\n");
+    assert.deepEqual(scanDiffTextForSecrets(removalDiff, []), []);
+
+    const addedDiff = [
+      "+++ b/leaks.ts",
+      '+const p = "sk-proj-abcdefghijklmnopqrstuvwxyz";',
+      '+const o = "gho_1234567890abcdef1234567890abcdef";',
+      '+const f = "github_pat_1234567890abcdef_1234567890";',
+      '+const a = "AKIA1234567890ABCDEF";',
+    ].join("\n");
+    const findings = scanDiffTextForSecrets(addedDiff, []);
+    assert.equal(findings.some((f) => f.includes("Anthropic/OpenAI key")), true);
+    assert.equal(findings.some((f) => f.includes("GitHub token")), true);
+    assert.equal(findings.some((f) => f.includes("AWS access key")), true);
+  });
+
+  it("preserves tracked .opencode files on commitAndPush and fetches existing remote branch updates in setupRepo", async () => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "sdlc-git-rerun-"));
+    const bare = path.join(base, "remote.git");
+    const seed = path.join(base, "seed");
+    const worker = path.join(base, "worker");
+
+    try {
+      execFileSync("git", ["init", "--bare", "-q", bare]);
+      execFileSync("git", ["clone", "-q", bare, seed]);
+      execFileSync("git", ["config", "user.name", "Seed"], { cwd: seed });
+      execFileSync("git", ["config", "user.email", "seed@example.com"], { cwd: seed });
+
+      fs.mkdirSync(path.join(seed, ".opencode/agent"), { recursive: true });
+      fs.writeFileSync(path.join(seed, ".opencode/opencode.json"), '{"keep":true}\n', "utf8");
+      fs.writeFileSync(path.join(seed, ".opencode/agent/custom.md"), "custom\n", "utf8");
+      fs.writeFileSync(path.join(seed, "app.ts"), "export const v = 1;\n", "utf8");
+      execFileSync("git", ["add", "-A"], { cwd: seed });
+      execFileSync("git", ["commit", "-q", "-m", "main init"], { cwd: seed });
+      execFileSync("git", ["push", "-q", "origin", "HEAD:refs/heads/main"], { cwd: seed });
+
+      // Simulate an existing PR branch with an earlier commit
+      execFileSync("git", ["checkout", "-q", "-b", "task/reject-loop"], { cwd: seed });
+      fs.writeFileSync(path.join(seed, "app.ts"), "export const v = 2;\n", "utf8");
+      execFileSync("git", ["add", "app.ts"], { cwd: seed });
+      execFileSync("git", ["commit", "-q", "-m", "first attempt"], { cwd: seed });
+      execFileSync("git", ["push", "-q", "origin", "HEAD:refs/heads/task/reject-loop"], { cwd: seed });
+
+      // Initial worker checkout on branch
+      await setupRepo({
+        gitProxyUrl: bare,
+        runToken: "tok-rerun",
+        defaultBranch: "main",
+        branchName: "task/reject-loop",
+        checkoutMode: "branch",
+        cwd: worker,
+      });
+      assert.equal(fs.readFileSync(path.join(worker, "app.ts"), "utf8"), "export const v = 2;\n");
+
+      // Advance remote branch externally (e.g. TEST_WRITER or prior worker) and dirty worker dir
+      fs.writeFileSync(path.join(seed, "extra.ts"), "export const e = 1;\n", "utf8");
+      execFileSync("git", ["add", "extra.ts"], { cwd: seed });
+      execFileSync("git", ["commit", "-q", "-m", "remote update"], { cwd: seed });
+      execFileSync("git", ["push", "-q", "origin", "HEAD:refs/heads/task/reject-loop"], { cwd: seed });
+      fs.writeFileSync(path.join(worker, "stale-untracked.txt"), "garbage", "utf8");
+
+      // Re-run setupRepo on existing workdir
+      await setupRepo({
+        gitProxyUrl: bare,
+        runToken: "tok-rerun",
+        defaultBranch: "main",
+        branchName: "task/reject-loop",
+        checkoutMode: "branch",
+        cwd: worker,
+      });
+      assert.equal(fs.existsSync(path.join(worker, "extra.ts")), true);
+      assert.equal(fs.existsSync(path.join(worker, "stale-untracked.txt")), false);
+
+      // Simulate SDLC injected agent + code edit, then commitAndPush
+      fs.writeFileSync(path.join(worker, ".opencode/agent/sdlc-developer.md"), "ephemeral", "utf8");
+      fs.writeFileSync(path.join(worker, "app.ts"), "export const v = 3;\n", "utf8");
+      const res = await commitAndPush({
+        branchName: "task/reject-loop",
+        message: "Address review feedback",
+        cwd: worker,
+        gitProxyUrl: bare,
+        runToken: "tok-rerun",
+      });
+      assert.equal(res.pushed, true);
+
+      // Tracked .opencode files preserved, sdlc-developer.md removed, prior commits retained
+      assert.equal(fs.readFileSync(path.join(worker, ".opencode/opencode.json"), "utf8"), '{"keep":true}\n');
+      assert.equal(fs.readFileSync(path.join(worker, ".opencode/agent/custom.md"), "utf8"), "custom\n");
+      assert.equal(fs.existsSync(path.join(worker, ".opencode/agent/sdlc-developer.md")), false);
+      const logSubjects = execFileSync("git", ["log", "--format=%s", "-n", "3"], {
+        cwd: worker,
+        encoding: "utf8",
+      })
+        .trim()
+        .split("\n");
+      assert.deepEqual(logSubjects, ["Address review feedback", "remote update", "first attempt"]);
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+});

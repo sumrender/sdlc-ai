@@ -1,0 +1,249 @@
+import { z } from "zod";
+import { type RunSpec, type WorkerCompletePayload } from "@sdlc-ai/shared";
+import { fetchRunSpec, LogBatcher, postComplete } from "./client.js";
+import { setupRepo } from "./git.js";
+import { cleanupSdlcOpenCodeFiles, OpenCodeHarness } from "./harness/opencode.js";
+import { waitForSidecars } from "./sidecars.js";
+import { runAgentReviewStage } from "./stages/agent-review.js";
+import {
+  resolveComponentsWithDeps,
+  runSetupCommands,
+  type StageContext,
+  type StageOutcome,
+} from "./stages/common.js";
+import { runCommandGateStage } from "./stages/command-gate.js";
+import { runDevelopmentStage } from "./stages/development.js";
+import { runPlanningStage } from "./stages/planning.js";
+import { runTestWriterStage } from "./stages/test-writer.js";
+import { runVerifyComponentStage } from "./stages/verify-component.js";
+
+const WORKER_VERSION = "0.0.0";
+
+const WorkerEnvSchema = z.object({
+  SDLC_RUN_SPEC_URL: z
+    .string()
+    .url()
+    .refine((val) => {
+      const p = new URL(val).protocol;
+      return p === "http:" || p === "https:";
+    }, "SDLC_RUN_SPEC_URL must be http or https"),
+  SDLC_RUN_TOKEN: z.string().min(1),
+  SDLC_WORKSPACE_DIR: z.string().min(1).default("/workspace"),
+});
+
+function printHelp(): void {
+  process.stdout.write(
+    [
+      `@sdlc-ai/worker-agent ${WORKER_VERSION}`,
+      "",
+      "Usage:",
+      "  node worker-agent.mjs [--version] [--help]",
+      "",
+      "Required environment variables:",
+      "  SDLC_RUN_SPEC_URL    Control-plane RunSpec URL",
+      "  SDLC_RUN_TOKEN       Per-run bearer token",
+      "",
+      "Optional environment variables:",
+      "  SDLC_WORKSPACE_DIR   Workspace directory (default: /workspace)",
+      "",
+    ].join("\n"),
+  );
+}
+
+async function executeStage(ctx: StageContext): Promise<StageOutcome> {
+  const { spec } = ctx;
+  switch (spec.stageKind) {
+    case "PLANNING":
+      return runPlanningStage(ctx);
+    case "DEVELOPMENT":
+      return runDevelopmentStage(ctx);
+    case "VERIFY_COMPONENT":
+      if (spec.runKind === "TEST_WRITER") {
+        return runTestWriterStage(ctx);
+      }
+      return runVerifyComponentStage(ctx);
+    case "COMMAND_GATE":
+      return runCommandGateStage(ctx);
+    case "AGENT_REVIEW":
+      return runAgentReviewStage(ctx);
+    case "HUMAN_REVIEW":
+    case "DEPLOY":
+      return {
+        status: "FAILED",
+        exitCode: 1,
+        error: `Stage kind "${spec.stageKind}" does not execute in worker-agent`,
+      };
+  }
+}
+
+async function main(): Promise<number> {
+  const args = process.argv.slice(2);
+  if (args.includes("--version") || args.includes("-v")) {
+    process.stdout.write(`@sdlc-ai/worker-agent ${WORKER_VERSION}\n`);
+    return 0;
+  }
+  if (args.includes("--help") || args.includes("-h")) {
+    printHelp();
+    return 0;
+  }
+
+  const parsedEnv = WorkerEnvSchema.safeParse({
+    SDLC_RUN_SPEC_URL: process.env.SDLC_RUN_SPEC_URL,
+    SDLC_RUN_TOKEN: process.env.SDLC_RUN_TOKEN,
+    SDLC_WORKSPACE_DIR: process.env.SDLC_WORKSPACE_DIR || "/workspace",
+  });
+  if (!parsedEnv.success) {
+    process.stderr.write(`Invalid worker environment: ${parsedEnv.error.message}\n`);
+    return 1;
+  }
+
+  const { SDLC_RUN_SPEC_URL: specUrl, SDLC_RUN_TOKEN: runToken, SDLC_WORKSPACE_DIR: repoDir } = parsedEnv.data;
+  const startedAt = Date.now();
+
+  let spec: RunSpec;
+  try {
+    spec = await fetchRunSpec(specUrl, runToken);
+  } catch (err) {
+    process.stderr.write(`Failed to load RunSpec: ${err instanceof Error ? err.message : String(err)}\n`);
+    return 1;
+  }
+
+  const batcher = new LogBatcher({
+    runId: spec.runId,
+    logUrl: spec.logUrl,
+    runToken,
+    secrets: Object.values(spec.resolvedSecrets),
+  });
+
+  const controller = new AbortController();
+  let signalReceived: NodeJS.Signals | null = null;
+
+  const onSignal = (sig: NodeJS.Signals): void => {
+    if (!signalReceived) {
+      signalReceived = sig;
+      batcher.push(`Received ${sig}; aborting run`, "system");
+      controller.abort(new Error(`Aborted by ${sig}`));
+    }
+  };
+  process.on("SIGTERM", onSignal);
+  process.on("SIGINT", onSignal);
+
+  let outcome: StageOutcome = {
+    status: "FAILED",
+    exitCode: 1,
+    error: "Worker terminated unexpectedly",
+  };
+
+  try {
+    batcher.push(
+      `Starting run ${spec.runId} (stage=${spec.stageId}:${spec.stageKind}, kind=${spec.runKind}, attempt=${spec.attempt})`,
+      "system",
+    );
+
+    await waitForSidecars(spec.config.runtime.sidecars, spec.resolvedSecrets, batcher.log, {
+      signal: controller.signal,
+    });
+
+    const checkoutMode = spec.stageKind === "PLANNING" ? "default" : "branch";
+    batcher.push(
+      `Setting up repository (${spec.repo.owner}/${spec.repo.repo}, mode=${checkoutMode})`,
+      "system",
+    );
+    await setupRepo({
+      gitProxyUrl: spec.gitProxyUrl,
+      runToken,
+      defaultBranch: spec.repo.defaultBranch,
+      branchName: spec.repo.branchName,
+      checkoutMode,
+      cwd: repoDir,
+      signal: controller.signal,
+    });
+
+    if (spec.stageKind !== "PLANNING" && spec.stageKind !== "AGENT_REVIEW") {
+      const setupComponentIds =
+        spec.stageKind === "VERIFY_COMPONENT" && spec.verifyComponentId
+          ? [spec.verifyComponentId]
+          : spec.componentIds;
+      const setupComponents = resolveComponentsWithDeps(spec.config, setupComponentIds);
+      await runSetupCommands(spec, repoDir, setupComponents, batcher.log, controller.signal);
+    }
+
+    const harness = new OpenCodeHarness();
+    outcome = await executeStage({
+      spec,
+      runToken,
+      repoDir,
+      harness,
+      log: batcher.log,
+      signal: controller.signal,
+    });
+
+    if (signalReceived && outcome.status !== "COMPLETED") {
+      outcome = {
+        ...outcome,
+        status: "CANCELLED",
+        error: `Run cancelled by ${signalReceived}`,
+      };
+    }
+
+    batcher.push(`Run finished with status=${outcome.status} (exitCode=${outcome.exitCode ?? "null"})`, "system");
+  } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const cleanMsg = batcher.redact(rawMsg);
+    if (signalReceived || controller.signal.aborted) {
+      outcome = {
+        status: "CANCELLED",
+        exitCode: 1,
+        error: cleanMsg || `Run cancelled by ${signalReceived ?? "abort"}`,
+      };
+    } else {
+      outcome = {
+        status: "FAILED",
+        exitCode: 1,
+        error: cleanMsg,
+      };
+    }
+    batcher.push(`ERROR: ${outcome.error}`, "stderr");
+  } finally {
+    process.removeListener("SIGTERM", onSignal);
+    process.removeListener("SIGINT", onSignal);
+
+    try {
+      await cleanupSdlcOpenCodeFiles(repoDir);
+    } catch {
+      // Ignore cleanup error.
+    }
+
+    await batcher.close();
+
+    const payload: WorkerCompletePayload = {
+      runId: spec.runId,
+      status: outcome.status,
+      exitCode: outcome.exitCode,
+      error: outcome.error ? batcher.redact(outcome.error) : null,
+      opencodeSessionId: outcome.opencodeSessionId ?? null,
+      durationMs: Math.max(0, Date.now() - startedAt),
+      planner: outcome.planner ?? null,
+      review: outcome.review ?? null,
+      testSummary: outcome.testSummary ?? null,
+      commandResults: outcome.commandResults ?? [],
+      commitSha: outcome.commitSha ?? null,
+      changedFiles: outcome.changedFiles ?? [],
+      artifacts: outcome.artifacts ?? [],
+    };
+
+    try {
+      await postComplete(spec, payload, runToken);
+    } catch (postErr) {
+      process.stderr.write(
+        `[worker-agent] postComplete failed: ${batcher.redact(postErr instanceof Error ? postErr.message : String(postErr))}\n`,
+      );
+      return 1;
+    }
+  }
+
+  return outcome.status === "COMPLETED" ? 0 : 1;
+}
+
+const exitCode = await main();
+process.exit(exitCode);
