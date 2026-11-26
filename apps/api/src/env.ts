@@ -24,13 +24,22 @@ const EnvSchema = z.object({
   // Master 32-byte key (64 hex chars or base64) used to AES-256-GCM encrypt per-project secrets in Postgres.
   SECRETS_ENCRYPTION_KEY: optional(),
   SECRETS_ENCRYPTION_KEY_PREVIOUS: optional(),
+  // HMAC secret for signing short-lived worker run JWTs (derived from SECRETS_ENCRYPTION_KEY if unset).
+  RUN_TOKEN_SECRET: optional(),
   OPENCODE_API_KEY: optional(),
+  ANTHROPIC_API_KEY: optional(),
+  OPENAI_API_KEY: optional(),
+  GEMINI_API_KEY: optional(),
   MODEL_DEVELOPER: withDefault("muse-spark-1.3-contributor-free"),
   MODEL_FAST: withDefault("muse-spark-1.3-contributor-free"),
   CONTROL_PLANE_URL: withDefault("http://localhost:3000"),
+  WORKER_CONTROL_PLANE_URL: optional(),
+  EXECUTION_PLANE: z.preprocess(blankToUndefined, z.enum(["docker", "ecs", "fake"]).default("docker")),
   SANDBOX_IMAGE: withDefault("sdlc-ai-sandbox:local"),
   DOCKER_BIN: withDefault("docker"),
   ARTIFACTS_DIR: withDefault("./artifacts"),
+  S3_ARTIFACTS_BUCKET: optional(),
+  AWS_REGION: optional(),
   MAX_GLOBAL_CONCURRENT_TASKS: z.preprocess(blankToUndefined, z.coerce.number().int().min(1).max(50).default(4)),
   // Replaces Docker, GitHub and deploy providers with scripted in-memory fakes.
   SDLC_FAKES: flag(),

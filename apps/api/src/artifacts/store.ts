@@ -1,22 +1,11 @@
+import { randomUUID } from "node:crypto";
+import { createReadStream } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
-import type { ArtifactType } from "@sdlc-ai/shared";
-import { db } from "../db/index.js";
-import { artifacts, type ArtifactRow } from "../db/schema.js";
 import { HttpError } from "../errors.js";
+import type { ArtifactStore, GetArtifactStreamResult, PutArtifactResult } from "../ports.js";
 
-const EXTENSION_TYPES: Record<string, ArtifactType> = {
-  ".png": "SCREENSHOT",
-  ".jpg": "SCREENSHOT",
-  ".jpeg": "SCREENSHOT",
-  ".webm": "VIDEO",
-  ".mp4": "VIDEO",
-  ".zip": "TRACE",
-  ".log": "LOG",
-  ".txt": "LOG",
-  ".diff": "DIFF",
-  ".patch": "DIFF",
-};
+export type { ArtifactStore, GetArtifactStreamResult, PutArtifactResult };
 
 export const CONTENT_TYPES: Record<string, string> = {
   ".png": "image/png",
@@ -35,183 +24,229 @@ export const CONTENT_TYPES: Record<string, string> = {
   ".diff": "text/plain; charset=utf-8",
 };
 
-/**
- * The directory name the Playwright HTML reporter lands under inside a Test Run
- * directory. `importDir` is called with `dir: <testRunDir>/<basename of the
- * manifest artifact path>`, and the manifest points at `<app>/playwright-report`,
- * so the copied tree is always rooted here. Both the report-serving route and
- * the attachment skip rule key off this name.
- *
- * LIMITATION: this assumes Playwright's default `outputFolder`. A Project whose
- * reporter writes somewhere else (`[['html', { outputFolder: 'reports/e2e' }]]`)
- * still gets its report copied out and registered as an Artifact, but the report
- * route cannot root it and the iframe falls back to the single-file content URL —
- * so the report renders with broken `data/*` attachment links. The name is also
- * duplicated client-side in `apps/web/src/components/ArtifactViewer.tsx`
- * (`reportRelativePath`), which cannot import from `apps/api`.
- *
- * The fix is to stop guessing: derive the report directory from the Project
- * Manifest rather than from convention, and move the resulting constant into
- * `packages/shared` so both sides read one value. That means teaching
- * `E2eSchema` about the reporter output folder, so it is deferred until a second
- * repo actually needs it.
- */
 export const PLAYWRIGHT_REPORT_DIR = "playwright-report";
 
-/**
- * Playwright's HTML reporter keeps its *own* copy of every attachment under
- * `playwright-report/data/`. Those bytes have to stay on disk — the report HTML
- * links them relatively and the report route streams them — but they must not
- * become Artifact rows: the same videos and screenshots are already imported
- * from `test-results`, so registering both would double the reported storage and
- * show every recording twice in the Test Run media list. Standalone VIDEO and
- * SCREENSHOT Artifacts come from `test-results` only.
- */
 export function isPlaywrightReportAttachment(name: string): boolean {
   const segments = name.split("/");
   const reportIndex = segments.lastIndexOf(PLAYWRIGHT_REPORT_DIR);
-  // Needs a `data` segment straight after the report folder, and at least one
-  // more segment after that — otherwise `data` is a file, not the attachment dir.
   return reportIndex !== -1 && segments[reportIndex + 1] === "data" && segments.length > reportIndex + 2;
 }
 
-export class ArtifactStore {
+const META_DIR = ".meta";
+const TMP_DIR = ".tmp";
+
+interface StoredMetadata {
+  contentType: string;
+  sizeBytes: number;
+}
+
+function validateAndNormalizeKey(rawKey: string, allowTrailingSlash = false): string {
+  if (typeof rawKey !== "string" || rawKey.length === 0 || rawKey.includes("\0")) {
+    throw new HttpError(403, "Invalid artifact key");
+  }
+  if (rawKey.startsWith("/") || rawKey.startsWith("\\") || /^[A-Za-z]:/.test(rawKey) || rawKey.includes("\\")) {
+    throw new HttpError(403, "Artifact key must be a relative POSIX path");
+  }
+
+  const trimmed = allowTrailingSlash ? rawKey.replace(/\/+$/, "") : rawKey;
+  if (trimmed.length === 0) {
+    throw new HttpError(403, "Artifact key must not be empty");
+  }
+
+  const segments = trimmed.split("/");
+  for (const seg of segments) {
+    if (seg === "" || seg === "." || seg === "..") {
+      throw new HttpError(403, `Unsafe artifact key segment in "${rawKey}"`);
+    }
+  }
+  if (segments[0] === META_DIR || segments[0] === TMP_DIR) {
+    throw new HttpError(403, `Reserved artifact key prefix "${segments[0]}"`);
+  }
+
+  return segments.join("/");
+}
+
+function resolveContainedPath(root: string, relativeKey: string): string {
+  const resolved = path.resolve(root, relativeKey);
+  if (resolved === root || !resolved.startsWith(root + path.sep)) {
+    throw new HttpError(403, "Artifact path outside store root");
+  }
+  return resolved;
+}
+
+async function writeFileAtomic(targetPath: string, tmpRoot: string, data: Buffer | string): Promise<void> {
+  await fs.mkdir(path.dirname(targetPath), { recursive: true });
+  await fs.mkdir(tmpRoot, { recursive: true });
+  const tmpPath = path.join(tmpRoot, `${randomUUID()}.tmp`);
+  try {
+    await fs.writeFile(tmpPath, data);
+    await fs.rename(tmpPath, targetPath);
+  } finally {
+    await fs.unlink(tmpPath).catch(() => undefined);
+  }
+}
+
+export class LocalFsArtifactStore implements ArtifactStore {
   readonly root: string;
+  private readonly metaRoot: string;
+  private readonly tmpRoot: string;
 
   constructor(root: string) {
     this.root = path.resolve(root);
+    this.metaRoot = path.join(this.root, META_DIR);
+    this.tmpRoot = path.join(this.root, TMP_DIR);
   }
 
-  private taskDir(taskId: string) {
-    return path.join(this.root, taskId);
+  private resolveLocations(rawKey: string): { key: string; filePath: string; metaPath: string } {
+    const key = validateAndNormalizeKey(rawKey, false);
+    const filePath = resolveContainedPath(this.root, key);
+    const metaPath = resolveContainedPath(this.metaRoot, `${key}.json`);
+    return { key, filePath, metaPath };
   }
 
-  /** Where a Test Run's copied-out files live, without creating the directory. Read paths use this; `testRunDir` is for writers. */
-  testRunDirPath(taskId: string, testRunId: string): string {
-    return path.join(this.taskDir(taskId), "test-runs", testRunId);
+  async put(
+    key: string,
+    body: Buffer | Uint8Array | string,
+    contentType: string,
+  ): Promise<PutArtifactResult> {
+    const { key: normalizedKey, filePath, metaPath } = this.resolveLocations(key);
+    const buffer =
+      typeof body === "string"
+        ? Buffer.from(body, "utf8")
+        : Buffer.isBuffer(body)
+          ? body
+          : Buffer.from(body.buffer, body.byteOffset, body.byteLength);
+
+    await writeFileAtomic(filePath, this.tmpRoot, buffer);
+
+    const meta: StoredMetadata = {
+      contentType: contentType || "application/octet-stream",
+      sizeBytes: buffer.byteLength,
+    };
+    await writeFileAtomic(metaPath, this.tmpRoot, JSON.stringify(meta));
+
+    return {
+      storageKey: normalizedKey,
+      sizeBytes: buffer.byteLength,
+      contentType: meta.contentType,
+    };
   }
 
-  /** Where a Test Run's Playwright HTML report tree lives, without creating the directory. */
-  reportDirPath(taskId: string, testRunId: string): string {
-    return path.join(this.testRunDirPath(taskId, testRunId), PLAYWRIGHT_REPORT_DIR);
+  async getStream(key: string): Promise<GetArtifactStreamResult> {
+    const { key: normalizedKey, filePath, metaPath } = this.resolveLocations(key);
+    const stat = await fs.stat(filePath).catch((err: NodeJS.ErrnoException) => {
+      if (err.code === "ENOENT") {
+        throw new HttpError(404, `Artifact "${normalizedKey}" not found`);
+      }
+      throw err;
+    });
+
+    if (!stat.isFile()) {
+      throw new HttpError(404, `Artifact "${normalizedKey}" is not a file`);
+    }
+
+    let contentType: string | undefined;
+    const sizeBytes: number = stat.size;
+
+    const rawMeta = await fs.readFile(metaPath, "utf8").catch(() => null);
+    if (rawMeta) {
+      try {
+        const parsed: unknown = JSON.parse(rawMeta);
+        if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+          const ct = (parsed as Record<string, unknown>).contentType;
+          if (typeof ct === "string" && ct.length > 0) {
+            contentType = ct;
+          }
+        }
+      } catch {
+        // Ignore malformed metadata and fall back to extension + stat.size.
+      }
+    }
+
+    if (!contentType) {
+      const ext = path.extname(filePath).toLowerCase();
+      contentType = CONTENT_TYPES[ext] ?? "application/octet-stream";
+    }
+
+    return {
+      stream: createReadStream(filePath),
+      contentType,
+      sizeBytes,
+    };
   }
 
-  async testRunDir(taskId: string, testRunId: string): Promise<string> {
-    const dir = this.testRunDirPath(taskId, testRunId);
-    await fs.mkdir(dir, { recursive: true });
-    return dir;
+  async deletePrefix(prefix: string): Promise<void> {
+    const cleanPrefix = validateAndNormalizeKey(prefix, true);
+    const directoryOnly = prefix.endsWith("/");
+    const targetPath = resolveContainedPath(this.root, cleanPrefix);
+    const metaDirPath = resolveContainedPath(this.metaRoot, cleanPrefix);
+
+    if (directoryOnly) {
+      const stat = await fs.stat(targetPath).catch(() => null);
+      if (stat?.isDirectory()) {
+        await fs.rm(targetPath, { recursive: true, force: true });
+      }
+      const metaStat = await fs.stat(metaDirPath).catch(() => null);
+      if (metaStat?.isDirectory()) {
+        await fs.rm(metaDirPath, { recursive: true, force: true });
+      }
+      return;
+    }
+
+    // Segment-boundary deletion: deletes exact key `cleanPrefix` (and its `.meta/<key>.json`)
+    // and any subtree under `cleanPrefix/`, never sibling keys like `task-10/...` for `task-1`.
+    await fs.rm(targetPath, { recursive: true, force: true });
+    await fs.rm(metaDirPath, { recursive: true, force: true });
+    const metaFilePath = resolveContainedPath(this.metaRoot, `${cleanPrefix}.json`);
+    await fs.rm(metaFilePath, { force: true });
+  }
+}
+
+export interface S3ArtifactStoreOptions {
+  bucket: string;
+  region?: string;
+  prefix?: string;
+}
+
+/**
+ * AWS S3 ArtifactStore placeholder/contract for Phase 7 ECS deployment.
+ * Keeps Phase 3 zero-dependency while preserving the factory boundary.
+ */
+export class S3ArtifactStore implements ArtifactStore {
+  readonly bucket: string;
+  readonly region?: string;
+  readonly prefix?: string;
+
+  constructor(options: S3ArtifactStoreOptions) {
+    this.bucket = options.bucket;
+    this.region = options.region;
+    this.prefix = options.prefix;
   }
 
-  /**
-   * Resolves an untrusted, caller-supplied relative path against a directory
-   * inside the store. Mirrors `resolvePath`'s containment check: after
-   * normalisation the result must still sit under `dir`, so `../` segments (and
-   * their percent-encoded forms, already decoded by the router) cannot escape.
-   */
-  resolveWithin(dir: string, relative: string): string {
-    const base = path.resolve(dir);
-    const abs = path.resolve(base, relative);
-    if (abs !== base && !abs.startsWith(base + path.sep)) throw new HttpError(403, "path outside artifact directory");
-    return abs;
+  async put(): Promise<PutArtifactResult> {
+    throw new Error("S3ArtifactStore is not implemented yet (Phase 7)");
   }
 
-  async saveLog(input: { taskId: string; agentRunId?: string; testRunId?: string; name: string; content: string }): Promise<ArtifactRow> {
-    const dir = path.join(this.taskDir(input.taskId), "logs");
-    await fs.mkdir(dir, { recursive: true });
-    const file = path.join(dir, `${input.agentRunId ?? input.testRunId ?? "task"}-${input.name}`);
-    await fs.writeFile(file, input.content, "utf8");
-    return this.register({
-      taskId: input.taskId,
-      agentRunId: input.agentRunId,
-      testRunId: input.testRunId,
-      type: "LOG",
-      name: input.name,
-      storagePath: file,
-      sizeBytes: Buffer.byteLength(input.content),
+  async getStream(): Promise<GetArtifactStreamResult> {
+    throw new Error("S3ArtifactStore is not implemented yet (Phase 7)");
+  }
+
+  async deletePrefix(): Promise<void> {
+    throw new Error("S3ArtifactStore is not implemented yet (Phase 7)");
+  }
+}
+
+export type ArtifactStoreFactoryConfig =
+  | { kind: "fs"; dir: string }
+  | { kind: "s3"; bucket: string; region?: string; prefix?: string };
+
+export function createArtifactStore(config: ArtifactStoreFactoryConfig): ArtifactStore {
+  if (config.kind === "s3") {
+    return new S3ArtifactStore({
+      bucket: config.bucket,
+      region: config.region,
+      prefix: config.prefix,
     });
   }
-
-  async saveText(input: { taskId: string; agentRunId?: string; type: ArtifactType; name: string; content: string }): Promise<ArtifactRow> {
-    const dir = path.join(this.taskDir(input.taskId), "files");
-    await fs.mkdir(dir, { recursive: true });
-    const file = path.join(dir, `${input.agentRunId ?? "task"}-${input.name}`);
-    await fs.writeFile(file, input.content, "utf8");
-    return this.register({ ...input, storagePath: file, sizeBytes: Buffer.byteLength(input.content) });
-  }
-
-  /**
-   * Registers every file under `dir` as an Artifact of the Test Run. Returns how
-   * many rows were created, which is *not* the file count: report attachments
-   * (see `isPlaywrightReportAttachment`) are left on disk unregistered.
-   */
-  async importDir(input: { taskId: string; testRunId: string; dir: string; prefix: string }): Promise<number> {
-    let count = 0;
-    const walk = async (current: string) => {
-      const entries = await fs.readdir(current, { withFileTypes: true }).catch(() => []);
-      for (const entry of entries) {
-        const full = path.join(current, entry.name);
-        if (entry.isDirectory()) {
-          await walk(full);
-          continue;
-        }
-        const relative = path.relative(input.dir, full).split(path.sep).join("/");
-        const name = `${input.prefix}/${relative}`;
-        // The file stays where it was copied; it just never becomes an Artifact row.
-        if (isPlaywrightReportAttachment(name)) continue;
-        const ext = path.extname(entry.name).toLowerCase();
-        const type: ArtifactType = EXTENSION_TYPES[ext] ?? "TEST_REPORT";
-        const stat = await fs.stat(full);
-        await this.register({
-          taskId: input.taskId,
-          testRunId: input.testRunId,
-          type,
-          name,
-          storagePath: full,
-          sizeBytes: stat.size,
-        });
-        count++;
-      }
-    };
-    await walk(input.dir);
-    return count;
-  }
-
-  private async register(values: {
-    taskId: string;
-    agentRunId?: string;
-    testRunId?: string;
-    type: ArtifactType;
-    name: string;
-    storagePath: string;
-    sizeBytes: number;
-  }): Promise<ArtifactRow> {
-    const [row] = await db
-      .insert(artifacts)
-      .values({
-        taskId: values.taskId,
-        agentRunId: values.agentRunId ?? null,
-        testRunId: values.testRunId ?? null,
-        type: values.type,
-        name: values.name,
-        storagePath: values.storagePath,
-        sizeBytes: values.sizeBytes,
-      })
-      .returning();
-    return row!;
-  }
-
-  resolvePath(artifact: ArtifactRow): string {
-    const abs = path.resolve(artifact.storagePath);
-    if (!abs.startsWith(this.root + path.sep)) throw new HttpError(403, "artifact path outside store");
-    return abs;
-  }
-
-  /** Removes one Task's whole artifact directory (logs, test-run trees, reports). */
-  async clearTask(taskId: string): Promise<void> {
-    await fs.rm(this.taskDir(taskId), { recursive: true, force: true });
-  }
-
-  async clear(): Promise<void> {
-    await fs.rm(this.root, { recursive: true, force: true });
-  }
+  return new LocalFsArtifactStore(config.dir);
 }

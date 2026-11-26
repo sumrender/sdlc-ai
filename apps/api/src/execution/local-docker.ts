@@ -1,0 +1,451 @@
+import { randomUUID } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { resolveSecretRefsOrThrow } from "@sdlc-ai/shared";
+import { SandboxError } from "../errors.js";
+import type { ExecutionHandle, ExecutionPlane, ExecutionStatus, LaunchRunRequest } from "../ports.js";
+import { COMPATIBLE_LABEL } from "../sandbox/image-stamp.js";
+import { runProcess, type ProcessOptions } from "../sandbox/process.js";
+import type { ExecResult } from "../sandbox/process.js";
+
+export type ProcessRunner = (bin: string, args: string[], options?: ProcessOptions) => Promise<ExecResult>;
+
+export interface LocalDockerExecutorOptions {
+  dockerBin?: string;
+  execProcess?: ProcessRunner;
+  tempDir?: string;
+  warn?: (message: string) => void;
+}
+
+function sanitizeContainerPart(value: string): string {
+  const clean = value.replace(/[^a-zA-Z0-9_.-]+/g, "-").replace(/^-+|-+$/g, "");
+  return clean.length > 0 ? clean : "run";
+}
+
+const VALID_SLUG_RE = /^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,62}[A-Za-z0-9])?$/;
+const VALID_SIDECAR_NAME_RE = /^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9])?$/;
+
+function assertValidIdentifier(value: string, label: string, pattern?: RegExp): void {
+  if (!value || /[\s\0]/.test(value) || value.startsWith("-")) {
+    throw new SandboxError(`Invalid ${label} "${value}"`);
+  }
+  if (pattern && !pattern.test(value)) {
+    throw new SandboxError(`Invalid ${label} "${value}"`);
+  }
+}
+
+function assertValidImage(image: string, label: string): void {
+  if (!image || /[\s\0]/.test(image) || image.startsWith("-")) {
+    throw new SandboxError(`Invalid ${label} "${image}"`);
+  }
+}
+
+export function workerContainerName(runId: string): string {
+  return `sdlc-run-${sanitizeContainerPart(runId).slice(0, 8)}`;
+}
+
+export function sidecarContainerName(runId: string, sidecarName: string): string {
+  return `sdlc-sc-${sanitizeContainerPart(runId).slice(0, 8)}-${sanitizeContainerPart(sidecarName)}`;
+}
+
+function serializeEnvFile(entries: Record<string, string>): string {
+  const lines: string[] = [];
+  for (const [key, value] of Object.entries(entries)) {
+    if (!key || /[\s=#\r\n\0]/.test(key)) {
+      throw new SandboxError(`Invalid environment variable name "${key}"`);
+    }
+    if (/[\r\n\0]/.test(value)) {
+      throw new SandboxError(`Environment variable "${key}" contains unsupported newline or null bytes for docker --env-file`);
+    }
+    lines.push(`${key}=${value}`);
+  }
+  return lines.length > 0 ? `${lines.join("\n")}\n` : "";
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export class LocalDockerExecutor implements ExecutionPlane {
+  private readonly dockerBin: string;
+  private readonly execProcess: ProcessRunner;
+  private readonly tempDir: string;
+  private readonly warn: (message: string) => void;
+  private readonly pendingEnvFiles = new Map<string, Set<string>>();
+  private readonly launchingRunIds = new Set<string>();
+
+  constructor(options: LocalDockerExecutorOptions = {}) {
+    this.dockerBin = options.dockerBin ?? "docker";
+    this.execProcess = options.execProcess ?? runProcess;
+    this.tempDir = options.tempDir ?? os.tmpdir();
+    this.warn = options.warn ?? ((msg) => console.warn(msg));
+  }
+
+  private trackEnvFile(key: string, filePath: string): void {
+    let set = this.pendingEnvFiles.get(key);
+    if (!set) {
+      set = new Set();
+      this.pendingEnvFiles.set(key, set);
+    }
+    set.add(filePath);
+  }
+
+  private untrackAndDeleteEnvFile(keys: readonly string[], filePath: string): void {
+    for (const key of keys) {
+      const set = this.pendingEnvFiles.get(key);
+      if (set) {
+        set.delete(filePath);
+        if (set.size === 0) this.pendingEnvFiles.delete(key);
+      }
+    }
+    try {
+      fs.unlinkSync(filePath);
+    } catch {
+      // Ignore already-deleted temp env file.
+    }
+  }
+
+  private pruneTrackedEnvFiles(keys: readonly string[]): void {
+    for (const key of keys) {
+      const set = this.pendingEnvFiles.get(key);
+      if (!set) continue;
+      for (const filePath of [...set]) {
+        try {
+          fs.unlinkSync(filePath);
+        } catch {
+          // Ignore already-deleted temp env file.
+        }
+      }
+      this.pendingEnvFiles.delete(key);
+    }
+  }
+
+  private writeTempEnvFile(trackingKeys: readonly string[], entries: Record<string, string>): string {
+    const filePath = path.join(this.tempDir, `sdlc-env-${randomUUID()}.env`);
+    const content = serializeEnvFile(entries);
+    fs.mkdirSync(this.tempDir, { recursive: true });
+    fs.writeFileSync(filePath, content, { encoding: "utf8", mode: 0o600 });
+    fs.chmodSync(filePath, 0o600);
+    for (const key of trackingKeys) {
+      this.trackEnvFile(key, filePath);
+    }
+    return filePath;
+  }
+
+  private async checkImageCompatibility(image: string): Promise<void> {
+    try {
+      const res = await this.execProcess(this.dockerBin, [
+        "image",
+        "inspect",
+        "--format",
+        `{{index .Config.Labels "${COMPATIBLE_LABEL}"}}`,
+        image,
+      ]);
+      if (res.exitCode !== 0) {
+        this.warn(`[local-docker] Could not inspect image "${image}" compatibility (exit ${res.exitCode}); proceeding with launch`);
+        return;
+      }
+      if (res.stdout.trim() !== "true") {
+        this.warn(
+          `[local-docker] Image "${image}" is missing label ${COMPATIBLE_LABEL}="true"; worker-agent execution may fail`,
+        );
+      }
+    } catch (err) {
+      this.warn(
+        `[local-docker] Failed to check compatibility for image "${image}": ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  async launch(req: LaunchRunRequest): Promise<ExecutionHandle> {
+    assertValidIdentifier(req.runId, "runId");
+    assertValidIdentifier(req.taskId, "taskId");
+    assertValidIdentifier(req.projectSlug, "projectSlug", VALID_SLUG_RE);
+    assertValidImage(req.image, "worker image");
+
+    const workerEnvEntries = {
+      SDLC_RUN_SPEC_URL: req.runSpecUrl,
+      SDLC_RUN_TOKEN: req.runToken,
+    };
+    serializeEnvFile(workerEnvEntries);
+
+    const seenSidecars = new Set<string>();
+    const resolvedSidecars = req.sidecars.map((sidecar) => {
+      assertValidIdentifier(sidecar.name, "sidecar name", VALID_SIDECAR_NAME_RE);
+      assertValidImage(sidecar.image, `sidecar "${sidecar.name}" image`);
+      if (seenSidecars.has(sidecar.name)) {
+        throw new SandboxError(`Duplicate sidecar name "${sidecar.name}"`);
+      }
+      seenSidecars.add(sidecar.name);
+      const { resolved } = resolveSecretRefsOrThrow(sidecar.env, req.resolvedSecrets);
+      // Validate env serialization upfront before launching any containers.
+      serializeEnvFile(resolved);
+      return { sidecar, env: resolved };
+    });
+
+    const workerName = workerContainerName(req.runId);
+    const trackingKeys = [req.runId, workerName];
+
+    this.launchingRunIds.add(req.runId);
+    try {
+      await this.checkImageCompatibility(req.image);
+
+      const workerEnvFile = this.writeTempEnvFile(trackingKeys, workerEnvEntries);
+
+      const workerArgs = [
+        "run",
+        "-d",
+        "--name",
+        workerName,
+        "--label",
+        "sdlc.managed=true",
+        "--label",
+        `sdlc.run-id=${req.runId}`,
+        "--label",
+        `sdlc.task-id=${req.taskId}`,
+        "--add-host=host.docker.internal:host-gateway",
+        ...resolvedSidecars.map(({ sidecar }) => `--add-host=${sidecar.name}:127.0.0.1`),
+        "-v",
+        `sdlc-cache-${req.projectSlug}:/cache`,
+        `--cpus=${req.resources.cpu}`,
+        `--memory=${req.resources.memoryMb}m`,
+        "--env-file",
+        workerEnvFile,
+        req.image,
+        "node",
+        "/opt/sdlc-worker/worker-agent.mjs",
+      ];
+
+      try {
+        const workerResult = await this.execProcess(this.dockerBin, workerArgs);
+        if (workerResult.exitCode !== 0) {
+          throw new SandboxError(
+            `docker run worker failed: ${workerResult.stderr.trim() || workerResult.stdout.trim() || `exit ${workerResult.exitCode}`}`,
+          );
+        }
+      } catch (err) {
+        await this.stopByRunIdAndRef(req.runId, workerName).catch(() => undefined);
+        if (err instanceof SandboxError) throw err;
+        throw new SandboxError(`failed to spawn docker worker: ${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        this.untrackAndDeleteEnvFile(trackingKeys, workerEnvFile);
+      }
+
+      try {
+        for (const { sidecar, env: sidecarEnv } of resolvedSidecars) {
+          const sidecarName = sidecarContainerName(req.runId, sidecar.name);
+          const sidecarEnvFile = this.writeTempEnvFile(trackingKeys, sidecarEnv);
+
+          const sidecarArgs = [
+            "run",
+            "-d",
+            "--name",
+            sidecarName,
+            "--network",
+            `container:${workerName}`,
+            "--label",
+            "sdlc.managed=true",
+            "--label",
+            `sdlc.run-id=${req.runId}`,
+            "--label",
+            `sdlc.task-id=${req.taskId}`,
+            "--label",
+            `sdlc.sidecar=${sidecar.name}`,
+            "--env-file",
+            sidecarEnvFile,
+            sidecar.image,
+            ...(sidecar.command ?? []),
+          ];
+
+          try {
+            const scResult = await this.execProcess(this.dockerBin, sidecarArgs);
+            if (scResult.exitCode !== 0) {
+              throw new SandboxError(
+                `docker run sidecar "${sidecar.name}" failed: ${scResult.stderr.trim() || scResult.stdout.trim() || `exit ${scResult.exitCode}`}`,
+              );
+            }
+          } finally {
+            this.untrackAndDeleteEnvFile(trackingKeys, sidecarEnvFile);
+          }
+        }
+      } catch (err) {
+        await this.stopByRunIdAndRef(req.runId, workerName).catch(() => undefined);
+        if (err instanceof SandboxError) throw err;
+        throw new SandboxError(`failed to spawn sidecar container: ${err instanceof Error ? err.message : String(err)}`);
+      }
+
+      return { executionRef: workerName };
+    } finally {
+      this.launchingRunIds.delete(req.runId);
+    }
+  }
+
+  private async stopByRunIdAndRef(runId: string | null, executionRef: string): Promise<void> {
+    const idsToRemove = new Set<string>();
+
+    if (runId) {
+      const ps = await this.execProcess(this.dockerBin, [
+        "ps",
+        "-aq",
+        "--filter",
+        `label=sdlc.run-id=${runId}`,
+      ]).catch(() => null);
+      if (ps && ps.exitCode === 0) {
+        for (const line of ps.stdout.split(/\r?\n/)) {
+          const trimmed = line.trim();
+          if (trimmed) idsToRemove.add(trimmed);
+        }
+      }
+    }
+
+    if (idsToRemove.size === 0 && executionRef) {
+      const psByRef = await this.execProcess(this.dockerBin, [
+        "ps",
+        "-aq",
+        "--filter",
+        `label=sdlc.run-id=${executionRef}`,
+      ]).catch(() => null);
+      if (psByRef && psByRef.exitCode === 0) {
+        for (const line of psByRef.stdout.split(/\r?\n/)) {
+          const trimmed = line.trim();
+          if (trimmed) idsToRemove.add(trimmed);
+        }
+      }
+      if (executionRef.startsWith("sdlc-run-")) {
+        const prefix = executionRef.slice("sdlc-run-".length);
+        const psSc = await this.execProcess(this.dockerBin, [
+          "ps",
+          "-aq",
+          "--filter",
+          `name=^/?sdlc-sc-${prefix}-`,
+        ]).catch(() => null);
+        if (psSc && psSc.exitCode === 0) {
+          for (const line of psSc.stdout.split(/\r?\n/)) {
+            const trimmed = line.trim();
+            if (trimmed) idsToRemove.add(trimmed);
+          }
+        }
+      }
+    }
+
+    if (executionRef) {
+      idsToRemove.add(executionRef);
+    }
+
+    if (idsToRemove.size > 0) {
+      await this.execProcess(this.dockerBin, ["rm", "-f", ...idsToRemove]).catch(() => undefined);
+    }
+
+    const keys = runId ? [runId, executionRef] : [executionRef];
+    this.pruneTrackedEnvFiles(keys);
+  }
+
+  async stop(executionRef: string): Promise<void> {
+    if (!executionRef) return;
+    assertValidIdentifier(executionRef, "executionRef");
+
+    let runId: string | null = null;
+    const inspectRes = await this.execProcess(this.dockerBin, [
+      "inspect",
+      "--format",
+      '{{index .Config.Labels "sdlc.run-id"}}',
+      executionRef,
+    ]).catch(() => null);
+
+    if (inspectRes && inspectRes.exitCode === 0) {
+      const raw = inspectRes.stdout.trim();
+      if (raw && raw !== "<no value>") {
+        runId = raw;
+      }
+    }
+
+    await this.stopByRunIdAndRef(runId, executionRef);
+  }
+
+  async inspect(executionRef: string): Promise<ExecutionStatus> {
+    if (!executionRef || executionRef.startsWith("-") || /[\s\0]/.test(executionRef)) {
+      return { state: "MISSING" };
+    }
+
+    const res = await this.execProcess(this.dockerBin, [
+      "inspect",
+      "--format",
+      "{{json .State}}",
+      executionRef,
+    ]);
+
+    if (res.exitCode !== 0) {
+      return { state: "MISSING" };
+    }
+
+    let parsedRaw: unknown;
+    try {
+      parsedRaw = JSON.parse(res.stdout.trim());
+    } catch {
+      return { state: "EXITED", exitCode: null, error: "Invalid docker inspect state JSON" };
+    }
+
+    if (!isRecord(parsedRaw)) {
+      return { state: "EXITED", exitCode: null, error: "Invalid docker inspect state JSON" };
+    }
+
+    if (parsedRaw.Running === true) {
+      return { state: "RUNNING", exitCode: null, error: null };
+    }
+
+    const exitCode = typeof parsedRaw.ExitCode === "number" ? parsedRaw.ExitCode : null;
+    const rawError =
+      typeof parsedRaw.Error === "string" && parsedRaw.Error.trim().length > 0 ? parsedRaw.Error.trim() : null;
+    const oomKilled = parsedRaw.OOMKilled === true;
+    const error = oomKilled
+      ? rawError
+        ? `Container OOMKilled: ${rawError}`
+        : "Container OOMKilled"
+      : rawError;
+
+    return { state: "EXITED", exitCode, error };
+  }
+
+  async sweepOrphans(activeExecutionRefs: Set<string>): Promise<void> {
+    const res = await this.execProcess(this.dockerBin, [
+      "ps",
+      "-a",
+      "--filter",
+      "label=sdlc.managed=true",
+      "--format",
+      '{{.ID}}\t{{.Label "sdlc.run-id"}}\t{{.Names}}',
+    ]);
+    if (res.exitCode !== 0) return;
+
+    const orphanIds: string[] = [];
+    for (const line of res.stdout.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      const [id = "", runId = "", name = ""] = trimmed.split("\t");
+      const cleanId = id.trim();
+      const cleanRunId = runId.trim();
+      const cleanName = name.trim();
+
+      const isLaunching =
+        (cleanRunId.length > 0 && this.launchingRunIds.has(cleanRunId)) ||
+        [...this.launchingRunIds].some((activeRunId) => workerContainerName(activeRunId) === cleanName);
+
+      const isActive =
+        isLaunching ||
+        (cleanRunId.length > 0 && activeExecutionRefs.has(cleanRunId)) ||
+        (cleanId.length > 0 && activeExecutionRefs.has(cleanId)) ||
+        (cleanName.length > 0 && activeExecutionRefs.has(cleanName)) ||
+        (cleanRunId.length > 0 && activeExecutionRefs.has(workerContainerName(cleanRunId)));
+
+      if (!isActive) {
+        const target = cleanId || cleanName;
+        if (target) orphanIds.push(target);
+      }
+    }
+
+    if (orphanIds.length > 0) {
+      await this.execProcess(this.dockerBin, ["rm", "-f", ...orphanIds]).catch(() => undefined);
+    }
+  }
+}

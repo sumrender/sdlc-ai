@@ -1,0 +1,977 @@
+import zlib from "node:zlib";
+import { Hono, type Context } from "hono";
+import { z } from "zod";
+import {
+  ArtifactTypeSchema,
+  redactSecrets,
+  WorkerCompletePayloadSchema,
+  WorkerLogBatchSchema,
+  type ArtifactType,
+  type ProjectConfigV3,
+  type RunSpec,
+  type WorkerCompletePayload,
+  type WorkerLogBatch,
+} from "@sdlc-ai/shared";
+import { HttpError } from "../errors.js";
+import {
+  RunTokenError,
+  verifyRunToken,
+  type RunTokenClaims,
+  type RunTokenSecret,
+} from "../execution/run-tokens.js";
+import type { ArtifactStore } from "../ports.js";
+
+const DEFAULT_MAX_GIT_RECEIVE_PACK_BYTES = 32 * 1024 * 1024; // 32 MiB
+
+export interface ProjectGitTarget {
+  owner: string;
+  repo: string;
+  githubToken: string;
+}
+
+export type LlmAuthScheme = "bearer" | "x-api-key" | "x-goog-api-key" | "none";
+
+export interface ResolvedLlmProvider {
+  baseUrl: string;
+  apiKey?: string;
+  authScheme: LlmAuthScheme;
+}
+
+export interface RecordArtifactInput {
+  runId: string;
+  taskId: string;
+  projectId: string;
+  stageId: string;
+  type: ArtifactType;
+  name: string;
+  storageKey: string;
+  contentType: string;
+  sizeBytes: number;
+}
+
+export interface InternalRouterDeps {
+  runTokenSecret: RunTokenSecret;
+  artifacts: ArtifactStore;
+  getRunSpec(runId: string): Promise<RunSpec | null>;
+  getSecretsForRun?(projectId: string, runId: string): Promise<readonly string[]>;
+  onLogs(runId: string, batch: WorkerLogBatch): Promise<void>;
+  recordArtifact(input: RecordArtifactInput): Promise<void>;
+  onComplete(runId: string, payload: WorkerCompletePayload): Promise<void>;
+  getProjectGitTarget(projectId: string): Promise<ProjectGitTarget | null>;
+  resolveLlmProvider(projectId: string, provider: string): Promise<ResolvedLlmProvider | null>;
+  fetch?: typeof fetch;
+  maxGitReceivePackBytes?: number;
+}
+
+export interface GitRefUpdate {
+  oldSha: string;
+  newSha: string;
+  refName: string;
+}
+
+/**
+ * Parses Smart HTTP git-receive-pack pkt-line ref-update commands up to the
+ * `0000` flush-pkt boundary (prior to the binary PACK payload).
+ */
+export function parseGitReceivePackRefs(buf: Buffer): GitRefUpdate[] {
+  const updates: GitRefUpdate[] = [];
+  let offset = 0;
+  let sawFlush = false;
+
+  while (offset + 4 <= buf.length) {
+    const lenHex = buf.subarray(offset, offset + 4).toString("ascii");
+    if (!/^[0-9a-fA-F]{4}$/.test(lenHex)) {
+      throw new HttpError(400, "Invalid git pkt-line length header");
+    }
+    const pktLen = Number.parseInt(lenHex, 16);
+    if (pktLen === 0) {
+      sawFlush = true;
+      break;
+    }
+    if (pktLen < 4 || offset + pktLen > buf.length) {
+      throw new HttpError(400, "Truncated or invalid git pkt-line length");
+    }
+
+    const payload = buf.subarray(offset + 4, offset + pktLen).toString("utf8");
+    offset += pktLen;
+
+    const nulIdx = payload.indexOf("\0");
+    const cmdPart = (nulIdx >= 0 ? payload.slice(0, nulIdx) : payload).replace(/\r?\n$/, "");
+    const parts = cmdPart.split(" ");
+    if (parts.length !== 3) {
+      throw new HttpError(400, "Malformed git ref-update command");
+    }
+    const [oldSha, newSha, refName] = parts;
+    if (
+      !oldSha ||
+      !newSha ||
+      !refName ||
+      !/^[0-9a-fA-F]{40,64}$/.test(oldSha) ||
+      !/^[0-9a-fA-F]{40,64}$/.test(newSha) ||
+      /[\x00-\x1f\x7f\s]/.test(refName)
+    ) {
+      throw new HttpError(400, "Invalid git ref-update SHA or refname");
+    }
+    updates.push({ oldSha, newSha, refName });
+  }
+
+  if (buf.length > 0 && !sawFlush) {
+    throw new HttpError(400, "Missing git pkt-line flush terminator");
+  }
+
+  return updates;
+}
+
+const JsonArtifactUploadSchema = z
+  .object({
+    type: ArtifactTypeSchema,
+    name: z.string().min(1),
+    contentType: z.string().min(1).default("application/octet-stream"),
+    content: z.string().optional(),
+    dataBase64: z.string().optional(),
+  })
+  .refine((v) => v.content !== undefined || v.dataBase64 !== undefined, {
+    message: "Either content or dataBase64 is required",
+  });
+
+function sanitizeArtifactName(rawName: string): string {
+  if (!rawName || rawName.includes("\0") || rawName.includes("\\") || rawName.startsWith("/") || /^[A-Za-z]:/.test(rawName)) {
+    throw new HttpError(400, `Invalid artifact name "${rawName}"`);
+  }
+  const segments = rawName.split("/").filter((s) => s !== "" && s !== ".");
+  if (segments.length === 0 || segments.some((s) => s === "..") || segments[0] === ".meta") {
+    throw new HttpError(400, `Unsafe artifact name "${rawName}"`);
+  }
+  return segments.join("/");
+}
+
+function decodeHeaderComponent(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+function extractBearerToken(header: string | undefined): string | null {
+  if (!header) return null;
+  const match = header.match(/^Bearer\s+(.+)$/i);
+  return match?.[1]?.trim() || null;
+}
+
+function extractBasicPassword(header: string | undefined): string | null {
+  if (!header) return null;
+  const match = header.match(/^Basic\s+(.+)$/i);
+  if (!match?.[1]) return null;
+  try {
+    const decoded = Buffer.from(match[1].trim(), "base64").toString("utf8");
+    const colonIdx = decoded.indexOf(":");
+    if (colonIdx === -1) return null;
+    const password = decoded.slice(colonIdx + 1);
+    return password.length > 0 ? password : null;
+  } catch {
+    return null;
+  }
+}
+
+const ENCODED_DELIMITER_RE = /%(?:2f|5c|3f|23|00)/i;
+const PCT_ENCODED_RE = /%[0-9a-fA-F]{2}/;
+
+/**
+ * Normalizes and validates a proxy subpath, rejecting encoded separators,
+ * double-encoding, double slashes, `.`/`..` segments, and control characters.
+ */
+function parseSafeSubPathSegments(rawSubPath: string): string[] | null {
+  if (!rawSubPath.startsWith("/")) return null;
+  if (rawSubPath.includes("\0") || rawSubPath.includes("\\") || rawSubPath.includes("//")) {
+    return null;
+  }
+  if (ENCODED_DELIMITER_RE.test(rawSubPath)) {
+    return null;
+  }
+
+  const rawSegments = rawSubPath.slice(1).split("/");
+  if (rawSegments.length === 1 && rawSegments[0] === "") {
+    return [];
+  }
+
+  const decodedSegments: string[] = [];
+  for (const rawSeg of rawSegments) {
+    if (rawSeg.length === 0) return null;
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(rawSeg);
+    } catch {
+      return null;
+    }
+    // Reject double-encoding (e.g. %252e), path separators, NUL, control chars, `.` and `..`.
+    if (
+      PCT_ENCODED_RE.test(decoded) ||
+      decoded.includes("/") ||
+      decoded.includes("\\") ||
+      decoded.includes("\0") ||
+      /[\x00-\x1f\x7f]/.test(decoded) ||
+      decoded === "" ||
+      decoded === "." ||
+      decoded === ".."
+    ) {
+      return null;
+    }
+    decodedSegments.push(decoded);
+  }
+  return decodedSegments;
+}
+
+async function readBodyWithLimit(request: Request, maxBytes: number): Promise<Buffer> {
+  const contentLength = request.headers.get("content-length");
+  if (contentLength) {
+    const declared = Number(contentLength);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      throw new HttpError(413, `Request body exceeds ${maxBytes} byte limit`);
+    }
+  }
+
+  if (!request.body) {
+    return Buffer.alloc(0);
+  }
+
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => undefined);
+          throw new HttpError(413, `Request body exceeds ${maxBytes} byte limit`);
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  return Buffer.concat(chunks, total);
+}
+
+function wrapSafeResponseStream(
+  body: ReadableStream<Uint8Array> | null,
+  secrets: readonly string[],
+): ReadableStream<Uint8Array> | null {
+  if (!body) return null;
+  const reader = body.getReader();
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (done) {
+          controller.close();
+          return;
+        }
+        if (value) {
+          controller.enqueue(value);
+        }
+      } catch (err) {
+        const msg = redactSecrets(err instanceof Error ? err.message : String(err), secrets);
+        controller.error(new Error(`Upstream stream error: ${msg}`));
+      }
+    },
+    async cancel(reason) {
+      await reader.cancel(reason).catch(() => undefined);
+    },
+  });
+}
+
+function buildSafeResponseHeaders(upstreamHeaders: Headers, extra?: Record<string, string>): Headers {
+  const out = new Headers();
+  const skip = new Set([
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    "content-encoding",
+    "content-length",
+  ]);
+  upstreamHeaders.forEach((value, key) => {
+    if (!skip.has(key.toLowerCase())) {
+      out.set(key, value);
+    }
+  });
+  if (extra) {
+    for (const [k, v] of Object.entries(extra)) {
+      out.set(k, v);
+    }
+  }
+  return out;
+}
+
+function joinLlmUpstreamUrl(baseUrl: string, segments: readonly string[], search: string): string {
+  const parsedBase = new URL(baseUrl);
+  const cleanBase = baseUrl.replace(/\/+$/, "");
+  let cleanSegments = [...segments];
+
+  // Avoid doubling /v1 or /v1beta when baseUrl already includes the version suffix.
+  if (cleanBase.endsWith("/v1") && cleanSegments[0] === "v1") {
+    cleanSegments = cleanSegments.slice(1);
+  } else if (cleanBase.endsWith("/v1beta") && cleanSegments[0] === "v1beta") {
+    cleanSegments = cleanSegments.slice(1);
+  }
+
+  const encodedPath = cleanSegments.map((s) => encodeURIComponent(s).replace(/%3A/gi, ":")).join("/");
+  const pathPart = encodedPath.length > 0 ? `/${encodedPath}` : "";
+  const joined = `${cleanBase}${pathPart}${search}`;
+  const parsedJoined = new URL(joined);
+  if (parsedJoined.origin !== parsedBase.origin) {
+    throw new HttpError(403, "LLM upstream URL origin mismatch");
+  }
+  return joined;
+}
+
+export interface DefaultLlmEnvKeys {
+  OPENCODE_API_KEY?: string;
+  ANTHROPIC_API_KEY?: string;
+  OPENAI_API_KEY?: string;
+  GEMINI_API_KEY?: string;
+}
+
+/**
+ * Resolves built-in and project-configured LLM providers using env fallback keys
+ * and decrypted project secrets (without ever exposing raw keys to workers).
+ */
+export function resolveConfiguredLlmProvider(
+  provider: string,
+  config: ProjectConfigV3 | null,
+  decryptedSecrets: Record<string, string>,
+  envKeys: DefaultLlmEnvKeys,
+): ResolvedLlmProvider | null {
+  const entry = config?.agent.providers[provider];
+
+  let apiKey: string | undefined;
+  if (entry?.apiKeySecret) {
+    const rawRef = entry.apiKeySecret.trim();
+    const tplMatch = rawRef.match(/^\$\{\{\s*secrets\.([A-Za-z_][A-Za-z0-9_]{0,63})\s*\}\}$/);
+    const secretName = tplMatch?.[1] ?? rawRef;
+    apiKey = decryptedSecrets[secretName];
+  }
+
+  switch (provider) {
+    case "opencode": {
+      const key = apiKey ?? envKeys.OPENCODE_API_KEY;
+      if (!key) return null;
+      return {
+        baseUrl: entry?.baseUrl ?? "https://opencode.ai/zen/v1",
+        apiKey: key,
+        authScheme: "bearer",
+      };
+    }
+    case "anthropic": {
+      const key = apiKey ?? envKeys.ANTHROPIC_API_KEY;
+      if (!key) return null;
+      return {
+        baseUrl: entry?.baseUrl ?? "https://api.anthropic.com/v1",
+        apiKey: key,
+        authScheme: "x-api-key",
+      };
+    }
+    case "openai": {
+      const key = apiKey ?? envKeys.OPENAI_API_KEY;
+      if (!key) return null;
+      return {
+        baseUrl: entry?.baseUrl ?? "https://api.openai.com/v1",
+        apiKey: key,
+        authScheme: "bearer",
+      };
+    }
+    case "google": {
+      const key = apiKey ?? envKeys.GEMINI_API_KEY;
+      if (!key) return null;
+      return {
+        baseUrl: entry?.baseUrl ?? "https://generativelanguage.googleapis.com/v1beta",
+        apiKey: key,
+        authScheme: "x-goog-api-key",
+      };
+    }
+    case "ollama": {
+      return {
+        baseUrl: entry?.baseUrl ?? "http://host.docker.internal:11434/v1",
+        apiKey,
+        authScheme: apiKey ? "bearer" : "none",
+      };
+    }
+    default: {
+      if (!entry?.baseUrl) return null;
+      return {
+        baseUrl: entry.baseUrl,
+        apiKey,
+        authScheme: apiKey ? "bearer" : "none",
+      };
+    }
+  }
+}
+
+export function createInternalRouter(deps: InternalRouterDeps): Hono {
+  const router = new Hono();
+  const fetchFn = deps.fetch ?? fetch;
+  const maxReceivePackBytes = deps.maxGitReceivePackBytes ?? DEFAULT_MAX_GIT_RECEIVE_PACK_BYTES;
+
+  const jsonWithStatus = (body: Record<string, unknown>, status: number): Response =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { "content-type": "application/json; charset=utf-8" },
+    });
+
+  router.onError((err, c) => {
+    const authHdr = c.req.header("authorization");
+    const candidateTokens = [
+      extractBearerToken(authHdr),
+      extractBasicPassword(authHdr),
+      c.req.header("x-api-key")?.trim() ?? null,
+      c.req.header("x-goog-api-key")?.trim() ?? null,
+    ].filter((t): t is string => Boolean(t && t.length > 0));
+    if (err instanceof HttpError) {
+      return jsonWithStatus({ error: redactSecrets(err.message, candidateTokens) }, err.status);
+    }
+    const msg = redactSecrets(err instanceof Error ? err.message : String(err), candidateTokens);
+    console.error(`[internal] ${c.req.method} ${c.req.path} failed: ${msg}`);
+    return c.json({ error: "Internal control-plane error" }, 500);
+  });
+
+  const verifyBearer = (c: Context): { token: string; claims: RunTokenClaims } | Response => {
+    const token = extractBearerToken(c.req.header("authorization"));
+    if (!token) {
+      return c.json({ error: "Missing Bearer run token" }, 401);
+    }
+    try {
+      const claims = verifyRunToken(token, deps.runTokenSecret);
+      return { token, claims };
+    } catch (err) {
+      const msg = err instanceof RunTokenError ? err.message : "Invalid run token";
+      return c.json({ error: msg }, 401);
+    }
+  };
+
+  // ---- GET /internal/runs/:runId/spec ---------------------------------------
+  router.get("/internal/runs/:runId/spec", async (c) => {
+    const auth = verifyBearer(c);
+    if (auth instanceof Response) return auth;
+
+    const runId = c.req.param("runId");
+    if (auth.claims.runId !== runId || !auth.claims.scopes.includes("spec")) {
+      return c.json({ error: "Forbidden" }, 403);
+    }
+
+    const spec = await deps.getRunSpec(runId);
+    if (!spec) {
+      return c.json({ error: "RunSpec not found" }, 404);
+    }
+    return c.json(spec, 200);
+  });
+
+  // ---- POST /internal/runs/:runId/logs --------------------------------------
+  router.post("/internal/runs/:runId/logs", async (c) => {
+    const auth = verifyBearer(c);
+    if (auth instanceof Response) return auth;
+
+    const runId = c.req.param("runId");
+    if (auth.claims.runId !== runId || !auth.claims.scopes.includes("logs")) {
+      return c.json({ error: "Forbidden" }, 403);
+    }
+
+    let rawJson: unknown;
+    try {
+      rawJson = await c.req.json();
+    } catch {
+      return c.json({ error: "Request body must be valid JSON" }, 400);
+    }
+
+    const parsed = WorkerLogBatchSchema.safeParse(rawJson);
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.message }, 400);
+    }
+    if (parsed.data.runId !== runId) {
+      return c.json({ error: "Log batch runId mismatch" }, 400);
+    }
+
+    const runSecrets = (await deps.getSecretsForRun?.(auth.claims.projectId, runId)) ?? [];
+    const redactList = [auth.token, ...runSecrets];
+    const redactedBatch: WorkerLogBatch = {
+      runId: parsed.data.runId,
+      entries: parsed.data.entries.map((entry) => ({
+        ...entry,
+        line: redactSecrets(entry.line, redactList),
+      })),
+    };
+
+    await deps.onLogs(runId, redactedBatch);
+    return c.json({ ok: true }, 200);
+  });
+
+  // ---- POST /internal/runs/:runId/artifacts ---------------------------------
+  router.post("/internal/runs/:runId/artifacts", async (c) => {
+    const auth = verifyBearer(c);
+    if (auth instanceof Response) return auth;
+
+    const runId = c.req.param("runId");
+    if (auth.claims.runId !== runId || !auth.claims.scopes.includes("artifacts")) {
+      return c.json({ error: "Forbidden" }, 403);
+    }
+
+    const reqContentType = (c.req.header("content-type") ?? "").toLowerCase();
+    let artifactType: ArtifactType;
+    let artifactName: string;
+    let artifactContentType = "application/octet-stream";
+    let bodyBuffer: Buffer;
+
+    try {
+      if (reqContentType.includes("multipart/form-data")) {
+        const form = await c.req.formData();
+        const fileField = form.get("file");
+        if (!fileField || typeof fileField === "string") {
+          return c.json({ error: 'Multipart upload requires a "file" field' }, 400);
+        }
+
+        const formType = form.get("type");
+        const rawType = (typeof formType === "string" ? formType : undefined) ?? c.req.header("x-artifact-type");
+        const parsedType = ArtifactTypeSchema.safeParse(rawType);
+        if (!parsedType.success) {
+          return c.json({ error: "Invalid or missing artifact type" }, 400);
+        }
+
+        const maybeNamed = "name" in fileField && typeof fileField.name === "string" ? fileField.name : undefined;
+        const formName = form.get("name");
+        const rawName =
+          (typeof formName === "string" ? formName : undefined) ??
+          decodeHeaderComponent(c.req.header("x-artifact-name")) ??
+          maybeNamed;
+        if (!rawName) {
+          return c.json({ error: "Missing artifact name" }, 400);
+        }
+
+        const formCt = form.get("contentType");
+        artifactContentType =
+          (typeof formCt === "string" && formCt.trim().length > 0 ? formCt.trim() : undefined) ??
+          (fileField.type && fileField.type.trim().length > 0 ? fileField.type : undefined) ??
+          "application/octet-stream";
+        artifactType = parsedType.data;
+        artifactName = sanitizeArtifactName(rawName);
+        bodyBuffer = Buffer.from(await fileField.arrayBuffer());
+      } else if (reqContentType.includes("application/json")) {
+        let jsonBody: unknown;
+        try {
+          jsonBody = await c.req.json();
+        } catch {
+          return c.json({ error: "Invalid JSON artifact payload" }, 400);
+        }
+        const parsed = JsonArtifactUploadSchema.safeParse(jsonBody);
+        if (!parsed.success) {
+          return c.json({ error: parsed.error.message }, 400);
+        }
+        artifactType = parsed.data.type;
+        artifactName = sanitizeArtifactName(parsed.data.name);
+        artifactContentType = parsed.data.contentType;
+        bodyBuffer =
+          parsed.data.dataBase64 !== undefined
+            ? Buffer.from(parsed.data.dataBase64, "base64")
+            : Buffer.from(parsed.data.content ?? "", "utf8");
+      } else {
+        const rawType = c.req.header("x-artifact-type") ?? c.req.query("type");
+        const parsedType = ArtifactTypeSchema.safeParse(rawType);
+        if (!parsedType.success) {
+          return c.json({ error: "Invalid or missing X-Artifact-Type header" }, 400);
+        }
+        const rawName = decodeHeaderComponent(c.req.header("x-artifact-name")) ?? c.req.query("name");
+        if (!rawName) {
+          return c.json({ error: "Missing X-Artifact-Name header" }, 400);
+        }
+        artifactType = parsedType.data;
+        artifactName = sanitizeArtifactName(rawName);
+        artifactContentType = c.req.header("content-type")?.trim() || "application/octet-stream";
+        bodyBuffer = Buffer.from(await c.req.arrayBuffer());
+      }
+    } catch (err) {
+      if (err instanceof HttpError) {
+        return jsonWithStatus({ error: err.message }, err.status);
+      }
+      throw err;
+    }
+
+    const storageKey = `tasks/${auth.claims.taskId}/runs/${runId}/${artifactName}`;
+    const stored = await deps.artifacts.put(storageKey, bodyBuffer, artifactContentType);
+
+    await deps.recordArtifact({
+      runId,
+      taskId: auth.claims.taskId,
+      projectId: auth.claims.projectId,
+      stageId: auth.claims.stageId,
+      type: artifactType,
+      name: artifactName,
+      storageKey: stored.storageKey,
+      contentType: stored.contentType,
+      sizeBytes: stored.sizeBytes,
+    });
+
+    return c.json(
+      {
+        type: artifactType,
+        name: artifactName,
+        storageKey: stored.storageKey,
+        contentType: stored.contentType,
+        sizeBytes: stored.sizeBytes,
+      },
+      201,
+    );
+  });
+
+  // ---- POST /internal/runs/:runId/complete ----------------------------------
+  router.post("/internal/runs/:runId/complete", async (c) => {
+    const auth = verifyBearer(c);
+    if (auth instanceof Response) return auth;
+
+    const runId = c.req.param("runId");
+    if (auth.claims.runId !== runId || !auth.claims.scopes.includes("complete")) {
+      return c.json({ error: "Forbidden" }, 403);
+    }
+
+    let rawJson: unknown;
+    try {
+      rawJson = await c.req.json();
+    } catch {
+      return c.json({ error: "Request body must be valid JSON" }, 400);
+    }
+
+    const parsed = WorkerCompletePayloadSchema.safeParse(rawJson);
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.message }, 400);
+    }
+    if (parsed.data.runId !== runId) {
+      return c.json({ error: "Completion payload runId mismatch" }, 400);
+    }
+
+    await deps.onComplete(runId, parsed.data);
+    return c.json({ ok: true }, 200);
+  });
+
+  // ---- ALL /internal/proxy/git/:projectId/* ---------------------------------
+  router.all("/internal/proxy/git/:projectId/*", async (c) => {
+    const projectId = c.req.param("projectId");
+    const authHeader = c.req.header("authorization");
+    const runJwt = extractBasicPassword(authHeader) ?? extractBearerToken(authHeader);
+
+    if (!runJwt) {
+      c.header("WWW-Authenticate", 'Basic realm="sdlc-git"');
+      return c.json({ error: "Authentication required" }, 401);
+    }
+
+    let claims: RunTokenClaims;
+    try {
+      claims = verifyRunToken(runJwt, deps.runTokenSecret);
+    } catch (err) {
+      c.header("WWW-Authenticate", 'Basic realm="sdlc-git"');
+      return c.json({ error: err instanceof RunTokenError ? err.message : "Invalid run token" }, 401);
+    }
+
+    if (claims.projectId !== projectId) {
+      return c.json({ error: "Token projectId mismatch" }, 403);
+    }
+
+    const target = await deps.getProjectGitTarget(projectId);
+    if (!target) {
+      return c.json({ error: "Project git target not found" }, 404);
+    }
+
+    const reqUrl = new URL(c.req.url);
+    const prefixMatch = reqUrl.pathname.match(/^\/internal\/proxy\/git\/[^/]+(\/.*)$/);
+    const subPath = prefixMatch?.[1] ?? "";
+    const segments = parseSafeSubPathSegments(subPath);
+    if (!segments || segments.length < 3) {
+      return c.json({ error: "Forbidden git path" }, 403);
+    }
+
+    const [reqOwner = "", reqRepoGit = "", ...restSegments] = segments;
+    if (
+      reqOwner.toLowerCase() !== target.owner.toLowerCase() ||
+      reqRepoGit.toLowerCase() !== `${target.repo}.git`.toLowerCase()
+    ) {
+      return c.json({ error: "Repository path does not match project repository" }, 403);
+    }
+
+    const rest = restSegments.join("/");
+    const method = c.req.method.toUpperCase();
+
+    const isAllowedSmartGitPath =
+      rest === "info/refs" ||
+      rest === "git-upload-pack" ||
+      rest === "git-receive-pack" ||
+      ((method === "GET" || method === "HEAD") && (rest === "HEAD" || rest.startsWith("objects/")));
+    if (!isAllowedSmartGitPath) {
+      return c.json({ error: "Forbidden git subpath" }, 403);
+    }
+
+    for (const key of reqUrl.searchParams.keys()) {
+      if (key !== "service") {
+        return c.json({ error: `Unsupported git query parameter "${key}"` }, 400);
+      }
+    }
+    const services = reqUrl.searchParams.getAll("service");
+    if (services.length > 1) {
+      return c.json({ error: "Duplicate git service query parameter" }, 400);
+    }
+    const service = services[0] ?? null;
+    if (service !== null && service !== "git-upload-pack" && service !== "git-receive-pack") {
+      return c.json({ error: "Unsupported git service" }, 403);
+    }
+    if (service !== null && rest !== "info/refs") {
+      return c.json({ error: "git service parameter is only valid on info/refs" }, 400);
+    }
+
+    const isReceivePack = service === "git-receive-pack" || rest === "git-receive-pack";
+    if (method === "POST" && rest !== "git-upload-pack" && rest !== "git-receive-pack") {
+      return c.json({ error: "Forbidden git POST endpoint" }, 403);
+    }
+
+    if (isReceivePack) {
+      if (!claims.scopes.includes("git:push")) {
+        return c.json({ error: "Run token lacks git:push scope" }, 403);
+      }
+      if (!claims.allowedBranch || /[\s\0]/.test(claims.allowedBranch)) {
+        return c.json({ error: "Run token has no valid allowedBranch for push" }, 403);
+      }
+    } else if (!claims.scopes.includes("git:read")) {
+      return c.json({ error: "Run token lacks git:read scope" }, 403);
+    }
+
+    let forwardBody: Buffer | undefined;
+    if (method !== "GET" && method !== "HEAD") {
+      try {
+        forwardBody = await readBodyWithLimit(c.req.raw, maxReceivePackBytes);
+      } catch (err) {
+        if (err instanceof HttpError) {
+          return jsonWithStatus({ error: err.message }, err.status);
+        }
+        throw err;
+      }
+
+      if (isReceivePack && method === "POST") {
+        let plainBody = forwardBody;
+        const encoding = (c.req.header("content-encoding") ?? "").trim().toLowerCase();
+        if (encoding === "gzip" || encoding === "x-gzip") {
+          try {
+            plainBody = zlib.gunzipSync(forwardBody, { maxOutputLength: maxReceivePackBytes });
+          } catch (err) {
+            const errCode =
+              typeof err === "object" && err !== null && "code" in err
+                ? (err as { code?: unknown }).code
+                : undefined;
+            if (errCode === "ERR_BUFFER_TOO_LARGE") {
+              return c.json({ error: `Decompressed git-receive-pack body exceeds ${maxReceivePackBytes} byte limit` }, 413);
+            }
+            return c.json({ error: "Invalid gzipped git-receive-pack body" }, 400);
+          }
+        } else if (encoding !== "" && encoding !== "identity") {
+          return c.json({ error: `Unsupported Content-Encoding "${encoding}" for git-receive-pack` }, 415);
+        }
+
+        let updates: GitRefUpdate[];
+        try {
+          updates = parseGitReceivePackRefs(plainBody);
+        } catch (err) {
+          if (err instanceof HttpError) {
+            return jsonWithStatus({ error: err.message }, err.status);
+          }
+          throw err;
+        }
+
+        if (updates.length === 0) {
+          return c.json({ error: "Empty git-receive-pack ref-update list" }, 400);
+        }
+
+        const allowedRef = `refs/heads/${claims.allowedBranch}`;
+        for (const update of updates) {
+          if (update.refName !== allowedRef) {
+            return c.json(
+              { error: `Push to ref "${update.refName}" is forbidden; only "${allowedRef}" is allowed` },
+              403,
+            );
+          }
+          if (/^0+$/.test(update.newSha)) {
+            return c.json({ error: `Ref deletion on "${update.refName}" is forbidden` }, 403);
+          }
+        }
+      }
+    }
+
+    const upstreamQuery = service ? `?service=${encodeURIComponent(service)}` : "";
+    const upstreamUrl = `https://github.com/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.repo)}.git/${rest}${upstreamQuery}`;
+    const upstreamHeaders = new Headers();
+    upstreamHeaders.set(
+      "authorization",
+      `Basic ${Buffer.from(`x-access-token:${target.githubToken}`, "utf8").toString("base64")}`,
+    );
+
+    for (const name of ["content-type", "content-encoding", "accept", "accept-encoding", "git-protocol", "user-agent"]) {
+      const val = c.req.header(name);
+      if (val) upstreamHeaders.set(name, val);
+    }
+
+    const gitSecrets = [target.githubToken, runJwt];
+    try {
+      const upstreamRes = await fetchFn(upstreamUrl, {
+        method,
+        headers: upstreamHeaders,
+        body: forwardBody ? new Uint8Array(forwardBody) : undefined,
+        redirect: "manual",
+        signal: c.req.raw.signal,
+      });
+      if (upstreamRes.status >= 300 && upstreamRes.status < 400) {
+        await upstreamRes.body?.cancel().catch(() => undefined);
+        return c.json({ error: "Git upstream redirect is not allowed" }, 502);
+      }
+      const respHeaders = buildSafeResponseHeaders(upstreamRes.headers);
+      return new Response(wrapSafeResponseStream(upstreamRes.body, gitSecrets), {
+        status: upstreamRes.status,
+        headers: respHeaders,
+      });
+    } catch (err) {
+      const safeErr = redactSecrets(err instanceof Error ? err.message : String(err), gitSecrets);
+      return c.json({ error: `Git upstream error: ${safeErr}` }, 502);
+    }
+  });
+
+  // ---- ALL /internal/proxy/llm/:provider/* ----------------------------------
+  const handleLlmProxy = async (c: Context): Promise<Response> => {
+    const provider = c.req.param("provider") ?? "";
+    if (!provider || /[\s/\\.\0]/.test(provider)) {
+      return c.json({ error: "Invalid LLM provider name" }, 400);
+    }
+
+    const reqUrl = new URL(c.req.url);
+
+    const queryKey = reqUrl.searchParams.get("key")?.trim() || null;
+    const runJwt =
+      extractBearerToken(c.req.header("authorization")) ??
+      c.req.header("x-api-key")?.trim() ??
+      c.req.header("x-goog-api-key")?.trim() ??
+      queryKey;
+
+    if (!runJwt) {
+      return c.json({ error: "Missing LLM proxy run token" }, 401);
+    }
+
+    let claims: RunTokenClaims;
+    try {
+      claims = verifyRunToken(runJwt, deps.runTokenSecret);
+    } catch (err) {
+      return c.json({ error: err instanceof RunTokenError ? err.message : "Invalid run token" }, 401);
+    }
+
+    if (!claims.scopes.includes("llm")) {
+      return c.json({ error: "Run token lacks llm scope" }, 403);
+    }
+
+    const prefixMatch = reqUrl.pathname.match(/^\/internal\/proxy\/llm\/[^/]+(\/.*)?$/);
+    const subPath = prefixMatch?.[1] ?? "";
+    const segments = subPath === "" ? [] : parseSafeSubPathSegments(subPath);
+    if (!segments) {
+      return c.json({ error: "Forbidden LLM proxy path" }, 403);
+    }
+
+    const resolved = await deps.resolveLlmProvider(claims.projectId, provider);
+    if (!resolved) {
+      return c.json({ error: `LLM provider "${provider}" is not configured` }, 404);
+    }
+
+    const forwardParams = new URLSearchParams(reqUrl.searchParams);
+    if (queryKey && queryKey === runJwt) {
+      forwardParams.delete("key");
+    }
+    const searchStr = forwardParams.toString();
+    let upstreamUrl: string;
+    try {
+      upstreamUrl = joinLlmUpstreamUrl(resolved.baseUrl, segments, searchStr ? `?${searchStr}` : "");
+    } catch (err) {
+      if (err instanceof HttpError) {
+        return jsonWithStatus({ error: err.message }, err.status);
+      }
+      throw err;
+    }
+
+    const upstreamHeaders = new Headers();
+    const strippedReqHeaders = new Set([
+      "authorization",
+      "x-api-key",
+      "x-goog-api-key",
+      "host",
+      "cookie",
+      "content-length",
+      "connection",
+      "keep-alive",
+      "proxy-authenticate",
+      "proxy-authorization",
+      "te",
+      "trailer",
+      "transfer-encoding",
+      "upgrade",
+    ]);
+    c.req.raw.headers.forEach((value, key) => {
+      if (!strippedReqHeaders.has(key.toLowerCase())) {
+        upstreamHeaders.set(key, value);
+      }
+    });
+
+    if (resolved.authScheme === "bearer" && resolved.apiKey) {
+      upstreamHeaders.set("authorization", `Bearer ${resolved.apiKey}`);
+    } else if (resolved.authScheme === "x-api-key" && resolved.apiKey) {
+      upstreamHeaders.set("x-api-key", resolved.apiKey);
+    } else if (resolved.authScheme === "x-goog-api-key" && resolved.apiKey) {
+      upstreamHeaders.set("x-goog-api-key", resolved.apiKey);
+    }
+
+    const method = c.req.method.toUpperCase();
+    let body: Uint8Array<ArrayBuffer> | undefined;
+    if (method !== "GET" && method !== "HEAD") {
+      try {
+        const buf = await readBodyWithLimit(c.req.raw, maxReceivePackBytes);
+        body = new Uint8Array(buf);
+      } catch (err) {
+        if (err instanceof HttpError) {
+          return jsonWithStatus({ error: err.message }, err.status);
+        }
+        throw err;
+      }
+    }
+
+    const llmSecrets = resolved.apiKey ? [resolved.apiKey, runJwt] : [runJwt];
+    try {
+      const upstreamRes = await fetchFn(upstreamUrl, {
+        method,
+        headers: upstreamHeaders,
+        body,
+        redirect: "error",
+        signal: c.req.raw.signal,
+      });
+      const respHeaders = buildSafeResponseHeaders(upstreamRes.headers);
+      return new Response(wrapSafeResponseStream(upstreamRes.body, llmSecrets), {
+        status: upstreamRes.status,
+        headers: respHeaders,
+      });
+    } catch (err) {
+      const safeErr = redactSecrets(err instanceof Error ? err.message : String(err), llmSecrets);
+      return c.json({ error: `LLM upstream error: ${safeErr}` }, 502);
+    }
+  };
+
+  router.all("/internal/proxy/llm/:provider", handleLlmProxy);
+  router.all("/internal/proxy/llm/:provider/*", handleLlmProxy);
+
+  return router;
+}

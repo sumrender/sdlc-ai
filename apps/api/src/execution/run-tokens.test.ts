@@ -1,0 +1,215 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import {
+  mintRunTokenForStage,
+  resolveRunTokenSecret,
+  RunTokenError,
+  scopesForStage,
+  signRunToken,
+  verifyRunToken,
+} from "./run-tokens.js";
+
+const TEST_SECRET = "test-run-token-signing-secret-32bytes";
+
+describe("resolveRunTokenSecret", () => {
+  it("prefers explicit RUN_TOKEN_SECRET over SECRETS_ENCRYPTION_KEY", () => {
+    const a = resolveRunTokenSecret("explicit-secret", "master-key");
+    const b = resolveRunTokenSecret("explicit-secret", "different-master");
+    assert.equal(Buffer.compare(a, b), 0);
+  });
+
+  it("deterministically derives key from SECRETS_ENCRYPTION_KEY when RUN_TOKEN_SECRET is unset", () => {
+    const a = resolveRunTokenSecret(undefined, "0123456789abcdef0123456789abcdef");
+    const b = resolveRunTokenSecret("", "0123456789abcdef0123456789abcdef");
+    const c = resolveRunTokenSecret(undefined, "fedcba9876543210fedcba9876543210");
+    assert.equal(Buffer.compare(a, b), 0);
+    assert.notEqual(Buffer.compare(a, c), 0);
+    assert.equal(a.length, 32);
+  });
+
+  it("returns a stable ephemeral dev secret when neither key is set", () => {
+    const a = resolveRunTokenSecret(undefined, undefined);
+    const b = resolveRunTokenSecret(undefined, undefined);
+    assert.equal(Buffer.compare(a, b), 0);
+    assert.equal(a.length, 32);
+  });
+});
+
+describe("signRunToken & verifyRunToken", () => {
+  it("mints and verifies HS256 JWT claims", () => {
+    const nowSec = 1_700_000_000;
+    const token = signRunToken(
+      {
+        runId: "run-1",
+        taskId: "task-1",
+        projectId: "proj-1",
+        stageId: "dev",
+        allowedBranch: "task/1-feat",
+        scopes: ["spec", "logs", "git:read", "git:push"],
+        iat: nowSec,
+        exp: nowSec + 600,
+      },
+      TEST_SECRET,
+    );
+
+    const claims = verifyRunToken(token, TEST_SECRET, { nowMs: (nowSec + 100) * 1000 });
+    assert.equal(claims.runId, "run-1");
+    assert.equal(claims.taskId, "task-1");
+    assert.equal(claims.projectId, "proj-1");
+    assert.equal(claims.stageId, "dev");
+    assert.equal(claims.allowedBranch, "task/1-feat");
+    assert.deepEqual(claims.scopes, ["spec", "logs", "git:read", "git:push"]);
+  });
+
+  it("rejects expired tokens with EXPIRED code", () => {
+    const nowSec = 1_700_000_000;
+    const token = signRunToken(
+      {
+        runId: "run-1",
+        taskId: "task-1",
+        projectId: "proj-1",
+        stageId: "plan",
+        allowedBranch: null,
+        scopes: ["spec"],
+        iat: nowSec,
+        exp: nowSec + 60,
+      },
+      TEST_SECRET,
+    );
+
+    assert.throws(
+      () => verifyRunToken(token, TEST_SECRET, { nowMs: (nowSec + 60) * 1000 }),
+      (err: unknown) => err instanceof RunTokenError && err.code === "EXPIRED",
+    );
+  });
+
+  it("rejects wrong secret and tampered tokens", () => {
+    const nowSec = 1_700_000_000;
+    const token = signRunToken(
+      {
+        runId: "run-1",
+        taskId: "task-1",
+        projectId: "proj-1",
+        stageId: "plan",
+        allowedBranch: null,
+        scopes: ["spec"],
+        iat: nowSec,
+        exp: nowSec + 300,
+      },
+      TEST_SECRET,
+    );
+
+    assert.throws(
+      () => verifyRunToken(token, "wrong-secret", { nowMs: nowSec * 1000 }),
+      (err: unknown) => err instanceof RunTokenError && err.code === "INVALID_SIGNATURE",
+    );
+
+    const [h, p, s] = token.split(".");
+    const tamperedPayload = Buffer.from(
+      JSON.stringify({
+        runId: "run-1",
+        taskId: "task-1",
+        projectId: "proj-1",
+        stageId: "plan",
+        allowedBranch: "main",
+        scopes: ["spec", "git:push"],
+        iat: nowSec,
+        exp: nowSec + 300,
+      }),
+    ).toString("base64url");
+    assert.throws(
+      () => verifyRunToken(`${h}.${tamperedPayload}.${s}`, TEST_SECRET, { nowMs: nowSec * 1000 }),
+      (err: unknown) => err instanceof RunTokenError && err.code === "INVALID_SIGNATURE",
+    );
+
+    assert.throws(
+      () => verifyRunToken("not-a-jwt", TEST_SECRET),
+      (err: unknown) => err instanceof RunTokenError && err.code === "INVALID_FORMAT",
+    );
+  });
+});
+
+describe("stage scope enforcement", () => {
+  it("never includes git:push in PLANNING or AGENT_REVIEW scopes", () => {
+    const planningScopes = scopesForStage("PLANNING");
+    const reviewScopes = scopesForStage("AGENT_REVIEW");
+    assert.equal(planningScopes.includes("git:push"), false);
+    assert.equal(reviewScopes.includes("git:push"), false);
+    assert.equal(planningScopes.includes("llm"), true);
+    assert.equal(reviewScopes.includes("llm"), true);
+
+    assert.equal(scopesForStage("DEVELOPMENT").includes("git:push"), true);
+    assert.equal(scopesForStage("VERIFY_COMPONENT", "TEST_WRITER").includes("git:push"), true);
+    assert.equal(scopesForStage("VERIFY_COMPONENT", "VERIFY").includes("git:push"), false);
+    assert.equal(scopesForStage("COMMAND_GATE").includes("git:push"), false);
+  });
+
+  it("refuses to mint git:push for PLANNING or AGENT_REVIEW even if explicitly requested", () => {
+    assert.throws(
+      () =>
+        mintRunTokenForStage(
+          {
+            runId: "run-1",
+            taskId: "task-1",
+            projectId: "proj-1",
+            stageId: "plan",
+            stageKind: "PLANNING",
+            allowedBranch: "task/1-a",
+            scopes: ["spec", "git:push"],
+          },
+          TEST_SECRET,
+        ),
+      (err: unknown) => err instanceof RunTokenError && err.code === "FORBIDDEN_SCOPE",
+    );
+
+    assert.throws(
+      () =>
+        mintRunTokenForStage(
+          {
+            runId: "run-2",
+            taskId: "task-1",
+            projectId: "proj-1",
+            stageId: "review",
+            stageKind: "AGENT_REVIEW",
+            allowedBranch: "task/1-a",
+            scopes: ["spec", "git:push"],
+          },
+          TEST_SECRET,
+        ),
+      (err: unknown) => err instanceof RunTokenError && err.code === "FORBIDDEN_SCOPE",
+    );
+  });
+
+  it("requires non-null allowedBranch when minting git:push", () => {
+    assert.throws(
+      () =>
+        mintRunTokenForStage(
+          {
+            runId: "run-3",
+            taskId: "task-1",
+            projectId: "proj-1",
+            stageId: "dev",
+            stageKind: "DEVELOPMENT",
+            allowedBranch: null,
+          },
+          TEST_SECRET,
+        ),
+      (err: unknown) => err instanceof RunTokenError && err.code === "INVALID_CLAIMS",
+    );
+
+    const token = mintRunTokenForStage(
+      {
+        runId: "run-4",
+        taskId: "task-1",
+        projectId: "proj-1",
+        stageId: "dev",
+        stageKind: "DEVELOPMENT",
+        allowedBranch: "task/1-fix",
+      },
+      TEST_SECRET,
+    );
+    const claims = verifyRunToken(token, TEST_SECRET);
+    assert.equal(claims.allowedBranch, "task/1-fix");
+    assert.equal(claims.scopes.includes("git:push"), true);
+  });
+});

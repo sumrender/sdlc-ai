@@ -1,91 +1,156 @@
-import type { DeploymentStatus } from "@sdlc-ai/shared";
+import type {
+  DeployProviderKind,
+  DeployTargetConfig,
+  DeploymentStatus,
+  Sidecar,
+  StageKind,
+} from "@sdlc-ai/shared";
 
-export type OutputStream = "stdout" | "stderr";
+// ---- ExecutionPlane ---------------------------------------------------------
 
-export interface ExecOptions {
-  cwd?: string;
-  env?: Record<string, string>;
-  stdin?: string;
-  timeoutMs?: number;
-  onLine?: (line: string, stream: OutputStream) => void;
+export type SidecarConfig = Sidecar;
+
+export interface ResourceLimits {
+  cpu: number;
+  memoryMb: number;
 }
 
-export interface ExecResult {
-  exitCode: number;
-  stdout: string;
-  stderr: string;
-  timedOut: boolean;
+export interface LaunchRunRequest {
+  runId: string;
+  taskId: string;
+  projectId: string;
+  projectSlug: string;
+  stageId: string;
+  stageKind: StageKind;
+  image: string;
+  resources: ResourceLimits;
+  sidecars: SidecarConfig[];
+  env: Record<string, string>;
+  resolvedSecrets: Record<string, string>;
+  runSpecUrl: string;
+  runToken: string;
 }
 
-export interface Sandbox {
-  readonly name: string;
-  exec(command: string, options?: ExecOptions): Promise<ExecResult>;
-  writeFile(path: string, content: string): Promise<void>;
-  copyOut(containerPath: string, hostDir: string): Promise<boolean>;
-  destroy(): Promise<void>;
+export interface ExecutionHandle {
+  executionRef: string;
 }
 
-export interface SandboxCreateOptions {
-  name: string;
-  image?: string;
-  // Named volume for OpenCode's session store. Only set for runs that must resume a session
-  // started in an earlier Sandbox; the store is SQLite and does not tolerate concurrent Sandboxes.
-  sessionVolume?: string;
+export type ExecutionState = "RUNNING" | "EXITED" | "MISSING";
+
+export interface ExecutionStatus {
+  state: ExecutionState;
+  exitCode?: number | null;
+  error?: string | null;
 }
 
-export interface SandboxRunner {
-  create(options: SandboxCreateOptions): Promise<Sandbox>;
+export interface ExecutionPlane {
+  launch(req: LaunchRunRequest): Promise<ExecutionHandle>;
+  stop(executionRef: string): Promise<void>;
+  inspect(executionRef: string): Promise<ExecutionStatus>;
+  sweepOrphans(activeExecutionRefs: Set<string>): Promise<void>;
 }
 
-export interface GitHubIssue {
-  number: number;
+// ---- ArtifactStore ----------------------------------------------------------
+
+export interface PutArtifactResult {
+  storageKey: string;
+  sizeBytes: number;
+  contentType: string;
+}
+
+export interface GetArtifactStreamResult {
+  stream: NodeJS.ReadableStream;
+  contentType?: string;
+  sizeBytes?: number;
+}
+
+export interface ArtifactStore {
+  put(
+    key: string,
+    body: Buffer | Uint8Array | string,
+    contentType: string,
+  ): Promise<PutArtifactResult>;
+  getStream(key: string): Promise<GetArtifactStreamResult>;
+  deletePrefix(prefix: string): Promise<void>;
+}
+
+// ---- VcsProvider ------------------------------------------------------------
+
+export interface VcsCreateIssueInput {
+  owner: string;
+  repo: string;
   title: string;
   body: string;
-  url: string;
-  state: string;
 }
 
-export interface GitHubPullRequest {
+export interface VcsIssueRef {
   number: number;
-  title: string;
-  body: string;
   url: string;
-  state: string;
+}
+
+export interface VcsCreateOrUpdatePrInput {
+  owner: string;
+  repo: string;
   head: string;
   base: string;
-  merged: boolean;
+  title: string;
+  body: string;
 }
 
-export interface GitHubService {
-  cloneUrl(): string;
-  gitAuthHeader(): string;
-  createIssue(title: string, body: string): Promise<{ number: number; url: string }>;
-  getIssue(number: number): Promise<GitHubIssue>;
-  createPullRequest(input: { title: string; head: string; base: string; body: string }): Promise<{ number: number; url: string }>;
-  getPullRequest(number: number): Promise<GitHubPullRequest>;
-  getChangedFiles(pullNumber: number): Promise<string[]>;
-  squashMerge(pullNumber: number, commitTitle: string): Promise<{ sha: string }>;
-  deleteBranch(name: string): Promise<void>;
-  branchExists(name: string): Promise<boolean>;
-  closeIssue(number: number): Promise<void>;
-  closePullRequest(number: number): Promise<void>;
-  listBranches(prefix: string): Promise<string[]>;
-  getFileContent(path: string, ref: string): Promise<string | null>;
-  connectionStatus(): Promise<{ ok: boolean; login?: string; error?: string }>;
-  createComment(pullNumber: number, body: string): Promise<{ id: number; url: string }>;
-  listComments(pullNumber: number): Promise<Array<{ id: number; body: string }>>;
-  updateComment(commentId: number, body: string): Promise<void>;
-  getPullRequestBody(pullNumber: number): Promise<string>;
-  updatePullRequestBody(pullNumber: number, body: string): Promise<void>;
+export interface VcsPrRef {
+  number: number;
+  url: string;
+  created: boolean;
 }
 
-export interface DeployLookup {
-  status: DeploymentStatus;
-  url: string | null;
-  providerRef: string | null;
+export interface VcsMergePrInput {
+  owner: string;
+  repo: string;
+  pullNumber: number;
+  commitTitle?: string;
+  mergeMethod?: "merge" | "squash" | "rebase";
+}
+
+export interface VcsConnectionStatus {
+  ok: boolean;
+  login?: string;
   error?: string;
 }
 
+export interface VcsProvider {
+  createIssue(input: VcsCreateIssueInput, token: string): Promise<VcsIssueRef>;
+  commentOnIssue(
+    input: { owner: string; repo: string; issueNumber: number; body: string },
+    token: string,
+  ): Promise<{ id: number; url: string }>;
+  createOrUpdatePr(input: VcsCreateOrUpdatePrInput, token: string): Promise<VcsPrRef>;
+  commentOnPr(
+    input: { owner: string; repo: string; pullNumber: number; body: string },
+    token: string,
+  ): Promise<{ id: number; url: string }>;
+  mergePr(input: VcsMergePrInput, token: string): Promise<{ sha: string }>;
+  branchExists(input: { owner: string; repo: string; branch: string }, token: string): Promise<boolean>;
+  getDefaultBranchSha(
+    input: { owner: string; repo: string; defaultBranch: string },
+    token: string,
+  ): Promise<string>;
+  testConnection(input: { owner: string; repo: string }, token: string): Promise<VcsConnectionStatus>;
+}
+
+// ---- DeployProvider ---------------------------------------------------------
+
+export interface DeployPollResult {
+  status: DeploymentStatus;
+  url: string | null;
+  providerRef: string | null;
+  error?: string | null;
+}
+
 export interface DeployProvider {
-  getDeployment(commitSha: string): Promise<DeployLookup>;
+  readonly id: DeployProviderKind;
+  triggerOrPoll(
+    target: DeployTargetConfig,
+    commitSha: string,
+    secrets: Record<string, string>,
+  ): Promise<DeployPollResult>;
 }

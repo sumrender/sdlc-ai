@@ -6,15 +6,12 @@ import type { SandboxImageStatus } from "@sdlc-ai/shared";
 import { runProcess } from "./process.js";
 
 /**
- * A stale Sandbox image degrades every run silently: tools the Dockerfile adds
- * (CHROME_BIN for `ng test`, the opencode musl shim, ...) are simply absent, and
- * the pipeline logs `Optional check ... skipped (runner missing)` and moves on.
- *
  * `pnpm sandbox:build` stamps the image with the sha256 of the Dockerfile it was
- * built from (see sandbox/build.mjs). Comparing that stamp against the Dockerfile
- * on disk turns "stale image" into a visible warning. This never blocks a run.
+ * built from (see sandbox/build.mjs) and `sdlc.compatible="true"` from the Dockerfile.
+ * Comparing both turns stale or incompatible images into a visible warning.
  */
 export const DOCKERFILE_SHA_LABEL = "sdlc.dockerfile-sha";
+export const COMPATIBLE_LABEL = "sdlc.compatible";
 
 const OK: SandboxImageStatus = { ok: true, warning: null };
 
@@ -48,37 +45,55 @@ export function getImageStamp(): string {
   }
 }
 
-export async function checkSandboxImage(image: string, dockerBin: string): Promise<SandboxImageStatus> {
+export async function checkSandboxImage(
+  image: string,
+  dockerBin: string,
+  execProcess: typeof runProcess = runProcess,
+): Promise<SandboxImageStatus> {
   const dockerfile = findDockerfile();
-  // No checkout to compare against (e.g. a packaged deploy): nothing to warn about.
-  if (!dockerfile) return OK;
-
-  const expected = getImageStamp();
-  const format = `{{index .Config.Labels "${DOCKERFILE_SHA_LABEL}"}}`;
+  const expected = dockerfile ? getImageStamp() : null;
+  const format = `{{index .Config.Labels "${DOCKERFILE_SHA_LABEL}"}}|{{index .Config.Labels "${COMPATIBLE_LABEL}"}}`;
 
   let stdout: string;
   let exitCode: number;
   try {
-    const result = await runProcess(dockerBin, ["image", "inspect", "--format", format, image]);
+    const result = await execProcess(dockerBin, ["image", "inspect", "--format", format, image]);
     stdout = result.stdout;
     exitCode = result.exitCode;
   } catch (e) {
-    return { ok: false, warning: `could not run \`${dockerBin} image inspect ${image}\`: ${(e as Error).message}` };
+    if (!dockerfile) return OK;
+    return {
+      ok: false,
+      warning: `could not run \`${dockerBin} image inspect ${image}\`: ${e instanceof Error ? e.message : String(e)}`,
+    };
   }
 
   if (exitCode !== 0) {
+    if (!dockerfile) return OK;
     return { ok: false, warning: `Sandbox image ${image} is not present locally. Run \`pnpm sandbox:build\`.` };
   }
 
-  const stamp = stdout.trim();
-  if (stamp === expected) return OK;
+  const [rawStamp = "", rawCompatible = ""] = stdout.trim().split("|");
+  const stamp = rawStamp.trim();
+  const compatible = rawCompatible.trim();
 
-  const cause =
-    stamp === "" || stamp === "<no value>"
-      ? "it carries no build stamp, so it predates or bypassed `pnpm sandbox:build`"
-      : `it was built from a different sandbox/${dockerfileVariant()} (image ${stamp.slice(0, 12)}, on disk ${expected.slice(0, 12)})`;
-  return {
-    ok: false,
-    warning: `Sandbox image ${image} is stale: ${cause}. Checks that rely on image tooling (e.g. CHROME_BIN for \`ng test --browsers=ChromeHeadless\`) will be reported as "skipped (runner missing)". Run \`pnpm sandbox:build\`.`,
-  };
+  if (compatible !== "true") {
+    return {
+      ok: false,
+      warning: `Sandbox image ${image} is missing label ${COMPATIBLE_LABEL}="true" (incompatible with v3 worker-agent). Run \`pnpm sandbox:build\`.`,
+    };
+  }
+
+  if (expected !== null && stamp !== expected) {
+    const cause =
+      stamp === "" || stamp === "<no value>"
+        ? "it carries no build stamp, so it predates or bypassed `pnpm sandbox:build`"
+        : `it was built from a different sandbox/${dockerfileVariant()} (image ${stamp.slice(0, 12)}, on disk ${expected.slice(0, 12)})`;
+    return {
+      ok: false,
+      warning: `Sandbox image ${image} is stale: ${cause}. Checks that rely on image tooling (e.g. CHROME_BIN for \`ng test --browsers=ChromeHeadless\`) will be reported as "skipped (runner missing)". Run \`pnpm sandbox:build\`.`,
+    };
+  }
+
+  return OK;
 }
