@@ -1,36 +1,49 @@
 import { z } from "zod";
-import { ProjectManifestSchema } from "./manifest";
+import { MaxConcurrentTasksSchema, ProjectConfigV3Schema } from "./config";
 
-export const STAGES = [
-  "TODO",
+export const SYSTEM_STAGES = ["TODO", "DONE"] as const;
+export const SystemStageSchema = z.enum(SYSTEM_STAGES);
+export type SystemStage = z.infer<typeof SystemStageSchema>;
+
+export const STAGE_KINDS = [
   "PLANNING",
   "DEVELOPMENT",
-  "E2E",
+  "VERIFY_COMPONENT",
+  "COMMAND_GATE",
   "AGENT_REVIEW",
   "HUMAN_REVIEW",
-  "STAGING",
+  "DEPLOY",
 ] as const;
-export const StageSchema = z.enum(STAGES);
-export type Stage = z.infer<typeof StageSchema>;
+export const StageKindSchema = z.enum(STAGE_KINDS);
+export type StageKind = z.infer<typeof StageKindSchema>;
 
-export const ACTIVE_STAGES = ["PLANNING", "DEVELOPMENT", "E2E", "AGENT_REVIEW", "HUMAN_REVIEW"] as const satisfies readonly Stage[];
+export const TASK_STAGE_KINDS = [...SYSTEM_STAGES, ...STAGE_KINDS] as const;
+export const TaskStageKindSchema = z.enum(TASK_STAGE_KINDS);
+export type TaskStageKind = z.infer<typeof TaskStageKindSchema>;
 
-export const DEFAULT_MAX_CONCURRENT_TASKS = 3;
-export const MAX_CONCURRENT_TASKS_LIMIT = 20;
-export const MaxConcurrentTasksSchema = z.number().int().min(1).max(MAX_CONCURRENT_TASKS_LIMIT);
-export type MaxConcurrentTasks = z.infer<typeof MaxConcurrentTasksSchema>;
+export const RUN_KINDS = [
+  "PLANNER",
+  "DEVELOPER",
+  "REVIEWER",
+  "TEST_WRITER",
+  "VERIFY",
+  "COMMAND_GATE",
+] as const;
+export const RunKindSchema = z.enum(RUN_KINDS);
+export type RunKind = z.infer<typeof RunKindSchema>;
+
+export const DEPLOY_PROVIDERS = [
+  "cloudflare-worker",
+  "render",
+  "github-actions",
+  "http-health",
+] as const;
+export const DeployProviderSchema = z.enum(DEPLOY_PROVIDERS);
+export type DeployProvider = z.infer<typeof DeployProviderSchema>;
 
 export const TASK_STATUSES = ["READY", "RUNNING", "WAITING", "FAILED", "COMPLETED"] as const;
 export const TaskStatusSchema = z.enum(TASK_STATUSES);
 export type TaskStatus = z.infer<typeof TaskStatusSchema>;
-
-export const REVIEWERS = ["REVIEWER_FRONTEND", "REVIEWER_BACKEND"] as const;
-export const ReviewerSchema = z.enum(REVIEWERS);
-export type Reviewer = z.infer<typeof ReviewerSchema>;
-
-export const AGENTS = ["PLANNER", "DEVELOPER", "E2E_TEST_WRITER", ...REVIEWERS] as const;
-export const AgentSchema = z.enum(AGENTS);
-export type Agent = z.infer<typeof AgentSchema>;
 
 export const RUN_STATUSES = ["QUEUED", "RUNNING", "COMPLETED", "FAILED", "TIMED_OUT", "CANCELLED"] as const;
 export const RunStatusSchema = z.enum(RUN_STATUSES);
@@ -56,19 +69,11 @@ export const APPROVAL_STATUSES = ["PENDING", "APPROVED", "REJECTED"] as const;
 export const ApprovalStatusSchema = z.enum(APPROVAL_STATUSES);
 export type ApprovalStatus = z.infer<typeof ApprovalStatusSchema>;
 
-export const DEPLOY_TARGETS = ["FE", "BE"] as const;
-export const DeployTargetSchema = z.enum(DEPLOY_TARGETS);
-export type DeployTarget = z.infer<typeof DeployTargetSchema>;
-
-export const PROVIDERS = ["CLOUDFLARE", "RENDER"] as const;
-export const ProviderSchema = z.enum(PROVIDERS);
-export type Provider = z.infer<typeof ProviderSchema>;
-
 export const DEPLOYMENT_STATUSES = ["PENDING", "BUILDING", "LIVE", "FAILED", "TIMED_OUT"] as const;
 export const DeploymentStatusSchema = z.enum(DEPLOYMENT_STATUSES);
 export type DeploymentStatus = z.infer<typeof DeploymentStatusSchema>;
 
-export const ARTIFACT_TYPES = ["LOG", "SCREENSHOT", "VIDEO", "TEST_REPORT", "TRACE", "DIFF"] as const;
+export const ARTIFACT_TYPES = ["LOG", "PLAN", "REPORT", "TRACE", "VIDEO", "SCREENSHOT", "DIFF"] as const;
 export const ArtifactTypeSchema = z.enum(ARTIFACT_TYPES);
 export type ArtifactType = z.infer<typeof ArtifactTypeSchema>;
 
@@ -76,6 +81,10 @@ export const EVENT_TYPES = [
   "TASK_CREATED",
   "TASK_STAGE_CHANGED",
   "TASK_STATUS_CHANGED",
+  "STAGE_ENTERED",
+  "STAGE_COMPLETED",
+  "STAGE_FAILED",
+  "STAGE_REJECTED_TO_DEV",
   "AGENT_RUN_STARTED",
   "AGENT_RUN_COMPLETED",
   "AGENT_RUN_FAILED",
@@ -84,8 +93,11 @@ export const EVENT_TYPES = [
   "CHECKS_STARTED",
   "CHECKS_COMPLETED",
   "PR_CREATED",
-  "TEST_RUN_STARTED",
-  "TEST_RUN_COMPLETED",
+  "VERIFY_STARTED",
+  "VERIFY_COMPLETED",
+  "VERIFY_COVERAGE_DECIDED",
+  "COMMAND_GATE_STARTED",
+  "COMMAND_GATE_COMPLETED",
   "REVIEW_COMPLETED",
   "REVIEW_ACCEPTED",
   "REVIEW_REJECTED",
@@ -98,7 +110,6 @@ export const EVENT_TYPES = [
   "TASK_FAILED",
   "TASK_RETRIED",
   "TASK_DELETED",
-  "E2E_COVERAGE_DECIDED",
   "PR_COMMENT_POSTED",
 ] as const;
 export const EventTypeSchema = z.enum(EVENT_TYPES);
@@ -111,14 +122,6 @@ export const FindingSchema = z.object({
   line: z.number().int().optional(),
 });
 export type Finding = z.infer<typeof FindingSchema>;
-
-export const DeployTargetConfigSchema = z.object({
-  target: DeployTargetSchema,
-  provider: ProviderSchema,
-  pathPrefix: z.string(),
-  url: z.string().nullable(),
-});
-export type DeployTargetConfig = z.infer<typeof DeployTargetConfigSchema>;
 
 export const PlannerOutputSchema = z.object({
   plan: z.string().nullable().default(null),
@@ -135,67 +138,7 @@ export const ReviewOutputSchema = z.object({
 });
 export type ReviewOutput = z.infer<typeof ReviewOutputSchema>;
 
-export const RenderProviderConfigSchema = z.object({
-  serviceId: z.string().min(1),
-  origin: z.string().min(1).nullable().default(null),
-});
-export type RenderProviderConfig = z.infer<typeof RenderProviderConfigSchema>;
-
-export const CloudflareProviderConfigSchema = z.object({
-  workerName: z.string().min(1),
-  origin: z.string().min(1).nullable().default(null),
-});
-export type CloudflareProviderConfig = z.infer<typeof CloudflareProviderConfigSchema>;
-
-export const DeployProvidersConfigSchema = z.object({
-  render: RenderProviderConfigSchema.optional(),
-  cloudflare: CloudflareProviderConfigSchema.optional(),
-});
-export type DeployProvidersConfig = z.infer<typeof DeployProvidersConfigSchema>;
-
-export const ModelsSchema = z.object({
-  developer: z.string().min(1),
-  fast: z.string().min(1),
-});
-export type Models = z.infer<typeof ModelsSchema>;
-
-export const SecretNameSchema = z
-  .string()
-  .regex(/^[A-Za-z_][A-Za-z0-9_]{0,63}$/, "Secret name must start with a letter or _ and contain only letters, digits, or _");
-export type SecretName = z.infer<typeof SecretNameSchema>;
-
 const iso = z.string();
-
-export const SecretMetaSchema = z.object({
-  name: z.string(),
-  hint: z.string(),
-  updatedAt: iso,
-});
-export type SecretMeta = z.infer<typeof SecretMetaSchema>;
-
-export const SecretsWriteMapSchema = z.record(SecretNameSchema, z.string());
-export type SecretsWriteMap = z.infer<typeof SecretsWriteMapSchema>;
-
-export const ProjectSchema = z.object({
-  id: z.string(),
-  slug: z.string(),
-  name: z.string(),
-  owner: z.string(),
-  repo: z.string(),
-  defaultBranch: z.string(),
-  manifest: ProjectManifestSchema,
-  deployTargets: z.array(DeployTargetConfigSchema),
-  deployProviders: DeployProvidersConfigSchema.default({}),
-  models: ModelsSchema.nullable().default(null),
-  sandboxImage: z.string().nullable().default(null),
-  configHash: z.string(),
-  maxConcurrentTasks: MaxConcurrentTasksSchema.default(DEFAULT_MAX_CONCURRENT_TASKS),
-  reuseSandbox: z.boolean().default(true),
-  archivedAt: iso.nullable().default(null),
-  createdAt: iso,
-  updatedAt: iso,
-});
-export type Project = z.infer<typeof ProjectSchema>;
 
 export const ProjectSummarySchema = z.object({
   id: z.string(),
@@ -212,13 +155,32 @@ export const ProjectSummarySchema = z.object({
 export type ProjectSummary = z.infer<typeof ProjectSummarySchema>;
 export const ProjectSummaryListSchema = z.array(ProjectSummarySchema);
 
-export const TaskSchema = z.object({
+export const ProjectDetailSchema = z.object({
+  id: z.string(),
+  slug: z.string(),
+  name: z.string(),
+  owner: z.string(),
+  repo: z.string(),
+  defaultBranch: z.string(),
+  config: ProjectConfigV3Schema,
+  configHash: z.string(),
+  maxConcurrentTasks: MaxConcurrentTasksSchema,
+  archivedAt: iso.nullable().default(null),
+  createdAt: iso,
+  updatedAt: iso,
+});
+export type ProjectDetail = z.infer<typeof ProjectDetailSchema>;
+
+export const TaskSummarySchema = z.object({
   id: z.string(),
   projectId: z.string(),
   title: z.string(),
   description: z.string(),
-  stage: StageSchema,
+  stageId: z.string(),
+  stageKind: TaskStageKindSchema,
+  stageVisit: z.number().int().positive(),
   status: TaskStatusSchema,
+  rejectCounts: z.record(z.number().int().nonnegative()).default({}),
   plan: z.string().nullable(),
   issueNumber: z.number().int().nullable(),
   issueUrl: z.string().nullable(),
@@ -226,46 +188,52 @@ export const TaskSchema = z.object({
   pullRequestNumber: z.number().int().nullable(),
   pullRequestUrl: z.string().nullable(),
   mergedCommitSha: z.string().nullable(),
-  e2eRejectLoopUsed: z.boolean(),
-  e2eCoverageCheckedAt: iso.nullable(),
-  e2eGeneratedSpecPath: z.string().nullable(),
-  e2eReportCommentUrl: z.string().nullable(),
-  e2eReportVideoUrl: z.string().nullable(),
   pendingFeedback: z.string().nullable(),
   error: z.string().nullable(),
+  configHash: z.string().nullable(),
   stageEnteredAt: iso,
   createdAt: iso,
   updatedAt: iso,
 });
-export type Task = z.infer<typeof TaskSchema>;
+export type TaskSummary = z.infer<typeof TaskSummarySchema>;
 
-export const AgentRunSchema = z.object({
+export const AgentRunDtoSchema = z.object({
   id: z.string(),
   taskId: z.string(),
-  agent: AgentSchema,
+  stageId: z.string(),
+  stageVisit: z.number().int().positive(),
+  agent: RunKindSchema,
+  reviewerId: z.string().nullable(),
+  componentId: z.string().nullable(),
   status: RunStatusSchema,
   attempt: z.number().int(),
   opencodeSessionId: z.string().nullable(),
   model: z.string(),
+  executionRef: z.string().nullable(),
   startedAt: iso.nullable(),
   completedAt: iso.nullable(),
   exitCode: z.number().int().nullable(),
   error: z.string().nullable(),
   createdAt: iso,
 });
-export type AgentRun = z.infer<typeof AgentRunSchema>;
+export type AgentRunDto = z.infer<typeof AgentRunDtoSchema>;
 
-export const TestRunSchema = z.object({
+export const TestRunDtoSchema = z.object({
   id: z.string(),
   taskId: z.string(),
+  stageId: z.string(),
+  stageVisit: z.number().int().positive(),
+  componentId: z.string().nullable(),
   command: z.string(),
   status: RunStatusSchema,
   attempt: z.number().int(),
+  executionRef: z.string().nullable(),
   exitCode: z.number().int().nullable(),
   passed: z.number().int().nullable(),
   failed: z.number().int().nullable(),
   skipped: z.number().int().nullable(),
   durationMs: z.number().int().nullable(),
+  summaryMarkdown: z.string().nullable().default(null),
   error: z.string().nullable(),
   coverageChecked: z.boolean().default(false),
   generatedSpecPath: z.string().nullable().default(null),
@@ -273,11 +241,13 @@ export const TestRunSchema = z.object({
   completedAt: iso.nullable(),
   createdAt: iso,
 });
-export type TestRun = z.infer<typeof TestRunSchema>;
+export type TestRunDto = z.infer<typeof TestRunDtoSchema>;
 
-export const QuestionSchema = z.object({
+export const QuestionDtoSchema = z.object({
   id: z.string(),
   taskId: z.string(),
+  stageId: z.string(),
+  stageVisit: z.number().int().positive(),
   agentRunId: z.string(),
   text: z.string(),
   options: z.array(z.string()).nullable(),
@@ -286,13 +256,15 @@ export const QuestionSchema = z.object({
   createdAt: iso,
   answeredAt: iso.nullable(),
 });
-export type Question = z.infer<typeof QuestionSchema>;
+export type QuestionDto = z.infer<typeof QuestionDtoSchema>;
 
-export const ReviewSchema = z.object({
+export const ReviewDtoSchema = z.object({
   id: z.string(),
   taskId: z.string(),
+  stageId: z.string(),
+  stageVisit: z.number().int().positive(),
   agentRunId: z.string(),
-  reviewer: ReviewerSchema,
+  reviewerId: z.string(),
   verdict: VerdictSchema,
   findings: z.array(FindingSchema),
   humanDecision: HumanReviewDecisionSchema.nullable().default(null),
@@ -303,23 +275,28 @@ export const ReviewSchema = z.object({
   originalFindings: z.array(FindingSchema).nullable().default(null),
   createdAt: iso,
 });
-export type Review = z.infer<typeof ReviewSchema>;
+export type ReviewDto = z.infer<typeof ReviewDtoSchema>;
 
-export const ApprovalSchema = z.object({
+export const ApprovalDtoSchema = z.object({
   id: z.string(),
   taskId: z.string(),
+  stageId: z.string(),
+  stageVisit: z.number().int().positive(),
   status: ApprovalStatusSchema,
   feedback: z.string().nullable(),
   createdAt: iso,
   decidedAt: iso.nullable(),
 });
-export type Approval = z.infer<typeof ApprovalSchema>;
+export type ApprovalDto = z.infer<typeof ApprovalDtoSchema>;
 
-export const DeploymentSchema = z.object({
+export const DeploymentDtoSchema = z.object({
   id: z.string(),
   taskId: z.string(),
-  target: DeployTargetSchema,
-  provider: ProviderSchema,
+  stageId: z.string(),
+  stageVisit: z.number().int().positive(),
+  targetId: z.string(),
+  componentId: z.string(),
+  provider: DeployProviderSchema,
   commitSha: z.string(),
   providerRef: z.string().nullable(),
   status: DeploymentStatusSchema,
@@ -328,43 +305,47 @@ export const DeploymentSchema = z.object({
   lastPolledAt: iso.nullable(),
   createdAt: iso,
 });
-export type Deployment = z.infer<typeof DeploymentSchema>;
+export type DeploymentDto = z.infer<typeof DeploymentDtoSchema>;
 
-export const ArtifactSchema = z.object({
+export const ArtifactDtoSchema = z.object({
   id: z.string(),
   taskId: z.string(),
+  stageId: z.string(),
   agentRunId: z.string().nullable(),
   testRunId: z.string().nullable(),
   type: ArtifactTypeSchema,
   name: z.string(),
+  storageKey: z.string(),
+  contentType: z.string(),
   sizeBytes: z.number().int().nullable(),
   createdAt: iso,
 });
-export type Artifact = z.infer<typeof ArtifactSchema>;
+export type ArtifactDto = z.infer<typeof ArtifactDtoSchema>;
 
-export const EventSchema = z.object({
+export const EventDtoSchema = z.object({
   id: z.string(),
   taskId: z.string(),
   type: EventTypeSchema,
   payload: z.record(z.unknown()),
   createdAt: iso,
 });
-export type Event = z.infer<typeof EventSchema>;
+export type EventDto = z.infer<typeof EventDtoSchema>;
 
-export const TaskDetailSchema = TaskSchema.extend({
-  agentRuns: z.array(AgentRunSchema),
-  testRuns: z.array(TestRunSchema),
-  questions: z.array(QuestionSchema),
-  reviews: z.array(ReviewSchema),
-  approvals: z.array(ApprovalSchema),
-  deployments: z.array(DeploymentSchema),
-  artifacts: z.array(ArtifactSchema),
-  events: z.array(EventSchema),
+export const TaskDetailSchema = TaskSummarySchema.extend({
+  configSnapshot: ProjectConfigV3Schema.nullable(),
+  agentRuns: z.array(AgentRunDtoSchema),
+  testRuns: z.array(TestRunDtoSchema),
+  questions: z.array(QuestionDtoSchema),
+  reviews: z.array(ReviewDtoSchema),
+  approvals: z.array(ApprovalDtoSchema),
+  deployments: z.array(DeploymentDtoSchema),
+  artifacts: z.array(ArtifactDtoSchema),
+  events: z.array(EventDtoSchema),
 });
 export type TaskDetail = z.infer<typeof TaskDetailSchema>;
 
 export const SseMessageSchema = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("event"), projectId: z.string(), event: EventSchema }),
+  z.object({ kind: z.literal("event"), projectId: z.string(), event: EventDtoSchema }),
   z.object({
     kind: z.literal("agent_output"),
     projectId: z.string(),

@@ -1,23 +1,36 @@
-import fs from "node:fs";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { describe, it } from "node:test";
-import { ProjectManifestSchema, type ProjectManifest } from "./manifest.js";
 import {
-  CreateProjectInputSchema,
+  ProjectConfigV3Schema,
   ProjectSlugSchema,
-  UpdateProjectInputSchema,
-  deployOverlapWarnings,
-  hashManifest,
-  resolveDeployTargetUrls,
+  extractSecretRefs,
+  hashProjectConfig,
   slugifyProject,
+  type ProjectConfigV3,
 } from "./config.js";
+import { PRESETS } from "./presets.js";
+import { CreateProjectSchema, UpdateProjectSchema } from "./api.js";
 
-const MANIFEST_JSON_URL = new URL("../../../.sdlc/manifest.json", import.meta.url);
-
-function loadJsonManifest(): ProjectManifest {
-  const raw = fs.readFileSync(MANIFEST_JSON_URL, "utf8");
-  return ProjectManifestSchema.parse(JSON.parse(raw));
+function minimalConfig(overrides: Partial<Record<string, unknown>> = {}) {
+  return {
+    version: 3 as const,
+    components: [
+      {
+        id: "app",
+        name: "App",
+        dir: ".",
+        paths: ["src/**"],
+        checks: [{ name: "typecheck", command: "pnpm typecheck" }],
+      },
+    ],
+    pipeline: [
+      { id: "planning", name: "Planning", kind: "PLANNING" as const },
+      { id: "development", name: "Development", kind: "DEVELOPMENT" as const },
+      { id: "human-review", name: "Human Review", kind: "HUMAN_REVIEW" as const },
+    ],
+    ...overrides,
+  };
 }
 
 describe("ProjectSlugSchema & slugifyProject", () => {
@@ -35,98 +48,640 @@ describe("ProjectSlugSchema & slugifyProject", () => {
   });
 });
 
-describe("CreateProjectInputSchema & UpdateProjectInputSchema", () => {
-  it("applies clean defaults when creating a minimal DB project", () => {
-    const parsed = CreateProjectInputSchema.parse({
-      repository: { owner: "sumrender", repo: "meme" },
-    });
-    assert.equal(parsed.repository.defaultBranch, "main");
-    assert.deepEqual(parsed.manifest, { setup: [], checks: [], e2e: null });
-    assert.deepEqual(parsed.deployTargets, []);
-    assert.deepEqual(parsed.deployProviders, {});
-    assert.equal(parsed.maxConcurrentTasks, 3);
-    assert.equal(parsed.reuseSandbox, true);
-  });
-
-  it("validates secrets write map and nullable runtime overrides", () => {
-    const update = UpdateProjectInputSchema.parse({
-      models: null,
-      sandboxImage: null,
-      secrets: { GITHUB_TOKEN: "ghp_123456" },
-    });
-    assert.equal(update.models, null);
-    assert.equal(update.sandboxImage, null);
-    assert.equal(update.secrets?.GITHUB_TOKEN, "ghp_123456");
-
-    const badSecretName = CreateProjectInputSchema.safeParse({
-      repository: { owner: "o", repo: "r" },
-      secrets: { "bad-key": "abc" },
-    });
-    assert.equal(badSecretName.success, false);
-  });
-});
-
-describe("resolveDeployTargetUrls", () => {
-  it("fills null target urls from matching provider origins while preserving explicit overrides", () => {
-    const resolved = resolveDeployTargetUrls(
-      [
-        { target: "FE", provider: "CLOUDFLARE", pathPrefix: "fe/", url: null },
-        { target: "BE", provider: "RENDER", pathPrefix: "be/", url: "https://be.fixed.example" },
-      ],
-      {
-        cloudflare: { workerName: "demo-fe", origin: "https://fe.cfg.example" },
-        render: { serviceId: "srv-123", origin: "https://be.cfg.example" },
-      },
-    );
-    assert.deepEqual(resolved, [
-      { target: "FE", provider: "CLOUDFLARE", pathPrefix: "fe/", url: "https://fe.cfg.example" },
-      { target: "BE", provider: "RENDER", pathPrefix: "be/", url: "https://be.fixed.example" },
+describe("PRESETS", () => {
+  it("contains all 5 required presets and every preset validates against ProjectConfigV3Schema", () => {
+    const ids = PRESETS.map((p) => p.id);
+    assert.deepEqual(ids, [
+      "static-spa",
+      "node-monorepo",
+      "fullstack-postgres",
+      "dotnet-spa-postgres",
+      "cloudflare-workers",
     ]);
+    for (const preset of PRESETS) {
+      const parsed = ProjectConfigV3Schema.safeParse(preset.config);
+      assert.equal(parsed.success, true, `Preset ${preset.id} failed validation: ${!parsed.success ? parsed.error.message : ""}`);
+    }
   });
 });
 
-describe("hashManifest (shared, UI-safe)", () => {
-  it("matches node:crypto sha256 on the canonical encoding", () => {
-    const manifest = { setup: ["pnpm install"], checks: [], e2e: null } as ProjectManifest;
-    const canonical = '{"checks":[],"e2e":null,"setup":["pnpm install"]}';
-    assert.equal(hashManifest(manifest), createHash("sha256").update(canonical).digest("hex"));
+describe("Real target repository configs (7 repos)", () => {
+  it("validates configs modeling meme, lala, orglow, read-punjabi, writer-os, klar, and sdlc-ai", () => {
+    const repoConfigs: Record<string, unknown> = {
+      meme: {
+        version: 3,
+        runtime: {
+          image: "sdlc-ai-sandbox:dotnet8",
+          sidecars: [
+            {
+              name: "postgres",
+              image: "postgres:15-alpine",
+              ports: [5432],
+              env: { POSTGRES_USER: "postgres", POSTGRES_PASSWORD: "dev", POSTGRES_DB: "meme" },
+              readyCmd: "pg_isready -h 127.0.0.1 -p 5432 -U postgres",
+            },
+          ],
+        },
+        scope: { globalPaths: [], ignorePaths: ["**/*.md", "docs/**"] },
+        components: [
+          {
+            id: "backend",
+            name: "ASP.NET Core 8 API",
+            dir: "be",
+            paths: ["be/**"],
+            setup: [{ name: "restore", command: "dotnet restore", cwd: "be" }],
+            checks: [{ name: "build", command: "dotnet build --no-restore", cwd: "be" }],
+            unitTests: [{ name: "test", command: "dotnet test --no-build", cwd: "be" }],
+            envFiles: [{ path: "be/appsettings.Development.json", content: "{}" }],
+          },
+          {
+            id: "frontend",
+            name: "Angular 19 SPA",
+            dir: "fe",
+            paths: ["fe/**"],
+            dependsOn: ["backend"],
+            setup: [{ name: "npm-ci", command: "npm ci", cwd: "fe" }],
+            checks: [{ name: "build", command: "npm run build", cwd: "fe" }],
+            verify: {
+              runner: "playwright",
+              processes: [
+                { name: "be", command: "dotnet run --no-build", cwd: "be", readyUrl: "http://127.0.0.1:5000/health" },
+                { name: "fe", command: "npx ng serve --port 4200", cwd: "fe", readyUrl: "http://127.0.0.1:4200" },
+              ],
+              tests: [{ name: "playwright", command: "npx playwright test", cwd: "fe" }],
+            },
+          },
+        ],
+        reviewers: [
+          { id: "frontend", name: "Angular", preset: "frontend", checklist: ["Signals and standalone components"], appliesTo: ["frontend"] },
+          { id: "backend", name: ".NET", preset: "backend", checklist: ["EF Core migrations & CreditService"], appliesTo: ["backend"] },
+        ],
+        pipeline: [
+          { id: "planning", name: "Planning", kind: "PLANNING" },
+          { id: "development", name: "Development", kind: "DEVELOPMENT" },
+          { id: "verify-fe", name: "E2E", kind: "VERIFY_COMPONENT", componentId: "frontend" },
+          { id: "agent-review", name: "Agent Review", kind: "AGENT_REVIEW", reviewerIds: ["frontend", "backend"] },
+          { id: "human-review", name: "Human Review", kind: "HUMAN_REVIEW" },
+        ],
+      },
+      lala: {
+        version: 3,
+        runtime: { globalSetup: [{ name: "install", command: "npm ci" }] },
+        components: [
+          {
+            id: "backend",
+            name: "API Worker",
+            dir: "backend",
+            paths: ["backend/**"],
+            checks: [{ name: "tsc", command: "npm run lint" }],
+            unitTests: [{ name: "test-be", command: "npm run test:be" }],
+          },
+          {
+            id: "public-api",
+            name: "Public API Worker",
+            dir: "public-api",
+            paths: ["public-api/**"],
+            checks: [{ name: "tsc", command: "npm run lint" }],
+          },
+          {
+            id: "frontend",
+            name: "Frontend Worker",
+            dir: "frontend",
+            paths: ["frontend/**"],
+            dependsOn: ["backend", "public-api"],
+            checks: [{ name: "build", command: "npm run build" }],
+            unitTests: [{ name: "test-fe", command: "npm run test:fe" }],
+          },
+        ],
+        deployTargets: [
+          { id: "cf-fe", name: "Frontend Worker", componentId: "frontend", provider: "cloudflare-worker", config: { workerName: "lala-fe" } },
+          { id: "cf-be", name: "API Worker", componentId: "backend", provider: "cloudflare-worker", config: { workerName: "lala-api" } },
+        ],
+        pipeline: [
+          { id: "planning", name: "Planning", kind: "PLANNING" },
+          { id: "development", name: "Development", kind: "DEVELOPMENT" },
+          { id: "human-review", name: "Human Review", kind: "HUMAN_REVIEW" },
+          { id: "deploy", name: "Deploy", kind: "DEPLOY", deployTargetIds: ["cf-fe", "cf-be"] },
+        ],
+      },
+      orglow: {
+        version: 3,
+        components: [
+          {
+            id: "app",
+            name: "Slack Automation",
+            dir: ".",
+            paths: ["src/**"],
+            setup: [{ name: "install", command: "pnpm install" }],
+            checks: [{ name: "typecheck", command: "pnpm typecheck" }],
+            unitTests: [{ name: "test", command: "pnpm test" }],
+          },
+        ],
+        pipeline: [
+          { id: "planning", name: "Planning", kind: "PLANNING" },
+          { id: "development", name: "Development", kind: "DEVELOPMENT" },
+          { id: "human-review", name: "Human Review", kind: "HUMAN_REVIEW" },
+        ],
+      },
+      "read-punjabi": {
+        version: 3,
+        components: [
+          {
+            id: "web",
+            name: "Read Punjabi Web",
+            dir: ".",
+            paths: ["src/**", "app/**"],
+            setup: [{ name: "install", command: "pnpm install" }],
+            checks: [{ name: "build", command: "pnpm build" }],
+            verify: {
+              runner: "playwright",
+              processes: [{ name: "web", command: "pnpm start", readyUrl: "http://127.0.0.1:3000" }],
+              tests: [{ name: "e2e", command: "pnpm test:e2e" }],
+            },
+          },
+        ],
+        pipeline: [
+          { id: "planning", name: "Planning", kind: "PLANNING" },
+          { id: "development", name: "Development", kind: "DEVELOPMENT" },
+          { id: "verify-web", name: "Verify", kind: "VERIFY_COMPONENT", componentId: "web" },
+          { id: "human-review", name: "Human Review", kind: "HUMAN_REVIEW" },
+        ],
+      },
+      "writer-os": {
+        version: 3,
+        components: [
+          {
+            id: "core",
+            name: "Writer OS",
+            dir: ".",
+            paths: ["src/**", "packages/**"],
+            setup: [{ name: "install", command: "pnpm install" }],
+            checks: [{ name: "typecheck", command: "pnpm typecheck" }],
+            unitTests: [{ name: "test", command: "pnpm test" }],
+          },
+        ],
+        reviewers: [
+          { id: "quality", name: "Strict TS Reviewer", preset: "general", checklist: ["No any, modular SOLID code"] },
+        ],
+        pipeline: [
+          { id: "planning", name: "Planning", kind: "PLANNING" },
+          { id: "development", name: "Development", kind: "DEVELOPMENT" },
+          { id: "review", name: "Agent Review", kind: "AGENT_REVIEW", reviewerIds: ["quality"] },
+          { id: "human-review", name: "Human Review", kind: "HUMAN_REVIEW" },
+        ],
+      },
+      klar: {
+        version: 3,
+        components: [
+          {
+            id: "cli",
+            name: "Klar CLI",
+            dir: "packages/cli",
+            paths: ["packages/cli/**"],
+            checks: [{ name: "typecheck", command: "pnpm --filter cli typecheck" }],
+          },
+          {
+            id: "ui",
+            name: "Klar UI",
+            dir: "packages/ui",
+            paths: ["packages/ui/**"],
+            dependsOn: ["cli"],
+            checks: [{ name: "build", command: "pnpm --filter ui build" }],
+          },
+        ],
+        pipeline: [
+          { id: "planning", name: "Planning", kind: "PLANNING" },
+          { id: "development", name: "Development", kind: "DEVELOPMENT" },
+          { id: "gate", name: "Workspace Checks", kind: "COMMAND_GATE", commands: [{ name: "typecheck", command: "pnpm -r typecheck" }] },
+          { id: "human-review", name: "Human Review", kind: "HUMAN_REVIEW" },
+        ],
+      },
+      "sdlc-ai": {
+        version: 3,
+        runtime: {
+          globalSetup: [{ name: "install", command: "pnpm install" }],
+          sidecars: [
+            {
+              name: "postgres",
+              image: "postgres:16-alpine",
+              ports: [5432],
+              env: { POSTGRES_USER: "sdlc", POSTGRES_PASSWORD: "sdlc", POSTGRES_DB: "sdlc" },
+              readyCmd: "pg_isready -h 127.0.0.1 -p 5432 -U sdlc",
+            },
+          ],
+        },
+        components: [
+          {
+            id: "shared",
+            name: "Shared Contracts",
+            dir: "packages/shared",
+            paths: ["packages/shared/**"],
+            checks: [{ name: "typecheck", command: "pnpm --filter @sdlc-ai/shared typecheck" }],
+            unitTests: [{ name: "test", command: "pnpm --filter @sdlc-ai/shared test" }],
+          },
+          {
+            id: "api",
+            name: "Control-Plane API",
+            dir: "apps/api",
+            paths: ["apps/api/**"],
+            dependsOn: ["shared"],
+            checks: [{ name: "build", command: "pnpm --filter @sdlc-ai/api build" }],
+            unitTests: [{ name: "test", command: "pnpm --filter @sdlc-ai/api test" }],
+          },
+          {
+            id: "web",
+            name: "Control-Plane Web",
+            dir: "apps/web",
+            paths: ["apps/web/**"],
+            dependsOn: ["shared", "api"],
+            checks: [{ name: "build", command: "pnpm --filter @sdlc-ai/web build" }],
+          },
+        ],
+        pipeline: [
+          { id: "planning", name: "Planning", kind: "PLANNING" },
+          { id: "development", name: "Development", kind: "DEVELOPMENT" },
+          { id: "human-review", name: "Human Review", kind: "HUMAN_REVIEW" },
+        ],
+      },
+    };
+
+    for (const [name, raw] of Object.entries(repoConfigs)) {
+      const parsed = ProjectConfigV3Schema.safeParse(raw);
+      assert.equal(parsed.success, true, `Repo ${name} failed: ${!parsed.success ? parsed.error.message : ""}`);
+    }
+  });
+});
+
+describe("ProjectConfigV3Schema validation rules", () => {
+  it("rejects component dependency cycles and unknown dependsOn refs", () => {
+    const cycleRes = ProjectConfigV3Schema.safeParse(
+      minimalConfig({
+        components: [
+          { id: "a", name: "A", dependsOn: ["b"] },
+          { id: "b", name: "B", dependsOn: ["a"] },
+        ],
+      }),
+    );
+    assert.equal(cycleRes.success, false);
+    assert.match(cycleRes.error!.message, /cycle/i);
+
+    const selfRes = ProjectConfigV3Schema.safeParse(
+      minimalConfig({
+        components: [{ id: "a", name: "A", dependsOn: ["a"] }],
+      }),
+    );
+    assert.equal(selfRes.success, false);
+
+    const unknownDepRes = ProjectConfigV3Schema.safeParse(
+      minimalConfig({
+        components: [{ id: "a", name: "A", dependsOn: ["missing"] }],
+      }),
+    );
+    assert.equal(unknownDepRes.success, false);
   });
 
-  it("agrees with node:crypto on a full manifest", () => {
-    const sorted = (value: unknown): unknown => {
-      if (Array.isArray(value)) return value.map(sorted);
+  it("rejects invalid stage IDs, duplicate stage IDs, and broken stage refs", () => {
+    const reserved = ProjectConfigV3Schema.safeParse(
+      minimalConfig({
+        pipeline: [
+          { id: "todo", name: "Todo", kind: "DEVELOPMENT" },
+          { id: "human-review", name: "Human Review", kind: "HUMAN_REVIEW" },
+        ],
+      }),
+    );
+    assert.equal(reserved.success, false);
+
+    const verifyMissingComp = ProjectConfigV3Schema.safeParse(
+      minimalConfig({
+        pipeline: [
+          { id: "dev", name: "Dev", kind: "DEVELOPMENT" },
+          { id: "ver", name: "Verify", kind: "VERIFY_COMPONENT", componentId: "app" },
+        ],
+      }),
+    );
+    assert.equal(verifyMissingComp.success, false);
+    assert.match(verifyMissingComp.error!.message, /no verify config/i);
+
+    const badReviewer = ProjectConfigV3Schema.safeParse(
+      minimalConfig({
+        pipeline: [
+          { id: "dev", name: "Dev", kind: "DEVELOPMENT" },
+          { id: "rev", name: "Review", kind: "AGENT_REVIEW", reviewerIds: ["ghost"] },
+        ],
+      }),
+    );
+    assert.equal(badReviewer.success, false);
+
+    const badDeployTarget = ProjectConfigV3Schema.safeParse(
+      minimalConfig({
+        pipeline: [
+          { id: "dev", name: "Dev", kind: "DEVELOPMENT" },
+          { id: "dep", name: "Deploy", kind: "DEPLOY", deployTargetIds: ["nope"] },
+        ],
+      }),
+    );
+    assert.equal(badDeployTarget.success, false);
+  });
+
+  it("enforces DEVELOPMENT ordering relative to HUMAN_REVIEW and reject-to-dev stages", () => {
+    const humanBeforeDev = ProjectConfigV3Schema.safeParse(
+      minimalConfig({
+        pipeline: [
+          { id: "human-review", name: "Human Review", kind: "HUMAN_REVIEW" },
+          { id: "dev", name: "Dev", kind: "DEVELOPMENT" },
+        ],
+      }),
+    );
+    assert.equal(humanBeforeDev.success, false);
+
+    const commandGateRejectWithoutDev = ProjectConfigV3Schema.safeParse(
+      minimalConfig({
+        pipeline: [
+          {
+            id: "gate",
+            name: "Gate",
+            kind: "COMMAND_GATE",
+            commands: [{ name: "check", command: "pnpm test" }],
+            onFailure: "reject_to_dev",
+          },
+        ],
+      }),
+    );
+    assert.equal(commandGateRejectWithoutDev.success, false);
+
+    const commandGateFailWithoutDev = ProjectConfigV3Schema.safeParse(
+      minimalConfig({
+        pipeline: [
+          {
+            id: "gate",
+            name: "Gate",
+            kind: "COMMAND_GATE",
+            commands: [{ name: "check", command: "pnpm test" }],
+            onFailure: "fail",
+          },
+        ],
+      }),
+    );
+    assert.equal(commandGateFailWithoutDev.success, true);
+
+    const commandGateRejectAfterDev = ProjectConfigV3Schema.safeParse(
+      minimalConfig({
+        pipeline: [
+          {
+            id: "gate",
+            name: "Gate",
+            kind: "COMMAND_GATE",
+            commands: [{ name: "check", command: "pnpm test" }],
+            onFailure: "reject_to_dev",
+          },
+          { id: "dev", name: "Dev", kind: "DEVELOPMENT" },
+        ],
+      }),
+    );
+    assert.equal(commandGateRejectAfterDev.success, false);
+
+    const verifyBeforeDev = ProjectConfigV3Schema.safeParse(
+      minimalConfig({
+        components: [
+          {
+            id: "app",
+            name: "App",
+            verify: { tests: [{ name: "test", command: "pnpm test:e2e" }] },
+          },
+        ],
+        pipeline: [
+          { id: "ver", name: "Verify", kind: "VERIFY_COMPONENT", componentId: "app", onFailure: "reject_to_dev" },
+          { id: "dev", name: "Dev", kind: "DEVELOPMENT" },
+        ],
+      }),
+    );
+    assert.equal(verifyBeforeDev.success, false);
+
+    const agentReviewMissingHuman = ProjectConfigV3Schema.safeParse(
+      minimalConfig({
+        reviewers: [{ id: "sec", name: "Sec", checklist: ["check"] }],
+        pipeline: [
+          { id: "dev", name: "Dev", kind: "DEVELOPMENT" },
+          { id: "rev", name: "Review", kind: "AGENT_REVIEW", reviewerIds: ["sec"], onReject: "human_review" },
+        ],
+      }),
+    );
+    assert.equal(agentReviewMissingHuman.success, false);
+
+    const agentReviewRejectWithoutDev = ProjectConfigV3Schema.safeParse(
+      minimalConfig({
+        reviewers: [{ id: "sec", name: "Sec", checklist: ["check"] }],
+        pipeline: [
+          { id: "rev", name: "Review", kind: "AGENT_REVIEW", reviewerIds: ["sec"], onReject: "reject_to_dev" },
+        ],
+      }),
+    );
+    assert.equal(agentReviewRejectWithoutDev.success, false);
+  });
+
+  it("enforces unique branchTemplate tokens and valid git branch characters", () => {
+    for (const badTemplate of ["feature/static", "task/{{slug}}", "task/{{id}} with spaces", "task/../{{id}}"]) {
+      const res = ProjectConfigV3Schema.safeParse(
+        minimalConfig({
+          vcs: { branchTemplate: badTemplate },
+        }),
+      );
+      assert.equal(res.success, false, `Expected branchTemplate "${badTemplate}" to be rejected`);
+    }
+  });
+
+  it("rejects unsafe envFiles paths (absolute, traversal, .opencode, .git, backslash variants)", () => {
+    for (const badPath of [
+      "/etc/passwd",
+      "../secret.env",
+      "..\\secret.env",
+      "apps/api/../../.env",
+      "apps\\api\\..\\..\\.env",
+      ".opencode/settings.json",
+      ".OPENCODE\\auth.json",
+      "./.opencode/auth.json",
+      ".git/config",
+      ".GIT/hooks/pre-commit",
+      "apps/api/",
+    ]) {
+      const res = ProjectConfigV3Schema.safeParse(
+        minimalConfig({
+          components: [{ id: "app", name: "App", envFiles: [{ path: badPath, content: "X=1" }] }],
+        }),
+      );
+      assert.equal(res.success, false, `Expected envFiles path "${badPath}" to be rejected`);
+    }
+  });
+
+  it("requires non-blank readyUrl (http/https) or readyCmd on verify processes", () => {
+    const missingBoth = ProjectConfigV3Schema.safeParse(
+      minimalConfig({
+        components: [
+          {
+            id: "app",
+            name: "App",
+            verify: {
+              processes: [{ name: "web", command: "pnpm dev" }],
+              tests: [{ name: "test", command: "pnpm test:e2e" }],
+            },
+          },
+        ],
+      }),
+    );
+    assert.equal(missingBoth.success, false);
+
+    const blankReadyCmd = ProjectConfigV3Schema.safeParse(
+      minimalConfig({
+        components: [
+          {
+            id: "app",
+            name: "App",
+            verify: {
+              processes: [{ name: "web", command: "pnpm dev", readyCmd: "   " }],
+              tests: [{ name: "test", command: "pnpm test:e2e" }],
+            },
+          },
+        ],
+      }),
+    );
+    assert.equal(blankReadyCmd.success, false);
+
+    const nonHttpUrl = ProjectConfigV3Schema.safeParse(
+      minimalConfig({
+        components: [
+          {
+            id: "app",
+            name: "App",
+            verify: {
+              processes: [{ name: "web", command: "pnpm dev", readyUrl: "ftp://127.0.0.1:4173" }],
+              tests: [{ name: "test", command: "pnpm test:e2e" }],
+            },
+          },
+        ],
+      }),
+    );
+    assert.equal(nonHttpUrl.success, false);
+  });
+});
+
+describe("hashProjectConfig & extractSecretRefs", () => {
+  it("computes deterministic sha256 matching node:crypto", () => {
+    const cfg: ProjectConfigV3 = ProjectConfigV3Schema.parse(minimalConfig());
+    const sortKeys = (value: unknown): unknown => {
+      if (Array.isArray(value)) return value.map(sortKeys);
       if (value !== null && typeof value === "object") {
         return Object.fromEntries(
           Object.entries(value as Record<string, unknown>)
+            .filter(([, v]) => v !== undefined)
             .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-            .map(([k, v]) => [k, sorted(v)]),
+            .map(([k, v]) => [k, sortKeys(v)]),
         );
       }
       return value;
     };
-    const manifest = loadJsonManifest();
-    const canonical = JSON.stringify(sorted(manifest));
-    assert.equal(hashManifest(manifest), createHash("sha256").update(canonical).digest("hex"));
+    const expected = createHash("sha256").update(JSON.stringify(sortKeys(cfg))).digest("hex");
+    assert.equal(hashProjectConfig(cfg), expected);
+    assert.equal(hashProjectConfig(cfg), hashProjectConfig(ProjectConfigV3Schema.parse(minimalConfig())));
+
+    // Reordered keys in nested objects + shared object refs produce identical hashes
+    const sharedCmd = { name: "typecheck", command: "pnpm typecheck", env: { B: "2", A: "1" } };
+    const cfgA = ProjectConfigV3Schema.parse({
+      ...minimalConfig(),
+      runtime: { globalSetup: [sharedCmd], env: { Z: "9", A: "1" } },
+      components: [{ id: "app", name: "App", setup: [sharedCmd], checks: [sharedCmd] }],
+    });
+    const cfgB = ProjectConfigV3Schema.parse({
+      ...minimalConfig(),
+      runtime: { globalSetup: [{ command: "pnpm typecheck", name: "typecheck", env: { A: "1", B: "2" } }], env: { A: "1", Z: "9" } },
+      components: [
+        {
+          id: "app",
+          name: "App",
+          setup: [{ name: "typecheck", command: "pnpm typecheck", env: { A: "1", B: "2" } }],
+          checks: [{ command: "pnpm typecheck", name: "typecheck", env: { B: "2", A: "1" } }],
+        },
+      ],
+    });
+    assert.equal(hashProjectConfig(cfgA), hashProjectConfig(cfgB));
+  });
+
+  it("extracts secret refs from nested templates (commands, processes, sidecars, envFiles, deployTargets, providers)", () => {
+    const cfg = ProjectConfigV3Schema.parse(
+      minimalConfig({
+        runtime: {
+          env: { NPM_TOKEN: "${{ secrets.NPM_TOKEN }}" },
+          globalSetup: [{ name: "login", command: "echo ok", env: { REG_KEY: "${{ secrets.REG_SECRET }}" } }],
+          sidecars: [
+            {
+              name: "postgres",
+              image: "postgres:16-alpine",
+              ports: [5432],
+              env: { POSTGRES_PASSWORD: "${{ secrets.DB_PASS }}" },
+            },
+          ],
+        },
+        agent: {
+          providers: {
+            openai: { baseUrl: "https://api.openai.com/v1", apiKeySecret: "OPENAI_API_KEY" },
+          },
+        },
+        components: [
+          {
+            id: "app",
+            name: "App",
+            checks: [{ name: "chk", command: "pnpm check", env: { CHK_TOK: "${{ secrets.CHK_SECRET }}" } }],
+            envFiles: [{ path: ".env", content: "API_KEY=${{ secrets.APP_API_KEY }}\nDB=${{ secrets.DB_PASS }}" }],
+            verify: {
+              processes: [
+                { name: "srv", command: "pnpm start", readyUrl: "http://127.0.0.1:3000", env: { PROC_KEY: "${{ secrets.PROC_SECRET }}" } },
+              ],
+              tests: [{ name: "e2e", command: "pnpm test" }],
+            },
+          },
+        ],
+        deployTargets: [
+          {
+            id: "cf",
+            name: "CF",
+            componentId: "app",
+            provider: "cloudflare-worker",
+            config: { apiToken: "${{ secrets.CF_TOKEN }}" },
+          },
+        ],
+      }),
+    );
+
+    const refs = extractSecretRefs(cfg).sort();
+    assert.deepEqual(refs, [
+      "APP_API_KEY",
+      "CF_TOKEN",
+      "CHK_SECRET",
+      "DB_PASS",
+      "NPM_TOKEN",
+      "OPENAI_API_KEY",
+      "PROC_SECRET",
+      "REG_SECRET",
+    ]);
   });
 });
 
-describe("deployOverlapWarnings", () => {
-  const manifest = ProjectManifestSchema.parse({
-    setup: [],
-    checks: [],
-    frontend: { dir: "apps/web", paths: ["apps/web/**"] },
-    backend: { dir: "apps/api", paths: ["apps/api/**"] },
-    e2e: null,
-  });
-  const target = (pathPrefix: string) => ({ target: "FE" as const, provider: "CLOUDFLARE" as const, pathPrefix, url: null });
+describe("CreateProjectSchema & UpdateProjectSchema", () => {
+  it("validates project creation and partial updates with v3 config", () => {
+    const cfg = minimalConfig();
+    const created = CreateProjectSchema.parse({
+      repository: { owner: "sumrender", repo: "sdlc-ai" },
+      config: cfg,
+      secrets: { GITHUB_TOKEN: "ghp_123" },
+    });
+    assert.equal(created.repository.defaultBranch, "main");
+    assert.equal(created.maxConcurrentTasks, 3);
+    assert.equal(created.config.version, 3);
 
-  it("is quiet when every prefix overlaps a stack", () => {
-    assert.deepEqual(deployOverlapWarnings([target("apps/web/"), target("apps/api/**")], manifest), []);
-  });
-
-  it("warns per orphaned prefix, never throws", () => {
-    const warnings = deployOverlapWarnings([target("fe/"), target("apps/web/")], manifest);
-    assert.equal(warnings.length, 1);
-    assert.match(warnings[0]!, /FE.*fe\//);
+    const updated = UpdateProjectSchema.parse({
+      name: "Updated Name",
+      secrets: { OPENAI_API_KEY: "sk-test" },
+    });
+    assert.equal(updated.name, "Updated Name");
+    assert.equal(updated.secrets?.OPENAI_API_KEY, "sk-test");
   });
 });
