@@ -1,33 +1,34 @@
 import { Check } from "lucide-react";
-import type { Stage, TaskStatus } from "@sdlc-ai/shared";
+import type { TaskStatus } from "@sdlc-ai/shared";
+import { Badge } from "~/components/ui/badge";
 import { formatTime, type TimelineEntry } from "~/lib/task-detail";
 import { cn } from "~/lib/utils";
+import { STAGE_KIND_BADGE } from "./KanbanColumn";
 import { StatusBadge } from "./StatusBadge";
-
-export const STAGE_LABEL: Record<Stage, string> = {
-  TODO: "TODO",
-  PLANNING: "PLANNING",
-  DEVELOPMENT: "DEVELOPMENT",
-  E2E: "E2E",
-  AGENT_REVIEW: "AGENT REVIEW",
-  HUMAN_REVIEW: "HUMAN REVIEW",
-  STAGING: "STAGING",
-};
 
 export interface StageTimelineProps {
   entries: TimelineEntry[];
   status: TaskStatus;
 }
 
-/** The seven Stages as a horizontal stepper: completed, current (with its Status), and upcoming. */
+/** Dynamic pipeline stepper: TODO -> N stages -> DONE, with visited/active/upcoming states and archived fallback. */
 export function StageTimeline({ entries, status }: StageTimelineProps) {
   return (
-    <ol aria-label="Stage timeline" className="grid grid-cols-7 gap-2">
+    <ol
+      aria-label="Stage timeline"
+      className="grid gap-2"
+      style={{ gridTemplateColumns: `repeat(${Math.max(entries.length, 1)}, minmax(120px, 1fr))` }}
+    >
       {entries.map((entry, index) => {
         const done = entry.state === "done";
         const current = entry.state === "current";
         return (
-          <li key={entry.stage} aria-current={current ? "step" : undefined} className="flex min-w-0 flex-col gap-2">
+          <li
+            key={entry.id}
+            aria-current={current ? "step" : undefined}
+            data-stage-id={entry.id}
+            className="flex min-w-0 flex-col gap-2"
+          >
             <div className="flex items-center gap-2">
               <span
                 className={cn(
@@ -46,13 +47,21 @@ export function StageTimeline({ entries, status }: StageTimelineProps) {
             </div>
             <div className="min-w-0">
               <p className={cn("truncate text-xs font-medium", entry.state === "upcoming" ? "text-muted-foreground" : "text-foreground")}>
-                {STAGE_LABEL[entry.stage]}
+                {entry.name}
                 {entry.visits > 1 && (
                   <span className="ml-1 font-normal text-amber-600" title="Entered more than once: a Reject loop">
                     ×{entry.visits}
                   </span>
                 )}
               </p>
+              <div className="mt-0.5 flex flex-wrap items-center gap-1">
+                <span className="font-mono text-[10px] text-muted-foreground">{STAGE_KIND_BADGE[entry.kind]}</span>
+                {entry.archived && (
+                  <Badge variant="warning" className="px-1 py-0 text-[9px]">
+                    Archived
+                  </Badge>
+                )}
+              </div>
               <div className="mt-1 flex items-center gap-2 text-[11px] text-muted-foreground">
                 {current ? <StatusBadge status={status} /> : entry.enteredAt ? <span>{formatTime(entry.enteredAt)}</span> : <span>—</span>}
               </div>

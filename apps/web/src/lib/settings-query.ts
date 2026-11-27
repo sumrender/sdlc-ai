@@ -1,11 +1,22 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { CreateProjectInputRaw, ProjectSettings, TestConnectionInput, UpdateProjectInputRaw, UpsertSecretInput } from "@sdlc-ai/shared";
+import type {
+  CreateProjectInputRaw,
+  InspectRepoInput,
+  ProjectSettings,
+  TestConnectionInput,
+  UpdateProjectInputRaw,
+  UpsertSecretInput,
+} from "@sdlc-ai/shared";
 import { useApi } from "./api-context";
 
 export const projectsQueryKey = ["projects"] as const;
 export const projectSettingsQueryKey = (projectId: string) => ["project-settings", projectId] as const;
 
-function cacheProjectSettings(queryClient: ReturnType<typeof useQueryClient>, settings: ProjectSettings, previousKey?: string) {
+function cacheProjectSettings(
+  queryClient: ReturnType<typeof useQueryClient>,
+  settings: ProjectSettings,
+  previousKey?: string,
+) {
   if (previousKey) queryClient.setQueryData(projectSettingsQueryKey(previousKey), settings);
   queryClient.setQueryData(projectSettingsQueryKey(settings.project.id), settings);
   queryClient.setQueryData(projectSettingsQueryKey(settings.project.slug), settings);
@@ -16,7 +27,7 @@ export function useProjectsQuery() {
   return useQuery({ queryKey: projectsQueryKey, queryFn: () => client.listProjects() });
 }
 
-/** GET /projects/:projectId: the Project, GitHub connection, Deploy Targets, and Manifest. */
+/** GET /projects/:projectId: the Project, GitHub connection, Secrets hints, and ProjectConfigV3. */
 export function useProjectSettings(projectId: string | undefined) {
   const { client } = useApi();
   return useQuery({
@@ -34,6 +45,14 @@ export function useTestProjectConnection() {
   });
 }
 
+/** POST /projects/inspect-repo: inspect a GitHub repository and suggest a ProjectConfigV3. */
+export function useInspectRepo() {
+  const { client } = useApi();
+  return useMutation({
+    mutationFn: (input: InspectRepoInput) => client.inspectRepo(input),
+  });
+}
+
 /** POST /projects: create a new DB-backed Project. */
 export function useCreateProject() {
   const { client } = useApi();
@@ -47,7 +66,7 @@ export function useCreateProject() {
   });
 }
 
-/** PATCH /projects/:projectId: update repository, manifest, deploy targets, providers, models, runtime, or secrets. */
+/** PATCH /projects/:projectId: update repository, config, concurrency, or secrets. */
 export function useUpdateProject(projectId: string) {
   const { client } = useApi();
   const queryClient = useQueryClient();
@@ -136,18 +155,6 @@ export function useUpdateMaxConcurrentTasks(projectId: string) {
     onSuccess: (settings) => {
       cacheProjectSettings(queryClient, settings, projectId);
       void queryClient.invalidateQueries({ queryKey: projectsQueryKey });
-    },
-  });
-}
-
-/** PATCH /projects/:projectId/settings: toggle single-container reuse for a Task. */
-export function useUpdateReuseSandbox(projectId: string) {
-  const { client } = useApi();
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (reuse: boolean) => client.updateReuseSandbox(projectId, reuse),
-    onSuccess: (settings) => {
-      cacheProjectSettings(queryClient, settings, projectId);
     },
   });
 }

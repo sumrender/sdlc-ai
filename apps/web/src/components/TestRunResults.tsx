@@ -1,39 +1,46 @@
 import { useState } from "react";
-import { ChevronRight, FileText, Image as ImageIcon, Video } from "lucide-react";
-import type { LucideIcon } from "lucide-react";
-import type { Artifact, TaskDetail, TestRun } from "@sdlc-ai/shared";
+import { ChevronRight, FileText, Image as ImageIcon, Video, type LucideIcon } from "lucide-react";
+import type { ArtifactDto, TaskDetail, TestRunDto } from "@sdlc-ai/shared";
+import { Markdown } from "~/components/Markdown";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
-import { artifactsForTestRun, findReport, formatDateTime, formatDuration, logArtifactFor } from "~/lib/task-detail";
+import {
+  artifactsForTestRun,
+  findReport,
+  formatDateTime,
+  formatDuration,
+  logArtifactFor,
+  taskCoverageSpecPath,
+} from "~/lib/task-detail";
 import { cn } from "~/lib/utils";
 
 export interface TestRunResultsProps {
   task: TaskDetail;
-  onOpenLog: (artifact: Artifact, run: TestRun) => void;
-  onOpenArtifact: (artifact: Artifact) => void;
+  onOpenLog: (artifact: ArtifactDto, run: TestRunDto) => void;
+  onOpenArtifact: (artifact: ArtifactDto) => void;
 }
 
-/** Pass, fail, and skipped counts with duration per Test Run, plus its Playwright report and screenshots. */
+/** Pass, fail, and skipped counts with duration per verification / gate run, plus report and media artifacts. */
 export function TestRunResults({ task, onOpenLog, onOpenArtifact }: TestRunResultsProps) {
   const runs = [...task.testRuns].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  const latestSpecPath = taskCoverageSpecPath(task);
+
   if (runs.length === 0) {
-    return <p className="text-sm text-muted-foreground">No Test Run yet. The Project's end-to-end suite runs in E2E.</p>;
+    return <p className="text-sm text-muted-foreground">No verification or command gate runs yet.</p>;
   }
   return (
-    <ul className="flex flex-col gap-3">
-      {task.e2eGeneratedSpecPath && (
-        <p className="text-xs text-sky-300">
-          Test added by E2E: <span className="font-mono">{task.e2eGeneratedSpecPath}</span>
+    <div className="flex flex-col gap-3">
+      {latestSpecPath && (
+        <p className="text-xs text-blue-700">
+          Generated verification spec: <span className="font-mono">{latestSpecPath}</span>
         </p>
       )}
+      <ul className="flex flex-col gap-3">
       {runs.map((run, index) => {
-        const specPath = run.generatedSpecPath ?? task.e2eGeneratedSpecPath;
+        const specPath = run.generatedSpecPath ?? latestSpecPath;
         const artifacts = artifactsForTestRun(task, run.id);
         const report = findReport(artifacts);
         const media = artifacts.filter((a) => a.type === "SCREENSHOT" || a.type === "VIDEO");
-        // Playwright records every test now, not just failures, so a green suite
-        // yields one video per test. Split by kind and collapse each group rather
-        // than wrapping thirty-odd buttons across the card.
         const videos = newTestFirst(
           media.filter((a) => a.type === "VIDEO"),
           specPath,
@@ -48,9 +55,16 @@ export function TestRunResults({ task, onOpenLog, onOpenArtifact }: TestRunResul
         return (
           <li key={run.id} className={cn("rounded-lg border border-border bg-card p-3", index > 0 && "opacity-80")}>
             <div className="flex flex-wrap items-center gap-2">
-              <Badge variant={live ? "info" : passed ? "success" : "destructive"}>{live ? run.status : passed ? "Passed" : run.status === "COMPLETED" ? "Failed" : run.status}</Badge>
+              <Badge variant={live ? "info" : passed ? "success" : "destructive"}>
+                {live ? run.status : passed ? "Passed" : run.status === "COMPLETED" ? "Failed" : run.status}
+              </Badge>
+              {run.componentId && (
+                <Badge variant="outline" className="font-mono text-[11px]">
+                  {run.componentId}
+                </Badge>
+              )}
               <span className="text-xs text-muted-foreground">
-                Attempt {run.attempt} · <span className="font-mono">{run.command}</span>
+                {run.stageId} · Attempt {run.attempt} · <span className="font-mono">{run.command}</span>
                 {run.startedAt ? ` · ${formatDateTime(run.startedAt)}` : ""}
               </span>
             </div>
@@ -60,6 +74,11 @@ export function TestRunResults({ task, onOpenLog, onOpenArtifact }: TestRunResul
               <Stat label="Skipped" value={run.skipped} />
               <Stat label="Duration" value={formatDuration(run.durationMs)} />
             </dl>
+            {run.summaryMarkdown && (
+              <div className="mt-3 rounded-md border border-border bg-secondary/30 p-2.5 text-xs">
+                <Markdown text={run.summaryMarkdown} />
+              </div>
+            )}
             {run.error && <p className="mt-2 text-xs text-red-600">{run.error}</p>}
             <div className="mt-3 flex flex-wrap gap-2">
               {log && (
@@ -69,10 +88,12 @@ export function TestRunResults({ task, onOpenLog, onOpenArtifact }: TestRunResul
               )}
               {report && (
                 <Button variant="secondary" size="sm" onClick={() => onOpenArtifact(report)}>
-                  <FileText /> Playwright report
+                  <FileText /> HTML report
                 </Button>
               )}
-              {!live && !report && media.length === 0 && <span className="self-center text-xs text-muted-foreground">No report or screenshots were copied out.</span>}
+              {!live && !report && media.length === 0 && (
+                <span className="self-center text-xs text-muted-foreground">No report or media artifacts.</span>
+              )}
             </div>
             {media.length > 0 && (
               <div className="mt-2 flex flex-col gap-1.5">
@@ -83,15 +104,11 @@ export function TestRunResults({ task, onOpenLog, onOpenArtifact }: TestRunResul
           </li>
         );
       })}
-    </ul>
+      </ul>
+    </div>
   );
 }
 
-/**
- * A collapsed count of one kind of media Artifact, expanding to a capped,
- * scrollable list. Each row keeps the click-to-open behaviour the flat button
- * row had; only the chrome around it changed.
- */
 function MediaGroup({
   label,
   icon: Icon,
@@ -101,14 +118,11 @@ function MediaGroup({
 }: {
   label: string;
   icon: LucideIcon;
-  artifacts: readonly Artifact[];
+  artifacts: readonly ArtifactDto[];
   specPath: string | null;
-  onOpenArtifact: (artifact: Artifact) => void;
+  onOpenArtifact: (artifact: ArtifactDto) => void;
 }) {
   const hasNewTest = specPath !== null && artifacts.some((a) => isNewTestArtifact(a.name, specPath));
-  // Start expanded only when the group holds the recording of the newly written
-  // spec: that is the one the human opened the Task to watch, so it should not
-  // cost a click. Every other group stays folded away.
   const [open, setOpen] = useState(hasNewTest);
   if (artifacts.length === 0) return null;
   return (
@@ -126,8 +140,6 @@ function MediaGroup({
         </span>
       </button>
       {open && (
-        // Capped height: a passing suite produces one video per test, so this
-        // list is routinely 30+ rows and must not push the card off-screen.
         <ul className="max-h-56 overflow-y-auto border-t border-border">
           {artifacts.map((a) => (
             <li key={a.id}>
@@ -148,14 +160,13 @@ function MediaGroup({
   );
 }
 
-/** The recording of the newly generated spec sorts to the front; everything else keeps its import order. */
-function newTestFirst(artifacts: readonly Artifact[], specPath: string | null): Artifact[] {
+function newTestFirst(artifacts: readonly ArtifactDto[], specPath: string | null): ArtifactDto[] {
   if (!specPath) return [...artifacts];
-  const matches = (a: Artifact) => isNewTestArtifact(a.name, specPath);
+  const matches = (a: ArtifactDto) => isNewTestArtifact(a.name, specPath);
   return [...artifacts.filter(matches), ...artifacts.filter((a) => !matches(a))];
 }
 
-/** True when an artifact filename shares its stem with the E2E-generated spec. */
+/** True when an artifact filename shares its stem with a generated spec. */
 export function isNewTestArtifact(artifactName: string, specPath: string): boolean {
   const stem = specPath
     .split("/")

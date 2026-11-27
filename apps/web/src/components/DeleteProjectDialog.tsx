@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { Trash2 } from "lucide-react";
-import type { Project } from "@sdlc-ai/shared";
+import type { ProjectDetail } from "@sdlc-ai/shared";
 import { Button } from "~/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "~/components/ui/dialog";
 import { Input } from "~/components/ui/input";
@@ -9,7 +9,7 @@ import { Label } from "~/components/ui/label";
 import { useDeleteProject } from "~/lib/settings-query";
 
 export interface DeleteProjectDialogProps {
-  project: Project;
+  project: Pick<ProjectDetail, "id" | "name" | "slug">;
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }

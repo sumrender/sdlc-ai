@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { AnswerQuestionInputSchema, type BoardTask, type Question } from "@sdlc-ai/shared";
+import { AnswerQuestionSchema, type BoardTask, type QuestionDto } from "@sdlc-ai/shared";
 import { Markdown } from "~/components/Markdown";
 import { Button } from "~/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "~/components/ui/dialog";
@@ -13,7 +13,7 @@ import { cn } from "~/lib/utils";
 
 export interface QuestionDialogProps {
   task: Pick<BoardTask, "id" | "title">;
-  question: Question;
+  question: QuestionDto;
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }
@@ -25,7 +25,7 @@ export function QuestionDialog({ task, question, open, onOpenChange }: QuestionD
   const [freeText, setFreeText] = useState("");
   const options = question.options ?? [];
   const answer = options.length > 0 ? selected : freeText;
-  const parsed = AnswerQuestionInputSchema.safeParse({ answer: answer ?? "" });
+  const parsed = AnswerQuestionSchema.safeParse({ answer: answer ?? "" });
 
   const submit = useMutation({
     mutationFn: () => {
@@ -39,8 +39,15 @@ export function QuestionDialog({ task, question, open, onOpenChange }: QuestionD
     },
   });
 
+  const handleOpenChange = (nextOpen: boolean) => {
+    if (!nextOpen) {
+      submit.reset();
+    }
+    onOpenChange(nextOpen);
+  };
+
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent>
         <DialogHeader>
           <DialogTitle>The Planner has a Question</DialogTitle>
@@ -77,10 +84,10 @@ export function QuestionDialog({ task, question, open, onOpenChange }: QuestionD
           </div>
         )}
 
-        {submit.error && <p className="text-sm text-red-300">{submit.error.message}</p>}
+        {submit.error && <p className="text-sm text-red-600">{submit.error.message}</p>}
 
         <DialogFooter>
-          <Button variant="outline" onClick={() => onOpenChange(false)}>
+          <Button variant="outline" onClick={() => handleOpenChange(false)}>
             Cancel
           </Button>
           <Button onClick={() => submit.mutate()} disabled={!parsed.success || submit.isPending}>

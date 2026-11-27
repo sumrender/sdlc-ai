@@ -35,7 +35,7 @@ function ProjectBoardPage() {
   }
 
   const { project, activeTaskCount, maxConcurrentTasks, globalActiveTaskCount, maxGlobalConcurrentTasks } = settings.data;
-  const subtitle = `${project.owner}/${project.repo} (${project.defaultBranch}) · ${activeTaskCount} of ${maxConcurrentTasks} project slots · ${globalActiveTaskCount} of ${maxGlobalConcurrentTasks} host slots · live over SSE.`;
+  const subtitle = `${project.owner}/${project.repo} (${project.defaultBranch}) · ${activeTaskCount} of ${maxConcurrentTasks} project slots · ${globalActiveTaskCount} of ${maxGlobalConcurrentTasks} host slots · ${project.config.pipeline.length} pipeline stages · live over SSE.`;
 
   return (
     <div className="flex flex-col gap-3 p-4 lg:p-6">
@@ -68,11 +68,6 @@ function ProjectBoardPage() {
         </div>
       )}
       <div className="overflow-x-auto rounded-lg border border-border bg-card">
-        <div className="flex min-w-max items-center gap-1 border-b border-border bg-secondary/40 px-3 pt-2 text-[13px]">
-          <span className="rounded-t-md bg-card px-3 py-1.5 font-medium text-foreground shadow-[inset_0_1px_0_hsl(var(--border)),inset_1px_0_0_hsl(var(--border)),inset_-1px_0_0_hsl(var(--border))]">Board</span>
-          <span className="px-3 py-1.5 text-muted-foreground">Activity</span>
-          <span className="px-3 py-1.5 text-muted-foreground">Deployments</span>
-        </div>
         <KanbanBoard projectId={project.id} projectSlug={slug} onOpenTask={openTask} />
       </div>
     </div>

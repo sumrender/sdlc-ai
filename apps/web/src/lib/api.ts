@@ -1,29 +1,34 @@
 import {
   API_PATHS,
   ApiErrorSchema,
+  ArtifactDtoSchema,
   BoardTaskListSchema,
   BoardTaskSchema,
   DeleteProjectResultSchema,
   DeleteTaskResultSchema,
   GitHubConnectionSchema,
+  InspectRepoResultSchema,
+  ProjectConfigV3Schema,
   ProjectSettingsSchema,
   ProjectSummaryListSchema,
-  ResetDemoResultSchema,
+  SandboxImageStatusSchema,
   SecretMetaSchema,
   TaskDetailSchema,
   type AnswerQuestionInput,
+  type ArtifactDto,
   type BoardTask,
   type CreateProjectInputRaw,
   type CreateTaskInput,
-  type DecideApprovalInput,
   type DecideReviewInput,
   type DeleteProjectResult,
   type DeleteTaskInput,
   type DeleteTaskResult,
   type GitHubConnection,
+  type HumanReviewInput,
+  type InspectRepoInput,
   type ProjectSettings,
   type ProjectSummary,
-  type ResetDemoResult,
+  type SandboxImageStatus,
   type SecretMeta,
   type SendReviewBackInput,
   type TaskDetail,
@@ -36,6 +41,18 @@ import {
 import { z, type ZodType, type ZodTypeDef } from "zod";
 
 const DeleteSecretResponseSchema = z.object({ ok: z.literal(true) });
+
+export const InspectRepoResponseSchema = InspectRepoResultSchema.extend({
+  warnings: z.array(z.string()).default([]),
+});
+export type InspectRepoResponse = z.infer<typeof InspectRepoResponseSchema>;
+
+export const ProjectConfigResponseSchema = z.object({
+  config: ProjectConfigV3Schema,
+  configHash: z.string(),
+  updatedAt: z.string(),
+});
+export type ProjectConfigResponse = z.infer<typeof ProjectConfigResponseSchema>;
 
 export class ApiRequestError extends Error {
   constructor(
@@ -51,8 +68,11 @@ export class ApiRequestError extends Error {
 export interface ApiClient {
   listProjects(): Promise<ProjectSummary[]>;
   testProjectConnection(input: TestConnectionInput): Promise<GitHubConnection>;
+  inspectRepo(input: InspectRepoInput): Promise<InspectRepoResponse>;
   createProject(input: CreateProjectInputRaw): Promise<ProjectSettings>;
   updateProject(projectId: string, input: UpdateProjectInputRaw): Promise<ProjectSettings>;
+  getProjectConfig(projectId: string): Promise<ProjectConfigResponse>;
+  getProjectImageStatus(projectId: string): Promise<SandboxImageStatus>;
   archiveProject(projectId: string): Promise<ProjectSettings>;
   restoreProject(projectId: string): Promise<ProjectSettings>;
   deleteProject(projectId: string): Promise<DeleteProjectResult>;
@@ -62,8 +82,6 @@ export interface ApiClient {
   createTask(input: CreateTaskInput): Promise<BoardTask>;
   startTask(taskId: string): Promise<BoardTask>;
   answerQuestion(taskId: string, questionId: string, input: AnswerQuestionInput): Promise<BoardTask>;
-  runDemo(projectId: string): Promise<BoardTask>;
-  resetDemo(projectId: string): Promise<ResetDemoResult>;
   /** The Task with every Agent Run, Test Run, Question, Review, Approval, Deployment, Artifact, and Event. */
   getTask(taskId: string): Promise<TaskDetail>;
   retryTask(taskId: string): Promise<TaskDetail>;
@@ -73,20 +91,22 @@ export interface ApiClient {
   stopTask(taskId: string): Promise<TaskDetail>;
   /** Deletes the Task (stopping it first), optionally closing its GitHub issue/PR. */
   deleteTask(taskId: string, input: DeleteTaskInput): Promise<DeleteTaskResult>;
-  /** The human's decision at HUMAN REVIEW. Returns the Task after the workflow engine has acted on it. */
-  decideApproval(taskId: string, approvalId: string, input: DecideApprovalInput): Promise<TaskDetail>;
+  /** Decides an explicit Approval row. Returns the refreshed TaskDetail. */
+  decideApproval(taskId: string, approvalId: string, input: HumanReviewInput): Promise<TaskDetail>;
+  /** Decides the active HUMAN_REVIEW stage directly. Returns the refreshed TaskDetail. */
+  humanReview(taskId: string, input: HumanReviewInput): Promise<TaskDetail>;
   /** Accept a Review as valid or reject it as invalid, with a comment. Persists on the Review; never moves the Task. */
   decideReview(taskId: string, reviewId: string, input: DecideReviewInput): Promise<TaskDetail>;
   /** Curate a Review's verdict/findings. Persists on the Review; never moves the Task. */
   updateReview(taskId: string, reviewId: string, input: UpdateReviewInput): Promise<TaskDetail>;
-  /** Send one (possibly edited) Review back to the Developer. Rejects the pending Approval and moves to DEVELOPMENT. */
+  /** Send one (possibly edited) Review back to the Developer. Rejects the pending Approval and moves back to DEVELOPMENT. */
   sendReviewBack(taskId: string, reviewId: string, input: SendReviewBackInput): Promise<TaskDetail>;
-  /** The Project, its GitHub connection, Deploy Targets, Secrets hints, and DB-backed Manifest. */
+  /** The Project, its GitHub connection, Secrets hints, and ProjectConfigV3. */
   getProjectSettings(projectId: string): Promise<ProjectSettings>;
   /** Updates the max concurrent Tasks limit. Returns the refreshed Settings. */
   updateMaxConcurrentTasks(projectId: string, limit: number): Promise<ProjectSettings>;
-  /** Toggles single-container reuse for a Task. Returns the refreshed Settings. */
-  updateReuseSandbox(projectId: string, reuse: boolean): Promise<ProjectSettings>;
+  /** Lists Artifacts for a Task. */
+  listArtifacts(taskId: string): Promise<ArtifactDto[]>;
   /** Reads a text Artifact (a LOG or DIFF) in full. */
   fetchArtifactText(taskId: string, artifactId: string): Promise<string>;
   /** Absolute URL that streams an Artifact's bytes; used for images, reports, and downloads. */
@@ -107,8 +127,10 @@ export interface ApiClientOptions {
 }
 
 export function createApiClient({ origin, fetch = globalThis.fetch }: ApiClientOptions): ApiClient {
+  const baseOrigin = origin.replace(/\/+$/, "");
+
   async function request<T>(path: string, schema: ZodType<T, ZodTypeDef, unknown>, init?: RequestInit): Promise<T> {
-    const res = await fetch(`${origin}${path}`, {
+    const res = await fetch(`${baseOrigin}${path}`, {
       ...init,
       headers: { "content-type": "application/json", ...init?.headers },
     });
@@ -126,9 +148,12 @@ export function createApiClient({ origin, fetch = globalThis.fetch }: ApiClientO
   return {
     listProjects: () => request(API_PATHS.projects, ProjectSummaryListSchema),
     testProjectConnection: (input) => post(API_PATHS.testProjectConnection, GitHubConnectionSchema, input),
+    inspectRepo: (input) => post(API_PATHS.inspectRepo, InspectRepoResponseSchema, input),
     createProject: (input) => post(API_PATHS.projects, ProjectSettingsSchema, input),
     updateProject: (projectId, input) =>
       request(API_PATHS.updateProject(projectId), ProjectSettingsSchema, { method: "PATCH", body: JSON.stringify(input) }),
+    getProjectConfig: (projectId) => request(API_PATHS.projectConfig(projectId), ProjectConfigResponseSchema),
+    getProjectImageStatus: (projectId) => request(`${API_PATHS.project(projectId)}/image-status`, SandboxImageStatusSchema),
     archiveProject: (projectId) => post(API_PATHS.archiveProject(projectId), ProjectSettingsSchema),
     restoreProject: (projectId) => post(API_PATHS.restoreProject(projectId), ProjectSettingsSchema),
     deleteProject: (projectId) => request(API_PATHS.deleteProject(projectId), DeleteProjectResultSchema, { method: "DELETE" }),
@@ -141,8 +166,6 @@ export function createApiClient({ origin, fetch = globalThis.fetch }: ApiClientO
     createTask: (input) => post(API_PATHS.tasks, BoardTaskSchema, input),
     startTask: (taskId) => post(API_PATHS.startTask(taskId), BoardTaskSchema),
     answerQuestion: (taskId, questionId, input) => post(API_PATHS.answerQuestion(taskId, questionId), BoardTaskSchema, input),
-    runDemo: (projectId) => post(API_PATHS.runDemo(projectId), BoardTaskSchema),
-    resetDemo: (projectId) => post(API_PATHS.resetDemo(projectId), ResetDemoResultSchema, { confirm: true }),
     getTask: (taskId) => request(API_PATHS.task(taskId), TaskDetailSchema),
     retryTask: (taskId) => post(API_PATHS.retryTask(taskId), TaskDetailSchema),
     retryWithNewBranchTask: (taskId) => post(API_PATHS.retryWithNewBranchTask(taskId), TaskDetailSchema),
@@ -150,6 +173,7 @@ export function createApiClient({ origin, fetch = globalThis.fetch }: ApiClientO
     stopTask: (taskId) => post(API_PATHS.stopTask(taskId), TaskDetailSchema),
     deleteTask: (taskId, input) => request(API_PATHS.deleteTask(taskId), DeleteTaskResultSchema, { method: "DELETE", body: JSON.stringify(input) }),
     decideApproval: (taskId, approvalId, input) => post(API_PATHS.decideApproval(taskId, approvalId), TaskDetailSchema, input),
+    humanReview: (taskId, input) => post(`${API_PATHS.task(taskId)}/human-review`, TaskDetailSchema, input),
     decideReview: (taskId, reviewId, input) => post(API_PATHS.decideReview(taskId, reviewId), TaskDetailSchema, input),
     updateReview: (taskId, reviewId, input) => request(API_PATHS.updateReview(taskId, reviewId), TaskDetailSchema, { method: "PATCH", body: JSON.stringify(input) }),
     sendReviewBack: (taskId, reviewId, input) => post(API_PATHS.sendReviewBack(taskId, reviewId), TaskDetailSchema, input),
@@ -158,24 +182,21 @@ export function createApiClient({ origin, fetch = globalThis.fetch }: ApiClientO
       const body: UpdateProjectSettingsInput = { maxConcurrentTasks: limit };
       return request(API_PATHS.updateProjectSettings(projectId), ProjectSettingsSchema, { method: "PATCH", body: JSON.stringify(body) });
     },
-    updateReuseSandbox: (projectId, reuse) => {
-      const body: UpdateProjectSettingsInput = { reuseSandbox: reuse };
-      return request(API_PATHS.updateProjectSettings(projectId), ProjectSettingsSchema, { method: "PATCH", body: JSON.stringify(body) });
-    },
+    listArtifacts: (taskId) => request(API_PATHS.artifacts(taskId), z.array(ArtifactDtoSchema)),
     fetchArtifactText: async (taskId, artifactId) => {
       const path = API_PATHS.artifactContent(taskId, artifactId);
-      const res = await fetch(`${origin}${path}`);
+      const res = await fetch(`${baseOrigin}${path}`);
       if (!res.ok) throw await toRequestError(res, path);
       return res.text();
     },
-    artifactContentUrl: (taskId, artifactId) => `${origin}${API_PATHS.artifactContent(taskId, artifactId)}`,
-    testRunReportUrl: (taskId, testRunId, filePath) => `${origin}${testRunReportPath(taskId, testRunId, filePath)}`,
+    artifactContentUrl: (taskId, artifactId) => `${baseOrigin}${API_PATHS.artifactContent(taskId, artifactId)}`,
+    testRunReportUrl: (taskId, testRunId, filePath) => `${baseOrigin}${testRunReportPath(taskId, testRunId, filePath)}`,
     eventsUrl: (scope) => {
       const params = new URLSearchParams();
       if (scope?.projectId) params.set("projectId", scope.projectId);
       if (scope?.taskId) params.set("taskId", scope.taskId);
       const qs = params.toString();
-      return `${origin}${API_PATHS.events}${qs ? `?${qs}` : ""}`;
+      return `${baseOrigin}${API_PATHS.events}${qs ? `?${qs}` : ""}`;
     },
   };
 }
@@ -202,13 +223,3 @@ async function toRequestError(res: Response, path: string): Promise<ApiRequestEr
 }
 
 export const BE_ORIGIN = import.meta.env.VITE_BE_ORIGIN ?? "http://localhost:4000";
-
-/**
- * Fixture mode is strictly opt-in: only an explicit VITE_API_MODE=fixture
- * selects the in-memory demo client. Anything else — unset, empty, or any
- * other value — talks to the live API at BE_ORIGIN, so a cleared database
- * shows an empty board instead of demo Tasks.
- */
-export function isFixtureMode(): boolean {
-  return (import.meta.env.VITE_API_MODE ?? "").trim().toLowerCase() === "fixture";
-}

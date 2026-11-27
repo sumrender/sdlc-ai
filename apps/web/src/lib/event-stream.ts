@@ -2,7 +2,7 @@ import { SseMessageSchema, type SseMessage } from "@sdlc-ai/shared";
 
 /**
  * The subset of the browser EventSource the client relies on; injectable for
- * fixtures. The API names every SSE message after its kind (`event`,
+ * tests. The API names every SSE message after its kind (`event`,
  * `agent_output`), which the browser only delivers through `addEventListener`,
  * never through `onmessage`.
  */
@@ -51,17 +51,23 @@ export function connectEventStream(
 
   function open() {
     if (disposed) return;
+    if (retryTimer !== null) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
     status(hasOpenedBefore ? "reconnecting" : "connecting");
     const next = createSource(url);
     source = next;
 
     next.onopen = () => {
+      if (disposed || source !== next) return;
       status("open");
       if (hasOpenedBefore) handlers.onReconnect();
       hasOpenedBefore = true;
     };
 
     const onNamedMessage = (e: MessageEvent) => {
+      if (disposed || source !== next) return;
       const raw: unknown = e.data;
       if (typeof raw !== "string") return;
       let json: unknown;
@@ -76,11 +82,17 @@ export function connectEventStream(
     for (const kind of SSE_MESSAGE_KINDS) next.addEventListener(kind, onNamedMessage);
 
     next.onerror = () => {
-      if (disposed) return;
+      if (disposed || source !== next) return;
       status("reconnecting");
       if (next.readyState === CLOSED) {
+        source = null;
         next.close();
-        retryTimer = setTimeout(open, retryDelayMs);
+        if (retryTimer === null) {
+          retryTimer = setTimeout(() => {
+            retryTimer = null;
+            open();
+          }, retryDelayMs);
+        }
       }
     };
   }
@@ -89,7 +101,16 @@ export function connectEventStream(
 
   return () => {
     disposed = true;
-    if (retryTimer) clearTimeout(retryTimer);
-    source?.close();
+    if (retryTimer !== null) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+    const active = source;
+    source = null;
+    if (active) {
+      active.onopen = null;
+      active.onerror = null;
+      active.close();
+    }
   };
 }

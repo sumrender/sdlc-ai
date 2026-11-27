@@ -1,7 +1,35 @@
 import { useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { AppWindow, Check, Loader2, Pencil, Plus, Server, Trash2, Undo2, X, type LucideIcon } from "lucide-react";
-import { REVIEWERS, SEVERITIES, type AgentRun, type Finding, type HumanReviewDecision, type Review, type Reviewer, type Severity, type TaskDetail, type Verdict } from "@sdlc-ai/shared";
+import {
+  AppWindow,
+  Check,
+  FileSearch,
+  Loader2,
+  Pencil,
+  Plus,
+  Server,
+  ShieldAlert,
+  Trash2,
+  Undo2,
+  X,
+  type LucideIcon,
+} from "lucide-react";
+import {
+  DecideReviewSchema,
+  SEVERITIES,
+  SendReviewBackSchema,
+  UpdateReviewSchema,
+  type AgentRunDto,
+  type Finding,
+  type HumanReviewDecision,
+  type ProjectConfigV3,
+  type ReviewDto,
+  type ReviewerConfig,
+  type ReviewerPreset,
+  type Severity,
+  type TaskDetail,
+  type Verdict,
+} from "@sdlc-ai/shared";
 import { Markdown } from "~/components/Markdown";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
@@ -9,20 +37,17 @@ import { Input } from "~/components/ui/input";
 import { Label } from "~/components/ui/label";
 import { Textarea } from "~/components/ui/textarea";
 import { useApi } from "~/lib/api-context";
-import { allTasksQueryKey } from "~/lib/board-query";
+import { tasksQueryKey } from "~/lib/board-query";
 import { projectsQueryKey } from "~/lib/settings-query";
-import { formatTime } from "~/lib/task-detail";
+import { formatTime, summarizeReviews } from "~/lib/task-detail";
 import { setTaskDetail } from "~/lib/task-query";
 import { cn } from "~/lib/utils";
 
-export const REVIEWER_LABEL: Record<Reviewer, string> = {
-  REVIEWER_FRONTEND: "Frontend",
-  REVIEWER_BACKEND: "Backend",
-};
-
-const REVIEWER_ICON: Record<Reviewer, LucideIcon> = {
-  REVIEWER_FRONTEND: AppWindow,
-  REVIEWER_BACKEND: Server,
+const PRESET_ICON: Record<ReviewerPreset, LucideIcon> = {
+  frontend: AppWindow,
+  backend: Server,
+  security: ShieldAlert,
+  general: FileSearch,
 };
 
 const SEVERITY_CLASS: Record<Severity, string> = {
@@ -39,76 +64,75 @@ export function sortFindings(findings: readonly Finding[]): Finding[] {
   return [...findings].sort((a, b) => severityRank(a.severity) - severityRank(b.severity));
 }
 
-export interface ReviewSummary {
-  completed: number;
-  passed: number;
-  rejected: number;
-  findings: number;
-  /** Findings at HIGH or CRITICAL. */
-  serious: number;
-}
-
-export function summarizeReviews(reviews: readonly Review[]): ReviewSummary {
-  const latest = latestReviews(reviews);
-  const all = latest.flatMap((r) => r.findings);
-  return {
-    completed: latest.length,
-    passed: latest.filter((r) => r.verdict === "PASS").length,
-    rejected: latest.filter((r) => r.verdict === "REJECT").length,
-    findings: all.length,
-    serious: all.filter((f) => f.severity === "HIGH" || f.severity === "CRITICAL").length,
-  };
-}
-
-/** The most recent Review per Reviewer; a Reject loop re-reviews and the older ones are history. */
-export function latestReviews(reviews: readonly Review[]): Review[] {
-  const byReviewer = new Map<Reviewer, Review>();
-  for (const review of [...reviews].sort((a, b) => a.createdAt.localeCompare(b.createdAt))) byReviewer.set(review.reviewer, review);
-  return REVIEWERS.flatMap((r) => {
-    const review = byReviewer.get(r);
-    return review ? [review] : [];
-  });
-}
-
 export interface ReviewPanelProps {
-  reviews: readonly Review[];
-  /** Used to show which Reviewers are still running or failed before their Review exists. */
-  agentRuns: readonly AgentRun[];
+  task: Pick<TaskDetail, "id" | "stageId" | "stageKind" | "stageVisit" | "reviews" | "agentRuns" | "configSnapshot">;
+  projectConfig?: ProjectConfigV3 | null;
   /** Opens the LOG Artifact of the Agent Run that produced the Review. */
   onOpenRun?: (agentRunId: string) => void;
-  /** Task id, needed for the per-review Accept / Reject / Edit / Send-back mutations. */
-  taskId: string;
   /** The PENDING Approval id; Send-back is only available while it exists. */
   pendingApprovalId: string | null;
 }
 
-/** Four ReviewCards, one per Reviewer, each with its Verdict and Findings. */
-export function ReviewPanel({ reviews, agentRuns, onOpenRun, taskId, pendingApprovalId }: ReviewPanelProps) {
-  const latest = latestReviews(reviews);
+/** Dynamic reviewer cards based on configured/executed reviewers for the latest review cycle. */
+export function ReviewPanel({ task, projectConfig, onOpenRun, pendingApprovalId }: ReviewPanelProps) {
+  const summary = summarizeReviews(task, projectConfig);
+  const effectiveConfig = task.configSnapshot ?? projectConfig ?? null;
+  const reviewerMetaById = new Map<string, ReviewerConfig>(
+    (effectiveConfig?.reviewers ?? []).map((r) => [r.id, r]),
+  );
+
+  if (summary.expectedReviewerIds.length === 0) {
+    return <p className="text-sm text-muted-foreground">No reviewers configured for this pipeline.</p>;
+  }
+
   return (
-    <div className="grid gap-3 md:grid-cols-2">
-      {REVIEWERS.map((reviewer) => {
-        const review = latest.find((r) => r.reviewer === reviewer) ?? null;
-        const run = [...agentRuns].filter((r) => r.agent === reviewer).sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0] ?? null;
-        return <ReviewCard key={reviewer} reviewer={reviewer} review={review} run={run} onOpenRun={onOpenRun} taskId={taskId} pendingApprovalId={pendingApprovalId} />;
+    <div className="grid gap-3 md:grid-cols-2" data-testid="review-panel">
+      {summary.expectedReviewerIds.map((reviewerId) => {
+        const meta = reviewerMetaById.get(reviewerId) ?? null;
+        const review = summary.cycleReviews.find((r) => r.reviewerId === reviewerId) ?? null;
+        const run =
+          task.agentRuns
+            .filter(
+              (r) =>
+                r.agent === "REVIEWER" &&
+                r.reviewerId === reviewerId &&
+                (summary.cycleStageId === null ||
+                  (r.stageId === summary.cycleStageId && r.stageVisit === summary.cycleStageVisit)),
+            )
+            .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0] ?? null;
+
+        return (
+          <ReviewCard
+            key={reviewerId}
+            reviewerId={reviewerId}
+            reviewerMeta={meta}
+            review={review}
+            run={run}
+            onOpenRun={onOpenRun}
+            taskId={task.id}
+            pendingApprovalId={pendingApprovalId}
+          />
+        );
       })}
     </div>
   );
 }
 
 interface ReviewCardProps {
-  reviewer: Reviewer;
-  review: Review | null;
-  run: AgentRun | null;
+  reviewerId: string;
+  reviewerMeta: ReviewerConfig | null;
+  review: ReviewDto | null;
+  run: AgentRunDto | null;
   onOpenRun?: (agentRunId: string) => void;
   taskId: string;
   pendingApprovalId: string | null;
 }
 
-type CardMode = "accept" | "reject" | "edit" | "sendback" | null;
+type CardMode = "accept" | "dismiss" | "edit" | "sendback" | null;
 
-function ReviewCard({ reviewer, review, run, onOpenRun, taskId, pendingApprovalId }: ReviewCardProps) {
-  const Icon = REVIEWER_ICON[reviewer];
+function ReviewCard({ reviewerId, reviewerMeta, review, run, onOpenRun, taskId, pendingApprovalId }: ReviewCardProps) {
+  const Icon = reviewerMeta?.preset ? PRESET_ICON[reviewerMeta.preset] : FileSearch;
+  const displayName = reviewerMeta?.name ?? reviewerId;
   const rejected = review?.verdict === "REJECT";
   const running = !review && (run?.status === "RUNNING" || run?.status === "QUEUED");
   const failed = !review && run !== null && (run.status === "FAILED" || run.status === "TIMED_OUT");
@@ -120,43 +144,70 @@ function ReviewCard({ reviewer, review, run, onOpenRun, taskId, pendingApprovalI
   const [comment, setComment] = useState("");
   const [draftVerdict, setDraftVerdict] = useState<Verdict>("PASS");
   const [draftFindings, setDraftFindings] = useState<Finding[]>([]);
+  const [clientError, setClientError] = useState<string | null>(null);
 
   const onSuccess = (detail: TaskDetail) => {
     setTaskDetail(queryClient, detail);
-    void queryClient.invalidateQueries({ queryKey: allTasksQueryKey });
+    void queryClient.invalidateQueries({ queryKey: tasksQueryKey(detail.projectId) });
     void queryClient.invalidateQueries({ queryKey: projectsQueryKey });
     setMode(null);
     setComment("");
+    setClientError(null);
   };
 
   const decide = useMutation({
-    mutationFn: (input: { decision: HumanReviewDecision; comment: string }) => client.decideReview(taskId, review!.id, input),
+    mutationFn: (input: { decision: HumanReviewDecision; comment: string }) => {
+      const parsed = DecideReviewSchema.safeParse(input);
+      if (!parsed.success) throw new Error(parsed.error.issues[0]?.message ?? "Invalid review decision");
+      return client.decideReview(taskId, review!.id, parsed.data);
+    },
     onSuccess,
   });
   const saveEdit = useMutation({
-    mutationFn: (input: { verdict: Verdict; findings: Finding[] }) => client.updateReview(taskId, review!.id, input),
+    mutationFn: (input: { verdict: Verdict; findings: Finding[] }) => {
+      const parsed = UpdateReviewSchema.safeParse(input);
+      if (!parsed.success) throw new Error(parsed.error.issues[0]?.message ?? "Invalid review edit");
+      return client.updateReview(taskId, review!.id, parsed.data);
+    },
     onSuccess,
   });
   const sendBack = useMutation({
-    mutationFn: (input: { comment: string; verdict: Verdict; findings: Finding[] }) => client.sendReviewBack(taskId, review!.id, input),
+    mutationFn: (input: { comment: string; verdict: Verdict; findings: Finding[] }) => {
+      const parsed = SendReviewBackSchema.safeParse(input);
+      if (!parsed.success) throw new Error(parsed.error.issues[0]?.message ?? "Invalid send-back input");
+      return client.sendReviewBack(taskId, review!.id, parsed.data);
+    },
     onSuccess,
   });
   const busy = decide.isPending || saveEdit.isPending || sendBack.isPending;
-  const error = decide.error ?? saveEdit.error ?? sendBack.error;
+  const errorMessage = clientError ?? (decide.error ?? saveEdit.error ?? sendBack.error)?.message ?? null;
 
   const openMode = (next: Exclude<CardMode, null>) => {
     if (!review) return;
-    setComment(next === "accept" || next === "reject" ? (review.humanComment ?? "") : "");
+    decide.reset();
+    saveEdit.reset();
+    sendBack.reset();
+    setClientError(null);
+    setComment(next === "accept" || next === "dismiss" ? (review.humanComment ?? "") : "");
     setDraftVerdict(review.verdict);
     setDraftFindings(review.findings.map((f) => ({ ...f })));
     setMode(next);
+  };
+
+  const closeMode = () => {
+    decide.reset();
+    saveEdit.reset();
+    sendBack.reset();
+    setClientError(null);
+    setMode(null);
   };
 
   const canSendBack = review !== null && pendingApprovalId !== null;
 
   return (
     <article
-      aria-label={`${REVIEWER_LABEL[reviewer]} Review`}
+      aria-label={`${displayName} Review`}
+      data-testid={`review-card-${reviewerId}`}
       className={cn(
         "flex flex-col overflow-hidden rounded-lg border border-border bg-card",
         rejected && "border-amber-300",
@@ -166,7 +217,10 @@ function ReviewCard({ reviewer, review, run, onOpenRun, taskId, pendingApprovalI
       <header className="flex items-center justify-between gap-3 bg-secondary/50 px-3.5 py-2.5">
         <div className="flex min-w-0 items-center gap-2">
           <Icon className={cn("h-4 w-4 shrink-0", rejected ? "text-amber-600" : review ? "text-emerald-600" : "text-muted-foreground")} aria-hidden />
-          <h3 className="truncate text-[13px] font-medium">{REVIEWER_LABEL[reviewer]}</h3>
+          <h3 className="truncate text-[13px] font-medium">{displayName}</h3>
+          {displayName !== reviewerId && (
+            <span className="rounded bg-secondary px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">{reviewerId}</span>
+          )}
           {review && findings.length > 0 && (
             <span className="text-xs text-muted-foreground">
               {findings.length} {findings.length === 1 ? "Finding" : "Findings"}
@@ -203,9 +257,14 @@ function ReviewCard({ reviewer, review, run, onOpenRun, taskId, pendingApprovalI
       )}
 
       {review?.humanDecision && (
-        <div className={cn("border-t px-3.5 py-2 text-xs", review.humanDecision === "ACCEPTED" ? "border-emerald-200 bg-emerald-50" : "border-red-200 bg-red-50")}>
+        <div
+          className={cn(
+            "border-t px-3.5 py-2 text-xs",
+            review.humanDecision === "ACCEPTED" ? "border-emerald-200 bg-emerald-50" : "border-red-200 bg-red-50",
+          )}
+        >
           <p className={cn("font-medium", review.humanDecision === "ACCEPTED" ? "text-emerald-800" : "text-red-700")}>
-            {review.humanDecision === "ACCEPTED" ? "Accepted by human" : "Marked invalid by human"}
+            {review.humanDecision === "ACCEPTED" ? "Accepted by human" : "Dismissed (marked invalid) by human"}
             {review.humanDecidedAt && <span className="ml-1.5 font-normal text-muted-foreground">{formatTime(review.humanDecidedAt)}</span>}
           </p>
           {review.humanComment && (
@@ -236,11 +295,11 @@ function ReviewCard({ reviewer, review, run, onOpenRun, taskId, pendingApprovalI
 
       {review && mode === null && (
         <div className="flex flex-wrap items-center gap-1.5 border-t border-border bg-secondary/30 px-3.5 py-2">
-          <Button size="sm" variant="outline" onClick={() => openMode("accept")} disabled={busy} title="Mark this review valid, with optional insights">
+          <Button size="sm" variant="outline" onClick={() => openMode("accept")} disabled={busy} title="Accept this review as valid, with optional insights">
             <Check /> Accept
           </Button>
-          <Button size="sm" variant="outline" onClick={() => openMode("reject")} disabled={busy} title="Mark this review invalid, with a reason anyone can see">
-            <X /> Reject
+          <Button size="sm" variant="outline" onClick={() => openMode("dismiss")} disabled={busy} title="Dismiss this review as invalid, with a reason anyone can see">
+            <X /> Dismiss
           </Button>
           <Button size="sm" variant="outline" onClick={() => openMode("edit")} disabled={busy} title="Edit this review's verdict and findings">
             <Pencil /> Edit
@@ -257,12 +316,18 @@ function ReviewCard({ reviewer, review, run, onOpenRun, taskId, pendingApprovalI
         </div>
       )}
 
-      {review && (mode === "accept" || mode === "reject") && (
+      {review && (mode === "accept" || mode === "dismiss") && (
         <form
-          className={cn("flex flex-col gap-2 border-t p-3", mode === "reject" ? "border-red-500/40 bg-red-500/[0.06]" : "border-emerald-500/30 bg-emerald-500/[0.05]")}
+          className={cn(
+            "flex flex-col gap-2 border-t p-3",
+            mode === "dismiss" ? "border-red-500/40 bg-red-500/[0.06]" : "border-emerald-500/30 bg-emerald-500/[0.05]",
+          )}
           onSubmit={(e) => {
             e.preventDefault();
-            if (mode === "reject" && !comment.trim()) return;
+            if (mode === "dismiss" && !comment.trim()) {
+              setClientError("A reason is required when dismissing a review.");
+              return;
+            }
             decide.mutate({ decision: mode === "accept" ? "ACCEPTED" : "REJECTED", comment: comment.trim() });
           }}
         >
@@ -273,21 +338,30 @@ function ReviewCard({ reviewer, review, run, onOpenRun, taskId, pendingApprovalI
             id={`${review.id}-${mode}-comment`}
             value={comment}
             onChange={(e) => setComment(e.target.value)}
-            placeholder={mode === "accept" ? "What should future readers know about this review?" : "Which findings are wrong and why? Shown to anyone opening the Task."}
+            placeholder={
+              mode === "accept"
+                ? "What should future readers know about this review?"
+                : "Which findings are wrong and why? Shown to anyone opening the Task."
+            }
             rows={3}
             autoFocus
           />
-          {error && (
+          {errorMessage && (
             <p role="alert" className="text-xs text-red-600">
-              {error.message}
+              {errorMessage}
             </p>
           )}
           <div className="flex justify-end gap-2">
-            <Button type="button" size="sm" variant="ghost" onClick={() => setMode(null)} disabled={busy}>
+            <Button type="button" size="sm" variant="ghost" onClick={closeMode} disabled={busy}>
               Cancel
             </Button>
-            <Button type="submit" size="sm" variant={mode === "reject" ? "destructive" : "default"} disabled={busy || (mode === "reject" && !comment.trim())}>
-              {decide.isPending ? "Saving…" : mode === "accept" ? "Accept review" : "Mark invalid"}
+            <Button
+              type="submit"
+              size="sm"
+              variant={mode === "dismiss" ? "destructive" : "default"}
+              disabled={busy || (mode === "dismiss" && !comment.trim())}
+            >
+              {decide.isPending ? "Saving…" : mode === "accept" ? "Accept review" : "Dismiss review"}
             </Button>
           </div>
         </form>
@@ -295,23 +369,38 @@ function ReviewCard({ reviewer, review, run, onOpenRun, taskId, pendingApprovalI
 
       {review && (mode === "edit" || mode === "sendback") && (
         <div className="flex flex-col gap-2 border-t border-border p-3">
-          <FindingsEditor verdict={draftVerdict} onVerdictChange={setDraftVerdict} findings={draftFindings} onChange={setDraftFindings} disabled={busy} />
-          <Label htmlFor={`${review.id}-${mode}-sendback-comment`}>Your comment {mode === "sendback" ? "(sent to the Developer with the findings above)" : "(optional, saved with the edit)"}</Label>
+          <FindingsEditor
+            verdict={draftVerdict}
+            onVerdictChange={setDraftVerdict}
+            findings={draftFindings}
+            onChange={setDraftFindings}
+            disabled={busy}
+          />
+          <Label htmlFor={`${review.id}-${mode}-sendback-comment`}>
+            Your comment{" "}
+            {mode === "sendback" ? "(sent to the Developer with the findings above)" : "(optional, saved with the edit)"}
+          </Label>
           <Textarea
             id={`${review.id}-${mode}-sendback-comment`}
             value={comment}
             onChange={(e) => setComment(e.target.value)}
-            placeholder={mode === "sendback" ? "What must the Developer change? The findings above are attached automatically." : "Note for future readers (optional)."}
+            placeholder={
+              mode === "sendback"
+                ? "What must the Developer change? The findings above are attached automatically."
+                : "Note for future readers (optional)."
+            }
             rows={3}
           />
-          {mode === "sendback" && !canSendBack && <p className="text-[11px] text-amber-700">Send-back needs a PENDING Approval; the Task may have moved on. Refresh to check.</p>}
-          {error && (
+          {mode === "sendback" && !canSendBack && (
+            <p className="text-[11px] text-amber-700">Send-back needs a PENDING Approval; the Task may have moved on. Refresh to check.</p>
+          )}
+          {errorMessage && (
             <p role="alert" className="text-xs text-red-600">
-              {error.message}
+              {errorMessage}
             </p>
           )}
           <div className="flex justify-end gap-2">
-            <Button type="button" size="sm" variant="ghost" onClick={() => setMode(null)} disabled={busy}>
+            <Button type="button" size="sm" variant="ghost" onClick={closeMode} disabled={busy}>
               Cancel
             </Button>
             {mode === "edit" ? (
@@ -319,7 +408,12 @@ function ReviewCard({ reviewer, review, run, onOpenRun, taskId, pendingApprovalI
                 {saveEdit.isPending ? "Saving…" : "Save edits"}
               </Button>
             ) : (
-              <Button size="sm" variant="secondary" onClick={() => sendBack.mutate({ comment: comment.trim(), verdict: draftVerdict, findings: draftFindings })} disabled={busy || !canSendBack}>
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => sendBack.mutate({ comment: comment.trim(), verdict: draftVerdict, findings: draftFindings })}
+                disabled={busy || !canSendBack}
+              >
                 <Undo2 /> {sendBack.isPending ? "Sending back…" : "Send back to Developer"}
               </Button>
             )}
@@ -343,12 +437,12 @@ function ReviewCard({ reviewer, review, run, onOpenRun, taskId, pendingApprovalI
 
 function HumanDecisionBadge({ decision }: { decision: HumanReviewDecision }) {
   return decision === "ACCEPTED" ? (
-    <Badge variant="success" title="A human marked this review valid">
+    <Badge variant="success" title="A human accepted this review as valid">
       Accepted
     </Badge>
   ) : (
-    <Badge variant="destructive" title="A human marked this review invalid — see the comment">
-      Invalid
+    <Badge variant="destructive" title="A human dismissed this review as invalid — see the comment">
+      Dismissed
     </Badge>
   );
 }
@@ -357,7 +451,12 @@ function FindingRow({ finding }: { finding: Finding }) {
   const location = finding.file ? `${finding.file}${finding.line !== undefined ? `:${finding.line}` : ""}` : null;
   return (
     <li className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 px-3.5 py-2.5">
-      <span className={cn("mt-0.5 inline-flex h-5 items-center rounded border px-1.5 text-[10px] font-semibold uppercase tracking-wide", SEVERITY_CLASS[finding.severity])}>
+      <span
+        className={cn(
+          "mt-0.5 inline-flex h-5 items-center rounded border px-1.5 text-[10px] font-semibold uppercase tracking-wide",
+          SEVERITY_CLASS[finding.severity],
+        )}
+      >
         {finding.severity}
       </span>
       <div className="min-w-0">
@@ -383,7 +482,7 @@ interface FindingsEditorProps {
 function FindingsEditor({ verdict, onVerdictChange, findings, onChange, disabled }: FindingsEditorProps) {
   const set = (index: number, patch: Partial<Finding>) => onChange(findings.map((f, i) => (i === index ? { ...f, ...patch } : f)));
   const remove = (index: number) => onChange(findings.filter((_, i) => i !== index));
-  const add = () => onChange([...findings, { severity: "MEDIUM" as Severity, message: "" }]);
+  const add = () => onChange([...findings, { severity: "MEDIUM", message: "" }]);
 
   return (
     <div className="flex flex-col gap-2">
@@ -420,8 +519,16 @@ function FindingsEditor({ verdict, onVerdictChange, findings, onChange, disabled
                 ))}
               </select>
               <span className="flex-1 text-[11px] text-muted-foreground">Finding {index + 1}</span>
-              <Button type="button" size="sm" variant="ghost" onClick={() => remove(index)} disabled={disabled} title="Dismiss this finding (removes it from what the Developer receives)" className="text-red-600 hover:bg-red-50 hover:text-red-700">
-                <Trash2 /> Dismiss
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                onClick={() => remove(index)}
+                disabled={disabled}
+                title="Dismiss this finding (removes it from what the Developer receives)"
+                className="text-red-600 hover:bg-red-50 hover:text-red-700"
+              >
+                <Trash2 /> Remove
               </Button>
             </div>
             <Textarea
@@ -433,7 +540,13 @@ function FindingsEditor({ verdict, onVerdictChange, findings, onChange, disabled
               aria-label={`Finding ${index + 1} message`}
             />
             <div className="grid grid-cols-[1fr_100px] gap-1.5">
-              <Input value={finding.file ?? ""} onChange={(e) => set(index, { file: e.target.value || undefined })} placeholder="file (optional)" disabled={disabled} aria-label={`Finding ${index + 1} file`} />
+              <Input
+                value={finding.file ?? ""}
+                onChange={(e) => set(index, { file: e.target.value || undefined })}
+                placeholder="file (optional)"
+                disabled={disabled}
+                aria-label={`Finding ${index + 1} file`}
+              />
               <Input
                 value={finding.line?.toString() ?? ""}
                 onChange={(e) => {

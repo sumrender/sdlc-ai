@@ -1,14 +1,14 @@
 import { useQuery } from "@tanstack/react-query";
 import { Download } from "lucide-react";
-import type { Artifact } from "@sdlc-ai/shared";
+import type { ArtifactDto } from "@sdlc-ai/shared";
 import { Button } from "~/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "~/components/ui/dialog";
 import { useApi } from "~/lib/api-context";
-import { formatBytes, formatDateTime } from "~/lib/task-detail";
+import { formatBytes, formatDateTime, safeAppUrl } from "~/lib/task-detail";
 
 export interface LogViewerProps {
   taskId: string;
-  artifact: Artifact | null;
+  artifact: ArtifactDto | null;
   /** Shown above the log: which run produced it. */
   subtitle?: string;
   onClose: () => void;
@@ -42,15 +42,20 @@ export function LogViewer({ taskId, artifact, subtitle, onClose }: LogViewerProp
           {content.isError && <span className="text-red-600">Could not load the log: {content.error.message}</span>}
           {content.data !== undefined && (content.data.length > 0 ? content.data : <span className="text-muted-foreground">(empty log)</span>)}
         </pre>
-        {artifact && (
-          <div className="flex justify-end">
-            <Button asChild variant="outline" size="sm">
-              <a href={`${client.artifactContentUrl(taskId, artifact.id)}?download=1`} download={artifact.name}>
-                <Download /> Download
-              </a>
-            </Button>
-          </div>
-        )}
+        {artifact &&
+          (() => {
+            const downloadUrl = safeAppUrl(client.artifactContentUrl(taskId, artifact.id));
+            if (!downloadUrl) return null;
+            return (
+              <div className="flex justify-end">
+                <Button asChild variant="outline" size="sm">
+                  <a href={`${downloadUrl}?download=1`} download={artifact.name.split("/").pop() || artifact.name}>
+                    <Download /> Download
+                  </a>
+                </Button>
+              </div>
+            );
+          })()}
       </DialogContent>
     </Dialog>
   );

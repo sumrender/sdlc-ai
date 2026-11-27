@@ -26,10 +26,19 @@ export const Route = createRootRouteWithContext<RouterContext>()({
   component: RootComponent,
 });
 
+function safeDecodeParam(raw: string | undefined): string | null {
+  if (!raw) return null;
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
 function useActiveProject(projects: readonly ProjectSummary[]): { activeProject: ProjectSummary | null; onSettings: boolean; onTask: boolean; onBoard: boolean } {
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const match = pathname.match(/^\/projects\/([^/]+)(\/settings)?\/?$/);
-  const rawSlug = match?.[1] ? decodeURIComponent(match[1]) : null;
+  const rawSlug = safeDecodeParam(match?.[1]);
   const urlSlug = rawSlug && rawSlug !== "new" ? rawSlug : null;
   const onSettings = Boolean(urlSlug && match?.[2]);
   const onTask = pathname.startsWith("/tasks/");

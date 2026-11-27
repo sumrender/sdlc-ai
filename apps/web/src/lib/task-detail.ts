@@ -1,28 +1,36 @@
 import {
-  STAGES,
-  TaskStageChangedPayloadSchema,
-  TaskStatusChangedPayloadSchema,
   AgentRunStartedPayloadSchema,
   ApprovalDecidedPayloadSchema,
-  E2ECoverageDecidedPayloadSchema,
+  DeploymentStatusSchema,
   PRCommentPostedPayloadSchema,
-  type AgentRun,
-  type Approval,
-  type Artifact,
-  type Event,
+  TaskStageChangedPayloadSchema,
+  TaskStageKindSchema,
+  TaskStatusChangedPayloadSchema,
+  VerifyCoverageDecidedPayloadSchema,
+  type AgentRunDto,
+  type ApprovalDto,
+  type ArtifactDto,
+  type EventDto,
+  type ProjectConfigV3,
+  type ReviewDto,
+  type RunKind,
+  type StageConfig,
   type SseMessage,
-  type Stage,
   type TaskDetail,
-  type TestRun,
+  type TaskStageKind,
+  type TestRunDto,
 } from "@sdlc-ai/shared";
 import { z } from "zod";
 
-// ---- Stage timeline -------------------------------------------------------
+// ---- Stage helpers & timeline ---------------------------------------------
 
 export type TimelineState = "done" | "current" | "upcoming";
 
 export interface TimelineEntry {
-  stage: Stage;
+  id: string;
+  name: string;
+  kind: TaskStageKind;
+  archived: boolean;
   state: TimelineState;
   /** When the Task most recently entered this Stage, if it ever has. */
   enteredAt: string | null;
@@ -30,30 +38,217 @@ export interface TimelineEntry {
   visits: number;
 }
 
-export function buildTimeline(task: Pick<TaskDetail, "stage" | "status" | "events" | "createdAt">): TimelineEntry[] {
-  const currentIndex = STAGES.indexOf(task.stage);
-  const completed = task.stage === "STAGING" && task.status === "COMPLETED";
-  const entered = new Map<Stage, { at: string; visits: number }>();
+export function resolveStageConfig(
+  task: Pick<TaskDetail, "stageId" | "configSnapshot">,
+  fallbackConfig?: ProjectConfigV3 | null,
+): StageConfig | undefined {
+  const cfg = task.configSnapshot ?? fallbackConfig;
+  return cfg?.pipeline.find((stage) => stage.id === task.stageId);
+}
+
+export function resolveStageName(
+  stageId: string,
+  stageKind: TaskStageKind,
+  config?: ProjectConfigV3 | null,
+): string {
+  if (stageId === "TODO" || stageKind === "TODO") return "To Do";
+  if (stageId === "DONE" || stageKind === "DONE") return "Done";
+  return config?.pipeline.find((s) => s.id === stageId)?.name ?? stageId;
+}
+
+export function buildTimeline(
+  task: Pick<TaskDetail, "stageId" | "stageKind" | "status" | "events" | "createdAt" | "configSnapshot">,
+  fallbackConfig?: ProjectConfigV3 | null,
+): TimelineEntry[] {
+  const effectiveConfig = task.configSnapshot ?? fallbackConfig ?? null;
+  const pipelineStages = effectiveConfig?.pipeline ?? [];
+
+  const steps: Array<{ id: string; name: string; kind: TaskStageKind; archived: boolean }> = [
+    { id: "TODO", name: "To Do", kind: "TODO", archived: false },
+    ...pipelineStages.map((stage) => ({
+      id: stage.id,
+      name: stage.name,
+      kind: stage.kind,
+      archived: false,
+    })),
+  ];
+
+  const isKnown =
+    task.stageId === "TODO" ||
+    task.stageId === "DONE" ||
+    pipelineStages.some((stage) => stage.id === task.stageId);
+
+  if (!isKnown) {
+    steps.push({
+      id: task.stageId,
+      name: task.stageId,
+      kind: task.stageKind,
+      archived: true,
+    });
+  }
+
+  steps.push({ id: "DONE", name: "Done", kind: "DONE", archived: false });
+
+  const entered = new Map<string, { at: string; visits: number }>();
   entered.set("TODO", { at: task.createdAt, visits: 1 });
+
   for (const event of task.events) {
     if (event.type !== "TASK_STAGE_CHANGED") continue;
     const parsed = TaskStageChangedPayloadSchema.safeParse(event.payload);
     if (!parsed.success) continue;
-    const previous = entered.get(parsed.data.to);
-    entered.set(parsed.data.to, { at: event.createdAt, visits: (previous?.visits ?? 0) + 1 });
+    const previous = entered.get(parsed.data.toStageId);
+    entered.set(parsed.data.toStageId, {
+      at: event.createdAt,
+      visits: (previous?.visits ?? 0) + 1,
+    });
   }
-  return STAGES.map((stage, index) => {
-    const info = entered.get(stage);
-    const state: TimelineState = completed || index < currentIndex ? "done" : index === currentIndex ? "current" : "upcoming";
-    return { stage, state, enteredAt: info?.at ?? null, visits: info?.visits ?? 0 };
+
+  const currentIndex = steps.findIndex((step) => step.id === task.stageId);
+  const completed = task.stageKind === "DONE" && task.status === "COMPLETED";
+
+  return steps.map((step, index) => {
+    const info = entered.get(step.id);
+    const state: TimelineState =
+      completed || (currentIndex !== -1 && index < currentIndex)
+        ? "done"
+        : index === currentIndex
+          ? "current"
+          : "upcoming";
+    return {
+      ...step,
+      state,
+      enteredAt: info?.at ?? null,
+      visits: info?.visits ?? 0,
+    };
   });
+}
+
+// ---- Reviews (latest cycle scoped) ----------------------------------------
+
+export interface ReviewCycleScope {
+  stageId: string | null;
+  stageVisit: number;
+  reviews: ReviewDto[];
+}
+
+/**
+ * Extracts reviews belonging to the latest review cycle. If the task is
+ * currently inside an `AGENT_REVIEW` stage, scopes to `(task.stageId, task.stageVisit)`.
+ * Otherwise scopes to the `(stageId, stageVisit)` of the most recent review.
+ */
+export function reviewsForLatestReviewCycle(
+  task: Pick<TaskDetail, "stageId" | "stageKind" | "stageVisit" | "reviews">,
+): ReviewCycleScope {
+  if (task.stageKind === "AGENT_REVIEW") {
+    const inCycle = dedupeLatestByReviewer(
+      task.reviews.filter((r) => r.stageId === task.stageId && r.stageVisit === task.stageVisit),
+    );
+    return { stageId: task.stageId, stageVisit: task.stageVisit, reviews: inCycle };
+  }
+
+  if (task.reviews.length === 0) {
+    return { stageId: null, stageVisit: 0, reviews: [] };
+  }
+
+  const sorted = [...task.reviews].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  const newest = sorted[0]!;
+  const inCycle = dedupeLatestByReviewer(
+    task.reviews.filter((r) => r.stageId === newest.stageId && r.stageVisit === newest.stageVisit),
+  );
+  return { stageId: newest.stageId, stageVisit: newest.stageVisit, reviews: inCycle };
+}
+
+function dedupeLatestByReviewer(reviews: readonly ReviewDto[]): ReviewDto[] {
+  const byReviewer = new Map<string, ReviewDto>();
+  for (const review of [...reviews].sort((a, b) => a.createdAt.localeCompare(b.createdAt))) {
+    byReviewer.set(review.reviewerId, review);
+  }
+  return [...byReviewer.values()];
+}
+
+export interface ReviewSummary {
+  completed: number;
+  total: number;
+  passed: number;
+  rejected: number;
+  allPassed: boolean;
+  anyRejected: boolean;
+  findings: number;
+  /** Findings at HIGH or CRITICAL. */
+  serious: number;
+  cycleStageId: string | null;
+  cycleStageVisit: number;
+  expectedReviewerIds: string[];
+  cycleReviews: ReviewDto[];
+}
+
+export function summarizeReviews(
+  task: Pick<TaskDetail, "stageId" | "stageKind" | "stageVisit" | "reviews" | "agentRuns" | "configSnapshot">,
+  fallbackConfig?: ProjectConfigV3 | null,
+): ReviewSummary {
+  const effectiveConfig = task.configSnapshot ?? fallbackConfig ?? null;
+  const cycle = reviewsForLatestReviewCycle(task);
+
+  const stageConfig =
+    (cycle.stageId
+      ? effectiveConfig?.pipeline.find((s) => s.id === cycle.stageId && s.kind === "AGENT_REVIEW")
+      : undefined) ??
+    effectiveConfig?.pipeline.find((s) => s.kind === "AGENT_REVIEW");
+
+  const configuredOrder = stageConfig?.kind === "AGENT_REVIEW" ? stageConfig.reviewerIds : [];
+
+  const cycleRuns =
+    cycle.stageId !== null
+      ? task.agentRuns.filter(
+          (r) =>
+            r.agent === "REVIEWER" &&
+            r.stageId === cycle.stageId &&
+            r.stageVisit === cycle.stageVisit &&
+            r.reviewerId !== null,
+        )
+      : [];
+
+  const runReviewerIds = [...new Set(cycleRuns.map((r) => r.reviewerId).filter((id): id is string => Boolean(id)))];
+  const reviewReviewerIds = cycle.reviews.map((r) => r.reviewerId);
+
+  const expectedSet = new Set<string>(
+    runReviewerIds.length > 0 ? runReviewerIds : configuredOrder,
+  );
+  for (const id of reviewReviewerIds) expectedSet.add(id);
+
+  // Preserve configured ordering first, then any extra reviewer IDs.
+  const expectedReviewerIds = [
+    ...configuredOrder.filter((id) => expectedSet.has(id)),
+    ...[...expectedSet].filter((id) => !configuredOrder.includes(id)),
+  ];
+
+  const total = expectedReviewerIds.length;
+  const completed = cycle.reviews.length;
+  const passed = cycle.reviews.filter((r) => r.verdict === "PASS").length;
+  const rejected = cycle.reviews.filter((r) => r.verdict === "REJECT").length;
+  const allFindings = cycle.reviews.flatMap((r) => r.findings);
+
+  return {
+    completed,
+    total,
+    passed,
+    rejected,
+    allPassed: total > 0 ? completed === total && rejected === 0 && passed === total : completed > 0 && rejected === 0,
+    anyRejected: rejected > 0,
+    findings: allFindings.length,
+    serious: allFindings.filter((f) => f.severity === "HIGH" || f.severity === "CRITICAL").length,
+    cycleStageId: cycle.stageId,
+    cycleStageVisit: cycle.stageVisit,
+    expectedReviewerIds,
+    cycleReviews: cycle.reviews,
+  };
 }
 
 // ---- Runs -----------------------------------------------------------------
 
-export type Run = { kind: "agent"; run: AgentRun } | { kind: "test"; run: TestRun };
+export type Run = { kind: "agent"; run: AgentRunDto } | { kind: "test"; run: TestRunDto };
 
-const isLive = (status: AgentRun["status"]) => status === "QUEUED" || status === "RUNNING";
+const isLive = (status: AgentRunDto["status"]) => status === "QUEUED" || status === "RUNNING";
 
 /** Every Agent Run and Test Run, newest first. */
 export function allRuns(task: Pick<TaskDetail, "agentRuns" | "testRuns">): Run[] {
@@ -76,7 +271,7 @@ export function latestRun(task: Pick<TaskDetail, "agentRuns" | "testRuns">): Run
   return allRuns(task)[0] ?? null;
 }
 
-export function logArtifactFor(task: Pick<TaskDetail, "artifacts">, run: Run): Artifact | null {
+export function logArtifactFor(task: Pick<TaskDetail, "artifacts">, run: Run): ArtifactDto | null {
   return (
     task.artifacts.find(
       (a) => a.type === "LOG" && (run.kind === "agent" ? a.agentRunId === run.run.id : a.testRunId === run.run.id),
@@ -84,13 +279,40 @@ export function logArtifactFor(task: Pick<TaskDetail, "artifacts">, run: Run): A
   );
 }
 
-export function artifactsForTestRun(task: Pick<TaskDetail, "artifacts">, testRunId: string): Artifact[] {
+export function artifactsForTestRun(task: Pick<TaskDetail, "artifacts">, testRunId: string): ArtifactDto[] {
   return task.artifacts.filter((a) => a.testRunId === testRunId && a.type !== "LOG");
 }
 
 /** The Playwright HTML report entry point among a Test Run's Artifacts, if it was copied out. */
-export function findReport(artifacts: readonly Artifact[]): Artifact | null {
-  return artifacts.find((a) => a.type === "TEST_REPORT" && /(^|\/)index\.html$/.test(a.name)) ?? null;
+export function findReport(artifacts: readonly ArtifactDto[]): ArtifactDto | null {
+  return artifacts.find((a) => a.type === "REPORT" && /(^|\/)index\.html$/.test(a.name)) ?? null;
+}
+
+export function taskCoverageSpecPath(task: Pick<TaskDetail, "testRuns" | "events">): string | null {
+  const fromRuns = [...task.testRuns]
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+    .find((r) => Boolean(r.generatedSpecPath))?.generatedSpecPath;
+  if (fromRuns) return fromRuns;
+  for (const event of [...task.events].reverse()) {
+    if (event.type !== "VERIFY_COVERAGE_DECIDED") continue;
+    const parsed = VerifyCoverageDecidedPayloadSchema.safeParse(event.payload);
+    if (parsed.success && parsed.data.generatedSpecPath) return parsed.data.generatedSpecPath;
+  }
+  return null;
+}
+
+export function taskPrReportLinks(task: Pick<TaskDetail, "events">): { commentUrl: string | null; videoUrl: string | null } {
+  for (const event of [...task.events].reverse()) {
+    if (event.type !== "PR_COMMENT_POSTED") continue;
+    const parsed = PRCommentPostedPayloadSchema.safeParse(event.payload);
+    if (parsed.success) {
+      return {
+        commentUrl: parsed.data.url,
+        videoUrl: parsed.data.videoUrl ?? null,
+      };
+    }
+  }
+  return { commentUrl: null, videoUrl: null };
 }
 
 // ---- Approvals -------------------------------------------------------------
@@ -98,14 +320,12 @@ export function findReport(artifacts: readonly Artifact[]): Artifact | null {
 /**
  * Split approvals into what renders full-size vs folded. Only the latest
  * approval is current: when it is PENDING, every decided approval is
- * superseded; otherwise the newest decided approval is current. The page
- * derives this each render so live APPROVAL_REQUESTED/APPROVAL_DECIDED
- * patches (which only append/replace rows) immediately re-fold history.
+ * superseded; otherwise the newest decided approval is current.
  */
-export function splitApprovals(approvals: readonly Approval[]): {
-  pendingApproval: Approval | null;
-  currentDecided: Approval | null;
-  olderDecided: Approval[];
+export function splitApprovals(approvals: readonly ApprovalDto[]): {
+  pendingApproval: ApprovalDto | null;
+  currentDecided: ApprovalDto | null;
+  olderDecided: ApprovalDto[];
 } {
   const sorted = [...approvals].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   const pendingApproval = sorted[0]?.status === "PENDING" ? sorted[0] : null;
@@ -127,10 +347,19 @@ export interface ActivityLine {
 
 export const MAX_ACTIVITY_LINES = 1000;
 
-export function appendActivity(lines: readonly ActivityLine[], message: Extract<SseMessage, { kind: "agent_output" }>): ActivityLine[] {
+export function appendActivity(
+  lines: readonly ActivityLine[],
+  message: Extract<SseMessage, { kind: "agent_output" }>,
+): ActivityLine[] {
   const next: ActivityLine[] = [
     ...lines,
-    { id: crypto.randomUUID(), at: message.at, line: message.line, agentRunId: message.agentRunId, testRunId: message.testRunId },
+    {
+      id: crypto.randomUUID(),
+      at: message.at,
+      line: message.line,
+      agentRunId: message.agentRunId,
+      testRunId: message.testRunId,
+    },
   ];
   return next.length > MAX_ACTIVITY_LINES ? next.slice(next.length - MAX_ACTIVITY_LINES) : next;
 }
@@ -141,6 +370,12 @@ export function linesForRun(lines: readonly ActivityLine[], run: Run): ActivityL
 
 // ---- Applying Events to the cached detail ---------------------------------
 
+const StageEnteredPayloadSchema = z.object({
+  stageId: z.string(),
+  stageKind: TaskStageKindSchema,
+  stageVisit: z.number().int().positive(),
+});
+
 const TaskFailedPayloadSchema = z.object({ error: z.string().nullable().optional() });
 const PrCreatedPayloadSchema = z.object({
   number: z.number().int().nullable().optional(),
@@ -149,7 +384,7 @@ const PrCreatedPayloadSchema = z.object({
 });
 const DeploymentUpdatedPayloadSchema = z.object({
   deploymentId: z.string(),
-  to: z.enum(["PENDING", "BUILDING", "LIVE", "FAILED", "TIMED_OUT"]),
+  to: DeploymentStatusSchema,
   url: z.string().nullable().optional(),
 });
 
@@ -165,7 +400,7 @@ export interface ApplyDetailResult {
  * changes a run, Review, Question, Approval, Artifact, or Deployment asks for a
  * refetch so the page shows the persisted row rather than a guess.
  */
-export function applyEventToDetail(detail: TaskDetail, event: Event): ApplyDetailResult {
+export function applyEventToDetail(detail: TaskDetail, event: EventDto): ApplyDetailResult {
   if (event.taskId !== detail.id) return { detail, reconcile: false };
   const events = detail.events.some((e) => e.id === event.id) ? detail.events : [...detail.events, event];
   const base: TaskDetail = { ...detail, events, updatedAt: event.createdAt };
@@ -175,8 +410,30 @@ export function applyEventToDetail(detail: TaskDetail, event: Event): ApplyDetai
       const parsed = TaskStageChangedPayloadSchema.safeParse(event.payload);
       if (!parsed.success) return { detail: base, reconcile: true };
       return {
-        detail: { ...base, stage: parsed.data.to, status: parsed.data.status, stageEnteredAt: event.createdAt, error: null },
+        detail: {
+          ...base,
+          stageId: parsed.data.toStageId,
+          stageKind: parsed.data.toStageKind,
+          stageVisit: parsed.data.stageVisit,
+          status: parsed.data.status,
+          stageEnteredAt: event.createdAt,
+          error: null,
+        },
         reconcile: true,
+      };
+    }
+    case "STAGE_ENTERED": {
+      const parsed = StageEnteredPayloadSchema.safeParse(event.payload);
+      if (!parsed.success) return { detail: base, reconcile: true };
+      return {
+        detail: {
+          ...base,
+          stageId: parsed.data.stageId,
+          stageKind: parsed.data.stageKind,
+          stageVisit: parsed.data.stageVisit,
+          stageEnteredAt: event.createdAt,
+        },
+        reconcile: false,
       };
     }
     case "TASK_STATUS_CHANGED": {
@@ -186,7 +443,14 @@ export function applyEventToDetail(detail: TaskDetail, event: Event): ApplyDetai
     }
     case "TASK_FAILED": {
       const parsed = TaskFailedPayloadSchema.safeParse(event.payload);
-      return { detail: { ...base, status: "FAILED", error: parsed.success ? (parsed.data.error ?? base.error) : base.error }, reconcile: false };
+      return {
+        detail: {
+          ...base,
+          status: "FAILED",
+          error: parsed.success ? (parsed.data.error ?? base.error) : base.error,
+        },
+        reconcile: false,
+      };
     }
     case "TASK_RETRIED":
       return { detail: { ...base, error: null }, reconcile: true };
@@ -204,17 +468,23 @@ export function applyEventToDetail(detail: TaskDetail, event: Event): ApplyDetai
       };
     }
     case "AGENT_RUN_STARTED": {
-      // Show the run immediately so the activity feed has a header before the refetch lands.
       const parsed = AgentRunStartedPayloadSchema.safeParse(event.payload);
-      if (!parsed.success || base.agentRuns.some((r) => r.id === parsed.data.agentRunId)) return { detail: base, reconcile: true };
-      const stub: AgentRun = {
+      if (!parsed.success || base.agentRuns.some((r) => r.id === parsed.data.agentRunId)) {
+        return { detail: base, reconcile: true };
+      }
+      const stub: AgentRunDto = {
         id: parsed.data.agentRunId,
         taskId: base.id,
+        stageId: parsed.data.stageId,
+        stageVisit: parsed.data.stageVisit,
         agent: parsed.data.agent,
+        reviewerId: parsed.data.reviewerId ?? null,
+        componentId: parsed.data.componentId ?? null,
         status: "RUNNING",
         attempt: parsed.data.attempt ?? 1,
         opencodeSessionId: null,
         model: parsed.data.model ?? "",
+        executionRef: null,
         startedAt: event.createdAt,
         completedAt: null,
         exitCode: null,
@@ -224,7 +494,6 @@ export function applyEventToDetail(detail: TaskDetail, event: Event): ApplyDetai
       return { detail: { ...base, status: "RUNNING", agentRuns: [...base.agentRuns, stub] }, reconcile: true };
     }
     case "APPROVAL_DECIDED": {
-      // Patch the Approval so the decision shows the instant it lands; the Transition follows as its own Event.
       const parsed = ApprovalDecidedPayloadSchema.safeParse(event.payload);
       if (!parsed.success) return { detail: base, reconcile: true };
       const { approvalId, decision, feedback } = parsed.data;
@@ -232,7 +501,9 @@ export function applyEventToDetail(detail: TaskDetail, event: Event): ApplyDetai
       return {
         detail: {
           ...base,
-          approvals: base.approvals.map((a) => (a.id === approvalId ? { ...a, status: decision, feedback: feedback ?? null, decidedAt: event.createdAt } : a)),
+          approvals: base.approvals.map((a) =>
+            a.id === approvalId ? { ...a, status: decision, feedback: feedback ?? null, decidedAt: event.createdAt } : a,
+          ),
         },
         reconcile: !known,
       };
@@ -245,37 +516,31 @@ export function applyEventToDetail(detail: TaskDetail, event: Event): ApplyDetai
       return {
         detail: {
           ...base,
-          deployments: base.deployments.map((d) => (d.id === deploymentId ? { ...d, status: to, url: url ?? d.url, lastPolledAt: event.createdAt } : d)),
+          deployments: base.deployments.map((d) =>
+            d.id === deploymentId ? { ...d, status: to, url: url ?? d.url, lastPolledAt: event.createdAt } : d,
+          ),
         },
         reconcile: !known,
       };
     }
-    case "E2E_COVERAGE_DECIDED": {
-      const parsed = E2ECoverageDecidedPayloadSchema.safeParse(event.payload);
-      if (!parsed.success) return { detail: base, reconcile: false };
-      return {
-        detail: { ...base, e2eGeneratedSpecPath: parsed.data.generatedSpecPath ?? base.e2eGeneratedSpecPath },
-        reconcile: false,
-      };
-    }
-    case "PR_COMMENT_POSTED": {
-      const parsed = PRCommentPostedPayloadSchema.safeParse(event.payload);
-      if (!parsed.success) return { detail: base, reconcile: false };
-      return {
-        detail: {
-          ...base,
-          e2eReportCommentUrl: parsed.data.url ?? base.e2eReportCommentUrl,
-          e2eReportVideoUrl: parsed.data.videoUrl ?? base.e2eReportVideoUrl,
-        },
-        reconcile: false,
-      };
-    }
+    case "VERIFY_COVERAGE_DECIDED":
+    case "PR_COMMENT_POSTED":
+      return { detail: base, reconcile: true };
     default:
       return { detail: base, reconcile: true };
   }
 }
 
 // ---- Formatting -----------------------------------------------------------
+
+export const RUN_KIND_LABEL: Record<RunKind, string> = {
+  PLANNER: "Planner",
+  DEVELOPER: "Developer",
+  REVIEWER: "Reviewer",
+  TEST_WRITER: "Test Writer",
+  VERIFY: "Verify",
+  COMMAND_GATE: "Command Gate",
+};
 
 export function formatDuration(ms: number | null | undefined): string {
   if (ms === null || ms === undefined) return "—";
@@ -306,4 +571,31 @@ export function formatBytes(bytes: number | null): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+/** Validates an external URL uses http: or https:, blocking javascript:/data:/vbscript: URIs. */
+export function safeHttpUrl(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return parsed.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/** Validates an app/artifact URL is http:/https: or a safe root-relative path (not //). */
+export function safeAppUrl(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("/") && !trimmed.startsWith("//")) {
+    return trimmed;
+  }
+  return safeHttpUrl(trimmed);
 }

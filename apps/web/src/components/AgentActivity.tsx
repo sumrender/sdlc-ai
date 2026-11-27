@@ -1,8 +1,14 @@
 import { useEffect, useRef } from "react";
 import { Loader2 } from "lucide-react";
 import type { TaskDetail } from "@sdlc-ai/shared";
-import { activeRuns, latestRun, linesForRun, type ActivityLine, type Run } from "~/lib/task-detail";
-import { AGENT_LABEL } from "./TaskCard";
+import {
+  activeRuns,
+  latestRun,
+  linesForRun,
+  RUN_KIND_LABEL,
+  type ActivityLine,
+  type Run,
+} from "~/lib/task-detail";
 
 export interface AgentActivityProps {
   task: TaskDetail;
@@ -11,8 +17,15 @@ export interface AgentActivityProps {
   onOpenLog: (run: Run) => void;
 }
 
+/** Formats a human-readable label for an Agent Run or Test/Command Gate Run. */
 export function runLabel(run: Run): string {
-  return run.kind === "agent" ? AGENT_LABEL[run.run.agent] : "Test Run";
+  if (run.kind === "test") {
+    return run.run.componentId ? `Verify · ${run.run.componentId}` : `Gate · ${run.run.stageId}`;
+  }
+  const base = RUN_KIND_LABEL[run.run.agent];
+  if (run.run.reviewerId) return `${base} · ${run.run.reviewerId}`;
+  if (run.run.componentId) return `${base} · ${run.run.componentId}`;
+  return base;
 }
 
 /**
@@ -23,7 +36,12 @@ export function runLabel(run: Run): string {
 export function AgentActivity({ task, activity, onOpenLog }: AgentActivityProps) {
   const live = activeRuns(task);
   const focus: Run | null = live[live.length - 1] ?? latestRun(task);
-  const lines = live.length > 0 ? activity.filter((l) => live.some((r) => (r.kind === "agent" ? l.agentRunId === r.run.id : l.testRunId === r.run.id))) : focus ? linesForRun(activity, focus) : [];
+  const lines =
+    live.length > 0
+      ? activity.filter((l) => live.some((r) => (r.kind === "agent" ? l.agentRunId === r.run.id : l.testRunId === r.run.id)))
+      : focus
+        ? linesForRun(activity, focus)
+        : [];
   const paneRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {

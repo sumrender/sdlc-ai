@@ -1,6 +1,7 @@
 import type { Components } from "react-markdown";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { safeHttpUrl } from "~/lib/task-detail";
 import { cn } from "~/lib/utils";
 
 export interface MarkdownProps {
@@ -35,11 +36,15 @@ const components: Components = {
   ol: ({ children }) => <ol className="my-2 list-decimal space-y-1 pl-5">{children}</ol>,
   li: ({ children }) => <li className="leading-relaxed [&>p]:my-0.5 [&>ul]:my-1 [&>ol]:my-1">{children}</li>,
   strong: ({ children }) => <strong className="font-semibold">{children}</strong>,
-  a: ({ children, href }) => (
-    <a href={href} target="_blank" rel="noreferrer" className="text-blue-700 hover:underline">
-      {children}
-    </a>
-  ),
+  a: ({ children, href }) => {
+    const safeHref = safeHttpUrl(href);
+    if (!safeHref) return <span>{children}</span>;
+    return (
+      <a href={safeHref} target="_blank" rel="noreferrer" className="text-blue-700 hover:underline">
+        {children}
+      </a>
+    );
+  },
   blockquote: ({ children }) => <blockquote className="my-2 border-l-2 border-border pl-3 text-muted-foreground">{children}</blockquote>,
   hr: () => <hr className="my-3 border-border" />,
   code: ({ children, className }) => {

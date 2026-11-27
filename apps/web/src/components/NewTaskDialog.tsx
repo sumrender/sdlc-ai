@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { CreateTaskInputSchema, DUPLICATE_TASK_ERROR_CODE } from "@sdlc-ai/shared";
+import { CreateTaskSchema, DUPLICATE_TASK_ERROR_CODE } from "@sdlc-ai/shared";
 import { Button } from "~/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "~/components/ui/dialog";
 import { Input } from "~/components/ui/input";
@@ -32,25 +32,33 @@ export function NewTaskDialog({
   const [force, setForce] = useState(false);
 
   useEffect(() => {
-    if (defaultProjectId) setProjectId(defaultProjectId);
-    else if (!projectId && activeProjects[0]) setProjectId(activeProjects[0].id);
-  }, [defaultProjectId, activeProjects, projectId]);
+    if (open && defaultProjectId) {
+      setProjectId(defaultProjectId);
+    }
+  }, [open, defaultProjectId]);
 
-  const effectiveProjectId = projectId || defaultProjectId || activeProjects[0]?.id || "";
+  const effectiveProjectId =
+    (projectId && activeProjects.some((p) => p.id === projectId) ? projectId : undefined) ??
+    defaultProjectId ??
+    activeProjects[0]?.id ??
+    "";
   const usingExisting = pullRef.trim().length > 0 || issueRef.trim().length > 0;
-  const parsed = CreateTaskInputSchema.safeParse({
-    projectId: effectiveProjectId,
-    title: title || undefined,
-    description,
-    issueRef: issueRef.trim() || undefined,
-    pullRef: pullRef.trim() || undefined,
-    force: force || undefined,
-  });
+  const buildInput = (forceOverride?: boolean) =>
+    CreateTaskSchema.safeParse({
+      projectId: effectiveProjectId,
+      title: title || undefined,
+      description,
+      issueRef: issueRef.trim() || undefined,
+      pullRef: pullRef.trim() || undefined,
+      force: (forceOverride ?? force) || undefined,
+    });
+  const parsed = buildInput();
 
   const create = useMutation({
-    mutationFn: () => {
-      if (!parsed.success) throw new Error(parsed.error.issues[0]?.message ?? "Title is required");
-      return client.createTask(parsed.data);
+    mutationFn: (forceOverride?: boolean) => {
+      const check = buildInput(forceOverride);
+      if (!check.success) throw new Error(check.error.issues[0]?.message ?? "Title is required");
+      return client.createTask(check.data);
     },
     onSuccess: (task) => {
       upsertTask(queryClient, task);
@@ -65,21 +73,29 @@ export function NewTaskDialog({
   });
   const isDuplicate = create.error instanceof ApiRequestError && create.error.code === DUPLICATE_TASK_ERROR_CODE;
 
+  const handleOpenChange = (nextOpen: boolean) => {
+    if (!nextOpen) {
+      setForce(false);
+      create.reset();
+    }
+    onOpenChange(nextOpen);
+  };
+
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent>
         <form
           className="grid gap-4"
           onSubmit={(e) => {
             e.preventDefault();
-            create.mutate();
+            create.mutate(undefined);
           }}
         >
           <DialogHeader>
             <DialogTitle>New Task</DialogTitle>
             <DialogDescription>
-              A GitHub Issue is opened when the Task is created. Paste an existing issue or PR to work on it instead — title and
-              description are copied from GitHub.
+              A GitHub Issue is opened when the Task is created (if configured). Paste an existing issue or PR to work on it instead — title
+              and description are copied from GitHub.
             </DialogDescription>
           </DialogHeader>
           {activeProjects.length > 0 && (
@@ -145,14 +161,24 @@ export function NewTaskDialog({
             <p className="text-sm text-red-600">
               {create.error.message}
               {isDuplicate && (
-                <Button type="button" variant="outline" size="sm" className="ml-2" onClick={() => { setForce(true); create.mutate(); }}>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="ml-2"
+                  disabled={create.isPending}
+                  onClick={() => {
+                    setForce(true);
+                    create.mutate(true);
+                  }}
+                >
                   A task already exists — create anyway
                 </Button>
               )}
             </p>
           )}
           <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
+            <Button type="button" variant="outline" onClick={() => handleOpenChange(false)}>
               Cancel
             </Button>
             <Button type="submit" disabled={!parsed.success || create.isPending}>

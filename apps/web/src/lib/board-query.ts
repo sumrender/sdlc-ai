@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
-import type { BoardTask, SseMessage } from "@sdlc-ai/shared";
+import type { BoardTask, EventType, SseMessage } from "@sdlc-ai/shared";
 import { useApi } from "./api-context";
 import { applyEventToTasks } from "./board";
 import { connectEventStream, type EventStreamStatus } from "./event-stream";
@@ -31,6 +31,17 @@ export function upsertTask(queryClient: QueryClient, task: BoardTask) {
 
 const RECONCILE_DELAY_MS = 250;
 
+const PROJECT_SUMMARY_INVALIDATING_EVENTS = new Set<EventType>([
+  "TASK_STAGE_CHANGED",
+  "STAGE_ENTERED",
+  "STAGE_COMPLETED",
+  "STAGE_FAILED",
+  "TASK_STATUS_CHANGED",
+  "TASK_CREATED",
+  "TASK_DELETED",
+  "TASK_FAILED",
+]);
+
 /**
  * Subscribes to the SSE endpoint scoped to one Project and applies every
  * persisted Event to that Project's Tasks cache. Events the board cannot
@@ -55,13 +66,9 @@ export function useBoardEvents(projectId: string): EventStreamStatus {
     const onMessage = (message: SseMessage) => {
       if (message.kind !== "event") return;
       if (message.projectId !== projectId) return;
-      if (
-        message.event.type === "TASK_STAGE_CHANGED" ||
-        message.event.type === "TASK_STATUS_CHANGED" ||
-        message.event.type === "TASK_CREATED" ||
-        message.event.type === "TASK_DELETED"
-      ) {
+      if (PROJECT_SUMMARY_INVALIDATING_EVENTS.has(message.event.type)) {
         void queryClient.invalidateQueries({ queryKey: projectsQueryKey });
+        void queryClient.invalidateQueries({ queryKey: ["project-settings"] });
       }
       const current = queryClient.getQueryData<BoardTask[]>(key);
       if (!current) return reconcile();
@@ -74,7 +81,11 @@ export function useBoardEvents(projectId: string): EventStreamStatus {
       client.eventsUrl({ projectId }),
       {
         onMessage,
-        onReconnect: () => void queryClient.invalidateQueries({ queryKey: key }),
+        onReconnect: () => {
+          void queryClient.invalidateQueries({ queryKey: key });
+          void queryClient.invalidateQueries({ queryKey: projectsQueryKey });
+          void queryClient.invalidateQueries({ queryKey: ["project-settings"] });
+        },
         onStatus: setStatus,
       },
       createEventSource ? { createSource: createEventSource } : {},

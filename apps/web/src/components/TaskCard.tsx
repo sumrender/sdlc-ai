@@ -1,27 +1,27 @@
 import { motion } from "motion/react";
 import { Loader2, MessageCircleQuestion, ShieldCheck } from "lucide-react";
-import type { Agent, BoardTask } from "@sdlc-ai/shared";
+import type { ActionAvailability, BoardTask } from "@sdlc-ai/shared";
 import { Button } from "~/components/ui/button";
+import { RUN_KIND_LABEL } from "~/lib/task-detail";
 import { cn } from "~/lib/utils";
-import type { StartAvailability } from "~/lib/board";
 import { StatusBadge } from "./StatusBadge";
-
-export const AGENT_LABEL: Record<Agent, string> = {
-  PLANNER: "Planner",
-  DEVELOPER: "Developer",
-  E2E_TEST_WRITER: "E2E Test Writer",
-  REVIEWER_FRONTEND: "Frontend Reviewer",
-  REVIEWER_BACKEND: "Backend Reviewer",
-};
 
 export interface TaskCardProps {
   task: BoardTask;
   /** Present only for TODO cards. Blocked starts stay clickable so the board can explain the limit in an alert. */
-  start?: { availability: StartAvailability; onStart: () => void; onBlocked: (reason: string) => void; pending: boolean };
+  start?: { availability: ActionAvailability; onStart: () => void; onBlocked: (reason: string) => void; pending: boolean };
   /** Fallback when no onOpen is provided; the board always passes onOpen so every card opens its detail page. */
   onOpenPending?: () => void;
   /** Opens the Task detail page; used for every card in every stage and status. */
   onOpen?: () => void;
+}
+
+function activeRunSummary(task: BoardTask): string | null {
+  if (!task.activeRunKind) return null;
+  const base = RUN_KIND_LABEL[task.activeRunKind];
+  if (task.activeReviewerId) return `${base} · ${task.activeReviewerId}`;
+  if (task.activeComponentId) return `${base} · ${task.activeComponentId}`;
+  return base;
 }
 
 export function TaskCard({ task, start, onOpenPending, onOpen }: TaskCardProps) {
@@ -29,6 +29,7 @@ export function TaskCard({ task, start, onOpenPending, onOpen }: TaskCardProps) 
   const titleId = `task-${task.id}-title`;
   const activate = onOpen ?? onOpenPending;
   const clickable = Boolean(activate);
+  const runSummary = task.status === "RUNNING" ? activeRunSummary(task) : null;
 
   return (
     <motion.article
@@ -40,6 +41,8 @@ export function TaskCard({ task, start, onOpenPending, onOpen }: TaskCardProps) 
       transition={{ type: "spring", stiffness: 400, damping: 32 }}
       aria-labelledby={titleId}
       data-status={task.status}
+      data-stage-id={task.stageId}
+      data-testid={`task-card-${task.id}`}
       draggable={false}
       onClick={activate}
       onKeyDown={
@@ -69,10 +72,10 @@ export function TaskCard({ task, start, onOpenPending, onOpen }: TaskCardProps) 
         <StatusBadge status={task.status} />
       </div>
 
-      {task.status === "RUNNING" && task.activeAgent && (
+      {runSummary && (
         <p className="mt-2 flex items-center gap-1.5 text-xs text-blue-700">
           <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
-          <span>{AGENT_LABEL[task.activeAgent]}</span>
+          <span className="truncate">{runSummary}</span>
         </p>
       )}
 

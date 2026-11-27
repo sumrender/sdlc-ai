@@ -2,7 +2,9 @@ import { useEffect, useState } from "react";
 import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import type { SseMessage, TaskDetail } from "@sdlc-ai/shared";
 import { useApi } from "./api-context";
+import { tasksQueryKey } from "./board-query";
 import { connectEventStream, type EventStreamStatus } from "./event-stream";
+import { projectsQueryKey } from "./settings-query";
 import { appendActivity, applyEventToDetail, type ActivityLine } from "./task-detail";
 
 export const taskQueryKey = (taskId: string) => ["task", taskId] as const;
@@ -54,12 +56,20 @@ export function useTaskLive(taskId: string): TaskLive {
         return;
       }
       if (message.event.taskId !== taskId) return;
-      // The Task itself is gone: drop the cache so the page shows its
-      // not-found state. The Event row is cascade-deleted server-side, so no
-      // refetch could ever rebuild anything here.
       if (message.event.type === "TASK_DELETED") {
         queryClient.removeQueries({ queryKey: key });
+        void queryClient.invalidateQueries({ queryKey: projectsQueryKey });
         return;
+      }
+      if (
+        message.event.type === "TASK_STAGE_CHANGED" ||
+        message.event.type === "STAGE_ENTERED" ||
+        message.event.type === "TASK_STATUS_CHANGED" ||
+        message.event.type === "TASK_FAILED"
+      ) {
+        void queryClient.invalidateQueries({ queryKey: tasksQueryKey(message.projectId) });
+        void queryClient.invalidateQueries({ queryKey: projectsQueryKey });
+        void queryClient.invalidateQueries({ queryKey: ["project-settings"] });
       }
       const current = queryClient.getQueryData<TaskDetail>(key);
       if (!current) return reconcile();
@@ -72,7 +82,11 @@ export function useTaskLive(taskId: string): TaskLive {
       client.eventsUrl({ taskId }),
       {
         onMessage,
-        onReconnect: () => void queryClient.invalidateQueries({ queryKey: key }),
+        onReconnect: () => {
+          void queryClient.invalidateQueries({ queryKey: key });
+          void queryClient.invalidateQueries({ queryKey: projectsQueryKey });
+          void queryClient.invalidateQueries({ queryKey: ["project-settings"] });
+        },
         onStatus: setStreamStatus,
       },
       createEventSource ? { createSource: createEventSource } : {},

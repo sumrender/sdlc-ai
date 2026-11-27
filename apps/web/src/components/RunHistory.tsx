@@ -33,13 +33,20 @@ export function RunHistory({ task, onOpenLog }: RunHistoryProps) {
             {live ? <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-blue-600" aria-hidden /> : <span className="w-3.5 shrink-0" />}
             <div className="min-w-0 flex-1">
               <p className="truncate text-[13px]">
-                {runLabel(entry)} <span className="text-xs text-muted-foreground">attempt {run.attempt}</span>
+                {runLabel(entry)}{" "}
+                <span className="text-xs text-muted-foreground">
+                  {run.stageId} · attempt {run.attempt}
+                </span>
               </p>
               <p className="truncate text-xs text-muted-foreground">
                 {run.startedAt ? formatTime(run.startedAt) : "queued"} · {formatDuration(runDuration(run))}
                 {entry.kind === "agent" && entry.run.model ? ` · ${entry.run.model}` : ""}
               </p>
-              {run.error && <p className="truncate text-xs text-red-600" title={run.error}>{run.error}</p>}
+              {run.error && (
+                <p className="truncate text-xs text-red-600" title={run.error}>
+                  {run.error}
+                </p>
+              )}
             </div>
             <Badge variant={VARIANT[run.status]}>{run.status.replace("_", " ")}</Badge>
             {log ? (
