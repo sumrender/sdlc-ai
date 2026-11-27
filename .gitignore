@@ -12,3 +12,4 @@ e2e/test-results/
 artifacts/
 PLAN.md
 sandbox/.build/
+.sdlc-run/
