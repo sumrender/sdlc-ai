@@ -551,10 +551,10 @@ export const ProjectConfigV3Schema = z
             path: ["pipeline", i, "componentId"],
           });
         }
-        if (firstDevIndex === -1 || firstDevIndex > i) {
+        if (stage.onFailure === "reject_to_dev" && (firstDevIndex === -1 || firstDevIndex > i)) {
           ctx.addIssue({
             code: z.ZodIssueCode.custom,
-            message: `VERIFY_COMPONENT stage "${stage.id}" requires an earlier DEVELOPMENT stage in the pipeline`,
+            message: `VERIFY_COMPONENT stage "${stage.id}" with onFailure "reject_to_dev" requires an earlier DEVELOPMENT stage in the pipeline`,
             path: ["pipeline", i],
           });
         }

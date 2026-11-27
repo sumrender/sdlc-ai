@@ -1,6 +1,6 @@
 import { createArtifactStore } from "../artifacts/store.js";
 import { db, type Db } from "../db/index.js";
-import { env } from "../env.js";
+import { env, isDockerExecutionPlane } from "../env.js";
 import { bus, type EventBus } from "../events/bus.js";
 import { LocalDockerExecutor } from "../execution/local-docker.js";
 import { resolveRunTokenSecret, type RunTokenSecret } from "../execution/run-tokens.js";
@@ -40,7 +40,7 @@ export function createDeps(overrides: Partial<Deps> = {}): Deps {
     executionPlane = overrides.executionPlane;
   } else if (env.SDLC_FAKES || env.EXECUTION_PLANE === "fake") {
     executionPlane = new FakeExecutionPlane();
-  } else if (env.EXECUTION_PLANE === "docker") {
+  } else if (isDockerExecutionPlane(env.EXECUTION_PLANE)) {
     executionPlane = new LocalDockerExecutor({ dockerBin: env.DOCKER_BIN });
   } else {
     throw new Error(`Execution plane "${env.EXECUTION_PLANE}" is not configured in this build`);
@@ -62,7 +62,7 @@ export function createDeps(overrides: Partial<Deps> = {}): Deps {
   const workerControlPlaneUrl =
     overrides.workerControlPlaneUrl ??
     env.WORKER_CONTROL_PLANE_URL ??
-    (env.EXECUTION_PLANE === "docker" && !env.SDLC_FAKES
+    (isDockerExecutionPlane(env.EXECUTION_PLANE) && !env.SDLC_FAKES
       ? `http://host.docker.internal:${env.PORT}`
       : `http://127.0.0.1:${env.PORT}`);
 

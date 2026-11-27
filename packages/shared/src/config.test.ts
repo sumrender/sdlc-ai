@@ -457,6 +457,23 @@ describe("ProjectConfigV3Schema validation rules", () => {
     );
     assert.equal(verifyBeforeDev.success, false);
 
+    const verifyFailWithoutDev = ProjectConfigV3Schema.safeParse(
+      minimalConfig({
+        components: [
+          {
+            id: "app",
+            name: "App",
+            verify: { tests: [{ name: "test", command: "pnpm test:e2e" }] },
+          },
+        ],
+        pipeline: [
+          { id: "plan", name: "Plan", kind: "PLANNING", requireApproval: false },
+          { id: "ver", name: "Verify", kind: "VERIFY_COMPONENT", componentId: "app", onFailure: "fail", maxRejectLoops: 0 },
+        ],
+      }),
+    );
+    assert.equal(verifyFailWithoutDev.success, true);
+
     const agentReviewMissingHuman = ProjectConfigV3Schema.safeParse(
       minimalConfig({
         reviewers: [{ id: "sec", name: "Sec", checklist: ["check"] }],

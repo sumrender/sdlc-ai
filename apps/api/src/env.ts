@@ -18,7 +18,7 @@ const optional = () => z.preprocess(blankToUndefined, z.string().optional());
 const withDefault = (value: string) => z.preprocess(blankToUndefined, z.string().default(value));
 const flag = () => z.preprocess((v) => v === "true" || v === "1", z.boolean());
 
-const EnvSchema = z.object({
+export const EnvSchema = z.object({
   PORT: z.preprocess(blankToUndefined, z.coerce.number().int().default(4000)),
   DATABASE_URL: z.string().min(1),
   // Master 32-byte key (64 hex chars or base64) used to AES-256-GCM encrypt per-project secrets in Postgres.
@@ -34,7 +34,10 @@ const EnvSchema = z.object({
   MODEL_FAST: withDefault("muse-spark-1.3-contributor-free"),
   CONTROL_PLANE_URL: withDefault("http://localhost:3000"),
   WORKER_CONTROL_PLANE_URL: optional(),
-  EXECUTION_PLANE: z.preprocess(blankToUndefined, z.enum(["docker", "ecs", "fake"]).default("docker")),
+  EXECUTION_PLANE: z.preprocess(
+    blankToUndefined,
+    z.enum(["local-docker", "docker", "ecs", "fake"]).default("local-docker"),
+  ),
   SANDBOX_IMAGE: withDefault("sdlc-ai-sandbox:local"),
   DOCKER_BIN: withDefault("docker"),
   ARTIFACTS_DIR: withDefault("./artifacts"),
@@ -48,6 +51,10 @@ const EnvSchema = z.object({
 });
 
 export type Env = z.infer<typeof EnvSchema>;
+
+export function isDockerExecutionPlane(plane: Env["EXECUTION_PLANE"]): boolean {
+  return plane === "local-docker" || plane === "docker";
+}
 
 const parsed = EnvSchema.safeParse(process.env);
 if (!parsed.success) {

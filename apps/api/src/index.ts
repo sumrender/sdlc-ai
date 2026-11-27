@@ -2,7 +2,7 @@ import { serve } from "@hono/node-server";
 import { inArray, isNull } from "drizzle-orm";
 import { closeDb, db, runMigrations } from "./db/index.js";
 import { agentRuns, projects, testRuns } from "./db/schema.js";
-import { env } from "./env.js";
+import { env, isDockerExecutionPlane } from "./env.js";
 import { bus } from "./events/bus.js";
 import { createDeps } from "./pipeline/deps.js";
 import { WorkflowService } from "./pipeline/workflow.js";
@@ -65,7 +65,7 @@ async function main(): Promise<void> {
     }
   }
 
-  if (!env.SDLC_FAKES && env.EXECUTION_PLANE === "docker") {
+  if (!env.SDLC_FAKES && isDockerExecutionPlane(env.EXECUTION_PLANE)) {
     const checkedImages = new Set<string>();
     for (const p of dbProjects) {
       const runtime = await deps.registry.forProject(p.id);
