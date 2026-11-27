@@ -28,11 +28,14 @@ import {
   type GitHubConnection,
   type HumanReviewInput,
   type InspectRepoInput,
+  type PauseTaskInput,
   type ProjectSettings,
   type ProjectSummary,
+  type ResumeTaskInput,
   type SandboxImageStatus,
   type SecretMeta,
   type SendReviewBackInput,
+  type SteerTaskInput,
   type TaskDetail,
   type TestConnectionInput,
   type UpdateProjectInputRaw,
@@ -91,6 +94,12 @@ export interface ApiClient {
   sendBackTask(taskId: string): Promise<TaskDetail>;
   /** Cancels the Task's live runs and parks it FAILED with "Stopped by operator". */
   stopTask(taskId: string): Promise<TaskDetail>;
+  /** Pauses active LLM agent run(s) on the Task. */
+  pauseTask(taskId: string, input?: PauseTaskInput): Promise<TaskDetail>;
+  /** Resumes PAUSED LLM agent run(s) on the Task. */
+  resumeTask(taskId: string, input?: ResumeTaskInput): Promise<TaskDetail>;
+  /** Sends a steering instruction to an active or paused LLM agent run on the Task. */
+  steerTask(taskId: string, input: SteerTaskInput): Promise<TaskDetail>;
   /** Deletes the Task (stopping it first), optionally closing its GitHub issue/PR. */
   deleteTask(taskId: string, input: DeleteTaskInput): Promise<DeleteTaskResult>;
   /** Decides an explicit Approval row. Returns the refreshed TaskDetail. */
@@ -177,6 +186,9 @@ export function createApiClient({ origin, fetch = globalThis.fetch }: ApiClientO
     retryWithNewBranchTask: (taskId) => post(API_PATHS.retryWithNewBranchTask(taskId), TaskDetailSchema),
     sendBackTask: (taskId) => post(API_PATHS.sendBackTask(taskId), TaskDetailSchema),
     stopTask: (taskId) => post(API_PATHS.stopTask(taskId), TaskDetailSchema),
+    pauseTask: (taskId, input = {}) => post(API_PATHS.pauseTask(taskId), TaskDetailSchema, input),
+    resumeTask: (taskId, input = {}) => post(API_PATHS.resumeTask(taskId), TaskDetailSchema, input),
+    steerTask: (taskId, input) => post(API_PATHS.steerTask(taskId), TaskDetailSchema, input),
     deleteTask: (taskId, input) => request(API_PATHS.deleteTask(taskId), DeleteTaskResultSchema, { method: "DELETE", body: JSON.stringify(input) }),
     decideApproval: (taskId, approvalId, input) => post(API_PATHS.decideApproval(taskId, approvalId), TaskDetailSchema, input),
     humanReview: (taskId, input) => post(`${API_PATHS.task(taskId)}/human-review`, TaskDetailSchema, input),

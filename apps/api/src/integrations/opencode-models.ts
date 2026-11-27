@@ -1,9 +1,13 @@
 import { createHash } from "node:crypto";
 import {
+  ModelCostSchema,
   redactSecrets,
   type AvailableModel,
   type AvailableModelsResponse,
+  type ModelCost,
+  type ModelCostRates,
   type ModelTier,
+  type PricingTier,
 } from "@sdlc-ai/shared";
 import { z } from "zod";
 
@@ -52,6 +56,7 @@ const OpenCodeModelsUpstreamSchema = z.object({
     z.object({
       id: z.string().trim().min(1),
       type: z.string().nullish(),
+      cost: ModelCostSchema.optional(),
     }),
   ),
 });
@@ -62,9 +67,115 @@ interface CacheEntry {
 }
 
 const modelsCache = new Map<string, CacheEntry>();
+const modelPricingIndex = new Map<string, AvailableModel>();
+const MAX_PRICING_INDEX_ENTRIES = 500;
 
 export function clearOpenCodeModelsCache(): void {
   modelsCache.clear();
+  modelPricingIndex.clear();
+}
+
+function indexModelPricing(models: readonly AvailableModel[]): void {
+  for (const model of models) {
+    if (modelPricingIndex.has(model.id)) {
+      modelPricingIndex.delete(model.id);
+    }
+    modelPricingIndex.set(model.id, model);
+    while (modelPricingIndex.size > MAX_PRICING_INDEX_ENTRIES) {
+      const oldest = modelPricingIndex.keys().next().value;
+      if (oldest === undefined) break;
+      modelPricingIndex.delete(oldest);
+    }
+  }
+}
+
+export function getCachedModelEntry(modelId: string): AvailableModel | undefined {
+  const trimmed = modelId.trim();
+  if (!trimmed) return undefined;
+  const exact = modelPricingIndex.get(trimmed);
+  if (exact) return exact;
+  const bare = trimmed.split("#")[0]?.trim() ?? trimmed;
+  const byBare = modelPricingIndex.get(bare);
+  if (byBare) return byBare;
+  if (!bare.includes("/")) {
+    return modelPricingIndex.get(`opencode/${bare}`) ?? modelPricingIndex.get(`opencode-go/${bare}`);
+  }
+  return undefined;
+}
+
+export function getCachedModelPricing(modelId: string): ModelCost | null {
+  return getCachedModelEntry(modelId)?.cost ?? null;
+}
+
+export function classifyPricingTier(modelId: string, cachedModel?: AvailableModel): PricingTier {
+  const resolved = cachedModel ?? getCachedModelEntry(modelId);
+  if (resolved?.tier) return resolved.tier;
+  const clean = modelId.trim().split("#")[0]?.trim() ?? modelId.trim();
+  if (clean.startsWith("opencode-go/")) return "go";
+  const slashIdx = clean.indexOf("/");
+  const raw = slashIdx >= 0 ? clean.slice(slashIdx + 1) : clean;
+  if (raw.endsWith("-free") || raw === "big-pickle") return "free";
+  if (resolved?.free) return "free";
+  if (resolved?.cost) {
+    const inp = resolved.cost.input ?? 0;
+    const out = resolved.cost.output ?? 0;
+    if (inp === 0 && out === 0 && !resolved.cost.overrides) return "free";
+  }
+  return "paid";
+}
+
+function selectPricingRates(pricing: ModelCost | ModelCostRates, inputTokens: number): ModelCostRates {
+  if ("overrides" in pricing && pricing.overrides) {
+    // OpenCode Zen models may supply threshold overrides (e.g. ">200000" or "high_context");
+    // check numeric threshold keys if present, otherwise use base rates.
+    for (const [key, override] of Object.entries(pricing.overrides)) {
+      const m = key.match(/^>?\s*(\d+)$/);
+      if (m?.[1] && inputTokens > Number(m[1])) {
+        return {
+          input: override.input ?? pricing.input,
+          output: override.output ?? pricing.output,
+          cache: override.cache ?? pricing.cache,
+        };
+      }
+    }
+  }
+  return pricing;
+}
+
+/**
+ * Computes USD cost from token counts and OpenCode per-1M-token pricing tables.
+ * Returns `0` for `free` tier and `null` for `go` (subscription-included) or unknown pricing.
+ */
+export function computeCostUsd(
+  tokens: {
+    inputTokens: number;
+    outputTokens: number;
+    reasoningTokens?: number;
+    cacheReadTokens?: number;
+    cacheWriteTokens?: number;
+  },
+  pricing: ModelCost | ModelCostRates | null | undefined,
+  tier?: PricingTier | null,
+): number | null {
+  if (tier === "free") return 0;
+  if (tier === "go") return null;
+  if (!pricing) return null;
+
+  const rates = selectPricingRates(pricing, tokens.inputTokens);
+  if (
+    rates.input === undefined &&
+    rates.output === undefined &&
+    rates.cache?.read === undefined &&
+    rates.cache?.write === undefined
+  ) {
+    return null;
+  }
+
+  const inputCost = (tokens.inputTokens / 1_000_000) * (rates.input ?? 0);
+  const outputCost = ((tokens.outputTokens + (tokens.reasoningTokens ?? 0)) / 1_000_000) * (rates.output ?? 0);
+  const cacheReadCost = ((tokens.cacheReadTokens ?? 0) / 1_000_000) * (rates.cache?.read ?? 0);
+  const cacheWriteCost = ((tokens.cacheWriteTokens ?? 0) / 1_000_000) * (rates.cache?.write ?? 0);
+  return inputCost + outputCost + cacheReadCost + cacheWriteCost;
 }
 
 function setBoundedCacheEntry(key: string, entry: CacheEntry): void {
@@ -84,6 +195,7 @@ export type OpenCodeCatalogProvider = "opencode-go" | "opencode";
 export function normalizeOpenCodeModel(
   rawId: string,
   provider: OpenCodeCatalogProvider = "opencode",
+  cost?: ModelCost,
 ): AvailableModel {
   const cleanedRawId = rawId.trim();
   if (provider === "opencode-go") {
@@ -94,10 +206,14 @@ export function normalizeOpenCodeModel(
       label: cleanedRawId,
       free: false,
       tier: "go",
+      ...(cost ? { cost } : {}),
     };
   }
 
-  const free = cleanedRawId.endsWith("-free") || cleanedRawId === "big-pickle";
+  const free =
+    cleanedRawId.endsWith("-free") ||
+    cleanedRawId === "big-pickle" ||
+    Boolean(cost && (cost.input ?? 0) === 0 && (cost.output ?? 0) === 0 && !cost.overrides);
   return {
     id: `opencode/${cleanedRawId}`,
     rawId: cleanedRawId,
@@ -105,6 +221,7 @@ export function normalizeOpenCodeModel(
     label: cleanedRawId,
     free,
     tier: free ? "free" : "paid",
+    ...(cost ? { cost } : {}),
   };
 }
 
@@ -141,7 +258,7 @@ function isEmbeddingOnlyModel(item: { id: string; type?: string | null }): boole
 }
 
 function normalizeProviderCatalog(
-  items: ReadonlyArray<{ id: string; type?: string | null }>,
+  items: ReadonlyArray<{ id: string; type?: string | null; cost?: ModelCost }>,
   provider: OpenCodeCatalogProvider,
 ): AvailableModel[] {
   const seen = new Set<string>();
@@ -152,7 +269,7 @@ function normalizeProviderCatalog(
       continue;
     }
     seen.add(cleaned);
-    normalized.push(normalizeOpenCodeModel(cleaned, provider));
+    normalized.push(normalizeOpenCodeModel(cleaned, provider, item.cost));
   }
   return normalized;
 }
@@ -340,6 +457,7 @@ export async function listAvailableOpenCodeModels(
   }
 
   const sorted = sortOpenCodeModels(allModels);
+  indexModelPricing(sorted);
   const combinedWarning = warnings.length > 0 ? warnings.join(" ") : null;
 
   if (!combinedWarning) {

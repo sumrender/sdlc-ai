@@ -47,8 +47,9 @@ const task = (
 });
 
 describe("stopAvailability", () => {
-  it("allows a RUNNING task in any active stage", () => {
+  it("allows a RUNNING or PAUSED task in any active stage", () => {
     assert.deepEqual(stopAvailability(task({ status: "RUNNING", stageKind: "PLANNING" })), { allowed: true });
+    assert.deepEqual(stopAvailability(task({ status: "PAUSED", stageKind: "DEVELOPMENT" })), { allowed: true });
     assert.deepEqual(stopAvailability(task({ status: "RUNNING", stageKind: "VERIFY_COMPONENT" })), { allowed: true });
   });
 

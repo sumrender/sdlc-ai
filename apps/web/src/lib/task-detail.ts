@@ -248,7 +248,8 @@ export function summarizeReviews(
 
 export type Run = { kind: "agent"; run: AgentRunDto } | { kind: "test"; run: TestRunDto };
 
-const isLive = (status: AgentRunDto["status"]) => status === "QUEUED" || status === "RUNNING";
+const isLive = (status: AgentRunDto["status"]) =>
+  status === "QUEUED" || status === "RUNNING" || status === "PAUSED";
 
 /** Every Agent Run and Test Run, newest first. */
 export function allRuns(task: Pick<TaskDetail, "agentRuns" | "testRuns">): Run[] {
@@ -481,10 +482,20 @@ export function applyEventToDetail(detail: TaskDetail, event: EventDto): ApplyDe
         reviewerId: parsed.data.reviewerId ?? null,
         componentId: parsed.data.componentId ?? null,
         status: "RUNNING",
+        controlState: "RUNNING",
+        pausedAt: null,
+        totalPausedMs: 0,
         attempt: parsed.data.attempt ?? 1,
         opencodeSessionId: null,
         model: parsed.data.model ?? "",
         executionRef: null,
+        inputTokens: 0,
+        outputTokens: 0,
+        reasoningTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        costUsd: null,
+        pricingTier: null,
         startedAt: event.createdAt,
         completedAt: null,
         exitCode: null,
@@ -492,6 +503,38 @@ export function applyEventToDetail(detail: TaskDetail, event: EventDto): ApplyDe
         createdAt: event.createdAt,
       };
       return { detail: { ...base, status: "RUNNING", agentRuns: [...base.agentRuns, stub] }, reconcile: true };
+    }
+    case "AGENT_PAUSE_REQUESTED":
+    case "AGENT_STEER_REQUESTED":
+    case "AGENT_RUN_STEERED":
+      return { detail: base, reconcile: true };
+    case "AGENT_RUN_PAUSED": {
+      const runId = typeof event.payload.agentRunId === "string" ? event.payload.agentRunId : null;
+      return {
+        detail: {
+          ...base,
+          agentRuns: runId
+            ? base.agentRuns.map((r) =>
+                r.id === runId ? { ...r, status: "PAUSED", controlState: "PAUSED", pausedAt: event.createdAt } : r,
+              )
+            : base.agentRuns,
+        },
+        reconcile: true,
+      };
+    }
+    case "AGENT_RUN_RESUMED": {
+      const runId = typeof event.payload.agentRunId === "string" ? event.payload.agentRunId : null;
+      return {
+        detail: {
+          ...base,
+          agentRuns: runId
+            ? base.agentRuns.map((r) =>
+                r.id === runId ? { ...r, status: "RUNNING", controlState: "RUNNING", pausedAt: null } : r,
+              )
+            : base.agentRuns,
+        },
+        reconcile: true,
+      };
     }
     case "APPROVAL_DECIDED": {
       const parsed = ApprovalDecidedPayloadSchema.safeParse(event.payload);

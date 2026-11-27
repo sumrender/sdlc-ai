@@ -41,13 +41,36 @@ export const DEPLOY_PROVIDERS = [
 export const DeployProviderSchema = z.enum(DEPLOY_PROVIDERS);
 export type DeployProvider = z.infer<typeof DeployProviderSchema>;
 
-export const TASK_STATUSES = ["READY", "RUNNING", "WAITING", "FAILED", "COMPLETED"] as const;
+export const TASK_STATUSES = ["READY", "RUNNING", "PAUSED", "WAITING", "FAILED", "COMPLETED"] as const;
 export const TaskStatusSchema = z.enum(TASK_STATUSES);
 export type TaskStatus = z.infer<typeof TaskStatusSchema>;
 
-export const RUN_STATUSES = ["QUEUED", "RUNNING", "COMPLETED", "FAILED", "TIMED_OUT", "CANCELLED"] as const;
+export const RUN_STATUSES = ["QUEUED", "RUNNING", "PAUSED", "COMPLETED", "FAILED", "TIMED_OUT", "CANCELLED"] as const;
 export const RunStatusSchema = z.enum(RUN_STATUSES);
 export type RunStatus = z.infer<typeof RunStatusSchema>;
+
+export const PricingTierSchema = z.enum(["free", "go", "paid"]);
+export type PricingTier = z.infer<typeof PricingTierSchema>;
+
+export const TokenUsageSchema = z.object({
+  inputTokens: z.number().int().nonnegative().default(0),
+  outputTokens: z.number().int().nonnegative().default(0),
+  reasoningTokens: z.number().int().nonnegative().default(0),
+  cacheReadTokens: z.number().int().nonnegative().default(0),
+  cacheWriteTokens: z.number().int().nonnegative().default(0),
+  costUsd: z.number().nonnegative().nullable().default(null),
+  pricingTier: PricingTierSchema.nullable().default(null),
+});
+export type TokenUsage = z.infer<typeof TokenUsageSchema>;
+
+export const RunControlStateSchema = z.enum(["RUNNING", "PAUSE_REQUESTED", "PAUSED", "CANCEL_REQUESTED"]);
+export type RunControlState = z.infer<typeof RunControlStateSchema>;
+
+export const RunCommandKindSchema = z.enum(["PAUSE", "RESUME", "STEER", "PAUSE_AND_STEER"]);
+export type RunCommandKind = z.infer<typeof RunCommandKindSchema>;
+
+export const RunCommandStatusSchema = z.enum(["PENDING", "ACKED", "APPLIED", "SUPERSEDED"]);
+export type RunCommandStatus = z.infer<typeof RunCommandStatusSchema>;
 
 export const QUESTION_STATUSES = ["PENDING", "ANSWERED"] as const;
 export const QuestionStatusSchema = z.enum(QUESTION_STATUSES);
@@ -88,6 +111,11 @@ export const EVENT_TYPES = [
   "AGENT_RUN_STARTED",
   "AGENT_RUN_COMPLETED",
   "AGENT_RUN_FAILED",
+  "AGENT_PAUSE_REQUESTED",
+  "AGENT_RUN_PAUSED",
+  "AGENT_RUN_RESUMED",
+  "AGENT_STEER_REQUESTED",
+  "AGENT_RUN_STEERED",
   "QUESTION_CREATED",
   "QUESTION_ANSWERED",
   "CHECKS_STARTED",
@@ -206,10 +234,20 @@ export const AgentRunDtoSchema = z.object({
   reviewerId: z.string().nullable(),
   componentId: z.string().nullable(),
   status: RunStatusSchema,
+  controlState: RunControlStateSchema.default("RUNNING"),
+  pausedAt: iso.nullable().default(null),
+  totalPausedMs: z.number().int().nonnegative().default(0),
   attempt: z.number().int(),
   opencodeSessionId: z.string().nullable(),
   model: z.string(),
   executionRef: z.string().nullable(),
+  inputTokens: z.number().int().nonnegative().default(0),
+  outputTokens: z.number().int().nonnegative().default(0),
+  reasoningTokens: z.number().int().nonnegative().default(0),
+  cacheReadTokens: z.number().int().nonnegative().default(0),
+  cacheWriteTokens: z.number().int().nonnegative().default(0),
+  costUsd: z.number().nonnegative().nullable().default(null),
+  pricingTier: PricingTierSchema.nullable().default(null),
   startedAt: iso.nullable(),
   completedAt: iso.nullable(),
   exitCode: z.number().int().nullable(),
@@ -217,6 +255,20 @@ export const AgentRunDtoSchema = z.object({
   createdAt: iso,
 });
 export type AgentRunDto = z.infer<typeof AgentRunDtoSchema>;
+
+export const AgentRunCommandDtoSchema = z.object({
+  id: z.string(),
+  agentRunId: z.string(),
+  taskId: z.string(),
+  seq: z.number().int().nonnegative(),
+  kind: RunCommandKindSchema,
+  message: z.string().nullable().default(null),
+  status: RunCommandStatusSchema,
+  createdAt: iso,
+  ackedAt: iso.nullable().default(null),
+  appliedAt: iso.nullable().default(null),
+});
+export type AgentRunCommandDto = z.infer<typeof AgentRunCommandDtoSchema>;
 
 export const TestRunDtoSchema = z.object({
   id: z.string(),
@@ -334,6 +386,7 @@ export type EventDto = z.infer<typeof EventDtoSchema>;
 export const TaskDetailSchema = TaskSummarySchema.extend({
   configSnapshot: ProjectConfigV3Schema.nullable(),
   agentRuns: z.array(AgentRunDtoSchema),
+  runCommands: z.array(AgentRunCommandDtoSchema).default([]),
   testRuns: z.array(TestRunDtoSchema),
   questions: z.array(QuestionDtoSchema),
   reviews: z.array(ReviewDtoSchema),
@@ -353,6 +406,14 @@ export const SseMessageSchema = z.discriminatedUnion("kind", [
     agentRunId: z.string().nullable(),
     testRunId: z.string().nullable(),
     line: z.string(),
+    at: iso,
+  }),
+  z.object({
+    kind: z.literal("agent_usage"),
+    projectId: z.string(),
+    taskId: z.string(),
+    agentRunId: z.string(),
+    usage: TokenUsageSchema,
     at: iso,
   }),
 ]);

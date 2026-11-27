@@ -4,6 +4,7 @@ import { Badge, type BadgeProps } from "~/components/ui/badge";
 const VARIANT: Record<TaskStatus, NonNullable<BadgeProps["variant"]>> = {
   READY: "secondary",
   RUNNING: "info",
+  PAUSED: "warning",
   WAITING: "warning",
   FAILED: "destructive",
   COMPLETED: "success",

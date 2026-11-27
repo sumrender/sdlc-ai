@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, desc, eq, inArray, ne, notInArray, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, lte, ne, notInArray, sql } from "drizzle-orm";
 import {
   DEFAULT_MAX_CONCURRENT_TASKS,
   DUPLICATE_TASK_ERROR_CODE,
@@ -11,10 +11,13 @@ import {
   applicableReviewers,
   extractSecretRefs,
   parseGitHubRef,
+  pauseAvailability,
   redactSecrets,
+  resumeAvailability,
   retryAvailability,
   retryWithNewBranchAvailability,
   sendBackAvailability,
+  steerAvailability,
   stopAvailability,
   type BoardTask,
   type CreateTaskInput,
@@ -23,20 +26,28 @@ import {
   type DeleteTaskResult,
   type Finding,
   type HumanReviewInput,
+  type PauseTaskInput,
   type ProjectConfigV3,
+  type ResumeTaskInput,
   type ReviewerConfig,
+  type RunControlState,
   type RunKind,
   type RunSpec,
   type SendReviewBackInput,
   type StageConfig,
+  type SteerTaskInput,
   type TaskDetail,
+  type TokenUsage,
   type UpdateReviewInput,
   type Verdict,
   type WorkerCommandResult,
   type WorkerCompletePayload,
+  type WorkerControlResponse,
   type WorkerLogBatch,
+  type WorkerStateReport,
 } from "@sdlc-ai/shared";
 import {
+  agentRunCommands,
   agentRuns,
   approvals,
   artifacts,
@@ -47,6 +58,7 @@ import {
   reviews,
   tasks,
   testRuns,
+  type AgentRunCommandRow,
   type AgentRunRow,
   type ReviewRow,
   type TaskRow,
@@ -56,8 +68,10 @@ import { env } from "../env.js";
 import { HttpError, errorMessage } from "../errors.js";
 import { mintRunTokenForStage } from "../execution/run-tokens.js";
 import { renderBranchName } from "../integrations/github.js";
+import { classifyPricingTier, computeCostUsd, getCachedModelPricing } from "../integrations/opencode-models.js";
 import type { ProjectRuntime } from "../integrations/project-registry.js";
 import type { RecordArtifactInput } from "../routes/internal.js";
+import type { ProxyUsageDelta } from "../routes/llm-usage-tap.js";
 import { TIMEOUTS, type Deps } from "./deps.js";
 import { isTerminalDeployment, pollDeploymentsForStage } from "./deployments.js";
 import { renderPrDescription, renderVerificationComment } from "./pr-report.js";
@@ -73,11 +87,13 @@ import {
   nextStageVisit,
   nextTestAttempt,
   parseSnapshotConfig,
+  reconcileAgentRunUsage,
   requireProject,
   requireTask,
   reviewsForLatestReviewCycle,
   setStatus,
   tail,
+  toAgentRunCommandDto,
   toQuestionDto,
   toTaskSummary,
   transitionStageInTx,
@@ -387,40 +403,101 @@ export class WorkflowService {
     // 1. Determine whether this runId belongs to agentRuns or testRuns and claim atomically.
     const claimed = await this.deps.db.transaction(async (tx) => {
       const now = new Date();
-      const [agentClaimed] = await tx
-        .update(agentRuns)
-        .set({
-          status: payload.status,
-          completedAt: now,
-          exitCode: payload.exitCode,
-          error: payload.error,
-          opencodeSessionId: payload.opencodeSessionId ?? undefined,
-        })
-        .where(and(eq(agentRuns.id, runId), inArray(agentRuns.status, ["QUEUED", "RUNNING"])))
-        .returning();
+      const [existingAgent] = await tx
+        .select()
+        .from(agentRuns)
+        .where(and(eq(agentRuns.id, runId), inArray(agentRuns.status, ["QUEUED", "RUNNING", "PAUSED"])))
+        .for("update")
+        .limit(1);
 
-      if (agentClaimed) {
-        let createdReview: ReviewRow | null = null;
-        if (agentClaimed.agent === "REVIEWER" && payload.status === "COMPLETED") {
-          const reviewOut = payload.review ?? {
-            verdict: "REJECT" as Verdict,
-            findings: [{ severity: "CRITICAL" as const, message: "Reviewer completed without structured review output" }],
-          };
-          const [revRow] = await tx
-            .insert(reviews)
-            .values({
-              taskId: agentClaimed.taskId,
-              stageId: agentClaimed.stageId,
-              stageVisit: agentClaimed.stageVisit,
-              agentRunId: agentClaimed.id,
-              reviewerId: agentClaimed.reviewerId ?? "reviewer",
-              verdict: reviewOut.verdict,
-              findings: reviewOut.findings,
-            })
-            .returning();
-          createdReview = revRow ?? null;
+      if (existingAgent) {
+        const inputTokens = Math.max(existingAgent.inputTokens, payload.usage?.inputTokens ?? 0);
+        const outputTokens = Math.max(existingAgent.outputTokens, payload.usage?.outputTokens ?? 0);
+        const reasoningTokens = Math.max(existingAgent.reasoningTokens, payload.usage?.reasoningTokens ?? 0);
+        const cacheReadTokens = Math.max(existingAgent.cacheReadTokens, payload.usage?.cacheReadTokens ?? 0);
+        const cacheWriteTokens = Math.max(existingAgent.cacheWriteTokens, payload.usage?.cacheWriteTokens ?? 0);
+
+        const maxInput = Math.max(inputTokens, existingAgent.proxyInputTokens);
+        const maxOutput = Math.max(outputTokens, existingAgent.proxyOutputTokens);
+        const maxReasoning = Math.max(reasoningTokens, existingAgent.proxyReasoningTokens);
+        const maxCacheRead = Math.max(cacheReadTokens, existingAgent.proxyCacheReadTokens);
+        const maxCacheWrite = Math.max(cacheWriteTokens, existingAgent.proxyCacheWriteTokens);
+
+        const pricingTier = classifyPricingTier(existingAgent.model);
+        const pricing = getCachedModelPricing(existingAgent.model);
+        const computedCost = computeCostUsd(
+          {
+            inputTokens: maxInput,
+            outputTokens: maxOutput,
+            reasoningTokens: maxReasoning,
+            cacheReadTokens: maxCacheRead,
+            cacheWriteTokens: maxCacheWrite,
+          },
+          pricing,
+          pricingTier,
+        );
+        const costUsd =
+          pricingTier === "free"
+            ? 0
+            : pricingTier === "go"
+              ? null
+              : (computedCost ?? payload.usage?.costUsd ?? existingAgent.costUsd ?? null);
+
+        const extraPausedMs =
+          existingAgent.status === "PAUSED" && existingAgent.pausedAt
+            ? Math.max(0, now.getTime() - existingAgent.pausedAt.getTime())
+            : 0;
+
+        const [agentClaimed] = await tx
+          .update(agentRuns)
+          .set({
+            status: payload.status,
+            controlState: payload.status === "CANCELLED" ? "CANCEL_REQUESTED" : "RUNNING",
+            pausedAt: null,
+            totalPausedMs: existingAgent.totalPausedMs + extraPausedMs,
+            completedAt: now,
+            exitCode: payload.exitCode,
+            error: payload.error,
+            opencodeSessionId: payload.opencodeSessionId ?? undefined,
+            inputTokens,
+            outputTokens,
+            reasoningTokens,
+            cacheReadTokens,
+            cacheWriteTokens,
+            costUsd,
+            pricingTier,
+          })
+          .where(and(eq(agentRuns.id, runId), inArray(agentRuns.status, ["QUEUED", "RUNNING", "PAUSED"])))
+          .returning();
+
+        if (agentClaimed) {
+          await tx
+            .update(agentRunCommands)
+            .set({ status: "SUPERSEDED" })
+            .where(and(eq(agentRunCommands.agentRunId, runId), inArray(agentRunCommands.status, ["PENDING", "ACKED"])));
+
+          let createdReview: ReviewRow | null = null;
+          if (agentClaimed.agent === "REVIEWER" && payload.status === "COMPLETED") {
+            const reviewOut = payload.review ?? {
+              verdict: "REJECT" as Verdict,
+              findings: [{ severity: "CRITICAL" as const, message: "Reviewer completed without structured review output" }],
+            };
+            const [revRow] = await tx
+              .insert(reviews)
+              .values({
+                taskId: agentClaimed.taskId,
+                stageId: agentClaimed.stageId,
+                stageVisit: agentClaimed.stageVisit,
+                agentRunId: agentClaimed.id,
+                reviewerId: agentClaimed.reviewerId ?? "reviewer",
+                verdict: reviewOut.verdict,
+                findings: reviewOut.findings,
+              })
+              .returning();
+            createdReview = revRow ?? null;
+          }
+          return { kind: "agent" as const, row: agentClaimed, createdReview };
         }
-        return { kind: "agent" as const, row: agentClaimed, createdReview };
       }
 
       const [testClaimed] = await tx
@@ -447,6 +524,7 @@ export class WorkflowService {
       return null;
     });
 
+    const specProjectId = this.activeRunSpecs.get(runId)?.projectId;
     this.missingOrExitedSince.delete(runId);
     this.activeRunSpecs.delete(runId);
 
@@ -498,6 +576,20 @@ export class WorkflowService {
       runId,
       claimed.kind === "agent",
     ).catch(() => undefined);
+
+    if (claimed.kind === "agent") {
+      const reconciled = reconcileAgentRunUsage(claimed.row);
+      if (
+        reconciled.inputTokens > 0 ||
+        reconciled.outputTokens > 0 ||
+        reconciled.reasoningTokens > 0 ||
+        reconciled.cacheReadTokens > 0 ||
+        reconciled.cacheWriteTokens > 0 ||
+        reconciled.costUsd !== null
+      ) {
+        this.deps.bus.usage(taskId, runId, reconciled, specProjectId);
+      }
+    }
 
     await this.withTaskChain(taskId, async () => {
       const task = await this.deps.db
@@ -796,13 +888,17 @@ export class WorkflowService {
       const freshTask = await getTask(task.id, this.deps.db, this.deps.bus);
       if (
         !freshTask ||
-        freshTask.status !== "RUNNING" ||
+        (freshTask.status !== "RUNNING" && freshTask.status !== "PAUSED") ||
         freshTask.stageId !== stage.id ||
         freshTask.stageVisit !== task.stageVisit
       ) {
         return;
       }
-      await this.launchVerifyRun(freshTask, runtime, config, stage, payload.testSummary?.generatedSpecPath ?? null);
+      const runningTask =
+        freshTask.status === "PAUSED"
+          ? await setStatus(freshTask, "RUNNING", {}, this.deps.db, this.deps.bus)
+          : freshTask;
+      await this.launchVerifyRun(runningTask, runtime, config, stage, payload.testSummary?.generatedSpecPath ?? null);
     }
   }
 
@@ -913,6 +1009,7 @@ export class WorkflowService {
 
     type SettlementOutcome =
       | { kind: "noop" }
+      | { kind: "paused"; fromTask: TaskRow }
       | { kind: "failed"; fromTask: TaskRow; updatedTask: TaskRow; error: string }
       | {
           kind: "completed";
@@ -949,7 +1046,7 @@ export class WorkflowService {
         return { kind: "noop" };
       }
 
-      const runsInVisit = await tx
+      const allRunsInVisit = await tx
         .select()
         .from(agentRuns)
         .where(
@@ -958,17 +1055,51 @@ export class WorkflowService {
             eq(agentRuns.stageId, stage.id),
             eq(agentRuns.stageVisit, freshTask.stageVisit),
             eq(agentRuns.agent, "REVIEWER"),
-            ne(agentRuns.status, "CANCELLED"),
           ),
         );
 
+      const runsInVisit = allRunsInVisit.filter((r) => r.status !== "CANCELLED");
+
       if (runsInVisit.some((r) => isActiveRun(r.status))) {
+        const anyRunning = runsInVisit.some((r) => r.status === "QUEUED" || r.status === "RUNNING");
+        const anyPaused = runsInVisit.some((r) => r.status === "PAUSED");
+        if (!anyRunning && anyPaused && freshTask.status === "RUNNING") {
+          await tx
+            .update(tasks)
+            .set({ status: "PAUSED", updatedAt: new Date() })
+            .where(and(eq(tasks.id, freshTask.id), eq(tasks.status, "RUNNING")));
+          return { kind: "paused", fromTask: freshTask };
+        }
         return { kind: "noop" };
       }
 
       const failedRun = runsInVisit.find((r) => r.status === "FAILED" || r.status === "TIMED_OUT");
       if (failedRun) {
         const error = failedRun.error ?? `Reviewer ${failedRun.reviewerId ?? ""} ${failedRun.status}`;
+        const now = new Date();
+        const [updatedTask] = await tx
+          .update(tasks)
+          .set({ status: "FAILED", error, updatedAt: now })
+          .where(
+            and(
+              eq(tasks.id, freshTask.id),
+              eq(tasks.stageId, stage.id),
+              eq(tasks.stageVisit, freshTask.stageVisit),
+              notInArray(tasks.status, ["FAILED", "COMPLETED"]),
+            ),
+          )
+          .returning();
+        if (!updatedTask) return { kind: "noop" };
+        return { kind: "failed", fromTask: freshTask, updatedTask, error };
+      }
+
+      const liveReviewerIds = new Set(runsInVisit.map((r) => r.reviewerId ?? ""));
+      const cancelledUnreplaced = allRunsInVisit.find(
+        (r) => r.status === "CANCELLED" && !liveReviewerIds.has(r.reviewerId ?? ""),
+      );
+      if (cancelledUnreplaced) {
+        const error =
+          cancelledUnreplaced.error ?? `Reviewer ${cancelledUnreplaced.reviewerId ?? ""} was cancelled`;
         const now = new Date();
         const [updatedTask] = await tx
           .update(tasks)
@@ -1136,6 +1267,23 @@ export class WorkflowService {
     });
 
     if (outcome.kind === "noop") return;
+
+    if (outcome.kind === "paused") {
+      await this.deps.bus.emit(
+        outcome.fromTask.id,
+        "TASK_STATUS_CHANGED",
+        {
+          status: "PAUSED",
+          from: outcome.fromTask.status,
+          to: "PAUSED",
+          stageId: stage.id,
+          stageKind: stage.kind,
+          stageVisit: outcome.fromTask.stageVisit,
+        },
+        outcome.fromTask.projectId,
+      );
+      return;
+    }
 
     if (outcome.kind === "failed") {
       await this.emitTaskFailedEvents(outcome.fromTask, outcome.error);
@@ -2282,6 +2430,8 @@ export class WorkflowService {
       artifactUploadUrl: `${base}/internal/runs/${input.runId}/artifacts`,
       logUrl: `${base}/internal/runs/${input.runId}/logs`,
       completeUrl: `${base}/internal/runs/${input.runId}/complete`,
+      controlUrl: `${base}/internal/runs/${input.runId}/control`,
+      stateUrl: `${base}/internal/runs/${input.runId}/state`,
       agentPrompt: input.agentPrompt,
       resolvedSecrets: buildWorkerResolvedSecrets(input.config, input.stage, input.runtime.secrets),
       componentIds: input.config.components.map((c) => c.id),
@@ -3006,6 +3156,624 @@ export class WorkflowService {
     return requireTask(taskId, this.deps.db, this.deps.bus);
   }
 
+  async pauseTask(taskId: string, input: PauseTaskInput = {}): Promise<TaskRow> {
+    if (!isUuid(taskId)) throw new HttpError(404, "Task not found");
+    if (input.agentRunId && !isUuid(input.agentRunId)) {
+      throw new HttpError(404, "Agent run not found");
+    }
+
+    const result = await this.deps.db.transaction(async (tx) => {
+      await acquireTaskLock(tx, taskId);
+      const [task] = await tx.select().from(tasks).where(eq(tasks.id, taskId)).for("update").limit(1);
+      if (!task) throw new HttpError(404, "Task not found");
+
+      const stageRuns = await tx
+        .select()
+        .from(agentRuns)
+        .where(
+          and(
+            eq(agentRuns.taskId, taskId),
+            eq(agentRuns.stageId, task.stageId),
+            eq(agentRuns.stageVisit, task.stageVisit),
+          ),
+        )
+        .for("update");
+
+      if (input.agentRunId) {
+        const requested = stageRuns.find((r) => r.id === input.agentRunId);
+        if (!requested) {
+          throw new HttpError(404, "Agent Run not found in current stage.");
+        }
+        if (!isActiveRun(requested.status)) {
+          throw new HttpError(409, `Cannot pause a ${requested.status} Agent Run.`);
+        }
+        if (requested.status === "PAUSED") {
+          throw new HttpError(409, "Agent Run is already PAUSED.");
+        }
+      }
+
+      const avail = pauseAvailability(toTaskSummary(task), {
+        agentRuns: stageRuns.map((r) => ({
+          ...r,
+          agent: RunKindSchema.parse(r.agent),
+          pausedAt: r.pausedAt ? r.pausedAt.toISOString() : null,
+          startedAt: r.startedAt ? r.startedAt.toISOString() : null,
+          completedAt: r.completedAt ? r.completedAt.toISOString() : null,
+          createdAt: r.createdAt.toISOString(),
+        })),
+      });
+      if (!avail.allowed) throw new HttpError(409, avail.reason);
+
+      const targets = stageRuns.filter(
+        (r) =>
+          (r.status === "QUEUED" || r.status === "RUNNING") &&
+          (!input.agentRunId || r.id === input.agentRunId),
+      );
+      if (targets.length === 0) {
+        throw new HttpError(409, "No active Agent Run matched pause request.");
+      }
+
+      const createdCommands: Array<{ runId: string; commandId: string }> = [];
+      for (const run of targets) {
+        const [seqRow] = await tx
+          .select({ maxSeq: sql<number>`coalesce(max(${agentRunCommands.seq}), 0)` })
+          .from(agentRunCommands)
+          .where(eq(agentRunCommands.agentRunId, run.id));
+        const nextSeq = Number(seqRow?.maxSeq ?? 0) + 1;
+        const [cmd] = await tx
+          .insert(agentRunCommands)
+          .values({
+            agentRunId: run.id,
+            taskId,
+            seq: nextSeq,
+            kind: "PAUSE",
+            status: "PENDING",
+          })
+          .returning();
+
+        await tx
+          .update(agentRuns)
+          .set({ controlState: "PAUSE_REQUESTED" })
+          .where(eq(agentRuns.id, run.id));
+
+        if (cmd) createdCommands.push({ runId: run.id, commandId: cmd.id });
+      }
+
+      return { task, createdCommands };
+    });
+
+    for (const item of result.createdCommands) {
+      await this.deps.bus.emit(
+        taskId,
+        "AGENT_PAUSE_REQUESTED",
+        { agentRunId: item.runId, commandId: item.commandId },
+        result.task.projectId,
+      );
+    }
+
+    return requireTask(taskId, this.deps.db, this.deps.bus);
+  }
+
+  async resumeTask(taskId: string, input: ResumeTaskInput = {}): Promise<TaskRow> {
+    if (!isUuid(taskId)) throw new HttpError(404, "Task not found");
+    if (input.agentRunId && !isUuid(input.agentRunId)) {
+      throw new HttpError(404, "Agent run not found");
+    }
+
+    const result = await this.deps.db.transaction(async (tx) => {
+      await acquireTaskLock(tx, taskId);
+      const [task] = await tx.select().from(tasks).where(eq(tasks.id, taskId)).for("update").limit(1);
+      if (!task) throw new HttpError(404, "Task not found");
+
+      const stageRuns = await tx
+        .select()
+        .from(agentRuns)
+        .where(
+          and(
+            eq(agentRuns.taskId, taskId),
+            eq(agentRuns.stageId, task.stageId),
+            eq(agentRuns.stageVisit, task.stageVisit),
+          ),
+        )
+        .for("update");
+
+      if (input.agentRunId) {
+        const requested = stageRuns.find((r) => r.id === input.agentRunId);
+        if (!requested) {
+          throw new HttpError(404, "Agent Run not found in current stage.");
+        }
+        if (!isActiveRun(requested.status)) {
+          throw new HttpError(409, `Cannot resume a ${requested.status} Agent Run.`);
+        }
+        if (requested.status !== "PAUSED") {
+          throw new HttpError(409, `Agent Run is ${requested.status}, not PAUSED.`);
+        }
+      }
+
+      const avail = resumeAvailability(toTaskSummary(task), {
+        agentRuns: stageRuns.map((r) => ({
+          ...r,
+          agent: RunKindSchema.parse(r.agent),
+          pausedAt: r.pausedAt ? r.pausedAt.toISOString() : null,
+          startedAt: r.startedAt ? r.startedAt.toISOString() : null,
+          completedAt: r.completedAt ? r.completedAt.toISOString() : null,
+          createdAt: r.createdAt.toISOString(),
+        })),
+      });
+      if (!avail.allowed) throw new HttpError(409, avail.reason);
+
+      const targets = stageRuns.filter(
+        (r) => r.status === "PAUSED" && (!input.agentRunId || r.id === input.agentRunId),
+      );
+      if (targets.length === 0) {
+        throw new HttpError(409, "No PAUSED Agent Run matched resume request.");
+      }
+
+      const createdCommands: Array<{ runId: string; commandId: string }> = [];
+      for (const run of targets) {
+        await tx
+          .update(agentRunCommands)
+          .set({ status: "SUPERSEDED" })
+          .where(
+            and(
+              eq(agentRunCommands.agentRunId, run.id),
+              eq(agentRunCommands.kind, "PAUSE"),
+              inArray(agentRunCommands.status, ["PENDING", "ACKED"]),
+            ),
+          );
+
+        const [seqRow] = await tx
+          .select({ maxSeq: sql<number>`coalesce(max(${agentRunCommands.seq}), 0)` })
+          .from(agentRunCommands)
+          .where(eq(agentRunCommands.agentRunId, run.id));
+        const nextSeq = Number(seqRow?.maxSeq ?? 0) + 1;
+        const [cmd] = await tx
+          .insert(agentRunCommands)
+          .values({
+            agentRunId: run.id,
+            taskId,
+            seq: nextSeq,
+            kind: "RESUME",
+            status: "PENDING",
+          })
+          .returning();
+
+        await tx
+          .update(agentRuns)
+          .set({ controlState: "RUNNING" })
+          .where(eq(agentRuns.id, run.id));
+
+        if (cmd) createdCommands.push({ runId: run.id, commandId: cmd.id });
+      }
+
+      return { task, createdCommands };
+    });
+
+    // Note: worker polls GET /control and sends POST /state { state: "RUNNING" },
+    // which emits AGENT_RUN_RESUMED and TASK_STATUS_CHANGED post-commit.
+    return result.task;
+  }
+
+  async steerTask(taskId: string, input: SteerTaskInput): Promise<TaskRow> {
+    if (!isUuid(taskId)) throw new HttpError(404, "Task not found");
+    if (input.agentRunId && !isUuid(input.agentRunId)) {
+      throw new HttpError(404, "Agent run not found");
+    }
+
+    const result = await this.deps.db.transaction(async (tx) => {
+      await acquireTaskLock(tx, taskId);
+      const [task] = await tx.select().from(tasks).where(eq(tasks.id, taskId)).for("update").limit(1);
+      if (!task) throw new HttpError(404, "Task not found");
+
+      const stageRuns = await tx
+        .select()
+        .from(agentRuns)
+        .where(
+          and(
+            eq(agentRuns.taskId, taskId),
+            eq(agentRuns.stageId, task.stageId),
+            eq(agentRuns.stageVisit, task.stageVisit),
+          ),
+        )
+        .for("update");
+
+      if (input.agentRunId) {
+        const requested = stageRuns.find((r) => r.id === input.agentRunId);
+        if (!requested) {
+          throw new HttpError(404, "Agent Run not found in current stage.");
+        }
+        if (!isActiveRun(requested.status)) {
+          throw new HttpError(409, `Cannot steer a ${requested.status} Agent Run.`);
+        }
+      }
+
+      const avail = steerAvailability(toTaskSummary(task), {
+        agentRuns: stageRuns.map((r) => ({
+          ...r,
+          agent: RunKindSchema.parse(r.agent),
+          pausedAt: r.pausedAt ? r.pausedAt.toISOString() : null,
+          startedAt: r.startedAt ? r.startedAt.toISOString() : null,
+          completedAt: r.completedAt ? r.completedAt.toISOString() : null,
+          createdAt: r.createdAt.toISOString(),
+        })),
+      });
+      if (!avail.allowed) throw new HttpError(409, avail.reason);
+
+      const targets = stageRuns.filter(
+        (r) =>
+          (r.status === "QUEUED" || r.status === "RUNNING" || r.status === "PAUSED") &&
+          (!input.agentRunId || r.id === input.agentRunId),
+      );
+      if (targets.length === 0) {
+        throw new HttpError(409, "No active or paused Agent Run matched steer request.");
+      }
+      if (!input.agentRunId && targets.length > 1) {
+        throw new HttpError(
+          409,
+          "Multiple active Agent Runs exist; specify agentRunId to steer a specific run.",
+        );
+      }
+
+      const createdCommands: Array<{ runId: string; commandId: string; kind: "STEER" | "PAUSE_AND_STEER" }> = [];
+      for (const run of targets) {
+        const kind =
+          input.pauseFirst || run.status !== "PAUSED" ? ("PAUSE_AND_STEER" as const) : ("STEER" as const);
+        const [seqRow] = await tx
+          .select({ maxSeq: sql<number>`coalesce(max(${agentRunCommands.seq}), 0)` })
+          .from(agentRunCommands)
+          .where(eq(agentRunCommands.agentRunId, run.id));
+        const nextSeq = Number(seqRow?.maxSeq ?? 0) + 1;
+        const [cmd] = await tx
+          .insert(agentRunCommands)
+          .values({
+            agentRunId: run.id,
+            taskId,
+            seq: nextSeq,
+            kind,
+            message: input.message,
+            status: "PENDING",
+          })
+          .returning();
+
+        if (run.status === "PAUSED" || run.controlState === "PAUSE_REQUESTED") {
+          await tx
+            .update(agentRunCommands)
+            .set({ status: "SUPERSEDED" })
+            .where(
+              and(
+                eq(agentRunCommands.agentRunId, run.id),
+                eq(agentRunCommands.kind, "PAUSE"),
+                inArray(agentRunCommands.status, ["PENDING", "ACKED"]),
+              ),
+            );
+          await tx
+            .update(agentRuns)
+            .set({ controlState: "RUNNING" })
+            .where(eq(agentRuns.id, run.id));
+        }
+
+        if (cmd) createdCommands.push({ runId: run.id, commandId: cmd.id, kind });
+      }
+
+      return { task, createdCommands };
+    });
+
+    for (const item of result.createdCommands) {
+      await this.deps.bus.emit(
+        taskId,
+        "AGENT_STEER_REQUESTED",
+        {
+          agentRunId: item.runId,
+          commandId: item.commandId,
+          kind: item.kind,
+          message: input.message,
+        },
+        result.task.projectId,
+      );
+    }
+
+    return requireTask(taskId, this.deps.db, this.deps.bus);
+  }
+
+  async getWorkerControl(runId: string): Promise<WorkerControlResponse | null> {
+    if (!isUuid(runId)) return null;
+    const [run] = await this.deps.db
+      .select({ id: agentRuns.id, controlState: agentRuns.controlState })
+      .from(agentRuns)
+      .where(eq(agentRuns.id, runId))
+      .limit(1);
+    if (!run) return null;
+
+    const commands = await this.deps.db
+      .select()
+      .from(agentRunCommands)
+      .where(
+        and(
+          eq(agentRunCommands.agentRunId, runId),
+          inArray(agentRunCommands.status, ["PENDING", "ACKED"]),
+        ),
+      )
+      .orderBy(asc(agentRunCommands.seq));
+
+    return {
+      controlState: run.controlState,
+      commands: commands.map(toAgentRunCommandDto),
+      maxIdlePauseMs: env.MAX_PAUSED_RUN_MIN * 60_000,
+    };
+  }
+
+  async handleWorkerState(runId: string, report: WorkerStateReport): Promise<void> {
+    if (!isUuid(runId)) return;
+
+    const committed = await this.deps.db.transaction(async (tx) => {
+      const [run] = await tx
+        .select()
+        .from(agentRuns)
+        .where(eq(agentRuns.id, runId))
+        .for("update")
+        .limit(1);
+      if (!run || !isActiveRun(run.status)) return null;
+
+      await acquireTaskLock(tx, run.taskId);
+      const [task] = await tx.select().from(tasks).where(eq(tasks.id, run.taskId)).for("update").limit(1);
+      if (!task) return null;
+
+      const now = new Date();
+      const ackIds = report.ackedCommandIds.filter(isUuid);
+      const applyIds = report.appliedCommandIds.filter(isUuid);
+
+      if (ackIds.length > 0) {
+        await tx
+          .update(agentRunCommands)
+          .set({ status: "ACKED", ackedAt: now })
+          .where(
+            and(
+              eq(agentRunCommands.agentRunId, runId),
+              inArray(agentRunCommands.id, ackIds),
+              eq(agentRunCommands.status, "PENDING"),
+            ),
+          );
+      }
+
+      let appliedCommands: AgentRunCommandRow[] = [];
+      if (applyIds.length > 0) {
+        appliedCommands = await tx
+          .update(agentRunCommands)
+          .set({ status: "APPLIED", ackedAt: sql`coalesce(${agentRunCommands.ackedAt}, now())`, appliedAt: now })
+          .where(
+            and(
+              eq(agentRunCommands.agentRunId, runId),
+              inArray(agentRunCommands.id, applyIds),
+              inArray(agentRunCommands.status, ["PENDING", "ACKED"]),
+            ),
+          )
+          .returning();
+      }
+
+      const inputTokens = Math.max(run.inputTokens, report.usage?.inputTokens ?? 0);
+      const outputTokens = Math.max(run.outputTokens, report.usage?.outputTokens ?? 0);
+      const reasoningTokens = Math.max(run.reasoningTokens, report.usage?.reasoningTokens ?? 0);
+      const cacheReadTokens = Math.max(run.cacheReadTokens, report.usage?.cacheReadTokens ?? 0);
+      const cacheWriteTokens = Math.max(run.cacheWriteTokens, report.usage?.cacheWriteTokens ?? 0);
+
+      const maxInput = Math.max(inputTokens, run.proxyInputTokens);
+      const maxOutput = Math.max(outputTokens, run.proxyOutputTokens);
+      const maxReasoning = Math.max(reasoningTokens, run.proxyReasoningTokens);
+      const maxCacheRead = Math.max(cacheReadTokens, run.proxyCacheReadTokens);
+      const maxCacheWrite = Math.max(cacheWriteTokens, run.proxyCacheWriteTokens);
+
+      const pricingTier = classifyPricingTier(run.model);
+      const computedCost = computeCostUsd(
+        {
+          inputTokens: maxInput,
+          outputTokens: maxOutput,
+          reasoningTokens: maxReasoning,
+          cacheReadTokens: maxCacheRead,
+          cacheWriteTokens: maxCacheWrite,
+        },
+        getCachedModelPricing(run.model),
+        pricingTier,
+      );
+      const costUsd =
+        pricingTier === "free"
+          ? 0
+          : pricingTier === "go"
+            ? null
+            : (computedCost ?? report.usage?.costUsd ?? run.costUsd ?? null);
+
+      const patch: Partial<typeof agentRuns.$inferInsert> = {
+        inputTokens,
+        outputTokens,
+        reasoningTokens,
+        cacheReadTokens,
+        cacheWriteTokens,
+        costUsd,
+        pricingTier,
+      };
+      if (report.opencodeSessionId) {
+        patch.opencodeSessionId = report.opencodeSessionId;
+      }
+
+      let pausedNow = false;
+      let resumedNow = false;
+      let nextTaskStatus: "RUNNING" | "PAUSED" | null = null;
+      const prevTaskStatus = task.status;
+
+      if (report.state === "PAUSED" && run.status !== "PAUSED") {
+        patch.status = "PAUSED";
+        patch.controlState = "PAUSED";
+        patch.pausedAt = now;
+        pausedNow = true;
+
+        const siblingRuns = await tx
+          .select({ id: agentRuns.id, status: agentRuns.status })
+          .from(agentRuns)
+          .where(
+            and(
+              eq(agentRuns.taskId, task.id),
+              eq(agentRuns.stageId, task.stageId),
+              eq(agentRuns.stageVisit, task.stageVisit),
+              ne(agentRuns.id, run.id),
+            ),
+          );
+        const anyOtherRunning = siblingRuns.some((r) => r.status === "QUEUED" || r.status === "RUNNING");
+        if (!anyOtherRunning && task.status === "RUNNING") {
+          await tx.update(tasks).set({ status: "PAUSED", updatedAt: now }).where(eq(tasks.id, task.id));
+          nextTaskStatus = "PAUSED";
+        }
+      } else if (report.state === "RUNNING" && run.status === "PAUSED") {
+        const pausedDelta = run.pausedAt ? Math.max(0, now.getTime() - run.pausedAt.getTime()) : 0;
+        patch.status = "RUNNING";
+        patch.controlState = "RUNNING";
+        patch.pausedAt = null;
+        patch.totalPausedMs = Math.max(report.totalPausedMs ?? 0, run.totalPausedMs + pausedDelta);
+        resumedNow = true;
+
+        if (task.status === "PAUSED") {
+          await tx.update(tasks).set({ status: "RUNNING", updatedAt: now }).where(eq(tasks.id, task.id));
+          nextTaskStatus = "RUNNING";
+        }
+      } else {
+        if (report.state === "RUNNING" && run.status === "RUNNING" && run.controlState === "PAUSE_REQUESTED") {
+          const [openPause] = await tx
+            .select({ id: agentRunCommands.id })
+            .from(agentRunCommands)
+            .where(
+              and(
+                eq(agentRunCommands.agentRunId, run.id),
+                eq(agentRunCommands.kind, "PAUSE"),
+                inArray(agentRunCommands.status, ["PENDING", "ACKED"]),
+              ),
+            )
+            .limit(1);
+          if (!openPause) {
+            patch.controlState = "RUNNING";
+          }
+        }
+        if (report.totalPausedMs !== undefined && report.totalPausedMs > run.totalPausedMs) {
+          patch.totalPausedMs = report.totalPausedMs;
+        }
+      }
+
+      const [updatedRun] = await tx
+        .update(agentRuns)
+        .set(patch)
+        .where(eq(agentRuns.id, run.id))
+        .returning();
+
+      return {
+        task,
+        updatedRun: updatedRun ?? run,
+        appliedCommands,
+        pausedNow,
+        resumedNow,
+        prevTaskStatus,
+        nextTaskStatus,
+        hasUsageReport: Boolean(report.usage),
+      };
+    });
+
+    if (!committed) return;
+
+    const { task, updatedRun, appliedCommands, pausedNow, resumedNow, prevTaskStatus, nextTaskStatus, hasUsageReport } =
+      committed;
+
+    if (pausedNow) {
+      await this.deps.bus.emit(
+        task.id,
+        "AGENT_RUN_PAUSED",
+        { agentRunId: updatedRun.id, opencodeSessionId: updatedRun.opencodeSessionId },
+        task.projectId,
+      );
+    }
+    if (resumedNow) {
+      await this.deps.bus.emit(
+        task.id,
+        "AGENT_RUN_RESUMED",
+        {
+          agentRunId: updatedRun.id,
+          totalPausedMs: updatedRun.totalPausedMs,
+        },
+        task.projectId,
+      );
+    }
+    for (const cmd of appliedCommands) {
+      if (cmd.kind === "STEER" || cmd.kind === "PAUSE_AND_STEER") {
+        await this.deps.bus.emit(
+          task.id,
+          "AGENT_RUN_STEERED",
+          {
+            agentRunId: updatedRun.id,
+            commandId: cmd.id,
+            kind: cmd.kind,
+            message: cmd.message,
+          },
+          task.projectId,
+        );
+      }
+    }
+    if (nextTaskStatus && nextTaskStatus !== prevTaskStatus) {
+      await this.deps.bus.emit(
+        task.id,
+        "TASK_STATUS_CHANGED",
+        {
+          status: nextTaskStatus,
+          from: prevTaskStatus,
+          to: nextTaskStatus,
+          stageId: task.stageId,
+          stageKind: task.stageKind,
+          stageVisit: task.stageVisit,
+        },
+        task.projectId,
+      );
+    }
+    if (hasUsageReport) {
+      this.deps.bus.usage(task.id, updatedRun.id, reconcileAgentRunUsage(updatedRun), task.projectId);
+    }
+  }
+
+  async recordProxyUsage(runId: string, delta: ProxyUsageDelta): Promise<void> {
+    if (!isUuid(runId)) return;
+    if (
+      delta.inputTokens === 0 &&
+      delta.outputTokens === 0 &&
+      delta.reasoningTokens === 0 &&
+      delta.cacheReadTokens === 0 &&
+      delta.cacheWriteTokens === 0
+    ) {
+      return;
+    }
+
+    const [updated] = await this.deps.db
+      .update(agentRuns)
+      .set({
+        proxyInputTokens: sql`${agentRuns.proxyInputTokens} + ${delta.inputTokens}`,
+        proxyOutputTokens: sql`${agentRuns.proxyOutputTokens} + ${delta.outputTokens}`,
+        proxyReasoningTokens: sql`${agentRuns.proxyReasoningTokens} + ${delta.reasoningTokens}`,
+        proxyCacheReadTokens: sql`${agentRuns.proxyCacheReadTokens} + ${delta.cacheReadTokens}`,
+        proxyCacheWriteTokens: sql`${agentRuns.proxyCacheWriteTokens} + ${delta.cacheWriteTokens}`,
+      })
+      .where(eq(agentRuns.id, runId))
+      .returning();
+
+    if (!updated) return;
+    const usage: TokenUsage = reconcileAgentRunUsage(updated);
+    if (usage.costUsd !== updated.costUsd || usage.pricingTier !== updated.pricingTier) {
+      await this.deps.db
+        .update(agentRuns)
+        .set({ costUsd: usage.costUsd, pricingTier: usage.pricingTier })
+        .where(
+          and(
+            eq(agentRuns.id, runId),
+            lte(agentRuns.proxyInputTokens, updated.proxyInputTokens),
+            lte(agentRuns.proxyOutputTokens, updated.proxyOutputTokens),
+          ),
+        );
+    }
+    const projectId = this.activeRunSpecs.get(runId)?.projectId;
+    this.deps.bus.usage(updated.taskId, updated.id, usage, projectId);
+  }
+
   async stop(taskId: string): Promise<TaskRow> {
     if (!isUuid(taskId)) throw new HttpError(404, "Task not found");
 
@@ -3020,16 +3788,20 @@ export class WorkflowService {
       const [updated] = await tx
         .update(tasks)
         .set({ status: "FAILED", error: "Stopped by operator", updatedAt: now })
-        .where(and(eq(tasks.id, taskId), eq(tasks.status, "RUNNING")))
+        .where(and(eq(tasks.id, taskId), inArray(tasks.status, ["RUNNING", "PAUSED"])))
         .returning();
-      if (!updated) throw new HttpError(409, "Task is no longer RUNNING.");
+      if (!updated) throw new HttpError(409, "Task is no longer RUNNING or PAUSED.");
 
       const cancelledPatch = { status: "CANCELLED" as const, completedAt: now, error: "Stopped by operator" };
       const [cancelledAgent, cancelledTest] = await Promise.all([
         tx
           .update(agentRuns)
-          .set(cancelledPatch)
-          .where(and(eq(agentRuns.taskId, taskId), inArray(agentRuns.status, ["QUEUED", "RUNNING"])))
+          .set({
+            ...cancelledPatch,
+            controlState: "CANCEL_REQUESTED" as RunControlState,
+            pausedAt: null,
+          })
+          .where(and(eq(agentRuns.taskId, taskId), inArray(agentRuns.status, ["QUEUED", "RUNNING", "PAUSED"])))
           .returning({ id: agentRuns.id, stageId: agentRuns.stageId, executionRef: agentRuns.executionRef }),
         tx
           .update(testRuns)
@@ -3037,6 +3809,21 @@ export class WorkflowService {
           .where(and(eq(testRuns.taskId, taskId), inArray(testRuns.status, ["QUEUED", "RUNNING"])))
           .returning({ id: testRuns.id, stageId: testRuns.stageId, executionRef: testRuns.executionRef }),
       ]);
+
+      if (cancelledAgent.length > 0) {
+        await tx
+          .update(agentRunCommands)
+          .set({ status: "SUPERSEDED" })
+          .where(
+            and(
+              inArray(
+                agentRunCommands.agentRunId,
+                cancelledAgent.map((r) => r.id),
+              ),
+              inArray(agentRunCommands.status, ["PENDING", "ACKED"]),
+            ),
+          );
+      }
 
       return { prev: task, updated, cancelledAgent, cancelledTest };
     });
@@ -3160,8 +3947,12 @@ export class WorkflowService {
     const [cancelledAgent, cancelledTest] = await Promise.all([
       this.deps.db
         .update(agentRuns)
-        .set(cancelledPatch)
-        .where(and(eq(agentRuns.taskId, taskId), inArray(agentRuns.status, ["QUEUED", "RUNNING"])))
+        .set({
+          ...cancelledPatch,
+          controlState: "CANCEL_REQUESTED" as RunControlState,
+          pausedAt: null,
+        })
+        .where(and(eq(agentRuns.taskId, taskId), inArray(agentRuns.status, ["QUEUED", "RUNNING", "PAUSED"])))
         .returning({ id: agentRuns.id, stageId: agentRuns.stageId, executionRef: agentRuns.executionRef }),
       this.deps.db
         .update(testRuns)
@@ -3176,7 +3967,7 @@ export class WorkflowService {
   async deleteTask(taskId: string, input: DeleteTaskInput): Promise<DeleteTaskResult> {
     const task = await requireTask(taskId, this.deps.db, this.deps.bus);
 
-    if (task.status === "RUNNING") {
+    if (task.status === "RUNNING" || task.status === "PAUSED") {
       await this.stop(taskId).catch(() => undefined);
     }
     await this.cancelActiveRuns(taskId, "Task deleted");
@@ -3846,7 +4637,7 @@ export class WorkflowService {
       this.deps.db
         .select()
         .from(agentRuns)
-        .where(and(inArray(agentRuns.taskId, taskIds), inArray(agentRuns.status, ["QUEUED", "RUNNING"])))
+        .where(and(inArray(agentRuns.taskId, taskIds), inArray(agentRuns.status, ["QUEUED", "RUNNING", "PAUSED"])))
         .orderBy(asc(agentRuns.createdAt)),
       this.deps.db
         .select()
@@ -3906,8 +4697,13 @@ export class WorkflowService {
 
   async taskDetail(taskId: string): Promise<TaskDetail> {
     const task = await requireTask(taskId, this.deps.db, this.deps.bus);
-    const [runs, tests, qs, rvs, aps, deps, arts, evs] = await Promise.all([
+    const [runs, commands, tests, qs, rvs, aps, deps, arts, evs] = await Promise.all([
       this.deps.db.select().from(agentRuns).where(eq(agentRuns.taskId, taskId)).orderBy(asc(agentRuns.createdAt)),
+      this.deps.db
+        .select()
+        .from(agentRunCommands)
+        .where(eq(agentRunCommands.taskId, taskId))
+        .orderBy(asc(agentRunCommands.seq)),
       this.deps.db.select().from(testRuns).where(eq(testRuns.taskId, taskId)).orderBy(asc(testRuns.createdAt)),
       this.deps.db.select().from(questions).where(eq(questions.taskId, taskId)).orderBy(asc(questions.createdAt)),
       this.deps.db.select().from(reviews).where(eq(reviews.taskId, taskId)).orderBy(asc(reviews.createdAt)),
@@ -3919,6 +4715,7 @@ export class WorkflowService {
 
     return buildTaskDetailDto(task, {
       agentRuns: runs,
+      runCommands: commands,
       testRuns: tests,
       questions: qs,
       reviews: rvs,
@@ -3939,12 +4736,17 @@ export class WorkflowService {
     };
     await this.deps.db
       .update(agentRuns)
-      .set(interrupted)
-      .where(inArray(agentRuns.status, ["QUEUED", "RUNNING"]));
+      .set({ ...interrupted, pausedAt: null, controlState: "RUNNING" })
+      .where(inArray(agentRuns.status, ["QUEUED", "RUNNING", "PAUSED"]));
     await this.deps.db
       .update(testRuns)
       .set(interrupted)
       .where(inArray(testRuns.status, ["QUEUED", "RUNNING"]));
+
+    await this.deps.db
+      .update(tasks)
+      .set({ status: "RUNNING", updatedAt: new Date() })
+      .where(and(eq(tasks.status, "PAUSED"), notInArray(tasks.stageKind, ["TODO", "DONE"])));
 
     const open = await this.deps.db
       .select()
@@ -3987,7 +4789,7 @@ export class WorkflowService {
       this.deps.db
         .select()
         .from(agentRuns)
-        .where(inArray(agentRuns.status, ["QUEUED", "RUNNING"])),
+        .where(inArray(agentRuns.status, ["QUEUED", "RUNNING", "PAUSED"])),
       this.deps.db
         .select()
         .from(testRuns)
@@ -4003,8 +4805,47 @@ export class WorkflowService {
     }
 
     const now = Date.now();
+    const maxPausedMs = env.MAX_PAUSED_RUN_MIN * 60_000;
+    const cancelledPauseRunIds = new Set<string>();
+
+    for (const run of liveAgents) {
+      const pausedSince = run.pausedAt ?? run.startedAt ?? run.createdAt;
+      if (run.status === "PAUSED" && now - pausedSince.getTime() > maxPausedMs) {
+        cancelledPauseRunIds.add(run.id);
+        this.missingOrExitedSince.delete(run.id);
+        await this.onWorkerComplete(run.id, {
+          runId: run.id,
+          status: "CANCELLED",
+          exitCode: 1,
+          error: `Paused run exceeded ${env.MAX_PAUSED_RUN_MIN}m idle limit`,
+          opencodeSessionId: run.opencodeSessionId,
+          durationMs: run.startedAt ? Math.max(0, now - run.startedAt.getTime()) : null,
+          planner: null,
+          review: null,
+          testSummary: null,
+          commandResults: [],
+          commitSha: null,
+          changedFiles: [],
+          artifacts: [],
+          usage: null,
+        }).catch((err) => {
+          console.error(`[workflow] reconcile paused-timeout onWorkerComplete(${run.id}) failed:`, err);
+        });
+        if (run.executionRef) {
+          const pending = this.pendingStopTimers.get(run.executionRef);
+          if (pending) {
+            clearTimeout(pending.timer);
+            this.pendingStopTimers.delete(run.executionRef);
+          }
+          await this.stopExecutionTracked(run.taskId, run.executionRef);
+        }
+      }
+    }
 
     for (const run of activeRefs) {
+      if (cancelledPauseRunIds.has(run.id)) {
+        continue;
+      }
       if (this.inFlightLaunches.has(run.id)) {
         this.missingOrExitedSince.delete(run.id);
         continue;
@@ -4038,6 +4879,7 @@ export class WorkflowService {
           commitSha: null,
           changedFiles: [],
           artifacts: [],
+          usage: null,
         }).catch((err) => {
           console.error(`[workflow] reconcile missing-ref onWorkerComplete(${run.id}) failed:`, err);
         });
@@ -4093,6 +4935,7 @@ export class WorkflowService {
         commitSha: null,
         changedFiles: [],
         artifacts: [],
+        usage: null,
       }).catch((err) => {
         console.error(`[workflow] reconcile onWorkerComplete(${run.id}) failed:`, err);
       });

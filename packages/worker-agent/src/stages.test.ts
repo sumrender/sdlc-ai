@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { CommandSpecSchema, PRESETS_BY_ID, ProjectConfigV3Schema, RunSpecSchema } from "@sdlc-ai/shared";
+import { RunControlMonitor } from "./control.js";
 import type { AgentHarness } from "./harness/types.js";
 import { runAgentReviewStage } from "./stages/agent-review.js";
 import { resolveComponentsWithDeps, runCommandList } from "./stages/common.js";
@@ -96,11 +97,11 @@ describe("stages and dependency ordering", () => {
         repo: { owner: "org", repo: "app", defaultBranch: "main", branchName: "task/1-feat" },
         task: { title: "Fix PR", description: "Details", plan: "Step 1", pullRequestNumber: 42 },
         config: baseCfg,
-        gitProxyUrl: "http://127.0.0.1:4000/git",
-        llmProxyUrl: "http://127.0.0.1:4000/llm",
-        artifactUploadUrl: "http://127.0.0.1:4000/artifacts",
-        logUrl: "http://127.0.0.1:4000/logs",
-        completeUrl: "http://127.0.0.1:4000/complete",
+        gitProxyUrl: "http://127.0.0.1:1/git",
+        llmProxyUrl: "http://127.0.0.1:1/llm",
+        artifactUploadUrl: "http://127.0.0.1:1/artifacts",
+        logUrl: "http://127.0.0.1:1/logs",
+        completeUrl: "http://127.0.0.1:1/complete",
         agentPrompt: "Fix review comments",
       });
 
@@ -135,11 +136,11 @@ describe("stages and dependency ordering", () => {
         repo: { owner: "org", repo: "app", defaultBranch: "main", branchName: "task/1-feat" },
         task: { title: "Fix PR", description: "Details" },
         config: baseCfg,
-        gitProxyUrl: "http://127.0.0.1:4000/git",
-        llmProxyUrl: "http://127.0.0.1:4000/llm",
-        artifactUploadUrl: "http://127.0.0.1:4000/artifacts",
-        logUrl: "http://127.0.0.1:4000/logs",
-        completeUrl: "http://127.0.0.1:4000/complete",
+        gitProxyUrl: "http://127.0.0.1:1/git",
+        llmProxyUrl: "http://127.0.0.1:1/llm",
+        artifactUploadUrl: "http://127.0.0.1:1/artifacts",
+        logUrl: "http://127.0.0.1:1/logs",
+        completeUrl: "http://127.0.0.1:1/complete",
         agentPrompt: "Review",
         reviewerId: baseCfg.reviewers[0]!.id,
       });
@@ -163,6 +164,171 @@ describe("stages and dependency ordering", () => {
       });
       assert.equal(runCalls, 1);
       assert.equal(cancelOutcome.status, "CANCELLED");
+    } finally {
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it("pauses and applies steer between check commands in development check-fix loop and accumulates usage across iterations", async () => {
+    const repo = initGitRepo();
+    try {
+      const cfg = ProjectConfigV3Schema.parse({
+        version: 3,
+        components: [
+          {
+            id: "app",
+            name: "App",
+            checks: [
+              { name: "check-1", command: "sleep 0.15" },
+              { name: "check-2", command: "test -f fixed.txt" },
+            ],
+          },
+        ],
+        pipeline: [{ id: "dev", name: "Dev", kind: "DEVELOPMENT", maxCheckFixLoops: 2 }],
+      });
+
+      const spec = RunSpecSchema.parse({
+        runId: "run-dev-pause-loop",
+        runKind: "DEVELOPER",
+        taskId: "task-1",
+        projectId: "proj-1",
+        stageId: "dev",
+        stageKind: "DEVELOPMENT",
+        stageVisit: 1,
+        attempt: 1,
+        repo: { owner: "org", repo: "app", defaultBranch: "main", branchName: "task/1-loop" },
+        task: { title: "Loop test", description: "Details", pullRequestNumber: 12 },
+        config: cfg,
+        gitProxyUrl: "http://127.0.0.1:1/git",
+        llmProxyUrl: "http://127.0.0.1:1/llm",
+        artifactUploadUrl: "http://127.0.0.1:1/artifacts",
+        logUrl: "http://127.0.0.1:1/logs",
+        completeUrl: "http://127.0.0.1:1/complete",
+        agentPrompt: "Implement",
+      });
+
+      const outerController = new AbortController();
+      let pauseDone = false;
+      let pollCount = 0;
+      const control = new RunControlMonitor({
+        runId: "run-dev-pause-loop",
+        controlUrl: "http://127.0.0.1:4000/control",
+        stateUrl: "http://127.0.0.1:4000/state",
+        runToken: "tok",
+        outerController,
+        sleep: async () => undefined,
+        fetch: async (input) => {
+          const url = typeof input === "string" ? input : input.toString();
+          if (!url.endsWith("/control")) return new Response(JSON.stringify({ ok: true }), { status: 200 });
+          pollCount += 1;
+          if (pollCount === 1) {
+            return new Response(
+              JSON.stringify({
+                controlState: "PAUSE_REQUESTED",
+                commands: [
+                  {
+                    id: "c-pause",
+                    agentRunId: "run-dev-pause-loop",
+                    taskId: "task-1",
+                    seq: 1,
+                    kind: "PAUSE",
+                    message: null,
+                    status: "PENDING",
+                    createdAt: "2026-01-01T00:00:00Z",
+                  },
+                ],
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              controlState: "PAUSED",
+              commands: [
+                {
+                  id: "c-steer",
+                  agentRunId: "run-dev-pause-loop",
+                  taskId: "task-1",
+                  seq: 2,
+                  kind: "STEER",
+                  message: "Create fixed.txt before continuing",
+                  status: "PENDING",
+                  createdAt: "2026-01-01T00:00:01Z",
+                },
+              ],
+            }),
+            { status: 200 },
+          );
+        },
+      });
+
+      let harnessCalls = 0;
+      const prompts: string[] = [];
+      const harness: AgentHarness = {
+        async run(opts) {
+          harnessCalls += 1;
+          prompts.push(opts.prompt);
+          if (harnessCalls === 1) {
+            fs.mkdirSync(path.join(repo, "src"), { recursive: true });
+            fs.writeFileSync(path.join(repo, "src/app.ts"), "export const x = 1;\n", "utf8");
+            control.addStepUsage({
+              inputTokens: 100,
+              outputTokens: 20,
+              reasoningTokens: 0,
+              cacheReadTokens: 0,
+              cacheWriteTokens: 0,
+              costUsd: 0.001,
+            });
+            return { text: "first pass", sessionId: "s1", exitCode: 0, timedOut: false };
+          }
+          fs.writeFileSync(path.join(repo, "fixed.txt"), "ok\n", "utf8");
+          control.addStepUsage({
+            inputTokens: 250,
+            outputTokens: 50,
+            reasoningTokens: 5,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0,
+            costUsd: 0.002,
+          });
+          return { text: "fixed pass", sessionId: "s1", exitCode: 0, timedOut: false };
+        },
+      };
+
+      const seenLogs: string[] = [];
+      await assert.rejects(
+        () =>
+          runDevelopmentStage({
+            spec,
+            runToken: "tok",
+            repoDir: repo,
+            harness,
+            log: (line) => {
+              seenLogs.push(line);
+              if (line.includes("$ sleep 0.15") && !pauseDone) {
+                pauseDone = true;
+                // Trigger pause right after check-1 starts so check-2 pauses before executing
+                void control.pollOnce();
+              }
+            },
+            signal: outerController.signal,
+            control,
+          }),
+        /git push failed/,
+      );
+
+      assert.equal(harnessCalls, 2);
+      assert.match(prompts[1]!, /Create fixed\.txt before continuing/);
+      assert.ok(seenLogs.some((l) => l.includes("Run paused between steps")));
+      assert.ok(seenLogs.some((l) => l.includes("$ test -f fixed.txt")));
+      assert.deepEqual(control.getTotalUsage(), {
+        inputTokens: 350,
+        outputTokens: 70,
+        reasoningTokens: 5,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        costUsd: 0.003,
+        pricingTier: null,
+      });
     } finally {
       fs.rmSync(repo, { recursive: true, force: true });
     }

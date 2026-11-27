@@ -8,7 +8,10 @@ import {
   DecideReviewSchema,
   DeleteTaskSchema,
   HumanReviewSchema,
+  PauseTaskSchema,
+  ResumeTaskSchema,
   SendReviewBackSchema,
+  SteerTaskSchema,
   UpdateReviewSchema,
 } from "@sdlc-ai/shared";
 import { CONTENT_TYPES } from "../artifacts/store.js";
@@ -101,6 +104,27 @@ export function taskRoutes(deps: Deps, workflow: WorkflowService) {
   r.post("/:id/stop", async (c) => {
     const id = c.req.param("id");
     await workflow.stop(id);
+    return c.json(await workflow.taskDetail(id));
+  });
+
+  r.post("/:id/pause", async (c) => {
+    const id = c.req.param("id");
+    const input = await parseBody(c.req.raw, PauseTaskSchema);
+    await workflow.pauseTask(id, input);
+    return c.json(await workflow.taskDetail(id));
+  });
+
+  r.post("/:id/resume", async (c) => {
+    const id = c.req.param("id");
+    const input = await parseBody(c.req.raw, ResumeTaskSchema);
+    await workflow.resumeTask(id, input);
+    return c.json(await workflow.taskDetail(id));
+  });
+
+  r.post("/:id/steer", async (c) => {
+    const id = c.req.param("id");
+    const input = await parseBody(c.req.raw, SteerTaskSchema);
+    await workflow.steerTask(id, input);
     return c.json(await workflow.taskDetail(id));
   });
 

@@ -1,6 +1,7 @@
 import { sql } from "drizzle-orm";
 import {
   boolean,
+  doublePrecision,
   index,
   integer,
   jsonb,
@@ -21,7 +22,11 @@ import {
   TASK_STATUSES,
   VERDICTS,
   type Finding,
+  type PricingTier,
   type ProjectConfigV3,
+  type RunCommandKind,
+  type RunCommandStatus,
+  type RunControlState,
 } from "@sdlc-ai/shared";
 
 export const taskStatusEnum = pgEnum("task_status", TASK_STATUSES);
@@ -124,10 +129,25 @@ export const agentRuns = pgTable(
     reviewerId: text("reviewer_id"),
     componentId: text("component_id"),
     status: runStatusEnum("status").notNull().default("QUEUED"),
+    controlState: text("control_state").$type<RunControlState>().notNull().default("RUNNING"),
+    pausedAt: ts("paused_at"),
+    totalPausedMs: integer("total_paused_ms").notNull().default(0),
     attempt: integer("attempt").notNull().default(1),
     opencodeSessionId: text("opencode_session_id"),
     model: text("model").notNull(),
     executionRef: text("execution_ref"),
+    inputTokens: integer("input_tokens").notNull().default(0),
+    outputTokens: integer("output_tokens").notNull().default(0),
+    reasoningTokens: integer("reasoning_tokens").notNull().default(0),
+    cacheReadTokens: integer("cache_read_tokens").notNull().default(0),
+    cacheWriteTokens: integer("cache_write_tokens").notNull().default(0),
+    proxyInputTokens: integer("proxy_input_tokens").notNull().default(0),
+    proxyOutputTokens: integer("proxy_output_tokens").notNull().default(0),
+    proxyReasoningTokens: integer("proxy_reasoning_tokens").notNull().default(0),
+    proxyCacheReadTokens: integer("proxy_cache_read_tokens").notNull().default(0),
+    proxyCacheWriteTokens: integer("proxy_cache_write_tokens").notNull().default(0),
+    costUsd: doublePrecision("cost_usd"),
+    pricingTier: text("pricing_tier").$type<PricingTier | null>(),
     startedAt: ts("started_at"),
     completedAt: ts("completed_at"),
     exitCode: integer("exit_code"),
@@ -135,6 +155,30 @@ export const agentRuns = pgTable(
     createdAt: ts("created_at").notNull().defaultNow(),
   },
   (t) => [index("agent_runs_task_stage_idx").on(t.taskId, t.stageId, t.stageVisit)],
+);
+
+export const agentRunCommands = pgTable(
+  "agent_run_commands",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    agentRunId: uuid("agent_run_id")
+      .notNull()
+      .references(() => agentRuns.id, { onDelete: "cascade" }),
+    taskId: uuid("task_id")
+      .notNull()
+      .references(() => tasks.id, { onDelete: "cascade" }),
+    seq: integer("seq").notNull(),
+    kind: text("kind").$type<RunCommandKind>().notNull(),
+    message: text("message"),
+    status: text("status").$type<RunCommandStatus>().notNull().default("PENDING"),
+    createdAt: ts("created_at").notNull().defaultNow(),
+    ackedAt: ts("acked_at"),
+    appliedAt: ts("applied_at"),
+  },
+  (t) => [
+    uniqueIndex("agent_run_commands_run_seq_key").on(t.agentRunId, t.seq),
+    index("agent_run_commands_run_status_idx").on(t.agentRunId, t.status),
+  ],
 );
 
 export const testRuns = pgTable(
@@ -301,6 +345,7 @@ export type ProjectRow = typeof projects.$inferSelect;
 export type ProjectSecretRow = typeof projectSecrets.$inferSelect;
 export type TaskRow = typeof tasks.$inferSelect;
 export type AgentRunRow = typeof agentRuns.$inferSelect;
+export type AgentRunCommandRow = typeof agentRunCommands.$inferSelect;
 export type TestRunRow = typeof testRuns.$inferSelect;
 export type QuestionRow = typeof questions.$inferSelect;
 export type ReviewRow = typeof reviews.$inferSelect;

@@ -115,9 +115,9 @@ function patchFor(event: EventDto): Patch | null | undefined {
       return (task) => ({
         ...task,
         status,
-        activeRunKind: status === "RUNNING" ? task.activeRunKind : null,
-        activeReviewerId: status === "RUNNING" ? task.activeReviewerId : null,
-        activeComponentId: status === "RUNNING" ? task.activeComponentId : null,
+        activeRunKind: status === "RUNNING" || status === "PAUSED" ? task.activeRunKind : null,
+        activeReviewerId: status === "RUNNING" || status === "PAUSED" ? task.activeReviewerId : null,
+        activeComponentId: status === "RUNNING" || status === "PAUSED" ? task.activeComponentId : null,
       });
     }
     case "AGENT_RUN_STARTED": {

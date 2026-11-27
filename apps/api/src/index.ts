@@ -17,7 +17,7 @@ async function collectActiveExecutionRefs(): Promise<Set<string>> {
     db
       .select({ executionRef: agentRuns.executionRef })
       .from(agentRuns)
-      .where(inArray(agentRuns.status, ["QUEUED", "RUNNING"])),
+      .where(inArray(agentRuns.status, ["QUEUED", "RUNNING", "PAUSED"])),
     db
       .select({ executionRef: testRuns.executionRef })
       .from(testRuns)

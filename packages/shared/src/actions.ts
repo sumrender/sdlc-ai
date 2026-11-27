@@ -8,6 +8,9 @@ export interface AvailableActions {
   retry: ActionAvailability;
   retryWithNewBranch: ActionAvailability;
   stop: ActionAvailability;
+  pause: ActionAvailability;
+  resume: ActionAvailability;
+  steer: ActionAvailability;
   sendBack: ActionAvailability;
   answerQuestion: ActionAvailability;
   approve: ActionAvailability;
@@ -20,9 +23,12 @@ export type ActionTaskInput = Pick<TaskSummary, "stageId" | "stageKind" | "statu
   stageVisit?: number;
   branchName?: string | null;
 };
-export type ActionDetailInput = Partial<Pick<TaskDetail, "questions" | "approvals" | "reviews" | "configSnapshot">>;
+export type ActionDetailInput = Partial<
+  Pick<TaskDetail, "questions" | "approvals" | "reviews" | "configSnapshot" | "agentRuns">
+>;
 
 const SEND_BACK_STAGE_KINDS = new Set<string>(["VERIFY_COMPONENT", "COMMAND_GATE", "AGENT_REVIEW"]);
+const DIRECT_LLM_STAGE_KINDS = new Set<string>(["PLANNING", "DEVELOPMENT", "AGENT_REVIEW"]);
 
 export function startAvailability(task: ActionTaskInput): ActionAvailability {
   if (task.stageKind !== "TODO") {
@@ -65,11 +71,80 @@ export function retryWithNewBranchAvailability(task: ActionTaskInput): ActionAva
 }
 
 /**
- * Stop cancels every live run of a RUNNING Task and parks it in FAILED.
+ * Stop cancels every live run of a RUNNING or PAUSED Task and parks it in FAILED.
  */
 export function stopAvailability(task: Pick<TaskSummary, "status">): ActionAvailability {
-  if (task.status !== "RUNNING") return { allowed: false, reason: "Only a RUNNING Task can be stopped." };
+  if (task.status !== "RUNNING" && task.status !== "PAUSED") {
+    return { allowed: false, reason: "Only a RUNNING or PAUSED Task can be stopped." };
+  }
   return { allowed: true };
+}
+
+function supportsControlInStage(
+  task: Pick<ActionTaskInput, "stageKind">,
+  detail?: ActionDetailInput,
+  allowedAgentStatuses: readonly ("QUEUED" | "RUNNING" | "PAUSED")[] = ["QUEUED", "RUNNING", "PAUSED"],
+): ActionAvailability {
+  if (DIRECT_LLM_STAGE_KINDS.has(task.stageKind)) {
+    if (detail?.agentRuns !== undefined) {
+      const hasMatchingRun = detail.agentRuns.some((r) =>
+        allowedAgentStatuses.includes(r.status as "QUEUED" | "RUNNING" | "PAUSED"),
+      );
+      if (!hasMatchingRun) {
+        return { allowed: false, reason: "No controllable Agent Run is active right now." };
+      }
+    }
+    return { allowed: true };
+  }
+  if (task.stageKind === "VERIFY_COMPONENT") {
+    const hasTestWriterRun = detail?.agentRuns?.some(
+      (r) =>
+        r.agent === "TEST_WRITER" &&
+        allowedAgentStatuses.includes(r.status as "QUEUED" | "RUNNING" | "PAUSED"),
+    );
+    if (!hasTestWriterRun) {
+      return { allowed: false, reason: "Control is only available during TEST_WRITER in VERIFY_COMPONENT." };
+    }
+    return { allowed: true };
+  }
+  return {
+    allowed: false,
+    reason: "Only LLM stages (PLANNING, DEVELOPMENT, AGENT_REVIEW, TEST_WRITER) support pause, resume, and steer.",
+  };
+}
+
+/**
+ * Pause suspends active LLM agent run(s) of a RUNNING Task in an LLM stage.
+ */
+export function pauseAvailability(task: ActionTaskInput, detail?: ActionDetailInput): ActionAvailability {
+  if (task.status === "PAUSED") {
+    return { allowed: false, reason: "Task is already PAUSED." };
+  }
+  if (task.status !== "RUNNING") {
+    return { allowed: false, reason: "Only a RUNNING Task can be paused." };
+  }
+  return supportsControlInStage(task, detail, ["QUEUED", "RUNNING"]);
+}
+
+/**
+ * Resume unpauses PAUSED LLM agent run(s) of a PAUSED Task.
+ */
+export function resumeAvailability(task: ActionTaskInput, detail?: ActionDetailInput): ActionAvailability {
+  const hasPausedRun = Boolean(detail?.agentRuns?.some((r) => r.status === "PAUSED"));
+  if (task.status !== "PAUSED" && !(task.status === "RUNNING" && hasPausedRun)) {
+    return { allowed: false, reason: "Only a PAUSED Task can be resumed." };
+  }
+  return supportsControlInStage(task, detail, ["PAUSED"]);
+}
+
+/**
+ * Steer injects operator guidance into an active (RUNNING or PAUSED) LLM agent run.
+ */
+export function steerAvailability(task: ActionTaskInput, detail?: ActionDetailInput): ActionAvailability {
+  if (task.status !== "RUNNING" && task.status !== "PAUSED") {
+    return { allowed: false, reason: "Only a RUNNING or PAUSED Task can be steered." };
+  }
+  return supportsControlInStage(task, detail, ["QUEUED", "RUNNING", "PAUSED"]);
 }
 
 /**
@@ -178,6 +253,9 @@ export function availableActions(
     retry: retryAvailability(task),
     retryWithNewBranch: retryWithNewBranchAvailability(task),
     stop: stopAvailability(task),
+    pause: pauseAvailability(task, detail),
+    resume: resumeAvailability(task, detail),
+    steer: steerAvailability(task, detail),
     sendBack: sendBackAvailability(task, detail),
     answerQuestion,
     approve,

@@ -1041,4 +1041,84 @@ describe("scoped LLM egress proxy", () => {
       403,
     );
   });
+
+  it("enforces control scope on GET /control and POST /state and taps LLM proxy usage", async () => {
+    const proxyDeltas: Array<{ runId: string; inputTokens: number; outputTokens: number }> = [];
+    const stateReports: Array<{ runId: string; state: string }> = [];
+    const { router } = createTestRouter({
+      getRunControl: async (runId) =>
+        runId === "run-1"
+          ? { controlState: "PAUSE_REQUESTED", commands: [], maxIdlePauseMs: 1_800_000 }
+          : null,
+      onRunState: async (runId, report) => {
+        stateReports.push({ runId, state: report.state });
+      },
+      onProxyUsage: async (runId, delta) => {
+        proxyDeltas.push({ runId, inputTokens: delta.inputTokens, outputTokens: delta.outputTokens });
+      },
+      fetch: async () =>
+        new Response(
+          JSON.stringify({
+            id: "resp_1",
+            usage: { prompt_tokens: 400, completion_tokens: 75 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    });
+
+    const devToken = mintRunTokenForStage(
+      {
+        runId: "run-1",
+        taskId: "task-1",
+        projectId: "proj-1",
+        stageId: "dev",
+        stageKind: "DEVELOPMENT",
+        allowedBranch: "task/1",
+      },
+      SECRET,
+    );
+    const verifyToken = mintRunTokenForStage(
+      {
+        runId: "run-1",
+        taskId: "task-1",
+        projectId: "proj-1",
+        stageId: "verify",
+        stageKind: "VERIFY_COMPONENT",
+        runKind: "VERIFY",
+        allowedBranch: "task/1",
+      },
+      SECRET,
+    );
+
+    assert.equal(
+      (await router.request("/internal/runs/run-1/control", { headers: { Authorization: `Bearer ${verifyToken}` } })).status,
+      403,
+    );
+    const ctrlRes = await router.request("/internal/runs/run-1/control", {
+      headers: { Authorization: `Bearer ${devToken}` },
+    });
+    assert.equal(ctrlRes.status, 200);
+    assert.deepEqual(await ctrlRes.json(), {
+      controlState: "PAUSE_REQUESTED",
+      commands: [],
+      maxIdlePauseMs: 1_800_000,
+    });
+
+    const stateRes = await router.request("/internal/runs/run-1/state", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${devToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ runId: "run-1", state: "PAUSED", ackedCommandIds: ["c1"] }),
+    });
+    assert.equal(stateRes.status, 200);
+    assert.deepEqual(stateReports, [{ runId: "run-1", state: "PAUSED" }]);
+
+    const llmRes = await router.request("/internal/proxy/llm/openai/chat/completions", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${devToken}`, "Content-Type": "application/json" },
+      body: "{}",
+    });
+    assert.equal(llmRes.status, 200);
+    await llmRes.text();
+    assert.deepEqual(proxyDeltas, [{ runId: "run-1", inputTokens: 400, outputTokens: 75 }]);
+  });
 });

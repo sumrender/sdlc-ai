@@ -1,7 +1,7 @@
 import { PlannerOutputSchema, type PlannerOutput } from "@sdlc-ai/shared";
 import { loadContextText } from "../context.js";
 import { extractJsonBlock } from "../harness/opencode.js";
-import type { StageContext, StageOutcome } from "./common.js";
+import { mergeTokenUsage, resolveStageUsage, type StageContext, type StageOutcome } from "./common.js";
 
 const PLANNER_ROLE_PROMPT = `
 You are the Planner in an automated software delivery pipeline. You receive a Task for this repository and produce an implementation Plan that a separate Developer agent will execute.
@@ -31,7 +31,7 @@ function parsePlannerOutput(text: string): PlannerOutput | null {
 }
 
 export async function runPlanningStage(ctx: StageContext): Promise<StageOutcome> {
-  const { spec, runToken, repoDir, harness, log, signal } = ctx;
+  const { spec, runToken, repoDir, harness, log, signal, control } = ctx;
   const contextText = await loadContextText(repoDir, spec.config.contextFiles, spec.config.components);
   const basePrompt = spec.agentPrompt ?? "";
   const fullPrompt = contextText ? `${basePrompt}\n\n${contextText}` : basePrompt;
@@ -54,8 +54,11 @@ export async function runPlanningStage(ctx: StageContext): Promise<StageOutcome>
     timeoutMs,
     secrets: Object.values(spec.resolvedSecrets),
     signal,
+    control,
     onLine: log,
   });
+
+  let totalUsage = result.usage ?? null;
 
   if (result.timedOut) {
     return {
@@ -63,14 +66,16 @@ export async function runPlanningStage(ctx: StageContext): Promise<StageOutcome>
       exitCode: result.exitCode,
       error: "Planner timed out",
       opencodeSessionId: result.sessionId,
+      usage: resolveStageUsage(control, totalUsage),
     };
   }
-  if (signal.aborted) {
+  if (result.cancelled || signal.aborted || control?.isCancelled()) {
     return {
       status: "CANCELLED",
       exitCode: result.exitCode || 1,
-      error: "Planner cancelled",
+      error: control?.getCancelReason() ?? "Planner cancelled",
       opencodeSessionId: result.sessionId,
+      usage: resolveStageUsage(control, totalUsage),
     };
   }
   if (result.exitCode !== 0) {
@@ -79,6 +84,7 @@ export async function runPlanningStage(ctx: StageContext): Promise<StageOutcome>
       exitCode: result.exitCode,
       error: `Planner exited with code ${result.exitCode}`,
       opencodeSessionId: result.sessionId,
+      usage: resolveStageUsage(control, totalUsage),
     };
   }
 
@@ -101,22 +107,26 @@ export async function runPlanningStage(ctx: StageContext): Promise<StageOutcome>
       timeoutMs,
       secrets: Object.values(spec.resolvedSecrets),
       signal,
+      control,
       onLine: log,
     });
+    totalUsage = mergeTokenUsage(totalUsage, result.usage);
     if (result.timedOut) {
       return {
         status: "TIMED_OUT",
         exitCode: result.exitCode,
         error: "Planner timed out",
         opencodeSessionId: result.sessionId,
+        usage: resolveStageUsage(control, totalUsage),
       };
     }
-    if (signal.aborted) {
+    if (result.cancelled || signal.aborted || control?.isCancelled()) {
       return {
         status: "CANCELLED",
         exitCode: result.exitCode || 1,
-        error: "Planner cancelled",
+        error: control?.getCancelReason() ?? "Planner cancelled",
         opencodeSessionId: result.sessionId,
+        usage: resolveStageUsage(control, totalUsage),
       };
     }
     output = parsePlannerOutput(result.text);
@@ -128,6 +138,7 @@ export async function runPlanningStage(ctx: StageContext): Promise<StageOutcome>
       exitCode: result.exitCode || 1,
       error: "Planner did not return a valid JSON block",
       opencodeSessionId: result.sessionId,
+      usage: resolveStageUsage(control, totalUsage),
     };
   }
 
@@ -139,6 +150,7 @@ export async function runPlanningStage(ctx: StageContext): Promise<StageOutcome>
       exitCode: 1,
       error: "Planner returned neither a plan nor a question",
       opencodeSessionId: result.sessionId,
+      usage: resolveStageUsage(control, totalUsage),
     };
   }
 
@@ -148,5 +160,6 @@ export async function runPlanningStage(ctx: StageContext): Promise<StageOutcome>
     error: null,
     opencodeSessionId: result.sessionId,
     planner: output,
+    usage: control?.getTotalUsage() ?? totalUsage,
   };
 }

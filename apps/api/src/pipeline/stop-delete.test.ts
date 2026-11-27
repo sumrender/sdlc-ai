@@ -6,8 +6,9 @@ import { FakeExecutionPlane } from "../fakes/index.js";
 process.env.DATABASE_URL ??= "postgres://sdlc:sdlc@127.0.0.1:5432/sdlc_test";
 
 describe("stopAvailability", () => {
-  it("allows stopping a RUNNING task", () => {
+  it("allows stopping a RUNNING or PAUSED task", () => {
     assert.deepEqual(stopAvailability({ status: "RUNNING" }), { allowed: true });
+    assert.deepEqual(stopAvailability({ status: "PAUSED" }), { allowed: true });
   });
 
   it("refuses READY, WAITING, FAILED, and COMPLETED tasks", () => {

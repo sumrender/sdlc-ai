@@ -9,7 +9,7 @@ const webPort = new URL(baseURL).port || "3000";
 const webDevCommand =
   webPort === "3000"
     ? `VITE_BE_ORIGIN=${apiURL} pnpm --filter @sdlc-ai/web dev`
-    : `VITE_BE_ORIGIN=${apiURL} pnpm --filter @sdlc-ai/web dev -- --port ${webPort}`;
+    : `VITE_BE_ORIGIN=${apiURL} pnpm --filter @sdlc-ai/web exec vite dev --port ${webPort}`;
 
 export default defineConfig({
   testDir: "./tests",

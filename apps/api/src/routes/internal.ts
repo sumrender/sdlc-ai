@@ -6,11 +6,14 @@ import {
   redactSecrets,
   WorkerCompletePayloadSchema,
   WorkerLogBatchSchema,
+  WorkerStateReportSchema,
   type ArtifactType,
   type ProjectConfigV3,
   type RunSpec,
   type WorkerCompletePayload,
+  type WorkerControlResponse,
   type WorkerLogBatch,
+  type WorkerStateReport,
 } from "@sdlc-ai/shared";
 import { HttpError } from "../errors.js";
 import {
@@ -20,6 +23,7 @@ import {
   type RunTokenSecret,
 } from "../execution/run-tokens.js";
 import type { ArtifactStore } from "../ports.js";
+import { tapLlmUsageStream, type ProxyUsageDelta } from "./llm-usage-tap.js";
 
 const DEFAULT_MAX_GIT_RECEIVE_PACK_BYTES = 32 * 1024 * 1024; // 32 MiB
 
@@ -57,6 +61,9 @@ export interface InternalRouterDeps {
   onLogs(runId: string, batch: WorkerLogBatch): Promise<void>;
   recordArtifact(input: RecordArtifactInput): Promise<void>;
   onComplete(runId: string, payload: WorkerCompletePayload): Promise<void>;
+  getRunControl?(runId: string): Promise<WorkerControlResponse | null>;
+  onRunState?(runId: string, report: WorkerStateReport): Promise<void>;
+  onProxyUsage?(runId: string, delta: ProxyUsageDelta): Promise<void>;
   getProjectGitTarget(projectId: string): Promise<ProjectGitTarget | null>;
   resolveLlmProvider(projectId: string, provider: string): Promise<ResolvedLlmProvider | null>;
   fetch?: typeof fetch;
@@ -670,6 +677,55 @@ export function createInternalRouter(deps: InternalRouterDeps): Hono {
     return c.json({ ok: true }, 200);
   });
 
+  // ---- GET /internal/runs/:runId/control ------------------------------------
+  router.get("/internal/runs/:runId/control", async (c) => {
+    const auth = verifyBearer(c);
+    if (auth instanceof Response) return auth;
+
+    const runId = c.req.param("runId");
+    if (auth.claims.runId !== runId || !auth.claims.scopes.includes("control")) {
+      return c.json({ error: "Forbidden" }, 403);
+    }
+
+    if (!deps.getRunControl) {
+      return c.json({ controlState: "RUNNING", commands: [] }, 200);
+    }
+    const control = await deps.getRunControl(runId);
+    if (!control) {
+      return c.json({ error: "Agent run not found" }, 404);
+    }
+    return c.json(control, 200);
+  });
+
+  // ---- POST /internal/runs/:runId/state -------------------------------------
+  router.post("/internal/runs/:runId/state", async (c) => {
+    const auth = verifyBearer(c);
+    if (auth instanceof Response) return auth;
+
+    const runId = c.req.param("runId");
+    if (auth.claims.runId !== runId || !auth.claims.scopes.includes("control")) {
+      return c.json({ error: "Forbidden" }, 403);
+    }
+
+    let rawJson: unknown;
+    try {
+      rawJson = await c.req.json();
+    } catch {
+      return c.json({ error: "Request body must be valid JSON" }, 400);
+    }
+
+    const parsed = WorkerStateReportSchema.safeParse(rawJson);
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.message }, 400);
+    }
+    if (parsed.data.runId !== runId) {
+      return c.json({ error: "State report runId mismatch" }, 400);
+    }
+
+    await deps.onRunState?.(runId, parsed.data);
+    return c.json({ ok: true }, 200);
+  });
+
   // ---- ALL /internal/proxy/git/:projectId/* ---------------------------------
   router.all("/internal/proxy/git/:projectId/*", async (c) => {
     const projectId = c.req.param("projectId");
@@ -969,7 +1025,16 @@ export function createInternalRouter(deps: InternalRouterDeps): Hono {
         signal: c.req.raw.signal,
       });
       const respHeaders = buildSafeResponseHeaders(upstreamRes.headers);
-      return new Response(wrapSafeResponseStream(upstreamRes.body, llmSecrets), {
+      const safeStream = wrapSafeResponseStream(upstreamRes.body, llmSecrets);
+      const tappedStream =
+        deps.onProxyUsage && upstreamRes.ok
+          ? tapLlmUsageStream(
+              safeStream,
+              upstreamRes.headers.get("content-type"),
+              (delta) => deps.onProxyUsage!(claims.runId, delta),
+            )
+          : safeStream;
+      return new Response(tappedStream, {
         status: upstreamRes.status,
         headers: respHeaders,
       });

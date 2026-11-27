@@ -7,6 +7,7 @@ export const RUN_TOKEN_SCOPES = [
   "logs",
   "artifacts",
   "complete",
+  "control",
   "git:read",
   "git:push",
   "llm",
@@ -190,6 +191,7 @@ const READ_ONLY_AGENT_SCOPES: readonly RunTokenScope[] = [
   "logs",
   "artifacts",
   "complete",
+  "control",
   "git:read",
   "llm",
 ];
@@ -199,6 +201,7 @@ const READ_WRITE_AGENT_SCOPES: readonly RunTokenScope[] = [
   "logs",
   "artifacts",
   "complete",
+  "control",
   "git:read",
   "git:push",
   "llm",

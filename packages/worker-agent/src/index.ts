@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { type RunSpec, type WorkerCompletePayload } from "@sdlc-ai/shared";
 import { fetchRunSpec, LogBatcher, postComplete } from "./client.js";
+import { RunControlMonitor } from "./control.js";
 import { setupRepo } from "./git.js";
 import { cleanupSdlcOpenCodeFiles, OpenCodeHarness } from "./harness/opencode.js";
 import { runPreflight } from "./preflight.js";
@@ -117,6 +118,14 @@ async function main(): Promise<number> {
   });
 
   const controller = new AbortController();
+  const control = new RunControlMonitor({
+    runId: spec.runId,
+    controlUrl: spec.controlUrl,
+    stateUrl: spec.stateUrl,
+    runToken,
+    outerController: controller,
+    log: batcher.log,
+  });
   let signalReceived: NodeJS.Signals | null = null;
 
   const onSignal = (sig: NodeJS.Signals): void => {
@@ -171,6 +180,7 @@ async function main(): Promise<number> {
       await runSetupCommands(spec, repoDir, setupComponents, batcher.log, controller.signal);
     }
 
+    control.start();
     const harness = new OpenCodeHarness();
     outcome = await executeStage({
       spec,
@@ -179,13 +189,14 @@ async function main(): Promise<number> {
       harness,
       log: batcher.log,
       signal: controller.signal,
+      control,
     });
 
-    if (signalReceived && outcome.status !== "COMPLETED") {
+    if ((signalReceived || control.isCancelled()) && outcome.status !== "COMPLETED") {
       outcome = {
         ...outcome,
         status: "CANCELLED",
-        error: `Run cancelled by ${signalReceived}`,
+        error: control.getCancelReason() ?? `Run cancelled by ${signalReceived ?? "operator"}`,
       };
     }
 
@@ -208,6 +219,7 @@ async function main(): Promise<number> {
     }
     batcher.push(`ERROR: ${outcome.error}`, "stderr");
   } finally {
+    control.stop();
     process.removeListener("SIGTERM", onSignal);
     process.removeListener("SIGINT", onSignal);
 
@@ -219,12 +231,21 @@ async function main(): Promise<number> {
 
     await batcher.close();
 
+    const usageFromMonitor = control.getTotalUsage();
+    const hasMonitorUsage =
+      usageFromMonitor.inputTokens > 0 ||
+      usageFromMonitor.outputTokens > 0 ||
+      usageFromMonitor.reasoningTokens > 0 ||
+      usageFromMonitor.cacheReadTokens > 0 ||
+      usageFromMonitor.cacheWriteTokens > 0 ||
+      usageFromMonitor.costUsd !== null;
+
     const payload: WorkerCompletePayload = {
       runId: spec.runId,
       status: outcome.status,
       exitCode: outcome.exitCode,
       error: outcome.error ? batcher.redact(outcome.error) : null,
-      opencodeSessionId: outcome.opencodeSessionId ?? null,
+      opencodeSessionId: outcome.opencodeSessionId ?? control.getSessionId() ?? null,
       durationMs: Math.max(0, Date.now() - startedAt),
       planner: outcome.planner ?? null,
       review: outcome.review ?? null,
@@ -233,6 +254,7 @@ async function main(): Promise<number> {
       commitSha: outcome.commitSha ?? null,
       changedFiles: outcome.changedFiles ?? [],
       artifacts: outcome.artifacts ?? [],
+      usage: outcome.usage ?? (hasMonitorUsage ? usageFromMonitor : null),
     };
 
     try {

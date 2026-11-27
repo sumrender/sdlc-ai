@@ -1,4 +1,5 @@
-import type { WorkerLogStream } from "@sdlc-ai/shared";
+import type { TokenUsage, WorkerLogStream } from "@sdlc-ai/shared";
+import type { RunControlMonitor } from "../control.js";
 
 export type AgentPermissionMode = "read-only" | "full";
 
@@ -24,6 +25,7 @@ export interface HarnessRunOptions {
   env?: Record<string, string>;
   secrets?: readonly string[];
   signal?: AbortSignal;
+  control?: RunControlMonitor;
   onLine: (line: string, stream?: WorkerLogStream) => void;
 }
 
@@ -32,6 +34,8 @@ export interface HarnessResult {
   sessionId: string | null;
   exitCode: number;
   timedOut: boolean;
+  cancelled?: boolean;
+  usage?: TokenUsage;
 }
 
 export interface AgentHarness {

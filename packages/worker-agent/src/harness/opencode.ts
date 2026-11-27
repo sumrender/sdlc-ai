@@ -2,8 +2,10 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { redactSecrets } from "@sdlc-ai/shared";
-import { runCommand, type RunCommandOptions, type RunCommandResult } from "../shell.js";
+import { redactSecrets, type TokenUsage } from "@sdlc-ai/shared";
+import { emptyTokenUsage } from "../control.js";
+import { runCommand, tailText, type RunCommandOptions, type RunCommandResult } from "../shell.js";
+import { formatOpenCodeEvent, type StepUsage } from "./event-formatter.js";
 import type { AgentHarness, AgentPermissionMode, HarnessProviderEntry, HarnessResult, HarnessRunOptions } from "./types.js";
 
 const READ_ONLY_PERMISSION = `permission:
@@ -289,44 +291,89 @@ function extractText(event: JsonObject): string | null {
   return null;
 }
 
-function describeEvent(event: JsonObject): string | null {
+function formatSteerContinuationPrompt(steers: readonly string[]): string {
+  const lines = steers.map((msg, i) => (steers.length > 1 ? `${i + 1}. ${msg}` : msg)).join("\n");
+  return `Operator steering instruction(s) received while running:\n${lines}\n\nAcknowledge and follow these instructions as you continue and complete the task.`;
+}
+
+function extractEventType(event: JsonObject): string | null {
   const rawPart = pick(event, "part", "properties.part");
   const part =
     rawPart !== null && rawPart !== undefined && typeof rawPart === "object"
       ? (rawPart as JsonObject)
       : event;
-  const type =
-    typeof part.type === "string"
-      ? part.type
-      : typeof event.type === "string"
-        ? event.type
-        : null;
-  if (!type) return null;
+  if (typeof part.type === "string") return part.type;
+  if (typeof event.type === "string") return event.type;
+  return null;
+}
 
-  switch (type) {
-    case "text":
-      return typeof part.text === "string" ? part.text : null;
-    case "tool":
-    case "tool_use":
-    case "tool-invocation": {
-      const tool = pick(part, "tool", "name", "state.title") ?? "tool";
-      const status = pick(part, "state.status");
-      const title = pick(part, "state.title");
-      return `[tool] ${String(tool)}${status ? ` (${String(status)})` : ""}${title ? ` ${String(title)}` : ""}`;
-    }
-    case "step-start":
-    case "step_start":
-      return "[step] start";
-    case "step-finish":
-    case "step_finish":
-      return "[step] finish";
-    case "reasoning":
-      return typeof part.text === "string" ? `[reasoning] ${part.text}` : null;
-    case "error":
-      return `[error] ${JSON.stringify(pick(event, "error", "properties.error") ?? event)}`;
-    default:
-      return `[${type}]`;
+function extractReasoningText(event: JsonObject): string | null {
+  const rawPart = pick(event, "part", "properties.part");
+  const part =
+    rawPart !== null && rawPart !== undefined && typeof rawPart === "object"
+      ? (rawPart as JsonObject)
+      : event;
+  if (part.type === "reasoning" && typeof part.text === "string") return part.text;
+  if (event.type === "reasoning" && typeof event.text === "string") return event.text;
+  return null;
+}
+
+function formatSteerLogSummary(steers: readonly string[]): string {
+  const joined = steers.map((s) => s.replace(/\s+/g, " ").trim()).filter(Boolean).join(" | ");
+  const truncated = joined.length <= 160 ? joined : `${joined.slice(0, 159)}…`;
+  return `[control] ⚡ Steer: ${truncated}`;
+}
+
+async function readGitWorkspaceSummary(
+  execCommand: CommandRunner,
+  repoDir: string,
+): Promise<{ status: string; diffStat: string }> {
+  if (!fs.existsSync(path.join(repoDir, ".git"))) {
+    return { status: "", diffStat: "" };
   }
+  let status = "";
+  let diffStat = "";
+  try {
+    const statusRes = await execCommand("git", ["status", "--short"], { cwd: repoDir, timeoutMs: 5000 });
+    if (statusRes.exitCode === 0) status = statusRes.stdout.trim();
+  } catch {
+    // Ignore git probe errors.
+  }
+  try {
+    const diffRes = await execCommand("git", ["diff", "--stat"], { cwd: repoDir, timeoutMs: 5000 });
+    if (diffRes.exitCode === 0) diffStat = diffRes.stdout.trim();
+  } catch {
+    // Ignore git probe errors.
+  }
+  return { status, diffStat };
+}
+
+async function buildFallbackContextPrompt(
+  execCommand: CommandRunner,
+  basePrompt: string,
+  repoDir: string,
+  priorProse: string,
+  steers: readonly string[],
+): Promise<string> {
+  const sections: string[] = [basePrompt.trim()];
+  const gitSummary = await readGitWorkspaceSummary(execCommand, repoDir);
+  if (gitSummary.status || gitSummary.diffStat) {
+    const parts: string[] = [];
+    if (gitSummary.status) parts.push(`git status --short:\n${gitSummary.status}`);
+    if (gitSummary.diffStat) parts.push(`git diff --stat:\n${gitSummary.diffStat}`);
+    sections.push(`## Current Workspace State\n\n\`\`\`\n${parts.join("\n\n")}\n\`\`\``);
+  }
+  const proseTail = tailText(priorProse.trim(), 3000).trim();
+  if (proseTail) {
+    sections.push(`## Prior Agent Output (tail)\n\n${proseTail}`);
+  }
+  if (steers.length > 0) {
+    sections.push(
+      `## Operator Steering Instructions\n\n${steers.map((s, idx) => `${idx + 1}. ${s}`).join("\n")}`,
+    );
+  }
+  sections.push("Continue from the current workspace state and complete the task.");
+  return sections.filter((s) => s.length > 0).join("\n\n");
 }
 
 export function extractJsonBlock(text: string): unknown | null {
@@ -394,11 +441,29 @@ export class OpenCodeHarness implements AgentHarness {
     const secrets = [
       options.runToken,
       ...(options.secrets ?? []),
-      ...Object.values(options.env ?? {}),
+      ...Object.values(options.env ?? {}).filter((v) => v.length >= 4),
     ].filter((s) => s.length > 0);
     const scrub = (s: string): string => (secrets.length > 0 ? redactSecrets(s, secrets) : s);
 
-    const invokeOnce = async (sessionId: string | null | undefined): Promise<HarnessResult> => {
+    const totalUsage: TokenUsage = emptyTokenUsage();
+    const recordStepUsage = (step: StepUsage): void => {
+      totalUsage.inputTokens += step.inputTokens;
+      totalUsage.outputTokens += step.outputTokens;
+      totalUsage.reasoningTokens += step.reasoningTokens;
+      totalUsage.cacheReadTokens += step.cacheReadTokens;
+      totalUsage.cacheWriteTokens += step.cacheWriteTokens;
+      if (step.costUsd !== null) {
+        totalUsage.costUsd = (totalUsage.costUsd ?? 0) + step.costUsd;
+      }
+      options.control?.addStepUsage(step);
+    };
+
+    const invokeOnce = async (
+      sessionId: string | null | undefined,
+      prompt: string,
+      timeoutMs: number,
+      signal: AbortSignal | undefined,
+    ): Promise<Omit<HarnessResult, "usage">> => {
       const args = [
         "run",
         "--standalone",
@@ -414,20 +479,31 @@ export class OpenCodeHarness implements AgentHarness {
       }
 
       const parts = new Map<string, string>();
+      const reasoningParts = new Map<string, string>();
+      const completedToolPartIds = new Set<string>();
       let anonymous = "";
       let capturedSessionId: string | null = null;
 
+      const emitTextLines = (rawText: string): void => {
+        for (const l of rawText.split(/\r?\n/)) {
+          const trimmedEnd = l.trimEnd();
+          if (trimmedEnd.trim().length > 0) {
+            options.onLine(scrub(trimmedEnd), "stdout");
+          }
+        }
+      };
+
       const res = await this.execCommand("opencode", args, {
         cwd: options.repoDir,
-        stdin: options.prompt,
+        stdin: prompt,
         env: {
           ...(options.env ?? {}),
           OPENCODE_CONFIG: configPath,
           OPENCODE_API_KEY: options.runToken,
           OPENCODE_DISABLE_MODELS_FETCH: "1",
         },
-        timeoutMs: options.timeoutMs,
-        signal: options.signal,
+        timeoutMs,
+        signal,
         onLine: (line, stream) => {
           if (!line.trim()) return;
           const event = tryParseJson(line);
@@ -436,15 +512,94 @@ export class OpenCodeHarness implements AgentHarness {
             options.onLine(scrub(stream === "stderr" ? `[stderr] ${line}` : line), stream);
             return;
           }
-          capturedSessionId ??= extractSessionId(event);
-          const text = extractText(event);
-          if (text) {
-            const id = extractPartId(event);
-            if (id) parts.set(id, text);
-            else anonymous += text;
+          const sid = extractSessionId(event);
+          if (sid) {
+            capturedSessionId ??= sid;
+            options.control?.setSessionId(capturedSessionId);
           }
-          const display = describeEvent(event);
-          if (display) options.onLine(scrub(display), "stdout");
+
+          const eventType = extractEventType(event);
+          const partId = extractPartId(event);
+
+          if (eventType === "text") {
+            const text = extractText(event);
+            if (text) {
+              if (partId) {
+                const prev = parts.get(partId);
+                if (prev === undefined) {
+                  parts.set(partId, text);
+                  emitTextLines(text);
+                } else if (text === prev) {
+                  // Exact duplicate snapshot for the same part.id; skip emitting.
+                } else if (text.startsWith(prev)) {
+                  const suffix = text.slice(prev.length);
+                  parts.set(partId, text);
+                  emitTextLines(suffix);
+                } else {
+                  const combined = `${prev}${text}`;
+                  parts.set(partId, combined);
+                  emitTextLines(text);
+                }
+              } else {
+                anonymous += text;
+                emitTextLines(text);
+              }
+            }
+            return;
+          }
+
+          if (eventType === "reasoning") {
+            const reasoning = extractReasoningText(event);
+            if (reasoning && reasoning.trim().length > 0) {
+              if (partId) {
+                const prev = reasoningParts.get(partId);
+                if (prev === undefined) {
+                  reasoningParts.set(partId, reasoning);
+                  options.onLine(scrub(`Thinking: ${reasoning.trim()}`), "stdout");
+                } else if (reasoning === prev) {
+                  // Exact duplicate reasoning snapshot; skip emitting.
+                } else if (reasoning.startsWith(prev)) {
+                  const suffix = reasoning.slice(prev.length).trim();
+                  reasoningParts.set(partId, reasoning);
+                  if (suffix.length > 0) {
+                    options.onLine(scrub(`Thinking: ${suffix}`), "stdout");
+                  }
+                } else {
+                  reasoningParts.set(partId, `${prev}${reasoning}`);
+                  const cleaned = reasoning.trim();
+                  if (cleaned.length > 0) {
+                    options.onLine(scrub(`Thinking: ${cleaned}`), "stdout");
+                  }
+                }
+              } else {
+                options.onLine(scrub(`Thinking: ${reasoning.trim()}`), "stdout");
+              }
+            }
+            return;
+          }
+
+          if (
+            (eventType === "tool" || eventType === "tool_use" || eventType === "tool-invocation") &&
+            partId &&
+            completedToolPartIds.has(partId)
+          ) {
+            return;
+          }
+
+          const formatted = formatOpenCodeEvent(event, options.repoDir);
+          if (formatted.stepUsage) {
+            recordStepUsage(formatted.stepUsage);
+          }
+          if (
+            (eventType === "tool" || eventType === "tool_use" || eventType === "tool-invocation") &&
+            partId &&
+            formatted.lines.length > 0
+          ) {
+            completedToolPartIds.add(partId);
+          }
+          for (const outLine of formatted.lines) {
+            options.onLine(scrub(outLine.text), outLine.stream);
+          }
         },
       });
 
@@ -454,19 +609,207 @@ export class OpenCodeHarness implements AgentHarness {
         sessionId: capturedSessionId,
         exitCode: res.exitCode,
         timedOut: res.timedOut,
+        cancelled: res.cancelled,
       };
     };
 
     try {
-      let result = await invokeOnce(options.sessionId);
-      if (options.sessionId && result.exitCode !== 0 && !result.timedOut && !options.signal?.aborted) {
-        options.onLine(
-          `[harness] opencode resume failed (exit ${result.exitCode}); retrying fresh without --session`,
-          "system",
-        );
-        result = await invokeOnce(null);
+      let remainingTimeoutMs = options.timeoutMs;
+      let currentSessionId = options.sessionId ?? null;
+      let currentPrompt = options.prompt;
+      let accumulatedProse = "";
+      const accumulatedSteers: string[] = [];
+
+      const buildResumePrompt = async (
+        sessionId: string | null,
+        steers: readonly string[],
+        accumulatedProse: string,
+        allSteers: readonly string[],
+      ): Promise<string> => {
+        if (steers.length > 0) {
+          return sessionId
+            ? formatSteerContinuationPrompt(steers)
+            : buildFallbackContextPrompt(
+                this.execCommand,
+                options.prompt,
+                options.repoDir,
+                accumulatedProse,
+                allSteers,
+              );
+        }
+        return sessionId
+          ? "Continue from where you left off and finish the task."
+          : buildFallbackContextPrompt(
+              this.execCommand,
+              options.prompt,
+              options.repoDir,
+              accumulatedProse,
+              allSteers,
+            );
+      };
+
+      const handleControlInterruption = async (
+        sessionId: string | null,
+        accumulatedProse: string,
+        allSteers: string[],
+      ): Promise<{ cancelled: boolean; nextPrompt: string }> => {
+        const control = options.control;
+        if (!control) return { cancelled: false, nextPrompt: currentPrompt };
+
+        if (control.isPauseRequested()) {
+          options.onLine("[control] Run paused; waiting for resume…", "system");
+          const waitRes = await control.waitWhilePaused();
+          if (waitRes.action === "cancel") {
+            return { cancelled: true, nextPrompt: currentPrompt };
+          }
+          if (waitRes.steerMessages.length > 0) {
+            allSteers.push(...waitRes.steerMessages);
+            options.onLine(scrub(formatSteerLogSummary(waitRes.steerMessages)), "system");
+          } else {
+            options.onLine("[control] Resuming run", "system");
+          }
+          const nextPrompt = await buildResumePrompt(sessionId, waitRes.steerMessages, accumulatedProse, allSteers);
+          return { cancelled: false, nextPrompt };
+        }
+
+        const steers = control.consumeSteerMessages();
+        if (steers.length > 0) {
+          allSteers.push(...steers);
+          options.onLine(scrub(formatSteerLogSummary(steers)), "system");
+          await control.reportState("RUNNING");
+          const nextPrompt = await buildResumePrompt(sessionId, steers, accumulatedProse, allSteers);
+          return { cancelled: false, nextPrompt };
+        }
+
+        const nextPrompt = await buildResumePrompt(sessionId, [], accumulatedProse, allSteers);
+        return { cancelled: false, nextPrompt };
+      };
+
+      while (true) {
+        if (options.signal?.aborted || options.control?.isCancelled()) {
+          return {
+            text: scrub(accumulatedProse.trim()),
+            sessionId: currentSessionId,
+            exitCode: 1,
+            timedOut: false,
+            cancelled: true,
+            usage: totalUsage,
+          };
+        }
+
+        if (options.control?.isPauseRequested() || options.control?.hasPendingSteer()) {
+          const ctrlOutcome = await handleControlInterruption(currentSessionId, accumulatedProse, accumulatedSteers);
+          if (ctrlOutcome.cancelled) {
+            return {
+              text: scrub(accumulatedProse.trim()),
+              sessionId: currentSessionId,
+              exitCode: 1,
+              timedOut: false,
+              cancelled: true,
+              usage: totalUsage,
+            };
+          }
+          currentPrompt = ctrlOutcome.nextPrompt;
+        }
+
+        const invocationSessionId = currentSessionId;
+        const segSignal = options.control ? options.control.beginSegment(options.signal) : options.signal;
+        const segStartMs = Date.now();
+        let result: Omit<HarnessResult, "usage">;
+        try {
+          result = await invokeOnce(invocationSessionId, currentPrompt, Math.max(1000, remainingTimeoutMs), segSignal);
+        } finally {
+          options.control?.endSegment();
+        }
+        remainingTimeoutMs = Math.max(0, remainingTimeoutMs - (Date.now() - segStartMs));
+
+        if (result.sessionId) {
+          currentSessionId = result.sessionId;
+        }
+        if (result.text) {
+          accumulatedProse = accumulatedProse ? `${accumulatedProse}\n${result.text}` : result.text;
+        }
+
+        if (options.control && !result.timedOut && !options.signal?.aborted && !options.control.isCancelled()) {
+          await options.control.takePendingInterruption();
+        }
+
+        if (options.signal?.aborted || options.control?.isCancelled()) {
+          return {
+            text: scrub(accumulatedProse.trim()),
+            sessionId: currentSessionId,
+            exitCode: result.exitCode || 1,
+            timedOut: false,
+            cancelled: true,
+            usage: totalUsage,
+          };
+        }
+
+        if (
+          options.control?.wasSegmentInterrupted() ||
+          options.control?.isPauseRequested() ||
+          options.control?.hasPendingSteer()
+        ) {
+          const ctrlOutcome = await handleControlInterruption(currentSessionId, accumulatedProse, accumulatedSteers);
+          if (ctrlOutcome.cancelled) {
+            return {
+              text: scrub(accumulatedProse.trim()),
+              sessionId: currentSessionId,
+              exitCode: 1,
+              timedOut: false,
+              cancelled: true,
+              usage: totalUsage,
+            };
+          }
+          currentPrompt = ctrlOutcome.nextPrompt;
+
+          if (remainingTimeoutMs <= 0) {
+            return {
+              text: scrub(accumulatedProse.trim()),
+              sessionId: currentSessionId,
+              exitCode: result.exitCode || 1,
+              timedOut: true,
+              cancelled: false,
+              usage: totalUsage,
+            };
+          }
+          continue;
+        }
+
+        const usedSession = Boolean(invocationSessionId);
+        if (
+          usedSession &&
+          result.exitCode !== 0 &&
+          !result.timedOut &&
+          !options.signal?.aborted &&
+          !options.control?.isCancelled()
+        ) {
+          options.onLine(
+            `[harness] opencode resume failed (exit ${result.exitCode}); retrying fresh without --session`,
+            "system",
+          );
+          currentSessionId = null;
+          currentPrompt = await buildFallbackContextPrompt(
+            this.execCommand,
+            options.prompt,
+            options.repoDir,
+            accumulatedProse,
+            accumulatedSteers,
+          );
+          if (remainingTimeoutMs > 0) {
+            continue;
+          }
+        }
+
+        return {
+          text: scrub(accumulatedProse.trim() || result.text),
+          sessionId: currentSessionId,
+          exitCode: result.exitCode,
+          timedOut: result.timedOut,
+          cancelled: false,
+          usage: totalUsage,
+        };
       }
-      return result;
     } finally {
       try {
         fs.unlinkSync(configPath);

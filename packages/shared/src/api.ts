@@ -137,6 +137,23 @@ export const DeleteTaskResultSchema = z.object({
 });
 export type DeleteTaskResult = z.infer<typeof DeleteTaskResultSchema>;
 
+export const PauseTaskSchema = z.object({
+  agentRunId: z.string().min(1).optional(),
+});
+export type PauseTaskInput = z.infer<typeof PauseTaskSchema>;
+
+export const ResumeTaskSchema = z.object({
+  agentRunId: z.string().min(1).optional(),
+});
+export type ResumeTaskInput = z.infer<typeof ResumeTaskSchema>;
+
+export const SteerTaskSchema = z.object({
+  message: z.string().trim().min(1).max(4_000),
+  agentRunId: z.string().min(1).optional(),
+  pauseFirst: z.boolean().optional(),
+});
+export type SteerTaskInput = z.infer<typeof SteerTaskSchema>;
+
 export const ApiErrorSchema = z.object({
   error: z.string(),
   code: z.string().optional(),
@@ -146,6 +163,23 @@ export type ApiError = z.infer<typeof ApiErrorSchema>;
 export const ModelTierSchema = z.enum(["go", "free", "paid"]);
 export type ModelTier = z.infer<typeof ModelTierSchema>;
 
+export const ModelCostRatesSchema = z.object({
+  input: z.number().nonnegative().optional(),
+  output: z.number().nonnegative().optional(),
+  cache: z
+    .object({
+      read: z.number().nonnegative().optional(),
+      write: z.number().nonnegative().optional(),
+    })
+    .optional(),
+});
+export type ModelCostRates = z.infer<typeof ModelCostRatesSchema>;
+
+export const ModelCostSchema = ModelCostRatesSchema.extend({
+  overrides: z.record(ModelCostRatesSchema).optional(),
+});
+export type ModelCost = z.infer<typeof ModelCostSchema>;
+
 export const AvailableModelSchema = z.object({
   id: z.string(),
   rawId: z.string(),
@@ -153,6 +187,7 @@ export const AvailableModelSchema = z.object({
   label: z.string(),
   free: z.boolean(),
   tier: ModelTierSchema.optional(),
+  cost: ModelCostSchema.optional(),
 });
 export type AvailableModel = z.infer<typeof AvailableModelSchema>;
 
@@ -245,6 +280,9 @@ export const API_PATHS = {
   retryWithNewBranchTask: (taskId: string) => `/tasks/${encodeURIComponent(taskId)}/retry-with-new-branch`,
   sendBackTask: (taskId: string) => `/tasks/${encodeURIComponent(taskId)}/send-back`,
   stopTask: (taskId: string) => `/tasks/${encodeURIComponent(taskId)}/stop`,
+  pauseTask: (taskId: string) => `/tasks/${encodeURIComponent(taskId)}/pause`,
+  resumeTask: (taskId: string) => `/tasks/${encodeURIComponent(taskId)}/resume`,
+  steerTask: (taskId: string) => `/tasks/${encodeURIComponent(taskId)}/steer`,
   deleteTask: (taskId: string) => `/tasks/${encodeURIComponent(taskId)}`,
   answerQuestion: (taskId: string, questionId: string) =>
     `/tasks/${encodeURIComponent(taskId)}/questions/${encodeURIComponent(questionId)}/answer`,

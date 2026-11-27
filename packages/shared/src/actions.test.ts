@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { availableActions, closableIssue, closablePullRequest } from "./actions.js";
+import {
+  availableActions,
+  closableIssue,
+  closablePullRequest,
+  pauseAvailability,
+  resumeAvailability,
+  steerAvailability,
+  stopAvailability,
+} from "./actions.js";
 import { ProjectConfigV3Schema } from "./config.js";
 
 const configWithVerify = ProjectConfigV3Schema.parse({
@@ -202,6 +210,92 @@ describe("availableActions", () => {
     });
     assert.equal(failedPlanning.retry.allowed, true);
     assert.equal(failedPlanning.retryWithNewBranch.allowed, false);
+  });
+
+  it("supports pause, resume, steer, and stop across LLM stages and PAUSED status", () => {
+    const devRunning = availableActions({ stageId: "development", stageKind: "DEVELOPMENT", status: "RUNNING" });
+    assert.equal(devRunning.pause.allowed, true);
+    assert.equal(devRunning.resume.allowed, false);
+    assert.equal(devRunning.steer.allowed, true);
+    assert.equal(devRunning.stop.allowed, true);
+
+    const devPaused = availableActions({ stageId: "development", stageKind: "DEVELOPMENT", status: "PAUSED" });
+    assert.equal(devPaused.pause.allowed, false);
+    assert.equal(devPaused.resume.allowed, true);
+    assert.equal(devPaused.steer.allowed, true);
+    assert.equal(devPaused.stop.allowed, true);
+
+    const commandGate = availableActions({ stageId: "gate", stageKind: "COMMAND_GATE", status: "RUNNING" });
+    assert.equal(commandGate.pause.allowed, false);
+    assert.equal(commandGate.resume.allowed, false);
+    assert.equal(commandGate.steer.allowed, false);
+
+    const makeRun = (agent: "TEST_WRITER" | "REVIEWER", status: "RUNNING" | "PAUSED") => ({
+      id: "r1",
+      taskId: "t1",
+      stageId: "verify-web",
+      stageVisit: 1,
+      agent,
+      reviewerId: null,
+      componentId: "web",
+      status,
+      controlState: status === "PAUSED" ? ("PAUSED" as const) : ("RUNNING" as const),
+      pausedAt: null,
+      totalPausedMs: 0,
+      attempt: 1,
+      opencodeSessionId: null,
+      model: "opencode/deepseek-v4.1-flash-free",
+      executionRef: null,
+      inputTokens: 0,
+      outputTokens: 0,
+      reasoningTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      costUsd: null,
+      pricingTier: null,
+      startedAt: "2026-01-01T00:00:00Z",
+      completedAt: null,
+      exitCode: null,
+      error: null,
+      createdAt: "2026-01-01T00:00:00Z",
+    });
+
+    assert.equal(
+      pauseAvailability(
+        { stageId: "verify-web", stageKind: "VERIFY_COMPONENT", status: "RUNNING" },
+        { agentRuns: [makeRun("TEST_WRITER", "RUNNING")] },
+      ).allowed,
+      true,
+    );
+    assert.equal(
+      pauseAvailability(
+        { stageId: "verify-web", stageKind: "VERIFY_COMPONENT", status: "RUNNING" },
+        { agentRuns: [] },
+      ).allowed,
+      false,
+    );
+    assert.equal(
+      resumeAvailability(
+        { stageId: "verify-web", stageKind: "VERIFY_COMPONENT", status: "PAUSED" },
+        { agentRuns: [makeRun("TEST_WRITER", "PAUSED")] },
+      ).allowed,
+      true,
+    );
+    assert.equal(
+      resumeAvailability(
+        { stageId: "agent-review", stageKind: "AGENT_REVIEW", status: "RUNNING" },
+        { agentRuns: [makeRun("REVIEWER", "RUNNING"), { ...makeRun("REVIEWER", "PAUSED"), id: "r2" }] },
+      ).allowed,
+      true,
+    );
+    assert.equal(
+      steerAvailability(
+        { stageId: "verify-web", stageKind: "VERIFY_COMPONENT", status: "PAUSED" },
+        { agentRuns: [makeRun("TEST_WRITER", "PAUSED")] },
+      ).allowed,
+      true,
+    );
+    assert.equal(stopAvailability({ status: "PAUSED" }).allowed, true);
   });
 });
 

@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { beforeEach, describe, it } from "node:test";
 import {
+  classifyPricingTier,
   clearOpenCodeModelsCache,
+  computeCostUsd,
+  getCachedModelPricing,
   listAvailableOpenCodeModels,
 } from "./opencode-models.js";
 
@@ -303,5 +306,48 @@ describe("opencode-models integration", () => {
     assert.equal(networkErr.source, "fallback");
     assert.ok(!(networkErr.warning ?? "").includes("oc_sk_secret_value"));
     assert.match(networkErr.warning ?? "", /<REDACTED>/);
+  });
+
+  it("parses cost tables, classifies pricing tiers, and computes costUsd", async () => {
+    const result = await listAvailableOpenCodeModels({
+      fakes: false,
+      apiKey: "oc_sk_cost",
+      defaultModels: DEFAULTS,
+      fetch: async (input) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/zen/go/")) {
+          return new Response(JSON.stringify({ data: [{ id: "claude-haiku-5-5" }] }), { status: 200 });
+        }
+        return new Response(
+          JSON.stringify({
+            data: [
+              { id: "deepseek-v4.1-flash-free", cost: { input: 0, output: 0 } },
+              {
+                id: "claude-sonnet-5-5",
+                cost: { input: 3, output: 15, cache: { read: 0.3, write: 3.75 } },
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      },
+    });
+
+    const paid = result.models.find((m) => m.id === "opencode/claude-sonnet-5-5");
+    assert.deepEqual(paid?.cost, { input: 3, output: 15, cache: { read: 0.3, write: 3.75 } });
+    assert.equal(classifyPricingTier("opencode-go/claude-haiku-5-5"), "go");
+    assert.equal(classifyPricingTier("opencode/deepseek-v4.1-flash-free"), "free");
+    assert.equal(classifyPricingTier("opencode/claude-sonnet-5-5"), "paid");
+
+    const pricing = getCachedModelPricing("opencode/claude-sonnet-5-5");
+    assert.ok(pricing);
+    const usd = computeCostUsd(
+      { inputTokens: 1_000_000, outputTokens: 500_000, reasoningTokens: 0, cacheReadTokens: 1_000_000, cacheWriteTokens: 0 },
+      pricing,
+      "paid",
+    );
+    assert.ok(usd !== null && Math.abs(usd - 10.8) < 1e-9);
+    assert.equal(computeCostUsd({ inputTokens: 1000, outputTokens: 500 }, pricing, "free"), 0);
+    assert.equal(computeCostUsd({ inputTokens: 1000, outputTokens: 500 }, pricing, "go"), null);
   });
 });

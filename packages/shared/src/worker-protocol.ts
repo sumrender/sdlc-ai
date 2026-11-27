@@ -1,12 +1,15 @@
 import { z } from "zod";
 import { CommandSpecSchema, ProjectConfigV3Schema, SlugSchema } from "./config";
 import {
+  AgentRunCommandDtoSchema,
   ArtifactTypeSchema,
   FindingSchema,
   PlannerOutputSchema,
   ReviewOutputSchema,
+  RunControlStateSchema,
   RunKindSchema,
   StageKindSchema,
+  TokenUsageSchema,
   type Finding,
   type PlannerOutput,
   type ReviewOutput,
@@ -63,6 +66,8 @@ export const RunSpecSchema = z
     artifactUploadUrl: workerHttpUrlSchema,
     logUrl: workerHttpUrlSchema,
     completeUrl: workerHttpUrlSchema,
+    controlUrl: workerHttpUrlSchema.optional(),
+    stateUrl: workerHttpUrlSchema.optional(),
     agentPrompt: z.string().nullable().default(null),
     /**
      * MUST only contain non-GitHub, non-LLM runtime/app secrets referenced by
@@ -302,5 +307,28 @@ export const WorkerCompletePayloadSchema = z.object({
   commitSha: z.string().nullable().default(null),
   changedFiles: z.array(z.string()).default([]),
   artifacts: z.array(WorkerUploadedArtifactSchema).default([]),
+  usage: TokenUsageSchema.nullable().default(null),
 });
 export type WorkerCompletePayload = z.infer<typeof WorkerCompletePayloadSchema>;
+
+export const WorkerControlResponseSchema = z.object({
+  controlState: RunControlStateSchema,
+  commands: z.array(AgentRunCommandDtoSchema).default([]),
+  maxIdlePauseMs: z.number().int().positive().optional(),
+});
+export type WorkerControlResponse = z.infer<typeof WorkerControlResponseSchema>;
+
+export const WorkerReportedStateSchema = z.enum(["RUNNING", "PAUSED"]);
+export type WorkerReportedState = z.infer<typeof WorkerReportedStateSchema>;
+
+export const WorkerStateReportSchema = z.object({
+  runId: z.string().min(1),
+  state: WorkerReportedStateSchema,
+  opencodeSessionId: z.string().nullable().optional(),
+  ackedCommandIds: z.array(z.string().min(1)).default([]),
+  appliedCommandIds: z.array(z.string().min(1)).default([]),
+  totalPausedMs: z.number().int().nonnegative().optional(),
+  usage: TokenUsageSchema.nullable().optional(),
+  note: z.string().max(1000).nullable().optional(),
+});
+export type WorkerStateReport = z.infer<typeof WorkerStateReportSchema>;

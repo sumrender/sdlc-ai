@@ -1,5 +1,5 @@
 import { motion } from "motion/react";
-import { Loader2, MessageCircleQuestion, ShieldCheck } from "lucide-react";
+import { Loader2, MessageCircleQuestion, PauseCircle, ShieldCheck } from "lucide-react";
 import type { ActionAvailability, BoardTask } from "@sdlc-ai/shared";
 import { Button } from "~/components/ui/button";
 import { RUN_KIND_LABEL } from "~/lib/task-detail";
@@ -26,10 +26,11 @@ function activeRunSummary(task: BoardTask): string | null {
 
 export function TaskCard({ task, start, onOpenPending, onOpen }: TaskCardProps) {
   const waiting = task.status === "WAITING";
+  const paused = task.status === "PAUSED";
   const titleId = `task-${task.id}-title`;
   const activate = onOpen ?? onOpenPending;
   const clickable = Boolean(activate);
-  const runSummary = task.status === "RUNNING" ? activeRunSummary(task) : null;
+  const runSummary = task.status === "RUNNING" || paused ? activeRunSummary(task) : null;
 
   return (
     <motion.article
@@ -62,6 +63,7 @@ export function TaskCard({ task, start, onOpenPending, onOpen }: TaskCardProps) 
         "select-none rounded-lg border border-border bg-card p-3 text-card-foreground",
         clickable && "cursor-pointer hover:border-input hover:bg-secondary/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
         waiting && "border-amber-300 bg-amber-50/60 hover:bg-amber-50 focus-visible:ring-amber-400",
+        paused && "border-amber-300 bg-amber-50/40 hover:bg-amber-50/70 focus-visible:ring-amber-400",
         task.status === "FAILED" && "border-red-300",
       )}
     >
@@ -72,10 +74,17 @@ export function TaskCard({ task, start, onOpenPending, onOpen }: TaskCardProps) 
         <StatusBadge status={task.status} />
       </div>
 
-      {runSummary && (
+      {runSummary && !paused && (
         <p className="mt-2 flex items-center gap-1.5 text-xs text-blue-700">
           <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
           <span className="truncate">{runSummary}</span>
+        </p>
+      )}
+
+      {paused && (
+        <p className="mt-2 flex items-center gap-1.5 text-xs font-medium text-amber-700">
+          <PauseCircle className="h-3.5 w-3.5" aria-hidden />
+          <span className="truncate">{runSummary ? `Paused · ${runSummary}` : "Paused"}</span>
         </p>
       )}
 

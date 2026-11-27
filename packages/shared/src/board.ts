@@ -7,6 +7,7 @@ import {
   TaskStatusSchema,
   TaskSummarySchema,
   type TaskStageKind,
+  type TaskStatus,
   type TaskSummary,
 } from "./domain";
 
@@ -104,16 +105,30 @@ export function isActiveStage(stageKind: TaskStageKind): boolean {
   return stageKind !== "TODO" && stageKind !== "DONE" && stageKind !== "DEPLOY";
 }
 
+/** A Task status is active unless terminal (FAILED or COMPLETED). PAUSED remains active and holds concurrency. */
+export function isActiveTaskStatus(status: TaskStatus): boolean {
+  return status !== "FAILED" && status !== "COMPLETED";
+}
+
+export function isActiveTask(task: Pick<TaskSummary, "stageKind" | "status">): boolean {
+  return isActiveStage(task.stageKind) && isActiveTaskStatus(task.status);
+}
+
 /**
  * Start is refused while the number of other active Tasks reaches the
  * configured limit. Returns the Tasks that block Start (empty when allowed).
  */
-export function findBlockingTasks<T extends Pick<BoardTask, "id" | "stageKind">>(
+export function findBlockingTasks<T extends Pick<BoardTask, "id" | "stageKind"> & { status?: TaskStatus }>(
   tasks: readonly T[],
   candidateId: string,
   limit = 1,
 ): T[] {
-  const active = tasks.filter((task) => task.id !== candidateId && isActiveStage(task.stageKind));
+  const active = tasks.filter(
+    (task) =>
+      task.id !== candidateId &&
+      isActiveStage(task.stageKind) &&
+      (task.status === undefined || isActiveTaskStatus(task.status)),
+  );
   return active.length >= limit ? active : [];
 }
 
@@ -121,7 +136,7 @@ export function findBlockingTasks<T extends Pick<BoardTask, "id" | "stageKind">>
  * Start is refused while any other Task is active. Returns the first Task that
  * blocks Start, or null when Start is allowed.
  */
-export function findBlockingTask<T extends Pick<BoardTask, "id" | "stageKind">>(
+export function findBlockingTask<T extends Pick<BoardTask, "id" | "stageKind"> & { status?: TaskStatus }>(
   tasks: readonly T[],
   candidateId: string,
 ): T | null {

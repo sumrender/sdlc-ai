@@ -27,6 +27,9 @@ export function createApp(workflow: WorkflowService, options: CreateAppOptions =
       getRunSpec: (runId) => workflow.getRunSpec(runId),
       onLogs: (runId, batch) => workflow.onWorkerLogs(runId, batch),
       onComplete: (runId, payload) => workflow.onWorkerComplete(runId, payload),
+      getRunControl: (runId) => workflow.getWorkerControl(runId),
+      onRunState: (runId, report) => workflow.handleWorkerState(runId, report),
+      onProxyUsage: (runId, delta) => workflow.recordProxyUsage(runId, delta),
     });
   }
 
@@ -77,6 +80,9 @@ export function createApp(workflow: WorkflowService, options: CreateAppOptions =
     onLogs: (runId, batch) => workflow.onWorkerLogs(runId, batch),
     recordArtifact: (input) => workflow.recordArtifact(input),
     onComplete: (runId, payload) => workflow.onWorkerComplete(runId, payload),
+    getRunControl: (runId) => workflow.getWorkerControl(runId),
+    onRunState: (runId, report) => workflow.handleWorkerState(runId, report),
+    onProxyUsage: (runId, delta) => workflow.recordProxyUsage(runId, delta),
     getProjectGitTarget: async (projectId) => {
       const runtime = await deps.registry.forProject(projectId).catch(() => null);
       if (!runtime) return null;

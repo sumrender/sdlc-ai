@@ -3,6 +3,7 @@ import {
   ProjectConfigV3Schema,
   RunKindSchema,
   TaskStageKindSchema,
+  type AgentRunCommandDto,
   type AgentRunDto,
   type ApprovalDto,
   type ArtifactDto,
@@ -21,6 +22,7 @@ import {
   type TaskStatus,
   type TaskSummary,
   type TestRunDto,
+  type TokenUsage,
   EventTypeSchema,
   DeployProviderSchema,
 } from "@sdlc-ai/shared";
@@ -37,6 +39,7 @@ import {
   reviews,
   tasks,
   testRuns,
+  type AgentRunCommandRow,
   type AgentRunRow,
   type ApprovalRow,
   type ArtifactRow,
@@ -50,6 +53,7 @@ import {
 } from "../db/schema.js";
 import { HttpError } from "../errors.js";
 import { bus, type EventBus } from "../events/bus.js";
+import { classifyPricingTier, computeCostUsd, getCachedModelPricing } from "../integrations/opencode-models.js";
 
 export type DbExecutor = Pick<Db, "select" | "insert" | "update" | "delete" | "execute">;
 
@@ -324,7 +328,8 @@ export async function failTask(
   return updated;
 }
 
-export const isActiveRun = (status: RunStatus): boolean => status === "QUEUED" || status === "RUNNING";
+export const isActiveRun = (status: RunStatus): boolean =>
+  status === "QUEUED" || status === "RUNNING" || status === "PAUSED";
 export const isFailedRun = (status: RunStatus): boolean => status === "FAILED" || status === "TIMED_OUT";
 
 /** Next 1-based attempt number, counting CANCELLED runs so restarts never reuse "attempt 1". */
@@ -502,7 +507,49 @@ export function toTaskSummary(row: TaskRow): TaskSummary {
   };
 }
 
+export function reconcileAgentRunUsage(
+  row: Pick<
+    AgentRunRow,
+    | "model"
+    | "inputTokens"
+    | "outputTokens"
+    | "reasoningTokens"
+    | "cacheReadTokens"
+    | "cacheWriteTokens"
+    | "proxyInputTokens"
+    | "proxyOutputTokens"
+    | "proxyReasoningTokens"
+    | "proxyCacheReadTokens"
+    | "proxyCacheWriteTokens"
+    | "costUsd"
+    | "pricingTier"
+  >,
+): TokenUsage {
+  const inputTokens = Math.max(row.inputTokens, row.proxyInputTokens);
+  const outputTokens = Math.max(row.outputTokens, row.proxyOutputTokens);
+  const reasoningTokens = Math.max(row.reasoningTokens, row.proxyReasoningTokens);
+  const cacheReadTokens = Math.max(row.cacheReadTokens, row.proxyCacheReadTokens);
+  const cacheWriteTokens = Math.max(row.cacheWriteTokens, row.proxyCacheWriteTokens);
+  const pricingTier = row.pricingTier ?? classifyPricingTier(row.model);
+  const computedCost = computeCostUsd(
+    { inputTokens, outputTokens, reasoningTokens, cacheReadTokens, cacheWriteTokens },
+    getCachedModelPricing(row.model),
+    pricingTier,
+  );
+  const costUsd = pricingTier === "free" ? 0 : pricingTier === "go" ? null : (computedCost ?? row.costUsd ?? null);
+  return {
+    inputTokens,
+    outputTokens,
+    reasoningTokens,
+    cacheReadTokens,
+    cacheWriteTokens,
+    costUsd,
+    pricingTier,
+  };
+}
+
 export function toAgentRunDto(row: AgentRunRow): AgentRunDto {
+  const usage = reconcileAgentRunUsage(row);
   return {
     id: row.id,
     taskId: row.taskId,
@@ -512,15 +559,40 @@ export function toAgentRunDto(row: AgentRunRow): AgentRunDto {
     reviewerId: row.reviewerId,
     componentId: row.componentId,
     status: row.status,
+    controlState: row.controlState,
+    pausedAt: row.pausedAt ? row.pausedAt.toISOString() : null,
+    totalPausedMs: row.totalPausedMs,
     attempt: row.attempt,
     opencodeSessionId: row.opencodeSessionId,
     model: row.model,
     executionRef: row.executionRef,
+    inputTokens: usage.inputTokens,
+    outputTokens: usage.outputTokens,
+    reasoningTokens: usage.reasoningTokens,
+    cacheReadTokens: usage.cacheReadTokens,
+    cacheWriteTokens: usage.cacheWriteTokens,
+    costUsd: usage.costUsd,
+    pricingTier: usage.pricingTier,
     startedAt: row.startedAt ? row.startedAt.toISOString() : null,
     completedAt: row.completedAt ? row.completedAt.toISOString() : null,
     exitCode: row.exitCode,
     error: row.error,
     createdAt: row.createdAt.toISOString(),
+  };
+}
+
+export function toAgentRunCommandDto(row: AgentRunCommandRow): AgentRunCommandDto {
+  return {
+    id: row.id,
+    agentRunId: row.agentRunId,
+    taskId: row.taskId,
+    seq: row.seq,
+    kind: row.kind,
+    message: row.message,
+    status: row.status,
+    createdAt: row.createdAt.toISOString(),
+    ackedAt: row.ackedAt ? row.ackedAt.toISOString() : null,
+    appliedAt: row.appliedAt ? row.appliedAt.toISOString() : null,
   };
 }
 
@@ -656,6 +728,7 @@ export function buildTaskDetailDto(
   task: TaskRow,
   relations: {
     agentRuns: AgentRunRow[];
+    runCommands?: AgentRunCommandRow[];
     testRuns: TestRunRow[];
     questions: QuestionRow[];
     reviews: ReviewRow[];
@@ -669,6 +742,7 @@ export function buildTaskDetailDto(
     ...toTaskSummary(task),
     configSnapshot: parseSnapshotConfig(task.configSnapshot),
     agentRuns: relations.agentRuns.map(toAgentRunDto),
+    runCommands: (relations.runCommands ?? []).map(toAgentRunCommandDto),
     testRuns: relations.testRuns.map(toTestRunDto),
     questions: relations.questions.map(toQuestionDto),
     reviews: relations.reviews.map(toReviewDto),

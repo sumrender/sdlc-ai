@@ -46,6 +46,7 @@ export const EnvSchema = z.object({
   S3_ARTIFACTS_BUCKET: optional(),
   AWS_REGION: optional(),
   MAX_GLOBAL_CONCURRENT_TASKS: z.preprocess(blankToUndefined, z.coerce.number().int().min(1).max(50).default(4)),
+  MAX_PAUSED_RUN_MIN: z.preprocess(blankToUndefined, z.coerce.number().int().min(1).max(120).default(30)),
   // Replaces Docker, GitHub and deploy providers with scripted in-memory fakes.
   SDLC_FAKES: flag(),
   // Set to false to leave seeded Tasks untouched on boot (frontend work against seed data).

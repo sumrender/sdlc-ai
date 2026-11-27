@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { PRESETS_BY_ID } from "./presets.js";
-import { RunSpecSchema, WorkerCompletePayloadSchema, WorkerLogBatchSchema } from "./worker-protocol.js";
+import {
+  RunSpecSchema,
+  WorkerCompletePayloadSchema,
+  WorkerControlResponseSchema,
+  WorkerLogBatchSchema,
+  WorkerStateReportSchema,
+} from "./worker-protocol.js";
+import { SseMessageSchema } from "./domain.js";
+import { PauseTaskSchema, ResumeTaskSchema, SteerTaskSchema } from "./api.js";
 
 describe("worker-protocol schemas", () => {
   const config = PRESETS_BY_ID["node-monorepo"]!.config;
@@ -160,5 +168,57 @@ describe("worker-protocol schemas", () => {
     assert.equal(payload.commandResults[0]?.passed, true);
     assert.equal(payload.review?.verdict, "REJECT");
     assert.equal(payload.artifacts[0]?.type, "REPORT");
+    assert.equal(payload.usage, null);
+  });
+
+  it("validates control/state schemas, usage SSE messages, and pause/resume/steer API schemas", () => {
+    const ctrl = WorkerControlResponseSchema.parse({
+      controlState: "PAUSE_REQUESTED",
+      commands: [
+        {
+          id: "cmd-1",
+          agentRunId: "run-1",
+          taskId: "task-1",
+          seq: 1,
+          kind: "PAUSE_AND_STEER",
+          message: "Focus on unit tests first",
+          status: "PENDING",
+          createdAt: "2026-01-01T00:00:00Z",
+        },
+      ],
+      maxIdlePauseMs: 1_800_000,
+    });
+    assert.equal(ctrl.commands[0]?.kind, "PAUSE_AND_STEER");
+
+    const state = WorkerStateReportSchema.parse({
+      runId: "run-1",
+      state: "PAUSED",
+      opencodeSessionId: "ses_123",
+      ackedCommandIds: ["cmd-1"],
+      usage: {
+        inputTokens: 1200,
+        outputTokens: 350,
+        reasoningTokens: 40,
+        cacheReadTokens: 800,
+        cacheWriteTokens: 0,
+        costUsd: 0.0042,
+      },
+    });
+    assert.equal(state.usage?.inputTokens, 1200);
+
+    const sse = SseMessageSchema.parse({
+      kind: "agent_usage",
+      projectId: "proj-1",
+      taskId: "task-1",
+      agentRunId: "run-1",
+      usage: { inputTokens: 100, outputTokens: 50, costUsd: 0.001, pricingTier: "paid" },
+      at: "2026-01-01T00:00:00Z",
+    });
+    assert.equal(sse.kind, "agent_usage");
+
+    assert.equal(PauseTaskSchema.safeParse({ agentRunId: "run-1" }).success, true);
+    assert.equal(ResumeTaskSchema.safeParse({}).success, true);
+    assert.equal(SteerTaskSchema.safeParse({ message: "  Use zod  " }).success, true);
+    assert.equal(SteerTaskSchema.safeParse({ message: "   " }).success, false);
   });
 });

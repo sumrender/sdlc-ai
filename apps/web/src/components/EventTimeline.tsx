@@ -13,6 +13,11 @@ const LABEL: Record<EventType, string> = {
   AGENT_RUN_STARTED: "Agent Run started",
   AGENT_RUN_COMPLETED: "Agent Run completed",
   AGENT_RUN_FAILED: "Agent Run failed",
+  AGENT_PAUSE_REQUESTED: "Pause requested",
+  AGENT_RUN_PAUSED: "Agent Run paused",
+  AGENT_RUN_RESUMED: "Agent Run resumed",
+  AGENT_STEER_REQUESTED: "Steer requested",
+  AGENT_RUN_STEERED: "Agent Run steered",
   QUESTION_CREATED: "Question asked",
   QUESTION_ANSWERED: "Question answered",
   CHECKS_STARTED: "Checks started",
@@ -61,6 +66,13 @@ function summarize(event: EventDto): string | null {
       return [str(p.agent), str(p.reviewerId), str(p.componentId), p.attempt ? `attempt ${str(p.attempt)}` : null]
         .filter(Boolean)
         .join(" · ");
+    case "AGENT_PAUSE_REQUESTED":
+    case "AGENT_RUN_PAUSED":
+    case "AGENT_RUN_RESUMED":
+      return str(p.agentRunId)?.slice(0, 8) ?? null;
+    case "AGENT_STEER_REQUESTED":
+    case "AGENT_RUN_STEERED":
+      return str(p.message) ?? str(p.kind) ?? null;
     case "VERIFY_STARTED":
       return str(p.componentId);
     case "VERIFY_COMPLETED":
@@ -119,6 +131,11 @@ const TONE: Partial<Record<EventType, string>> = {
   MERGED: "text-emerald-700",
   APPROVAL_DECIDED: "text-amber-700",
   QUESTION_CREATED: "text-amber-700",
+  AGENT_PAUSE_REQUESTED: "text-amber-700",
+  AGENT_RUN_PAUSED: "text-amber-700",
+  AGENT_RUN_RESUMED: "text-blue-700",
+  AGENT_STEER_REQUESTED: "text-blue-700",
+  AGENT_RUN_STEERED: "text-blue-700",
 };
 
 /** Every persisted Event for the Task, newest first. */

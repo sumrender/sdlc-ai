@@ -15,9 +15,11 @@ import {
   type WorkerUploadedArtifact,
   type PlannerOutput,
   type ReviewOutput,
+  type TokenUsage,
   type WorkerTestSummary,
 } from "@sdlc-ai/shared";
 import { uploadArtifact, type LogFn } from "../client.js";
+import type { RunControlMonitor } from "../control.js";
 import { resolveSafeRepoPath } from "../env-files.js";
 import type { AgentHarness } from "../harness/types.js";
 import { runCommand, runShell, tailText } from "../shell.js";
@@ -29,6 +31,7 @@ export interface StageContext {
   harness: AgentHarness;
   log: LogFn;
   signal: AbortSignal;
+  control?: RunControlMonitor;
 }
 
 export interface StageOutcome {
@@ -43,6 +46,82 @@ export interface StageOutcome {
   commitSha?: string | null;
   changedFiles?: string[];
   artifacts?: WorkerUploadedArtifact[];
+  usage?: TokenUsage | null;
+}
+
+export function mergeTokenUsage(
+  a?: TokenUsage | null,
+  b?: TokenUsage | null,
+): TokenUsage | null {
+  if (!a && !b) return null;
+  const x = a ?? {
+    inputTokens: 0,
+    outputTokens: 0,
+    reasoningTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    costUsd: null,
+    pricingTier: null,
+  };
+  const y = b ?? {
+    inputTokens: 0,
+    outputTokens: 0,
+    reasoningTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    costUsd: null,
+    pricingTier: null,
+  };
+  return {
+    inputTokens: x.inputTokens + y.inputTokens,
+    outputTokens: x.outputTokens + y.outputTokens,
+    reasoningTokens: x.reasoningTokens + y.reasoningTokens,
+    cacheReadTokens: x.cacheReadTokens + y.cacheReadTokens,
+    cacheWriteTokens: x.cacheWriteTokens + y.cacheWriteTokens,
+    costUsd:
+      x.costUsd !== null || y.costUsd !== null
+        ? (x.costUsd ?? 0) + (y.costUsd ?? 0)
+        : null,
+    pricingTier: x.pricingTier ?? y.pricingTier ?? null,
+  };
+}
+
+export function resolveStageUsage(
+  control: RunControlMonitor | undefined,
+  stageUsage: TokenUsage | null,
+): TokenUsage | null {
+  if (!control) return stageUsage;
+  const mon = control.getTotalUsage();
+  const monHasData =
+    mon.inputTokens > 0 ||
+    mon.outputTokens > 0 ||
+    mon.reasoningTokens > 0 ||
+    mon.cacheReadTokens > 0 ||
+    mon.cacheWriteTokens > 0 ||
+    mon.costUsd !== null;
+  if (monHasData) return mon;
+  return stageUsage ?? mon;
+}
+
+export async function waitIfPausedBetweenSteps(
+  control: RunControlMonitor | undefined,
+  log: LogFn,
+): Promise<{ cancelled: boolean; steerMessages: string[] }> {
+  if (!control) return { cancelled: false, steerMessages: [] };
+  if (control.isCancelled()) return { cancelled: true, steerMessages: [] };
+  if (control.isPauseRequested()) {
+    log("[control] Run paused between steps; waiting for resume…", "system");
+    const res = await control.waitWhilePaused();
+    if (res.action === "cancel") {
+      return { cancelled: true, steerMessages: [] };
+    }
+    return { cancelled: false, steerMessages: res.steerMessages };
+  }
+  const steers = control.consumeSteerMessages();
+  if (steers.length > 0) {
+    await control.reportState("RUNNING");
+  }
+  return { cancelled: false, steerMessages: steers };
 }
 
 export function resolveComponentsWithDeps(
@@ -181,6 +260,7 @@ export interface RunCommandListOptions {
   enforceCleanWorktree?: boolean;
   timeoutMs?: number;
   signal?: AbortSignal;
+  control?: RunControlMonitor;
 }
 
 export async function runCommandList(
@@ -191,13 +271,41 @@ export async function runCommandList(
   globalEnv: Record<string, string>,
   log: LogFn,
   options: RunCommandListOptions = {},
-): Promise<{ passed: boolean; results: WorkerCommandResult[]; firstFailureOutput: string | null }> {
+): Promise<{
+  passed: boolean;
+  results: WorkerCommandResult[];
+  firstFailureOutput: string | null;
+  cancelled?: boolean;
+  steerMessages?: string[];
+}> {
   const { resolved: resolvedGlobal } = resolveSecretRefsOrThrow(globalEnv, resolvedSecrets);
   const results: WorkerCommandResult[] = [];
   const deadline = options.timeoutMs ? Date.now() + options.timeoutMs : null;
   let firstFailureOutput: string | null = null;
 
   for (const cmd of commands) {
+    if (options.control) {
+      const gate = await waitIfPausedBetweenSteps(options.control, log);
+      if (gate.cancelled) {
+        return {
+          passed: false,
+          results,
+          firstFailureOutput: options.control.getCancelReason() ?? "Run cancelled",
+          cancelled: true,
+          steerMessages: [],
+        };
+      }
+      if (gate.steerMessages.length > 0) {
+        return {
+          passed: false,
+          results,
+          firstFailureOutput: null,
+          cancelled: false,
+          steerMessages: gate.steerMessages,
+        };
+      }
+    }
+
     const { resolved: cmdEnv } = resolveSecretRefsOrThrow(cmd.env, resolvedSecrets);
     const mergedEnv: Record<string, string | undefined> = {
       ...resolvedGlobal,

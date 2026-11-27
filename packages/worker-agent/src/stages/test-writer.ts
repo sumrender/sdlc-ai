@@ -4,7 +4,7 @@ import { loadContextText } from "../context.js";
 import { withEnvFiles } from "../env-files.js";
 import { commitAndPush, getChangedFiles } from "../git.js";
 import { runCommand } from "../shell.js";
-import { collectEnvFiles, resolveComponentsWithDeps, type StageContext, type StageOutcome } from "./common.js";
+import { collectEnvFiles, resolveComponentsWithDeps, resolveStageUsage, type StageContext, type StageOutcome } from "./common.js";
 
 const TEST_WRITER_ROLE_PROMPT = `
 You are the E2E test writer in an automated software delivery pipeline. You add exactly one focused end-to-end spec covering the Task's change.
@@ -63,7 +63,7 @@ function normalizeSpecPath(
 }
 
 export async function runTestWriterStage(ctx: StageContext): Promise<StageOutcome> {
-  const { spec, runToken, repoDir, harness, log, signal } = ctx;
+  const { spec, runToken, repoDir, harness, log, signal, control } = ctx;
   const branchName = spec.repo.branchName;
   if (!branchName) {
     return {
@@ -110,9 +110,12 @@ export async function runTestWriterStage(ctx: StageContext): Promise<StageOutcom
       timeoutMs,
       secrets: Object.values(spec.resolvedSecrets),
       signal,
+      control,
       onLine: log,
     });
   });
+
+  const finalUsage = resolveStageUsage(control, runRes.usage ?? null);
 
   if (runRes.timedOut) {
     return {
@@ -120,14 +123,16 @@ export async function runTestWriterStage(ctx: StageContext): Promise<StageOutcom
       exitCode: runRes.exitCode,
       error: "Test writer timed out",
       opencodeSessionId: runRes.sessionId,
+      usage: finalUsage,
     };
   }
-  if (signal.aborted) {
+  if (runRes.cancelled || signal.aborted || control?.isCancelled()) {
     return {
       status: "CANCELLED",
       exitCode: runRes.exitCode || 1,
-      error: "Test writer cancelled",
+      error: control?.getCancelReason() ?? "Test writer cancelled",
       opencodeSessionId: runRes.sessionId,
+      usage: finalUsage,
     };
   }
   if (runRes.exitCode !== 0) {
@@ -136,6 +141,7 @@ export async function runTestWriterStage(ctx: StageContext): Promise<StageOutcom
       exitCode: runRes.exitCode,
       error: `Test writer exited with code ${runRes.exitCode}`,
       opencodeSessionId: runRes.sessionId,
+      usage: finalUsage,
     };
   }
 
@@ -160,6 +166,7 @@ export async function runTestWriterStage(ctx: StageContext): Promise<StageOutcom
       exitCode: 1,
       error: "Test writer produced no spec to commit",
       opencodeSessionId: runRes.sessionId,
+      usage: finalUsage,
     };
   }
 
@@ -171,6 +178,7 @@ export async function runTestWriterStage(ctx: StageContext): Promise<StageOutcom
     opencodeSessionId: runRes.sessionId,
     commitSha: pushRes.headSha,
     changedFiles,
+    usage: finalUsage,
     testSummary: {
       passed: null,
       failed: null,

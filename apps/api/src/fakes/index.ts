@@ -3,10 +3,14 @@ import type {
   DeployProviderKind,
   DeployTargetConfig,
   RunSpec,
+  TokenUsage,
   WorkerCommandResult,
   WorkerCompletePayload,
+  WorkerControlResponse,
   WorkerLogBatch,
+  WorkerStateReport,
 } from "@sdlc-ai/shared";
+import type { ProxyUsageDelta } from "../routes/llm-usage-tap.js";
 import type {
   DeployPollContext,
   DeployPollResult,
@@ -36,8 +40,8 @@ export class FakeVcsProvider implements VcsProvider {
   readonly comments: Array<{ id: number; targetNumber: number; body: string }> = [];
   readonly log: string[] = [];
 
-  private issueSeq = 40;
-  private pullSeq = 120;
+  private issueSeq = 1000;
+  private pullSeq = 1000;
   private commentSeq = 5000;
   private readonly issues = new Map<number, VcsIssueDetail>();
   private readonly pulls = new Map<number, VcsPrDetail>();
@@ -236,6 +240,9 @@ export interface FakeExecutionCallbacks {
   getRunSpec(runId: string): Promise<RunSpec | null>;
   onLogs(runId: string, batch: WorkerLogBatch): Promise<void>;
   onComplete(runId: string, payload: WorkerCompletePayload): Promise<void>;
+  getRunControl?(runId: string): Promise<WorkerControlResponse | null>;
+  onRunState?(runId: string, report: WorkerStateReport): Promise<void>;
+  onProxyUsage?(runId: string, delta: ProxyUsageDelta): Promise<void>;
 }
 
 interface FakeRunEntry {
@@ -251,9 +258,11 @@ export class FakeExecutionPlane implements ExecutionPlane {
   private readonly manualStageKeys = new Set<string>();
   private callbacks: FakeExecutionCallbacks | null = null;
   private readonly stepDelayMs: number;
+  private readonly pauseableStepDelayMs: number;
 
-  constructor(options?: { stepDelayMs?: number }) {
+  constructor(options?: { stepDelayMs?: number; pauseableStepDelayMs?: number }) {
     this.stepDelayMs = options?.stepDelayMs ?? 60;
+    this.pauseableStepDelayMs = options?.pauseableStepDelayMs ?? 150;
   }
 
   /** Prevents scripted auto-completion for `(taskId, stageId)` so tests can drive `onWorkerComplete` directly. */
@@ -322,31 +331,199 @@ export class FakeExecutionPlane implements ExecutionPlane {
 
   private async runScriptedWorker(
     req: LaunchRunRequest,
-    executionRef: string,
+    _executionRef: string,
     entry: FakeRunEntry,
   ): Promise<void> {
     const cb = this.callbacks;
     if (!cb || entry.cancelled) return;
 
+    const sleep = (ms: number) =>
+      new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, ms);
+        t.unref?.();
+      });
+
     try {
       const spec = await cb.getRunSpec(req.runId);
       if (!spec || entry.cancelled) return;
 
-      const nowIso = () => new Date().toISOString();
-      const logLines = buildFakeLogLines(spec);
-      await cb.onLogs(req.runId, {
-        runId: req.runId,
-        entries: logLines.map((line, seq) => ({ seq, stream: "stdout", line, at: nowIso() })),
-      });
+      const isLlmRun =
+        spec.runKind === "PLANNER" ||
+        spec.runKind === "DEVELOPER" ||
+        spec.runKind === "REVIEWER" ||
+        spec.runKind === "TEST_WRITER";
+      const isPauseable =
+        isLlmRun &&
+        (spec.task.description.includes("FAKE_PAUSEABLE") || Boolean(spec.agentPrompt?.includes("FAKE_PAUSEABLE")));
+
+      let seq = 0;
+      const emitLine = async (line: string, stream: "stdout" | "system" = "stdout") => {
+        await cb.onLogs(req.runId, {
+          runId: req.runId,
+          entries: [{ seq: seq++, stream, line, at: new Date().toISOString() }],
+        });
+      };
+
+      let totalUsage: TokenUsage = {
+        inputTokens: 0,
+        outputTokens: 0,
+        reasoningTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        costUsd: null,
+        pricingTier: null,
+      };
+      const sessionId = isLlmRun ? `ses_fake_${spec.runKind.toLowerCase()}_${spec.runId.slice(0, 8)}` : null;
+
+      if (isPauseable) {
+        const seenCmds = new Set<string>();
+        const scriptedLines = buildFakeLogLines(spec);
+        const totalSteps = 14;
+
+        for (let step = 0; step < totalSteps; step += 1) {
+          if (entry.cancelled) return;
+
+          if (step < scriptedLines.length) {
+            await emitLine(scriptedLines[step]!);
+          } else if (step % 3 === 0) {
+            await emitLine(`Edit src/feature.ts (+${step + 1}/-2)`);
+          }
+
+          if (cb.onProxyUsage) {
+            const delta: ProxyUsageDelta = {
+              inputTokens: 250,
+              outputTokens: 60,
+              reasoningTokens: 15,
+              cacheReadTokens: 100,
+              cacheWriteTokens: 0,
+            };
+            totalUsage = {
+              ...totalUsage,
+              inputTokens: totalUsage.inputTokens + delta.inputTokens,
+              outputTokens: totalUsage.outputTokens + delta.outputTokens,
+              reasoningTokens: totalUsage.reasoningTokens + delta.reasoningTokens,
+              cacheReadTokens: totalUsage.cacheReadTokens + delta.cacheReadTokens,
+            };
+            await cb.onProxyUsage(req.runId, delta).catch(() => undefined);
+          }
+
+          // Poll control commands and handle PAUSE / PAUSE_AND_STEER / STEER / RESUME
+          const ctrl = await cb.getRunControl?.(req.runId).catch(() => null);
+          if (ctrl?.controlState === "CANCEL_REQUESTED" || entry.cancelled) return;
+
+          const pending = (ctrl?.commands ?? []).filter((c) => !seenCmds.has(c.id) && c.status !== "APPLIED");
+          let shouldPause = ctrl?.controlState === "PAUSE_REQUESTED";
+          const immediateApplyIds: string[] = [];
+          const ackPauseIds: string[] = [];
+
+          for (const cmd of pending) {
+            seenCmds.add(cmd.id);
+            if (cmd.kind === "PAUSE") {
+              shouldPause = true;
+              ackPauseIds.push(cmd.id);
+            } else if (cmd.kind === "PAUSE_AND_STEER" || cmd.kind === "STEER") {
+              shouldPause = false;
+              immediateApplyIds.push(cmd.id);
+              await emitLine(`[control] Applied steer: ${cmd.message ?? ""}`, "system");
+            } else if (cmd.kind === "RESUME") {
+              shouldPause = false;
+              immediateApplyIds.push(cmd.id);
+            }
+          }
+
+          if (immediateApplyIds.length > 0) {
+            await cb.onRunState?.(req.runId, {
+              runId: req.runId,
+              state: "RUNNING",
+              opencodeSessionId: sessionId,
+              ackedCommandIds: [],
+              appliedCommandIds: immediateApplyIds,
+              usage: totalUsage,
+            });
+          }
+
+          if (shouldPause) {
+            await emitLine("[control] Run paused; waiting for resume…", "system");
+            await cb.onRunState?.(req.runId, {
+              runId: req.runId,
+              state: "PAUSED",
+              opencodeSessionId: sessionId,
+              ackedCommandIds: ackPauseIds,
+              appliedCommandIds: [],
+              usage: totalUsage,
+            });
+
+            while (!entry.cancelled) {
+              await sleep(50);
+              if (entry.cancelled) return;
+              const pCtrl = await cb.getRunControl?.(req.runId).catch(() => null);
+              if (pCtrl?.controlState === "CANCEL_REQUESTED") return;
+
+              const resumeCmds = (pCtrl?.commands ?? []).filter(
+                (c) => !seenCmds.has(c.id) && (c.kind === "RESUME" || c.kind === "STEER" || c.kind === "PAUSE_AND_STEER"),
+              );
+              if (resumeCmds.length > 0) {
+                const applyIds: string[] = [];
+                for (const rc of resumeCmds) {
+                  seenCmds.add(rc.id);
+                  applyIds.push(rc.id);
+                  if ((rc.kind === "STEER" || rc.kind === "PAUSE_AND_STEER") && rc.message) {
+                    await emitLine(`[control] Resuming with steer: ${rc.message}`, "system");
+                  } else {
+                    await emitLine("[control] Resuming run", "system");
+                  }
+                }
+                await cb.onRunState?.(req.runId, {
+                  runId: req.runId,
+                  state: "RUNNING",
+                  opencodeSessionId: sessionId,
+                  ackedCommandIds: [],
+                  appliedCommandIds: applyIds,
+                  usage: totalUsage,
+                });
+                break;
+              }
+            }
+          }
+
+          await sleep(this.pauseableStepDelayMs);
+        }
+      } else {
+        const nowIso = () => new Date().toISOString();
+        const logLines = buildFakeLogLines(spec);
+        await cb.onLogs(req.runId, {
+          runId: req.runId,
+          entries: logLines.map((line, idx) => ({ seq: idx, stream: "stdout", line, at: nowIso() })),
+        });
+        if (isLlmRun) {
+          totalUsage = {
+            inputTokens: 1200,
+            outputTokens: 320,
+            reasoningTokens: 40,
+            cacheReadTokens: 600,
+            cacheWriteTokens: 0,
+            costUsd: null,
+            pricingTier: null,
+          };
+          await cb.onProxyUsage?.(req.runId, {
+            inputTokens: totalUsage.inputTokens,
+            outputTokens: totalUsage.outputTokens,
+            reasoningTokens: totalUsage.reasoningTokens,
+            cacheReadTokens: totalUsage.cacheReadTokens,
+            cacheWriteTokens: totalUsage.cacheWriteTokens,
+          }).catch(() => undefined);
+        }
+      }
 
       if (entry.cancelled) return;
       if (this.manualStageKeys.has(`${spec.taskId}:${spec.stageId}`)) return;
 
-      const payload = this.buildFakeCompletePayload(spec);
+      const payload = this.buildFakeCompletePayload(spec, isLlmRun ? totalUsage : null);
       entry.state = "EXITED";
       entry.exitCode = payload.exitCode ?? 0;
       await cb.onComplete(req.runId, payload);
     } catch (err) {
+      console.error(`[fake-execution-plane] run ${req.runId} error:`, err);
       if (!entry.cancelled) {
         entry.state = "EXITED";
         entry.exitCode = 1;
@@ -365,13 +542,14 @@ export class FakeExecutionPlane implements ExecutionPlane {
             commitSha: null,
             changedFiles: [],
             artifacts: [],
+            usage: null,
           })
           .catch(() => undefined);
       }
     }
   }
 
-  private buildFakeCompletePayload(spec: RunSpec): WorkerCompletePayload {
+  private buildFakeCompletePayload(spec: RunSpec, usage: TokenUsage | null = null): WorkerCompletePayload {
     const defaultComp = spec.config.components[0];
     const sampleFile =
       defaultComp && defaultComp.dir !== "." ? `${defaultComp.dir}/src/index.ts` : "src/index.ts";
@@ -407,6 +585,7 @@ export class FakeExecutionPlane implements ExecutionPlane {
           commitSha: null,
           changedFiles: [],
           artifacts: [],
+          usage,
         };
       }
 
@@ -441,6 +620,7 @@ export class FakeExecutionPlane implements ExecutionPlane {
           commitSha: fakeSha(),
           changedFiles,
           artifacts: [],
+          usage,
         };
       }
 
@@ -472,6 +652,7 @@ export class FakeExecutionPlane implements ExecutionPlane {
             commitSha: fakeSha(),
             changedFiles: [...changedFiles, specFile],
             artifacts: [],
+            usage,
           };
         }
 
@@ -508,6 +689,7 @@ export class FakeExecutionPlane implements ExecutionPlane {
           commitSha: null,
           changedFiles: [],
           artifacts: [],
+          usage: null,
         };
       }
 
@@ -543,6 +725,7 @@ export class FakeExecutionPlane implements ExecutionPlane {
           commitSha: null,
           changedFiles: [],
           artifacts: [],
+          usage: null,
         };
       }
 
@@ -584,6 +767,7 @@ export class FakeExecutionPlane implements ExecutionPlane {
           commitSha: null,
           changedFiles,
           artifacts: [],
+          usage,
         };
       }
 
@@ -602,6 +786,7 @@ export class FakeExecutionPlane implements ExecutionPlane {
           commitSha: null,
           changedFiles: [],
           artifacts: [],
+          usage: null,
         };
     }
   }
@@ -610,7 +795,10 @@ export class FakeExecutionPlane implements ExecutionPlane {
 function buildFakeLogLines(spec: RunSpec): string[] {
   return [
     `[fake-worker] Starting ${spec.runKind} for stage ${spec.stageId} (visit ${spec.stageVisit}, attempt ${spec.attempt})`,
-    `[fake-worker] Repository ${spec.repo.owner}/${spec.repo.repo} (branch=${spec.repo.branchName ?? spec.repo.defaultBranch})`,
+    `Read src/index.ts (lines 1-42)`,
+    `Thinking: Reviewing ${spec.repo.owner}/${spec.repo.repo} (${spec.repo.branchName ?? spec.repo.defaultBranch})`,
+    `Edit src/index.ts (+12/-3)`,
+    `$ pnpm typecheck (140ms)`,
     `[fake-worker] Completed ${spec.runKind} cleanly`,
   ];
 }

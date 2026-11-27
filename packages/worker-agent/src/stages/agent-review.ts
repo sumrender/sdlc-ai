@@ -2,7 +2,7 @@ import { affectedComponents, ReviewOutputSchema, type ReviewOutput } from "@sdlc
 import { loadContextText } from "../context.js";
 import { getChangedFiles, getDiff } from "../git.js";
 import { extractJsonBlock } from "../harness/opencode.js";
-import type { StageContext, StageOutcome } from "./common.js";
+import { mergeTokenUsage, resolveStageUsage, type StageContext, type StageOutcome } from "./common.js";
 
 const REASK_PROMPT =
   "Your previous message did not end with a valid fenced JSON block. Reply with ONLY the fenced JSON block of shape " +
@@ -34,7 +34,7 @@ function parseReviewOutput(text: string): ReviewOutput | null {
 }
 
 export async function runAgentReviewStage(ctx: StageContext): Promise<StageOutcome> {
-  const { spec, runToken, repoDir, harness, log, signal } = ctx;
+  const { spec, runToken, repoDir, harness, log, signal, control } = ctx;
   const reviewer = spec.config.reviewers.find((r) => r.id === spec.reviewerId);
   if (!reviewer) {
     return {
@@ -74,8 +74,11 @@ export async function runAgentReviewStage(ctx: StageContext): Promise<StageOutco
     timeoutMs,
     secrets: Object.values(spec.resolvedSecrets),
     signal,
+    control,
     onLine: log,
   });
+
+  let totalUsage = result.usage ?? null;
 
   if (result.timedOut) {
     return {
@@ -84,15 +87,17 @@ export async function runAgentReviewStage(ctx: StageContext): Promise<StageOutco
       error: `Reviewer "${reviewer.id}" timed out`,
       opencodeSessionId: result.sessionId,
       changedFiles,
+      usage: resolveStageUsage(control, totalUsage),
     };
   }
-  if (signal.aborted) {
+  if (result.cancelled || signal.aborted || control?.isCancelled()) {
     return {
       status: "CANCELLED",
       exitCode: result.exitCode || 1,
-      error: `Reviewer "${reviewer.id}" cancelled`,
+      error: control?.getCancelReason() ?? `Reviewer "${reviewer.id}" cancelled`,
       opencodeSessionId: result.sessionId,
       changedFiles,
+      usage: resolveStageUsage(control, totalUsage),
     };
   }
   if (result.exitCode !== 0) {
@@ -102,6 +107,7 @@ export async function runAgentReviewStage(ctx: StageContext): Promise<StageOutco
       error: `Reviewer "${reviewer.id}" exited with code ${result.exitCode}`,
       opencodeSessionId: result.sessionId,
       changedFiles,
+      usage: resolveStageUsage(control, totalUsage),
     };
   }
 
@@ -124,8 +130,10 @@ export async function runAgentReviewStage(ctx: StageContext): Promise<StageOutco
       timeoutMs,
       secrets: Object.values(spec.resolvedSecrets),
       signal,
+      control,
       onLine: log,
     });
+    totalUsage = mergeTokenUsage(totalUsage, result.usage);
     if (result.timedOut) {
       return {
         status: "TIMED_OUT",
@@ -133,15 +141,17 @@ export async function runAgentReviewStage(ctx: StageContext): Promise<StageOutco
         error: `Reviewer "${reviewer.id}" timed out`,
         opencodeSessionId: result.sessionId,
         changedFiles,
+        usage: resolveStageUsage(control, totalUsage),
       };
     }
-    if (signal.aborted) {
+    if (result.cancelled || signal.aborted || control?.isCancelled()) {
       return {
         status: "CANCELLED",
         exitCode: result.exitCode || 1,
-        error: `Reviewer "${reviewer.id}" cancelled`,
+        error: control?.getCancelReason() ?? `Reviewer "${reviewer.id}" cancelled`,
         opencodeSessionId: result.sessionId,
         changedFiles,
+        usage: resolveStageUsage(control, totalUsage),
       };
     }
     review = parseReviewOutput(result.text);
@@ -162,5 +172,6 @@ export async function runAgentReviewStage(ctx: StageContext): Promise<StageOutco
     opencodeSessionId: result.sessionId,
     review,
     changedFiles,
+    usage: control?.getTotalUsage() ?? totalUsage,
   };
 }

@@ -1,7 +1,7 @@
 import { EventEmitter } from "node:events";
 import { eq } from "drizzle-orm";
 import postgres from "postgres";
-import { EventTypeSchema, SseMessageSchema, type EventType, type SseMessage } from "@sdlc-ai/shared";
+import { EventTypeSchema, SseMessageSchema, type EventType, type SseMessage, type TokenUsage } from "@sdlc-ai/shared";
 import { db } from "../db/index.js";
 import { events, tasks, type EventRow } from "../db/schema.js";
 
@@ -73,6 +73,10 @@ function truncateForJsonBytes(value: string, maxJsonBytes: number): string {
 export function serializeForNotify(message: SseMessage, maxBytes = MAX_PG_NOTIFY_BYTES): string {
   const full = JSON.stringify(message);
   if (Buffer.byteLength(full, "utf8") <= maxBytes) {
+    return full;
+  }
+
+  if (message.kind === "agent_usage") {
     return full;
   }
 
@@ -263,6 +267,19 @@ export class EventBus {
       agentRunId: ref.agentRunId ?? null,
       testRunId: ref.testRunId ?? null,
       line,
+      at: new Date().toISOString(),
+    };
+    void this.publish(msg).catch(() => undefined);
+  }
+
+  usage(taskId: string, agentRunId: string, usage: TokenUsage, explicitProjectId?: string): void {
+    const projectId = explicitProjectId ?? this.taskProjects.get(taskId) ?? "";
+    const msg: SseMessage = {
+      kind: "agent_usage",
+      projectId,
+      taskId,
+      agentRunId,
+      usage,
       at: new Date().toISOString(),
     };
     void this.publish(msg).catch(() => undefined);

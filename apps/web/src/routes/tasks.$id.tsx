@@ -33,6 +33,7 @@ import {
   type Run,
 } from "~/lib/task-detail";
 import { useTaskLive, useTaskQuery } from "~/lib/task-query";
+import { formatTaskCostLabel, formatTokenCount, sumTaskUsage } from "~/lib/usage-format";
 
 export const Route = createFileRoute("/tasks/$id")({
   component: TaskDetailPage,
@@ -59,7 +60,7 @@ function TaskDetailPage() {
       </div>
     );
   }
-  return <TaskDetailView task={query.data} live={live} />;
+  return <TaskDetailView key={query.data.id} task={query.data} live={live} />;
 }
 
 interface OpenLog {
@@ -100,6 +101,8 @@ function TaskDetailView({ task, live }: { task: TaskDetail; live: ReturnType<typ
   const { pendingApproval, currentDecided, olderDecided } = splitApprovals(task.approvals);
   const reviewSummary = summarizeReviews(task, projectConfig);
   const diffs = task.artifacts.filter((a) => a.type === "DIFF");
+  const usageTotals = sumTaskUsage(task.agentRuns);
+  const showUsageTotals = usageTotals.totalTokens > 0 || usageTotals.tiers.length > 0;
 
   const openRunLog = (run: Run) => {
     const artifact = logArtifactFor(task, run);
@@ -126,6 +129,16 @@ function TaskDetailView({ task, live }: { task: TaskDetail; live: ReturnType<typ
           <div className="mt-1.5 flex flex-wrap items-center gap-2">
             <h1 className="text-xl font-semibold tracking-tight">{task.title}</h1>
             <StatusBadge status={task.status} />
+            {showUsageTotals && (
+              <span
+                data-testid="task-usage-summary"
+                className="rounded-full border border-border bg-secondary/60 px-2.5 py-0.5 text-xs font-medium text-muted-foreground"
+                title={`Input: ${usageTotals.inputTokens.toLocaleString()} · Output: ${usageTotals.outputTokens.toLocaleString()} · Reasoning: ${usageTotals.reasoningTokens.toLocaleString()} · Cache read: ${usageTotals.cacheReadTokens.toLocaleString()}`}
+              >
+                {formatTokenCount(usageTotals.inputTokens)} in · {formatTokenCount(usageTotals.outputTokens)} out ·{" "}
+                {formatTaskCostLabel(usageTotals)}
+              </span>
+            )}
           </div>
           <p className="mt-1 text-[13px] text-muted-foreground">
             in {stageName} · Created {formatDateTime(task.createdAt)} · entered {stageName} {formatDateTime(task.stageEnteredAt)}
@@ -267,7 +280,7 @@ function TaskDetailView({ task, live }: { task: TaskDetail; live: ReturnType<typ
         </div>
       </div>
 
-      <LogViewer taskId={task.id} artifact={openLog?.artifact ?? null} subtitle={openLog?.subtitle} onClose={() => setOpenLog(null)} />
+      <LogViewer key={openLog?.artifact.id ?? "closed"} taskId={task.id} artifact={openLog?.artifact ?? null} subtitle={openLog?.subtitle} onClose={() => setOpenLog(null)} />
       <ArtifactViewer taskId={task.id} artifact={openArtifact} onClose={() => setOpenArtifact(null)} />
       {pendingQuestion && (
         <QuestionDialog key={pendingQuestion.id} task={task} question={pendingQuestion} open={questionOpen} onOpenChange={setQuestionOpen} />

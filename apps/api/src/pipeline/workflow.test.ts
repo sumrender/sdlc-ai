@@ -11,6 +11,7 @@ import {
   ProjectSettingsSchema,
   hashProjectConfig,
   type RunSpec,
+  type TaskDetail,
   type WorkerCompletePayload,
 } from "@sdlc-ai/shared";
 import { LocalFsArtifactStore } from "../artifacts/store.js";
@@ -190,7 +191,7 @@ describe("WorkflowService & App v3 pipeline engine", () => {
     // Clean up any leftover projects from interrupted test runs
     await db.delete(projects).where(like(projects.slug, "wf-test-%")).catch(() => undefined);
     tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "sdlc-wf-test-"));
-    fakePlane = new FakeExecutionPlane({ stepDelayMs: 20 });
+    fakePlane = new FakeExecutionPlane({ stepDelayMs: 20, pauseableStepDelayMs: 40 });
     fakeVcs = new FakeVcsProvider("acme", "widget");
 
     const bus = new EventBus();
@@ -854,5 +855,300 @@ describe("WorkflowService & App v3 pipeline engine", () => {
       developer: "opencode/beam-free",
       fast: "opencode/big-pickle",
     });
+  });
+
+  it("supports pause -> steer -> resume, 1-click pause & steer, atomic proxy usage tap, and MAX_PAUSED_RUN_MIN timeout", async () => {
+    const project = await createTestProject();
+    const taskRes = await app.request("/api/tasks", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        projectId: project.id,
+        title: "Pauseable task",
+        description: "Test pause, steer, resume, and usage. FAKE_PAUSEABLE",
+      }),
+    });
+    assert.equal(taskRes.status, 201);
+    const created = (await taskRes.json()) as { id: string };
+
+    const sseUsageMessages: Array<{ agentRunId: string; inputTokens: number }> = [];
+    const unsub = workflow.deps.bus.subscribe((msg) => {
+      if (msg.kind === "agent_usage" && msg.taskId === created.id) {
+        sseUsageMessages.push({ agentRunId: msg.agentRunId, inputTokens: msg.usage.inputTokens });
+      }
+    });
+
+    try {
+      const startRes = await app.request(`/api/tasks/${created.id}/start`, { method: "POST" });
+      assert.equal(startRes.status, 200);
+
+      // Wait until PLANNING run is active before pausing
+      await waitFor(async () => {
+        const d = (await (await app.request(`/api/tasks/${created.id}`)).json()) as TaskDetail;
+        return d.status === "RUNNING" && d.agentRuns.some((r) => r.status === "RUNNING") ? d : null;
+      });
+
+      // Pause while running in PLANNING
+      const pauseRes = await app.request(`/api/tasks/${created.id}/pause`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      assert.equal(pauseRes.status, 200);
+
+      const pausedDetail = await waitFor(async () => {
+        const d = (await (await app.request(`/api/tasks/${created.id}`)).json()) as TaskDetail;
+        return d.status === "PAUSED" ? d : null;
+      });
+      assert.equal(pausedDetail.status, "PAUSED");
+      assert.ok(pausedDetail.agentRuns.some((r) => r.status === "PAUSED"));
+      assert.ok(pausedDetail.runCommands.some((c) => c.kind === "PAUSE" && c.status === "ACKED"));
+
+      // Record atomic proxy delta while paused/running & verify max(worker, proxy)
+      const activeRunId = pausedDetail.agentRuns[0]!.id;
+      await workflow.recordProxyUsage(activeRunId, {
+        inputTokens: 5000,
+        outputTokens: 600,
+        reasoningTokens: 50,
+        cacheReadTokens: 1000,
+        cacheWriteTokens: 0,
+      });
+
+      const afterProxy = (await (await app.request(`/api/tasks/${created.id}`)).json()) as TaskDetail;
+      assert.equal(afterProxy.agentRuns[0]!.inputTokens >= 5000, true);
+      assert.ok(sseUsageMessages.some((m) => m.agentRunId === activeRunId && m.inputTokens >= 5000));
+
+      // Steer while paused -> resumes and completes PLANNING into WAITING (approval)
+      const steerRes = await app.request(`/api/tasks/${created.id}/steer`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ message: "Keep the plan concise" }),
+      });
+      assert.equal(steerRes.status, 200);
+
+      const waitingApproval = await waitFor(async () => {
+        const d = (await (await app.request(`/api/tasks/${created.id}`)).json()) as TaskDetail;
+        return d.status === "WAITING" && d.approvals.some((a) => a.status === "PENDING") ? d : null;
+      });
+      assert.ok(waitingApproval.runCommands.some((c) => c.kind === "STEER" && c.status === "APPLIED"));
+      assert.ok(waitingApproval.events.some((e) => e.type === "AGENT_RUN_PAUSED"));
+      assert.ok(waitingApproval.events.some((e) => e.type === "AGENT_RUN_RESUMED"));
+      assert.ok(waitingApproval.events.some((e) => e.type === "AGENT_RUN_STEERED"));
+
+      // Approve plan -> enters DEVELOPMENT (FAKE_PAUSEABLE) -> 1-click PAUSE_AND_STEER
+      const planApproval = waitingApproval.approvals.find((a) => a.status === "PENDING")!;
+      await app.request(`/api/tasks/${created.id}/approvals/${planApproval.id}/decide`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ decision: "APPROVED" }),
+      });
+
+      await waitFor(async () => {
+        const d = (await (await app.request(`/api/tasks/${created.id}`)).json()) as TaskDetail;
+        return d.stageKind === "DEVELOPMENT" && d.agentRuns.some((r) => r.agent === "DEVELOPER" && r.status === "RUNNING")
+          ? d
+          : null;
+      });
+
+      const oneClickSteer = await app.request(`/api/tasks/${created.id}/steer`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ message: "Add extra unit tests" }),
+      });
+      assert.equal(oneClickSteer.status, 200);
+
+      const humanReview = await waitFor(async () => {
+        const d = (await (await app.request(`/api/tasks/${created.id}`)).json()) as TaskDetail;
+        return d.stageKind === "HUMAN_REVIEW" && d.status === "WAITING" ? d : null;
+      }, 15_000);
+      assert.ok(
+        humanReview.runCommands.some((c) => c.kind === "PAUSE_AND_STEER" && c.status === "APPLIED"),
+      );
+
+      // Test MAX_PAUSED_RUN_MIN idle cancellation in reconciler
+      const task2Res = await app.request("/api/tasks", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          projectId: project.id,
+          title: "Expired pause task",
+          description: "FAKE_PAUSEABLE",
+        }),
+      });
+      const task2 = (await task2Res.json()) as { id: string };
+      await app.request(`/api/tasks/${task2.id}/start`, { method: "POST" });
+      await waitFor(async () => {
+        const d = (await (await app.request(`/api/tasks/${task2.id}`)).json()) as TaskDetail;
+        return d.status === "RUNNING" && d.agentRuns.some((r) => r.status === "RUNNING") ? d : null;
+      });
+      await app.request(`/api/tasks/${task2.id}/pause`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      const paused2 = await waitFor(async () => {
+        const d = (await (await app.request(`/api/tasks/${task2.id}`)).json()) as TaskDetail;
+        return d.status === "PAUSED" ? d : null;
+      });
+      const stalePausedAt = new Date(Date.now() - 45 * 60_000);
+      await db
+        .update(agentRuns)
+        .set({ pausedAt: stalePausedAt })
+        .where(eq(agentRuns.id, paused2.agentRuns[0]!.id));
+
+      await workflow.reconcileActiveRuns();
+      const failed2 = (await (await app.request(`/api/tasks/${task2.id}`)).json()) as TaskDetail;
+      assert.equal(failed2.status, "FAILED");
+      assert.match(failed2.error ?? "", /idle limit/i);
+    } finally {
+      unsub();
+    }
+  });
+
+  it("handles multi-reviewer AGENT_REVIEW partial pause, explicit/ambiguous/terminal agentRunId validation, and paused reviewer timeout failure", async () => {
+    const project = await createTestProject({
+      pipeline: [
+        { id: "development", name: "Development", kind: "DEVELOPMENT" },
+        { id: "agent-review", name: "Agent Review", kind: "AGENT_REVIEW", reviewerIds: ["frontend", "security"], onReject: "human_review" },
+        { id: "human-review", name: "Human Review", kind: "HUMAN_REVIEW", allowMerge: false },
+      ],
+    });
+
+    const task = await workflow.createTask({
+      projectId: project.id,
+      title: "Multi-reviewer control",
+      description: "Test partial pause & agentRunId validation",
+    });
+
+    fakePlane.setManualCompletion(task.id, "agent-review", true);
+    try {
+      await db
+        .update(tasks)
+        .set({
+          stageId: "agent-review",
+          stageKind: "AGENT_REVIEW",
+          stageVisit: 1,
+          status: "RUNNING",
+          branchName: "task/multi-rev",
+          configSnapshot: project.config,
+        })
+        .where(eq(tasks.id, task.id));
+
+      const taskRow = (await db.select().from(tasks).where(eq(tasks.id, task.id)))[0]!;
+      await workflow.dispatchStage(taskRow);
+
+      const initialDetail = await waitFor(async () => {
+        const d = await workflow.taskDetail(task.id);
+        return d.agentRuns.length === 2 && d.agentRuns.every((r) => Boolean(r.executionRef)) ? d : null;
+      });
+      const rev1 = initialDetail.agentRuns.find((r) => r.reviewerId === "frontend")!;
+      const rev2 = initialDetail.agentRuns.find((r) => r.reviewerId === "security")!;
+
+      // Ambiguous steer without agentRunId when 2 reviewers are active -> 409
+      const ambiguousSteer = await app.request(`/api/tasks/${task.id}/steer`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ message: "Focus on auth" }),
+      });
+      assert.equal(ambiguousSteer.status, 409);
+      assert.match(await ambiguousSteer.text(), /specify agentRunId/i);
+
+      // Pause ONLY rev2, then let rev1 complete -> task must NOT settle early and must transition to PAUSED
+      const pauseRev2 = await app.request(`/api/tasks/${task.id}/pause`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ agentRunId: rev2.id }),
+      });
+      assert.equal(pauseRev2.status, 200);
+
+      await workflow.handleWorkerState(rev2.id, {
+        runId: rev2.id,
+        state: "PAUSED",
+        ackedCommandIds: [],
+        appliedCommandIds: [],
+      });
+
+      const whileRev1Running = await workflow.taskDetail(task.id);
+      assert.equal(whileRev1Running.status, "RUNNING");
+
+      // Resume rev2 directly while rev1 is still running -> 200 (partial pause resume)
+      const resumePartial = await app.request(`/api/tasks/${task.id}/resume`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ agentRunId: rev2.id }),
+      });
+      assert.equal(resumePartial.status, 200);
+
+      // Pause rev2 again and complete rev1 -> task transitions to PAUSED and waits
+      await app.request(`/api/tasks/${task.id}/pause`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ agentRunId: rev2.id }),
+      });
+      await workflow.handleWorkerState(rev2.id, {
+        runId: rev2.id,
+        state: "PAUSED",
+        ackedCommandIds: [],
+        appliedCommandIds: [],
+      });
+
+      await workflow.onWorkerComplete(rev1.id, {
+        runId: rev1.id,
+        status: "COMPLETED",
+        exitCode: 0,
+        error: null,
+        opencodeSessionId: "ses_r1",
+        durationMs: 20,
+        planner: null,
+        review: { verdict: "PASS", findings: [] },
+        testSummary: null,
+        commandResults: [],
+        commitSha: null,
+        changedFiles: ["src/index.ts"],
+        artifacts: [],
+      });
+
+      const afterRev1Complete = await workflow.taskDetail(task.id);
+      assert.equal(afterRev1Complete.stageKind, "AGENT_REVIEW");
+      assert.equal(afterRev1Complete.status, "PAUSED");
+
+      // Targeting terminal rev1 with pause or steer -> 409
+      const pauseTerminal = await app.request(`/api/tasks/${task.id}/pause`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ agentRunId: rev1.id }),
+      });
+      assert.equal(pauseTerminal.status, 409);
+      assert.match(await pauseTerminal.text(), /COMPLETED/);
+
+      const steerTerminal = await app.request(`/api/tasks/${task.id}/steer`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ agentRunId: rev1.id, message: "Too late" }),
+      });
+      assert.equal(steerTerminal.status, 409);
+
+      // Unknown agentRunId -> 404
+      const unknownRun = await app.request(`/api/tasks/${task.id}/pause`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ agentRunId: "00000000-0000-4000-8000-000000000099" }),
+      });
+      assert.equal(unknownRun.status, 404);
+
+      // If rev2 exceeds MAX_PAUSED_RUN_MIN, reconciler must FAIL the task instead of advancing as PASS!
+      await db
+        .update(agentRuns)
+        .set({ pausedAt: new Date(Date.now() - 45 * 60_000) })
+        .where(eq(agentRuns.id, rev2.id));
+      await workflow.reconcileActiveRuns();
+
+      const failedAfterPauseTimeout = await workflow.taskDetail(task.id);
+      assert.equal(failedAfterPauseTimeout.stageKind, "AGENT_REVIEW");
+      assert.equal(failedAfterPauseTimeout.status, "FAILED");
+      assert.match(failedAfterPauseTimeout.error ?? "", /idle limit/i);
+    } finally {
+      fakePlane.setManualCompletion(task.id, "agent-review", false);
+    }
   });
 });

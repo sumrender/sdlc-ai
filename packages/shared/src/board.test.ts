@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { buildBoardColumns, findBlockingTask, findBlockingTasks, isActiveStage } from "./board.js";
+import { buildBoardColumns, findBlockingTask, findBlockingTasks, isActiveStage, isActiveTask } from "./board.js";
 import { ProjectConfigV3Schema } from "./config.js";
 
 const config = ProjectConfigV3Schema.parse({
@@ -84,5 +84,19 @@ describe("isActiveStage & findBlockingTasks", () => {
     assert.equal(findBlockingTask(tasks, "t2")?.id, "t1");
     assert.deepEqual(findBlockingTasks(tasks, "t2", 2), []);
     assert.equal(findBlockingTask(tasks, "t1"), null);
+  });
+
+  it("treats PAUSED tasks as active and blocking concurrency while FAILED/COMPLETED do not block", () => {
+    assert.equal(isActiveTask({ stageKind: "DEVELOPMENT", status: "PAUSED" }), true);
+    assert.equal(isActiveTask({ stageKind: "DEVELOPMENT", status: "FAILED" }), false);
+    const tasks = [
+      { id: "t1", stageKind: "DEVELOPMENT" as const, status: "PAUSED" as const },
+      { id: "t2", stageKind: "PLANNING" as const, status: "FAILED" as const },
+      { id: "t3", stageKind: "TODO" as const, status: "READY" as const },
+    ];
+    assert.deepEqual(
+      findBlockingTasks(tasks, "t3", 1).map((t) => t.id),
+      ["t1"],
+    );
   });
 });

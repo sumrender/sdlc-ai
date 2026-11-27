@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { CircleStop, GitBranch, RotateCcw, Trash2, Undo2 } from "lucide-react";
+import { CircleStop, GitBranch, Pause, Play, RotateCcw, Trash2, Undo2 } from "lucide-react";
 import { availableActions, type ProjectConfigV3, type TaskDetail } from "@sdlc-ai/shared";
 import { DeleteTaskDialog } from "~/components/DeleteTaskDialog";
 import { Button } from "~/components/ui/button";
@@ -8,7 +8,7 @@ import { useApi } from "~/lib/api-context";
 import { allTasksQueryKey, tasksQueryKey } from "~/lib/board-query";
 import { projectsQueryKey } from "~/lib/settings-query";
 import { resolveStageName } from "~/lib/task-detail";
-import { setTaskDetail } from "~/lib/task-query";
+import { setTaskDetail, usePauseTaskMutation, useResumeTaskMutation } from "~/lib/task-query";
 
 export interface TaskActionsProps {
   task: TaskDetail;
@@ -33,6 +33,8 @@ export function TaskActions({ task, projectConfig }: TaskActionsProps) {
   const retry = useMutation({ mutationFn: () => client.retryTask(task.id), onSuccess });
   const retryNewBranch = useMutation({ mutationFn: () => client.retryWithNewBranchTask(task.id), onSuccess });
   const sendBack = useMutation({ mutationFn: () => client.sendBackTask(task.id), onSuccess });
+  const pause = usePauseTaskMutation(task.id);
+  const resume = useResumeTaskMutation(task.id);
   const stop = useMutation({
     mutationFn: () => client.stopTask(task.id),
     onSuccess,
@@ -47,13 +49,21 @@ export function TaskActions({ task, projectConfig }: TaskActionsProps) {
     !actions.retry.allowed &&
     !actions.retryWithNewBranch.allowed &&
     !actions.sendBack.allowed &&
+    !actions.pause.allowed &&
+    !actions.resume.allowed &&
     !actions.stop.allowed
   ) {
     return <TaskActionsWithDelete task={task} deleteOpen={deleteOpen} setDeleteOpen={setDeleteOpen} others={null} />;
   }
 
-  const error = retry.error ?? retryNewBranch.error ?? sendBack.error ?? stop.error;
-  const busy = retry.isPending || retryNewBranch.isPending || sendBack.isPending || stop.isPending;
+  const error = retry.error ?? retryNewBranch.error ?? sendBack.error ?? pause.error ?? resume.error ?? stop.error;
+  const busy =
+    retry.isPending ||
+    retryNewBranch.isPending ||
+    sendBack.isPending ||
+    pause.isPending ||
+    resume.isPending ||
+    stop.isPending;
 
   return (
     <TaskActionsWithDelete
@@ -62,6 +72,27 @@ export function TaskActions({ task, projectConfig }: TaskActionsProps) {
       setDeleteOpen={setDeleteOpen}
       others={
         <div className="flex flex-wrap items-center gap-2">
+          {actions.pause.allowed && (
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => pause.mutate({})}
+              disabled={busy}
+              title="Pause active LLM agent run(s)"
+            >
+              <Pause /> {pause.isPending ? "Pausing…" : "Pause"}
+            </Button>
+          )}
+          {actions.resume.allowed && (
+            <Button
+              size="sm"
+              onClick={() => resume.mutate({})}
+              disabled={busy}
+              title="Resume paused LLM agent run(s)"
+            >
+              <Play /> {resume.isPending ? "Resuming…" : "Resume"}
+            </Button>
+          )}
           {actions.stop.allowed && (
             <Button
               size="sm"
