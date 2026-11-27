@@ -1,83 +1,74 @@
-# AI powered SDLC
+# SDLC-AI
 
 ## 🎥 Demo
 
 [▶️ **Watch the AI-powered SDLC demo**](https://drive.google.com/file/d/1M68KbXx7560ukndh5eSSoWD7BRFZ_DbY/view)
 
-An AI-native SDLC control plane: a Task moves through seven fixed Stages (TODO, PLANNING,
-DEVELOPMENT, E2E, AGENT REVIEW, HUMAN REVIEW, STAGING) on a live Kanban. OpenCode agents run
-in Docker Sandboxes, work lands as a GitHub branch and PR, the Project's own Playwright
-suite runs, four Reviewer agents deliver Verdicts, and only a human Approval opens the Gate
-into STAGING. Vocabulary is defined in [`CONTEXT.md`](CONTEXT.md); decisions in
-[`docs/adr/`](docs/adr).
+An AI-native, generic SDLC control plane: onboard any repository with zero `.sdlc/` files committed to the target repo, configure its components, runtime image/toolchains, sidecars, reviewers, and linear pipeline stages, and run tasks inside isolated Docker containers. An in-sandbox worker agent (`@sdlc-ai/worker-agent`) clones over a scoped Git proxy, invokes OpenCode over a scoped LLM proxy, verifies changes against supervised processes and tests, coordinates multi-reviewer sign-off, merges on human approval, and polls deployment targets.
+
+See **[`LOCAL_SETUP.md`](LOCAL_SETUP.md)** for full environment configuration and local testing instructions.
 
 ## Layout
 
 | Package | What |
 | --- | --- |
-| `apps/web` | TanStack Start web app on **:3000** (Kanban, Task detail, Settings) |
-| `apps/api` | Hono + Drizzle API on **:4000**; the workflow engine, agents, integrations |
-| `packages/shared` | Domain unions, zod schemas, `API_PATHS`, Project Manifest schema |
-| `sandbox/` | Runtime image for agent Sandboxes and its smoke test |
+| `apps/web` | TanStack Start + React 19 UI on **:3000** (dynamic Kanban board, Task detail workbench, Onboarding & Settings) |
+| `apps/api` | Hono + Drizzle API on **:4000** (workflow engine, PG `LISTEN/NOTIFY` SSE, execution plane, Git/LLM egress proxies) |
+| `packages/shared` | `ProjectConfigV3` Zod schemas, glob/DAG scope resolver, worker HTTP protocol, dynamic board/action helpers, starter templates |
+| `packages/worker-agent` | In-sandbox runner executing git ops, `mise` preflight, sidecar waits, `OpenCodeHarness`, process supervision, and stages |
+| `sandbox/` | Universal Alpine init-container runtime (`Dockerfile.runtime` + `bootstrap.sh`) and multi-distro `smoke.sh` |
+| `e2e/` | Playwright E2E test suite verifying onboarding, dynamic Kanban boards, and full task lifecycle |
 
 ## Quick start
 
-Prerequisites: Node 22+, pnpm 9, Docker Desktop.
+Prerequisites: **Docker Desktop**, **Node.js 22+**, **pnpm 9.15+**. See **[`LOCAL_SETUP.md`](LOCAL_SETUP.md)** for full `.env` documentation.
 
 ```sh
 pnpm install
-cp .env.example .env        # fill in secrets, or set SDLC_FAKES=true
-pnpm dev:local
+cp .env.example .env        # set SECRETS_ENCRYPTION_KEY + LLM key (or run with --fakes)
+
+# Fast mode (scripted fakes, sample seeded data, no external keys required):
+./start-sdlc.sh --fakes --seed
+
+# Live Docker mode (builds sdlc-ai-runtime:local if needed, applies migrations, starts API + Web):
+./start-sdlc.sh
+
+# Stop API, Web, managed containers/ephemeral volumes, and Postgres cleanly:
+./kill-sdlc.sh
 ```
 
-`pnpm dev:local` starts Postgres on **:5959** and then the web app and the API
-against an empty database (migrations run automatically on API boot). To populate a
-demo board, run `pnpm db:seed` explicitly.
+`./start-sdlc.sh` starts Postgres on **:5959**, waits for readiness, runs idempotent `pnpm db:migrate`, starts `@sdlc-ai/api` on **:4000** and `@sdlc-ai/web` on **:3000**, and logs output under `.sdlc-run/`.
 
-With `SDLC_FAKES=true` the API replaces Docker, GitHub, and the deploy providers with
-scripted in-memory fakes so the whole pipeline can be driven without secrets. On boot the
-API resumes every open Task (with fakes, seeded RUNNING Tasks finish in seconds); set
-`SDLC_RESUME_ON_START=false` to keep the seeded board exactly as seeded while building
-the web app.
-
-## Real runs
+## Universal container runtime (no language flavors)
 
 ```sh
-pnpm sandbox:build                        # build sdlc-ai-runtime:local (universal init-container runtime)
-OPENCODE_API_KEY=... pnpm sandbox:smoke   # verify runtime injection into stock images
+pnpm sandbox:build                        # builds sdlc-ai-runtime:local (~tiny Alpine init image)
+OPENCODE_API_KEY=... pnpm sandbox:smoke   # verifies injection into Playwright Noble, Debian slim & Alpine 3.21
 ```
 
-Worker runs launch into any stock container image (`runtime.image`, defaulting to `mcr.microsoft.com/playwright:v1.62.1-noble`) by injecting `sdlc-ai-runtime:local` via an ephemeral init-container volume (`/opt/sdlc-runtime`), running fail-fast preflight (`git`, `mise` toolchains from `runtime.toolchains`, and `runtime.requireBins`), and executing `@sdlc-ai/worker-agent`.
+Worker runs execute in **any stock Linux Docker image** (`runtime.image`, defaulting to `mcr.microsoft.com/playwright:v1.62.1-noble`). At launch, `LocalDockerExecutor`:
+1. Copies `sdlc-ai-runtime:local` into an ephemeral per-run volume mounted read-only at `/opt/sdlc-runtime` (alongside a persistent per-project `/cache` volume and optional `--network container:` sidecars).
+2. Runs [`bootstrap.sh`](sandbox/bootstrap.sh) to wire the musl loader safely (without altering Alpine's native loader or polluting glibc), auto-detect `CHROME_BIN`, preserve `PATH`, and launch `@sdlc-ai/worker-agent`.
+3. Runs fail-fast preflight checks (`git` + `runtime.requireBins`) and installs declared `runtime.toolchains` via `mise` into `/cache/mise`.
 
-Then configure `SECRETS_ENCRYPTION_KEY` (32-byte key via `openssl rand -hex 32`), `OPENCODE_API_KEY`, and `SDLC_FAKES=false` in `.env`, run `pnpm dev`, and create/edit Projects directly from the web UI (`/projects/new` and Project Settings) with per-project GitHub tokens and deploy secrets.
+## Project config, encrypted secrets & scoped proxies
 
-## Project config & encrypted secrets
-
-Projects (slug, repository, setup/checks/unit-test/E2E manifest, `runtime.image` / `runtime.toolchains` / `runtime.requireBins`, deploy targets, provider IDs, optional model overrides) are stored in PostgreSQL and managed directly from the UI via CRUD endpoints (`POST /projects`, `PATCH /projects/:projectId`, archive/restore, permanent delete). Each Task snapshots its project's manifest at Start so mid-flight edits do not mutate running Tasks.
-
-Per-project credentials (`GITHUB_TOKEN`, `RENDER_API_KEY`, `CF_API_TOKEN`, `CF_ACCOUNT_ID`, plus custom secrets referenced via `${{ secrets.NAME }}` in unit tests/E2E) live in the `project_secrets` table encrypted with AES-256-GCM using `SECRETS_ENCRYPTION_KEY` (with optional `SECRETS_ENCRYPTION_KEY_PREVIOUS` for key rotation). Global infrastructure settings stay in `.env` (`DATABASE_URL`, `SECRETS_ENCRYPTION_KEY`, `OPENCODE_API_KEY`, `MAX_GLOBAL_CONCURRENT_TASKS`, `RUNTIME_IMAGE`, `SANDBOX_IMAGE`); see `.env.example`.
-
-### Residual risks (accepted)
-
-- Target drift with no manifest change (e.g. a lockfile bump) keeps reusing the
-  warm container ("Setup skipped") until the image is rebuilt.
-- No per-branch tooling experiments without editing the project's manifest:
-  edits in Settings clear warm containers for that project automatically.
-- Secrets resolve per gate into plaintext `docker exec -e` env, visible via
-  `docker inspect` while the container runs.
-- Changing `e2e.cwd`/`testDir` mid-task orphans the `sdlc-pw.config.ts`
-  overlay written for the previous paths.
+- Projects (`ProjectConfigV3` — VCS settings, runtime image/toolchains/sidecars, topological `components[]` DAG, `reviewers[]`, ordered `pipeline[]`, `deployTargets[]`) live in PostgreSQL and are managed in `/projects/new` and Project Settings. Each Task snapshots its project's config on Start so config edits never affect in-flight Tasks.
+- Per-project credentials (`GITHUB_TOKEN`, deploy keys, and custom `${{ secrets.NAME }}` secrets) are AES-256-GCM encrypted in `project_secrets` using `SECRETS_ENCRYPTION_KEY`.
+- **No raw GitHub or LLM keys enter containers:** Workers authenticate to `/internal/*` with short-lived HS256 Run JWTs; `/internal/proxy/git` restricts pushes strictly to `refs/heads/<task.branchName>` (never `main` or during read-only stages), and `/internal/proxy/llm` injects upstream provider keys and streams responses.
 
 ## Scripts
 
 | Command | What |
 | --- | --- |
-| `pnpm dev` | web + API in watch mode |
-| `pnpm typecheck` | all packages |
-| `pnpm db:up` / `db:migrate` / `db:seed` | Postgres lifecycle |
-| `pnpm db:generate` | regenerate Drizzle migrations after a schema change |
+| `./start-sdlc.sh [--fakes] [--seed]` | Start Postgres, run idempotent migrations, and launch API + Web |
+| `./kill-sdlc.sh [--keep-db] [--wipe-db]` | Stop API, Web, managed containers/ephemeral volumes, and Postgres |
+| `pnpm dev` | Web + API in watch mode (assumes Postgres is up) |
+| `pnpm typecheck` / `pnpm build` | Typecheck and build all workspace packages |
+| `pnpm sandbox:build` / `pnpm sandbox:smoke` | Build `sdlc-ai-runtime:local` and run multi-distro smoke checks |
+| `pnpm test:e2e` | Run Playwright E2E suite (`E2E_START_SERVER=true` boots local servers) |
+| `pnpm db:up` / `db:migrate` / `db:seed` / `db:generate` | Postgres & Drizzle migration lifecycle |
 
 ## API
 
-All paths are in `API_PATHS` (`packages/shared/src/api.ts`). SSE at `GET /events?taskId=`
-streams persisted Events plus ephemeral `AGENT_OUTPUT` lines.
+All routes are defined in `API_PATHS` ([`packages/shared/src/api.ts`](packages/shared/src/api.ts)). SSE at `GET /api/events?taskId=` streams persisted events (bridged across replicas via PostgreSQL `LISTEN/NOTIFY`) plus ephemeral `AGENT_OUTPUT` lines.
