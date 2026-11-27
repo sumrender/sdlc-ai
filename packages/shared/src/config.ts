@@ -407,8 +407,8 @@ export const ProjectConfigV3Schema = z
         harness: z.literal("opencode").default("opencode"),
         models: z
           .object({
-            developer: z.string().min(1).default("opencode/muse-spark-1.3-contributor-free"),
-            fast: z.string().min(1).default("opencode/muse-spark-1.3-contributor-free"),
+            developer: z.string().min(1).default("opencode/big-pickle"),
+            fast: z.string().min(1).default("opencode/big-pickle"),
           })
           .default({}),
         providers: z
