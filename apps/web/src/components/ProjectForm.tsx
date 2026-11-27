@@ -1,4 +1,4 @@
-import { useMemo, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
 import {
   AlertTriangle,
   ArrowRight,
@@ -123,6 +123,11 @@ export function ProjectForm(props: ProjectFormProps) {
   const [newSecretValue, setNewSecretValue] = useState("");
   const [secretError, setSecretError] = useState<string | null>(null);
   const [validationError, setValidationError] = useState<string | null>(null);
+  const [hydrated, setHydrated] = useState(false);
+
+  useEffect(() => {
+    setHydrated(true);
+  }, []);
 
   const testConn = useTestProjectConnection();
   const inspectRepo = useInspectRepo();
@@ -310,7 +315,12 @@ export function ProjectForm(props: ProjectFormProps) {
   };
 
   return (
-    <form onSubmit={handleSubmit} className="flex flex-col gap-4" data-testid="project-form">
+    <form
+      onSubmit={handleSubmit}
+      className="flex flex-col gap-4"
+      data-testid="project-form"
+      data-hydrated={hydrated ? "true" : "false"}
+    >
       <Section title="Repository & Identity">
         <div className="grid gap-4 sm:grid-cols-2">
           <Field label="Display name" htmlFor="pf-name" hint="Optional. Defaults to owner/repo.">

@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { Trash2 } from "lucide-react";
 import type { ProjectDetail } from "@sdlc-ai/shared";
@@ -6,7 +7,7 @@ import { Button } from "~/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "~/components/ui/dialog";
 import { Input } from "~/components/ui/input";
 import { Label } from "~/components/ui/label";
-import { useDeleteProject } from "~/lib/settings-query";
+import { cleanupDeletedProjectCaches, useDeleteProject } from "~/lib/settings-query";
 
 export interface DeleteProjectDialogProps {
   project: Pick<ProjectDetail, "id" | "name" | "slug">;
@@ -16,8 +17,9 @@ export interface DeleteProjectDialogProps {
 
 export function DeleteProjectDialog({ project, open, onOpenChange }: DeleteProjectDialogProps) {
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const [confirmSlug, setConfirmSlug] = useState("");
-  const mutation = useDeleteProject(project.id);
+  const mutation = useDeleteProject(project.id, project.slug);
   const matches = confirmSlug.trim() === project.slug;
 
   const handleOpenChange = (next: boolean) => {
@@ -76,9 +78,13 @@ export function DeleteProjectDialog({ project, open, onOpenChange }: DeleteProje
             disabled={!matches || mutation.isPending}
             onClick={() => {
               mutation.mutate(undefined, {
-                onSuccess: () => {
+                onSuccess: async () => {
                   onOpenChange(false);
-                  void navigate({ to: "/" });
+                  try {
+                    await navigate({ to: "/" });
+                  } finally {
+                    cleanupDeletedProjectCaches(queryClient, project.id, project.slug);
+                  }
                 },
               });
             }}

@@ -11,10 +11,13 @@
     "db:generate": "pnpm --filter @sdlc-ai/api db:generate",
     "db:migrate": "pnpm --filter @sdlc-ai/api db:migrate",
     "db:seed": "pnpm --filter @sdlc-ai/api db:seed",
+    "test:e2e": "playwright test --config e2e/playwright.config.ts",
     "sandbox:build": "node sandbox/build.mjs",
     "sandbox:smoke": "bash sandbox/smoke.sh"
   },
   "devDependencies": {
+    "@playwright/test": "1.62.1",
+    "@types/node": "^22.10.0",
     "typescript": "^5.7.0"
   }
 }

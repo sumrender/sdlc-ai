@@ -4,10 +4,9 @@ import type { BoardTask, EventType, SseMessage } from "@sdlc-ai/shared";
 import { useApi } from "./api-context";
 import { applyEventToTasks } from "./board";
 import { connectEventStream, type EventStreamStatus } from "./event-stream";
-import { projectsQueryKey } from "./settings-query";
+import { allTasksQueryKey, projectsQueryKey, tasksQueryKey } from "./query-keys";
 
-export const allTasksQueryKey = ["tasks"] as const;
-export const tasksQueryKey = (projectId: string) => ["tasks", projectId] as const;
+export { allTasksQueryKey, tasksQueryKey };
 
 export function useTasksQuery(projectId: string | undefined) {
   const { client } = useApi();

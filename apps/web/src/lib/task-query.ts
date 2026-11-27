@@ -2,12 +2,11 @@ import { useEffect, useState } from "react";
 import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import type { SseMessage, TaskDetail } from "@sdlc-ai/shared";
 import { useApi } from "./api-context";
-import { tasksQueryKey } from "./board-query";
 import { connectEventStream, type EventStreamStatus } from "./event-stream";
-import { projectsQueryKey } from "./settings-query";
+import { projectsQueryKey, taskQueryKey, tasksQueryKey } from "./query-keys";
 import { appendActivity, applyEventToDetail, type ActivityLine } from "./task-detail";
 
-export const taskQueryKey = (taskId: string) => ["task", taskId] as const;
+export { taskQueryKey };
 
 export function useTaskQuery(taskId: string) {
   const { client } = useApi();

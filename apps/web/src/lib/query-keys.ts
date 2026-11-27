@@ -1,0 +1,9 @@
+export const LAST_PROJECT_STORAGE_KEY = "sdlc:lastProjectSlug";
+
+export const projectsQueryKey = ["projects"] as const;
+export const projectSettingsQueryKey = (projectId: string) => ["project-settings", projectId] as const;
+
+export const allTasksQueryKey = ["tasks"] as const;
+export const tasksQueryKey = (projectId: string) => ["tasks", projectId] as const;
+
+export const taskQueryKey = (taskId: string) => ["task", taskId] as const;

@@ -1,0 +1,83 @@
+import { expect, test, type Locator } from "@playwright/test";
+import { attachRuntimeErrorMonitor } from "./helpers";
+
+interface ExpectedColumn {
+  id: string;
+  name: string;
+  kind: string;
+}
+
+async function assertBoardColumns(board: Locator, expected: readonly ExpectedColumn[]): Promise<void> {
+  const columns = board.locator('[data-testid^="kanban-column-"]');
+  await expect(columns).toHaveCount(expected.length);
+
+  for (let i = 0; i < expected.length; i += 1) {
+    const col = columns.nth(i);
+    const spec = expected[i]!;
+    await expect(col).toHaveAttribute("data-stage-id", spec.id);
+    await expect(col).toHaveAttribute("data-stage-kind", spec.kind);
+    await expect(col.locator("h2")).toHaveText(spec.name);
+  }
+}
+
+test.describe("Smoke navigation and dynamic project boards", () => {
+  test("navigates projects and renders distinct dynamic Kanban columns per project pipeline", async ({ page }) => {
+    const monitor = attachRuntimeErrorMonitor(page);
+
+    await page.goto("/");
+
+    const sidebar = page.locator("aside");
+    await expect(sidebar.getByRole("link", { name: /SDLC-AI Platform/i })).toBeVisible();
+    await expect(sidebar.getByRole("link", { name: /Read Punjabi/i })).toBeVisible();
+    await expect(sidebar.getByRole("link", { name: "New", exact: true })).toBeVisible();
+
+    // Navigate explicitly to sdlc-ai board (node-monorepo preset)
+    await sidebar.getByRole("link", { name: /SDLC-AI Platform/i }).click();
+    await expect(page).toHaveURL(/\/projects\/sdlc-ai\/?$/);
+    await expect(page.getByRole("heading", { level: 1, name: "SDLC-AI Platform" })).toBeVisible();
+    await expect(page.getByText(/sumrender\/sdlc-ai \(main\).*5 pipeline stages/)).toBeVisible();
+
+    const main = page.locator("main");
+    await assertBoardColumns(main, [
+      { id: "TODO", name: "To Do", kind: "TODO" },
+      { id: "planning", name: "Planning", kind: "PLANNING" },
+      { id: "development", name: "Development", kind: "DEVELOPMENT" },
+      { id: "verify-web", name: "E2E Verification", kind: "VERIFY_COMPONENT" },
+      { id: "agent-review", name: "Agent Review", kind: "AGENT_REVIEW" },
+      { id: "human-review", name: "Human Review", kind: "HUMAN_REVIEW" },
+      { id: "DONE", name: "Done", kind: "DONE" },
+    ]);
+
+    await expect(
+      page.getByTestId("kanban-column-TODO").getByText("Add pipeline stage duration metrics to task detail"),
+    ).toBeVisible();
+    await expect(
+      page.getByTestId("kanban-column-human-review").getByText("Harden secret redaction across internal proxy errors"),
+    ).toBeVisible();
+
+    // Switch to read-punjabi board (static-spa preset) and confirm columns change dynamically
+    await sidebar.getByRole("link", { name: /Read Punjabi/i }).click();
+    await expect(page).toHaveURL(/\/projects\/read-punjabi\/?$/);
+    await expect(page.getByRole("heading", { level: 1, name: "Read Punjabi" })).toBeVisible();
+    await expect(page.getByText(/sumrender\/read-punjabi \(main\).*5 pipeline stages/)).toBeVisible();
+
+    await assertBoardColumns(main, [
+      { id: "TODO", name: "To Do", kind: "TODO" },
+      { id: "planning", name: "Planning", kind: "PLANNING" },
+      { id: "development", name: "Development", kind: "DEVELOPMENT" },
+      { id: "verify-web", name: "Verify SPA", kind: "VERIFY_COMPONENT" },
+      { id: "agent-review", name: "Agent Review", kind: "AGENT_REVIEW" },
+      { id: "human-review", name: "Human Review", kind: "HUMAN_REVIEW" },
+      { id: "DONE", name: "Done", kind: "DONE" },
+    ]);
+
+    await expect(
+      page.getByTestId("kanban-column-TODO").getByText("Add keyboard shortcuts for Gurmukhi flashcards"),
+    ).toBeVisible();
+    await expect(
+      page.getByTestId("kanban-column-DONE").getByText("Add playback speed toggle to lesson audio"),
+    ).toBeVisible();
+
+    monitor.assertNoErrors();
+  });
+});

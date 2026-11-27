@@ -2,9 +2,10 @@ import { useEffect } from "react";
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { Plus } from "lucide-react";
 import { Button } from "~/components/ui/button";
+import { LAST_PROJECT_STORAGE_KEY } from "~/lib/query-keys";
 import { useProjectsQuery } from "~/lib/settings-query";
 
-export const LAST_PROJECT_STORAGE_KEY = "sdlc:lastProjectSlug";
+export { LAST_PROJECT_STORAGE_KEY };
 
 export const Route = createFileRoute("/")({
   component: IndexRedirectPage,

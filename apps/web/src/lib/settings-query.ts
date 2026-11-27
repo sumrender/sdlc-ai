@@ -1,25 +1,60 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import type {
+  BoardTask,
   CreateProjectInputRaw,
   InspectRepoInput,
   ProjectSettings,
+  ProjectSummary,
   TestConnectionInput,
   UpdateProjectInputRaw,
   UpsertSecretInput,
 } from "@sdlc-ai/shared";
 import { useApi } from "./api-context";
+import {
+  LAST_PROJECT_STORAGE_KEY,
+  projectSettingsQueryKey,
+  projectsQueryKey,
+  taskQueryKey,
+  tasksQueryKey,
+} from "./query-keys";
 
-export const projectsQueryKey = ["projects"] as const;
-export const projectSettingsQueryKey = (projectId: string) => ["project-settings", projectId] as const;
+export { projectSettingsQueryKey, projectsQueryKey };
 
 function cacheProjectSettings(
-  queryClient: ReturnType<typeof useQueryClient>,
+  queryClient: QueryClient,
   settings: ProjectSettings,
   previousKey?: string,
 ) {
   if (previousKey) queryClient.setQueryData(projectSettingsQueryKey(previousKey), settings);
   queryClient.setQueryData(projectSettingsQueryKey(settings.project.id), settings);
   queryClient.setQueryData(projectSettingsQueryKey(settings.project.slug), settings);
+}
+
+/**
+ * Removes all React Query cache entries belonging to a deleted project (its settings
+ * by both ID and slug, its board task list, and any cached individual task details).
+ * Pass `type: "inactive"` while a route observing the project is still mounted so active
+ * observers do not immediately re-fetch and hit 404 before navigation unmounts them.
+ */
+export function cleanupDeletedProjectCaches(
+  queryClient: QueryClient,
+  projectId: string,
+  projectSlug?: string,
+  filter: { type?: "active" | "inactive" | "all" } = {},
+): void {
+  const resolvedSlug =
+    projectSlug ?? queryClient.getQueryData<ProjectSettings>(projectSettingsQueryKey(projectId))?.project.slug;
+  const cachedTasks = queryClient.getQueryData<BoardTask[]>(tasksQueryKey(projectId));
+  if (cachedTasks) {
+    for (const task of cachedTasks) {
+      queryClient.removeQueries({ queryKey: taskQueryKey(task.id), ...filter });
+    }
+  }
+  queryClient.removeQueries({ queryKey: tasksQueryKey(projectId), ...filter });
+  queryClient.removeQueries({ queryKey: projectSettingsQueryKey(projectId), ...filter });
+  if (resolvedSlug) {
+    queryClient.removeQueries({ queryKey: projectSettingsQueryKey(resolvedSlug), ...filter });
+  }
 }
 
 export function useProjectsQuery() {
@@ -106,15 +141,33 @@ export function useRestoreProject(projectId: string) {
 }
 
 /** DELETE /projects/:projectId: permanently delete a project and its tasks. */
-export function useDeleteProject(projectId: string) {
+export function useDeleteProject(projectId: string, projectSlug?: string) {
   const { client } = useApi();
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: () => client.deleteProject(projectId),
     onSuccess: () => {
-      queryClient.removeQueries({ queryKey: projectSettingsQueryKey(projectId) });
+      const resolvedSlug =
+        projectSlug ?? queryClient.getQueryData<ProjectSettings>(projectSettingsQueryKey(projectId))?.project.slug;
+
+      if (typeof window !== "undefined" && resolvedSlug) {
+        if (window.localStorage.getItem(LAST_PROJECT_STORAGE_KEY) === resolvedSlug) {
+          window.localStorage.removeItem(LAST_PROJECT_STORAGE_KEY);
+        }
+      }
+
+      queryClient.setQueryData<ProjectSummary[]>(projectsQueryKey, (prev) =>
+        prev ? prev.filter((p) => p.id !== projectId && (!resolvedSlug || p.slug !== resolvedSlug)) : prev,
+      );
+
+      void queryClient.cancelQueries({ queryKey: projectSettingsQueryKey(projectId) });
+      if (resolvedSlug) {
+        void queryClient.cancelQueries({ queryKey: projectSettingsQueryKey(resolvedSlug) });
+      }
+      void queryClient.cancelQueries({ queryKey: tasksQueryKey(projectId) });
+
+      cleanupDeletedProjectCaches(queryClient, projectId, resolvedSlug, { type: "inactive" });
       void queryClient.invalidateQueries({ queryKey: projectsQueryKey });
-      void queryClient.invalidateQueries({ queryKey: ["project-settings"] });
     },
   });
 }
