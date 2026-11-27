@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { DEFAULT_RUNTIME_IMAGE } from "@sdlc-ai/shared";
 import { z } from "zod";
 
 for (const candidate of [path.resolve(process.cwd(), ".env"), path.resolve(process.cwd(), "../../.env")]) {
@@ -38,7 +39,8 @@ export const EnvSchema = z.object({
     blankToUndefined,
     z.enum(["local-docker", "docker", "ecs", "fake"]).default("local-docker"),
   ),
-  SANDBOX_IMAGE: withDefault("sdlc-ai-sandbox:local"),
+  RUNTIME_IMAGE: withDefault("sdlc-ai-runtime:local"),
+  SANDBOX_IMAGE: withDefault(DEFAULT_RUNTIME_IMAGE),
   DOCKER_BIN: withDefault("docker"),
   ARTIFACTS_DIR: withDefault("./artifacts"),
   S3_ARTIFACTS_BUCKET: optional(),

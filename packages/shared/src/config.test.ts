@@ -2,8 +2,12 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { describe, it } from "node:test";
 import {
+  DEFAULT_RUNTIME_IMAGE,
   ProjectConfigV3Schema,
   ProjectSlugSchema,
+  RequiredBinSchema,
+  ToolchainNameSchema,
+  ToolchainVersionSchema,
   extractSecretRefs,
   hashProjectConfig,
   slugifyProject,
@@ -71,7 +75,9 @@ describe("Real target repository configs (7 repos)", () => {
       meme: {
         version: 3,
         runtime: {
-          image: "sdlc-ai-sandbox:dotnet8",
+          image: DEFAULT_RUNTIME_IMAGE,
+          toolchains: { dotnet: "8" },
+          requireBins: ["dotnet", "node", "npm"],
           sidecars: [
             {
               name: "postgres",
@@ -578,6 +584,53 @@ describe("ProjectConfigV3Schema validation rules", () => {
       }),
     );
     assert.equal(nonHttpUrl.success, false);
+  });
+
+  it("validates runtime.toolchains and runtime.requireBins and rejects injection/traversal payloads", () => {
+    const valid = ProjectConfigV3Schema.parse(
+      minimalConfig({
+        runtime: {
+          toolchains: {
+            dotnet: "8",
+            pnpm: "9.15.0",
+            "npm:typescript": "5.7.0",
+            "ubi:sharkdp/bat": "latest",
+          },
+          requireBins: ["dotnet", "node", "g++", "python3.12"],
+        },
+      }),
+    );
+    assert.equal(valid.runtime.image, DEFAULT_RUNTIME_IMAGE);
+    assert.deepEqual(valid.runtime.toolchains, {
+      dotnet: "8",
+      pnpm: "9.15.0",
+      "npm:typescript": "5.7.0",
+      "ubi:sharkdp/bat": "latest",
+    });
+    assert.deepEqual(valid.runtime.requireBins, ["dotnet", "node", "g++", "python3.12"]);
+
+    for (const badName of ["", "dotnet\n[evil]", 'bad"key', "../dotnet", "foo..bar", "-flag", "has space", "a;id"]) {
+      assert.equal(ToolchainNameSchema.safeParse(badName).success, false, `Expected toolchain name "${badName}" to fail`);
+      const res = ProjectConfigV3Schema.safeParse(minimalConfig({ runtime: { toolchains: { [badName]: "1.0.0" } } }));
+      assert.equal(res.success, false, `Expected config with toolchain name "${badName}" to fail`);
+    }
+
+    for (const badVersion of ["", '8"\n[evil]', "1..2", "../8", "-8", "8;id", "8 0", "latest$x"]) {
+      assert.equal(ToolchainVersionSchema.safeParse(badVersion).success, false, `Expected version "${badVersion}" to fail`);
+      const res = ProjectConfigV3Schema.safeParse(minimalConfig({ runtime: { toolchains: { dotnet: badVersion } } }));
+      assert.equal(res.success, false, `Expected config with toolchain version "${badVersion}" to fail`);
+    }
+
+    for (const badBin of ["", "git;rm -rf /", "../git", "foo..bar", "/usr/bin/git", "-v", "git\nid", "$(whoami)"]) {
+      assert.equal(RequiredBinSchema.safeParse(badBin).success, false, `Expected requireBin "${badBin}" to fail`);
+      const res = ProjectConfigV3Schema.safeParse(minimalConfig({ runtime: { requireBins: [badBin] } }));
+      assert.equal(res.success, false, `Expected config with requireBin "${badBin}" to fail`);
+    }
+
+    for (const badImg of ["", "   ", "--privileged", "ubuntu:24.04\nEVIL", "ubuntu 24.04"]) {
+      const res = ProjectConfigV3Schema.safeParse(minimalConfig({ runtime: { image: badImg } }));
+      assert.equal(res.success, false, `Expected runtime.image "${badImg}" to fail`);
+    }
   });
 });
 

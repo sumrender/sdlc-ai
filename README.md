@@ -43,17 +43,19 @@ the web app.
 ## Real runs
 
 ```sh
-pnpm sandbox:build                 # build sdlc-ai-sandbox:local (auto-picks Dockerfile.windows on Windows)
-OPENCODE_API_KEY=... pnpm sandbox:smoke   # verify the image once per change
+pnpm sandbox:build                        # build sdlc-ai-runtime:local (universal init-container runtime)
+OPENCODE_API_KEY=... pnpm sandbox:smoke   # verify runtime injection into stock images
 ```
+
+Worker runs launch into any stock container image (`runtime.image`, defaulting to `mcr.microsoft.com/playwright:v1.62.1-noble`) by injecting `sdlc-ai-runtime:local` via an ephemeral init-container volume (`/opt/sdlc-runtime`), running fail-fast preflight (`git`, `mise` toolchains from `runtime.toolchains`, and `runtime.requireBins`), and executing `@sdlc-ai/worker-agent`.
 
 Then configure `SECRETS_ENCRYPTION_KEY` (32-byte key via `openssl rand -hex 32`), `OPENCODE_API_KEY`, and `SDLC_FAKES=false` in `.env`, run `pnpm dev`, and create/edit Projects directly from the web UI (`/projects/new` and Project Settings) with per-project GitHub tokens and deploy secrets.
 
 ## Project config & encrypted secrets
 
-Projects (slug, repository, setup/checks/unit-test/E2E manifest, deploy targets, provider IDs, optional model/sandbox overrides) are stored in PostgreSQL and managed directly from the UI via CRUD endpoints (`POST /projects`, `PATCH /projects/:projectId`, archive/restore, permanent delete). Each Task snapshots its project's manifest at Start so mid-flight edits do not mutate running Tasks, and updating a project selectively clears warm sandbox containers for that project.
+Projects (slug, repository, setup/checks/unit-test/E2E manifest, `runtime.image` / `runtime.toolchains` / `runtime.requireBins`, deploy targets, provider IDs, optional model overrides) are stored in PostgreSQL and managed directly from the UI via CRUD endpoints (`POST /projects`, `PATCH /projects/:projectId`, archive/restore, permanent delete). Each Task snapshots its project's manifest at Start so mid-flight edits do not mutate running Tasks.
 
-Per-project credentials (`GITHUB_TOKEN`, `RENDER_API_KEY`, `CF_API_TOKEN`, `CF_ACCOUNT_ID`, plus custom secrets referenced via `{ env: "NAME" }` in unit tests/E2E) live in the `project_secrets` table encrypted with AES-256-GCM using `SECRETS_ENCRYPTION_KEY` (with optional `SECRETS_ENCRYPTION_KEY_PREVIOUS` for key rotation). Global infrastructure settings stay in `.env` (`DATABASE_URL`, `SECRETS_ENCRYPTION_KEY`, `OPENCODE_API_KEY`, `MAX_GLOBAL_CONCURRENT_TASKS`, `SANDBOX_IMAGE`); see `.env.example`.
+Per-project credentials (`GITHUB_TOKEN`, `RENDER_API_KEY`, `CF_API_TOKEN`, `CF_ACCOUNT_ID`, plus custom secrets referenced via `${{ secrets.NAME }}` in unit tests/E2E) live in the `project_secrets` table encrypted with AES-256-GCM using `SECRETS_ENCRYPTION_KEY` (with optional `SECRETS_ENCRYPTION_KEY_PREVIOUS` for key rotation). Global infrastructure settings stay in `.env` (`DATABASE_URL`, `SECRETS_ENCRYPTION_KEY`, `OPENCODE_API_KEY`, `MAX_GLOBAL_CONCURRENT_TASKS`, `RUNTIME_IMAGE`, `SANDBOX_IMAGE`); see `.env.example`.
 
 ### Residual risks (accepted)
 

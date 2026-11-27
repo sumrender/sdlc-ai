@@ -62,9 +62,15 @@ export const CommandSpecSchema = z.object({
 });
 export type CommandSpec = z.infer<typeof CommandSpecSchema>;
 
+export const ContainerImageSchema = z
+  .string()
+  .trim()
+  .min(1, "Container image must not be empty")
+  .refine((val) => !/[\s\0]/.test(val) && !val.startsWith("-"), "Invalid container image name");
+
 export const SidecarSchema = z.object({
   name: SlugSchema,
-  image: z.string().min(1),
+  image: ContainerImageSchema,
   ports: z.array(z.number().int().min(1).max(65535)).min(1),
   env: z.record(z.string()).default({}),
   command: z.array(z.string()).optional(),
@@ -335,6 +341,41 @@ const ProviderSecretRefSchema = z
     "apiKeySecret must be a secret name or ${{ secrets.NAME }} template",
   );
 
+export const DEFAULT_RUNTIME_IMAGE = "mcr.microsoft.com/playwright:v1.62.1-noble";
+
+export const ToolchainNameSchema = z
+  .string()
+  .min(1)
+  .max(128)
+  .regex(
+    /^[A-Za-z0-9][A-Za-z0-9_.:/@-]{0,127}$/,
+    "Toolchain name must start with an alphanumeric character and contain only letters, digits, or _ . : / @ -",
+  )
+  .refine((val) => !val.includes(".."), 'Toolchain name must not contain ".."');
+export type ToolchainName = z.infer<typeof ToolchainNameSchema>;
+
+export const ToolchainVersionSchema = z
+  .string()
+  .min(1)
+  .max(64)
+  .regex(
+    /^[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}$/,
+    "Toolchain version must start with an alphanumeric character and contain only letters, digits, or _ . + -",
+  )
+  .refine((val) => !val.includes(".."), 'Toolchain version must not contain ".."');
+export type ToolchainVersion = z.infer<typeof ToolchainVersionSchema>;
+
+export const RequiredBinSchema = z
+  .string()
+  .min(1)
+  .max(64)
+  .regex(
+    /^[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}$/,
+    "Required binary name must start with an alphanumeric character and contain only letters, digits, or _ . + -",
+  )
+  .refine((val) => !val.includes(".."), 'Required binary name must not contain ".."');
+export type RequiredBin = z.infer<typeof RequiredBinSchema>;
+
 export const ProjectConfigV3Schema = z
   .object({
     version: z.literal(3),
@@ -347,7 +388,9 @@ export const ProjectConfigV3Schema = z
       .default({}),
     runtime: z
       .object({
-        image: z.string().min(1).default("sdlc-ai-sandbox:local"),
+        image: ContainerImageSchema.default(DEFAULT_RUNTIME_IMAGE),
+        toolchains: z.record(ToolchainNameSchema, ToolchainVersionSchema).default({}),
+        requireBins: z.array(RequiredBinSchema).default([]),
         resources: z
           .object({
             cpu: z.number().int().min(1).max(16).default(2),

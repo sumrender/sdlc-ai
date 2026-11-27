@@ -7,7 +7,7 @@ import { bus } from "./events/bus.js";
 import { createDeps } from "./pipeline/deps.js";
 import { WorkflowService } from "./pipeline/workflow.js";
 import { createApp } from "./routes/app.js";
-import { checkSandboxImage } from "./sandbox/image-stamp.js";
+import { checkRuntimeImage } from "./sandbox/image-stamp.js";
 
 const DEPLOY_POLL_MS = 5_000;
 const RECONCILE_INTERVAL_MS = 10_000;
@@ -66,17 +66,11 @@ async function main(): Promise<void> {
   }
 
   if (!env.SDLC_FAKES && isDockerExecutionPlane(env.EXECUTION_PLANE)) {
-    const checkedImages = new Set<string>();
-    for (const p of dbProjects) {
-      const runtime = await deps.registry.forProject(p.id);
-      if (checkedImages.has(runtime.sandboxImage)) continue;
-      checkedImages.add(runtime.sandboxImage);
-      const image = await checkSandboxImage(runtime.sandboxImage, env.DOCKER_BIN);
-      if (image.ok) {
-        console.log(`[api] sandbox image ${runtime.sandboxImage} compatible with v3 worker-agent`);
-      } else {
-        console.warn(`[api] SANDBOX IMAGE WARNING (${runtime.sandboxImage}) — ${image.warning}`);
-      }
+    const runtimeImg = await checkRuntimeImage(env.RUNTIME_IMAGE, env.DOCKER_BIN);
+    if (runtimeImg.ok) {
+      console.log(`[api] runtime image ${env.RUNTIME_IMAGE} is up to date`);
+    } else {
+      console.warn(`[api] RUNTIME IMAGE WARNING (${env.RUNTIME_IMAGE}) — ${runtimeImg.warning}`);
     }
   }
 
@@ -107,6 +101,7 @@ async function main(): Promise<void> {
     server.close();
     void (async () => {
       try {
+        await workflow.flushAllPendingStops();
         await deps.executionPlane.sweepOrphans(new Set());
       } catch {
         // Ignore best-effort shutdown sweep errors.

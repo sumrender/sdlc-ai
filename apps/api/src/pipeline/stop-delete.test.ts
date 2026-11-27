@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { stopAvailability } from "@sdlc-ai/shared";
+import { DEFAULT_RUNTIME_IMAGE, stopAvailability } from "@sdlc-ai/shared";
 import { FakeExecutionPlane } from "../fakes/index.js";
 
 process.env.DATABASE_URL ??= "postgres://sdlc:sdlc@127.0.0.1:5432/sdlc_test";
@@ -38,7 +38,7 @@ describe("FakeExecutionPlane stop and sweepOrphans lifecycle", () => {
       projectSlug: "demo",
       stageId: "planning",
       stageKind: "PLANNING",
-      image: "sdlc-ai-sandbox:local",
+      image: DEFAULT_RUNTIME_IMAGE,
       resources: { cpu: 2, memoryMb: 4096 },
       sidecars: [],
       env: {},
@@ -64,7 +64,7 @@ describe("FakeExecutionPlane stop and sweepOrphans lifecycle", () => {
       projectSlug: "demo",
       stageId: "planning",
       stageKind: "PLANNING",
-      image: "sdlc-ai-sandbox:local",
+      image: DEFAULT_RUNTIME_IMAGE,
       resources: { cpu: 2, memoryMb: 4096 },
       sidecars: [],
       env: {},
@@ -79,7 +79,7 @@ describe("FakeExecutionPlane stop and sweepOrphans lifecycle", () => {
       projectSlug: "demo",
       stageId: "planning",
       stageKind: "PLANNING",
-      image: "sdlc-ai-sandbox:local",
+      image: DEFAULT_RUNTIME_IMAGE,
       resources: { cpu: 2, memoryMb: 4096 },
       sidecars: [],
       env: {},

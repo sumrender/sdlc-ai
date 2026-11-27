@@ -201,6 +201,7 @@ export async function deleteProjectRecord(
         }
       }
     }
+    await workflow.flushPendingStopsForTask(t.id);
     await deps.artifacts.deletePrefix(`tasks/${t.id}/`).catch(() => undefined);
     workflow.dropTaskState(t.id);
     deps.bus.unbindTask(t.id);

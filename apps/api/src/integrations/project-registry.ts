@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { asc, eq } from "drizzle-orm";
 import {
+  DEFAULT_RUNTIME_IMAGE,
   ProjectConfigV3Schema,
   type DeployProviderKind,
   type ProjectConfigV3,
@@ -192,7 +193,7 @@ export class ProjectRegistry {
     configSignature: string,
   ): Omit<ProjectRuntime, "project"> {
     const config = ProjectConfigV3Schema.parse(project.config);
-    const sandboxImage = config.runtime.image || this.options.env.SANDBOX_IMAGE;
+    const sandboxImage = config.runtime.image.trim() || this.options.env.SANDBOX_IMAGE || DEFAULT_RUNTIME_IMAGE;
     const models = {
       developer: config.agent.models.developer || this.options.env.MODEL_DEVELOPER,
       fast: config.agent.models.fast || this.options.env.MODEL_FAST,

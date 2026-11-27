@@ -1,59 +1,35 @@
-// Shell-proof sandbox image build:
+// Shell-proof runtime image build:
 // - Builds `@sdlc-ai/worker-agent` and copies `dist/worker-agent.mjs` to `sandbox/.build/worker-agent.mjs`.
-// - Supports `--flavor <name>` (e.g. `--flavor dotnet8` -> `Dockerfile.dotnet8` and `sdlc-ai-sandbox:dotnet8`).
-// - Explicit `DOCKERFILE` and `SANDBOX_IMAGE` env vars always override defaults.
-// - Stamps `sdlc.dockerfile-sha` and `sdlc.worker-sha` labels onto the image.
-// Usage: node sandbox/build.mjs [--flavor <name>]
+// - Builds `sandbox/Dockerfile.runtime` as `process.env.RUNTIME_IMAGE ?? "sdlc-ai-runtime:local"`.
+// - Stamps `sdlc.dockerfile-sha` = sha256(Dockerfile.runtime + "\n---\n" + bootstrap.sh) and `sdlc.worker-sha`.
+// Usage: node sandbox/build.mjs
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { selectDockerfile } from "./select-dockerfile.mjs";
 
-/** Label key holding the sha256 of the Dockerfile the image was built from. */
+/** Label key holding the sha256 of Dockerfile.runtime + bootstrap.sh. */
 export const DOCKERFILE_SHA_LABEL = "sdlc.dockerfile-sha";
 /** Label key holding the sha256 of the bundled worker-agent.mjs copied into the image. */
 export const WORKER_SHA_LABEL = "sdlc.worker-sha";
 
-function parseFlavorArg(argv) {
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (arg === "--flavor") {
-      const next = argv[i + 1];
-      if (!next || next.startsWith("-")) {
-        console.error("ERROR: --flavor requires a flavor name (e.g. --flavor dotnet8)");
-        process.exit(1);
-      }
-      return next;
-    }
-    if (arg?.startsWith("--flavor=")) {
-      const val = arg.slice("--flavor=".length);
-      if (!val) {
-        console.error("ERROR: --flavor requires a non-empty flavor name");
-        process.exit(1);
-      }
-      return val;
-    }
-  }
-  return null;
-}
-
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "..");
-const flavor = parseFlavorArg(process.argv.slice(2));
 
-const defaultDockerfile = flavor ? `Dockerfile.${flavor}` : selectDockerfile();
-const defaultImage = flavor ? `sdlc-ai-sandbox:${flavor}` : "sdlc-ai-sandbox:local";
-
-const file = process.env.DOCKERFILE ?? defaultDockerfile;
-const image = process.env.SANDBOX_IMAGE ?? defaultImage;
+const image = process.env.RUNTIME_IMAGE ?? "sdlc-ai-runtime:local";
 const docker = process.env.DOCKER_BIN ?? "docker";
 const pnpm = process.env.PNPM_BIN ?? "pnpm";
 
-const dockerfile = path.join(here, file);
+const dockerfile = path.join(here, "Dockerfile.runtime");
+const bootstrap = path.join(here, "bootstrap.sh");
+
 if (!fs.existsSync(dockerfile)) {
-  console.error(`ERROR: Dockerfile not found at ${dockerfile}`);
+  console.error(`ERROR: Dockerfile.runtime not found at ${dockerfile}`);
+  process.exit(1);
+}
+if (!fs.existsSync(bootstrap)) {
+  console.error(`ERROR: bootstrap.sh not found at ${bootstrap}`);
   process.exit(1);
 }
 
@@ -77,11 +53,15 @@ const stagedWorker = path.join(buildDir, "worker-agent.mjs");
 fs.mkdirSync(buildDir, { recursive: true });
 fs.copyFileSync(workerDist, stagedWorker);
 
-const dockerfileSha = createHash("sha256").update(fs.readFileSync(dockerfile)).digest("hex");
+const dockerfileSha = createHash("sha256")
+  .update(fs.readFileSync(dockerfile))
+  .update("\n---\n")
+  .update(fs.readFileSync(bootstrap))
+  .digest("hex");
 const workerSha = createHash("sha256").update(fs.readFileSync(stagedWorker)).digest("hex");
 
 console.log(
-  `==> building ${image} (sandbox/${file}, ${DOCKERFILE_SHA_LABEL}=${dockerfileSha.slice(0, 12)}, ${WORKER_SHA_LABEL}=${workerSha.slice(0, 12)})`,
+  `==> building ${image} (sandbox/Dockerfile.runtime, ${DOCKERFILE_SHA_LABEL}=${dockerfileSha.slice(0, 12)}, ${WORKER_SHA_LABEL}=${workerSha.slice(0, 12)})`,
 );
 const result = spawnSync(
   docker,

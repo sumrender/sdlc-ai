@@ -41,7 +41,10 @@ export function createDeps(overrides: Partial<Deps> = {}): Deps {
   } else if (env.SDLC_FAKES || env.EXECUTION_PLANE === "fake") {
     executionPlane = new FakeExecutionPlane();
   } else if (isDockerExecutionPlane(env.EXECUTION_PLANE)) {
-    executionPlane = new LocalDockerExecutor({ dockerBin: env.DOCKER_BIN });
+    executionPlane = new LocalDockerExecutor({
+      dockerBin: env.DOCKER_BIN,
+      runtimeImage: env.RUNTIME_IMAGE,
+    });
   } else {
     throw new Error(`Execution plane "${env.EXECUTION_PLANE}" is not configured in this build`);
   }

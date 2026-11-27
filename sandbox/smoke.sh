@@ -1,85 +1,111 @@
 #!/usr/bin/env bash
-# Manual smoke test for the Sandbox runtime image. Run once after building the image and
-# whenever the Dockerfile or worker-agent changes:
-#
-#   GITHUB_TOKEN=... OPENCODE_API_KEY=... sandbox/smoke.sh
-# (GITHUB_TOKEN is required for private repos; mirrors the API's auth-header clone)
+# Smoke test for the universal init-container runtime image (sdlc-ai-runtime:local)
+# and runtime injection across Playwright/Ubuntu, Debian slim, and Alpine stock images.
 set -euo pipefail
 
-# Git Bash on Windows rewrites arguments that look like POSIX paths (e.g. -w /workspace); disable that.
 export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'
 
 HERE="$(cd "$(dirname "$0")" && (pwd -W 2>/dev/null || pwd))"
-IMAGE="${SANDBOX_IMAGE:-sdlc-ai-sandbox:local}"
-# Auto-pick the Dockerfile variant for the host OS; explicit DOCKERFILE wins.
-if [ -z "${DOCKERFILE:-}" ]; then DOCKERFILE="$(node "$HERE/select-dockerfile.mjs")"; fi
-REPO="${SMOKE_REPO:-https://github.com/${GITHUB_OWNER:-sumrender}/${GITHUB_REPO:-read-punjabi}.git}"
+RUNTIME_IMAGE="${RUNTIME_IMAGE:-sdlc-ai-runtime:local}"
 MODEL="${MODEL_FAST:-muse-spark-1.3-contributor-free}"
-NAME="sdlc-smoke-$$"
+VOL="sdlc-rt-smoke-$$"
+PW_NAME="sdlc-smoke-pw-$$"
+DEB_NAME="sdlc-smoke-deb-$$"
+ALP_NAME="sdlc-smoke-alp-$$"
 
-cleanup() { docker rm -f "$NAME" >/dev/null 2>&1 || true; }
+cleanup() {
+  docker rm -f "$PW_NAME" "$DEB_NAME" "$ALP_NAME" >/dev/null 2>&1 || true
+  docker volume rm -f "$VOL" >/dev/null 2>&1 || true
+}
 trap cleanup EXIT
 
-echo "==> building $IMAGE"
-# Via build.mjs so the image gets sdlc.dockerfile-sha, sdlc.worker-sha, and bundled worker-agent.mjs.
-DOCKERFILE="$DOCKERFILE" SANDBOX_IMAGE="$IMAGE" node "$HERE/build.mjs"
+echo "==> building $RUNTIME_IMAGE"
+RUNTIME_IMAGE="$RUNTIME_IMAGE" node "$HERE/build.mjs"
 
-echo "==> starting sandbox $NAME"
-docker run -d --rm --name "$NAME" \
-  -v sdlc-ai-cache:/cache \
-  -v sdlc-ai-opencode:/root/.local/share/opencode \
-  -w /workspace "$IMAGE" sleep infinity >/dev/null
+echo "==> checking runtime image labels"
+RT_LABEL="$(docker image inspect --format '{{index .Config.Labels "sdlc.runtime"}}' "$RUNTIME_IMAGE")"
+test "$RT_LABEL" = "true" || { echo "FATAL: $RUNTIME_IMAGE missing sdlc.runtime=true (got: $RT_LABEL)" >&2; exit 1; }
+docker image inspect --format '{{index .Config.Labels "sdlc.dockerfile-sha"}}' "$RUNTIME_IMAGE" \
+  | grep -Eq '^[0-9a-f]{64}$' || { echo "FATAL: $RUNTIME_IMAGE missing sdlc.dockerfile-sha label" >&2; exit 1; }
+docker image inspect --format '{{index .Config.Labels "sdlc.worker-sha"}}' "$RUNTIME_IMAGE" \
+  | grep -Eq '^[0-9a-f]{64}$' || { echo "FATAL: $RUNTIME_IMAGE missing sdlc.worker-sha label" >&2; exit 1; }
 
-echo "==> toolchain (image provides git/node/pnpm/opencode/worker-agent)"
-docker exec "$NAME" bash -c 'git --version && node --version && pnpm --version && opencode --version'
+echo "==> populating ephemeral runtime volume $VOL via init container"
+docker volume create "$VOL" >/dev/null
+docker run --rm --user 0 --entrypoint /bin/sh -v "${VOL}:/target" "$RUNTIME_IMAGE" \
+  -c 'cp -a /opt/sdlc-runtime/. /target/'
 
-echo "==> worker-agent binary"
-docker exec "$NAME" node /opt/sdlc-worker/worker-agent.mjs --version
+echo "==> 1/3 smoke-testing injection into mcr.microsoft.com/playwright:v1.62.1-noble"
+docker run -d --rm --name "$PW_NAME" --user 0 \
+  -v "${VOL}:/opt/sdlc-runtime:ro" \
+  --entrypoint /bin/sh \
+  mcr.microsoft.com/playwright:v1.62.1-noble \
+  /opt/sdlc-runtime/bin/bootstrap sleep infinity >/dev/null
 
-# CHROME_BIN is what makes Karma's `ng test --browsers=ChromeHeadless` work in the Sandbox.
-echo "==> CHROME_BIN (Karma ChromeHeadless)"
-docker exec "$NAME" bash -c '
+docker exec "$PW_NAME" bash -lc '
   set -eu
-  test -n "${CHROME_BIN:-}" || { echo "CHROME_BIN is empty" >&2; exit 1; }
-  test -x "$CHROME_BIN" || { echo "CHROME_BIN=$CHROME_BIN is not executable" >&2; exit 1; }
-  echo "CHROME_BIN=$CHROME_BIN -> $(readlink -f /opt/chrome)"
-  "$CHROME_BIN" --version | grep -Eiq "chrom(e|ium) [0-9]+\." || { echo "$CHROME_BIN --version did not report a Chrome version" >&2; exit 1; }
+  git --version
+  NODE_BIN="$(command -v node)"
+  echo "node -> $NODE_BIN ($(node --version))"
+  test "$NODE_BIN" = "/usr/bin/node" || { echo "FATAL: expected /usr/bin/node, got $NODE_BIN" >&2; exit 1; }
+  opencode --version
+  mise --version
+  /opt/sdlc-runtime/internal/node /opt/sdlc-runtime/worker-agent.mjs --version
+  test -n "${CHROME_BIN:-}" || { echo "FATAL: CHROME_BIN is empty" >&2; exit 1; }
+  test -x "$CHROME_BIN" || { echo "FATAL: CHROME_BIN=$CHROME_BIN is not executable" >&2; exit 1; }
+  "$CHROME_BIN" --version | grep -Eiq "chrom(e|ium) [0-9]+\." || { echo "FATAL: $CHROME_BIN --version failed" >&2; exit 1; }
   "$CHROME_BIN" --version
+  bash -lc "command -v opencode >/dev/null && command -v mise >/dev/null"
+  PATH=/usr/bin:/bin bash -c "command -v opencode >/dev/null && command -v mise >/dev/null"
+  su -s /bin/sh nobody -c "test -r /opt/sdlc-runtime/worker-agent.mjs && /opt/sdlc-runtime/internal/node /opt/sdlc-runtime/worker-agent.mjs --version >/dev/null"
 '
-
-echo "==> image labels (compatibility & build stamps)"
-COMPAT_LABEL="$(docker image inspect --format '{{index .Config.Labels "sdlc.compatible"}}' "$IMAGE")"
-test "$COMPAT_LABEL" = "true" || { echo "image $IMAGE is missing sdlc.compatible=true label (got: $COMPAT_LABEL)" >&2; exit 1; }
-docker image inspect --format '{{index .Config.Labels "sdlc.dockerfile-sha"}}' "$IMAGE" \
-  | grep -Eq '^[0-9a-f]{64}$' || { echo "image $IMAGE is missing the sdlc.dockerfile-sha label" >&2; exit 1; }
-docker image inspect --format '{{index .Config.Labels "sdlc.worker-sha"}}' "$IMAGE" \
-  | grep -Eq '^[0-9a-f]{64}$' || { echo "image $IMAGE is missing the sdlc.worker-sha label" >&2; exit 1; }
-
-echo "==> cloning $REPO"
-if [ -n "${GITHUB_TOKEN:-}" ]; then
-  AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')"
-  docker exec "$NAME" git -c "http.extraheader=$AUTH_HEADER" clone --quiet --depth 1 "$REPO" /workspace
-else
-  docker exec "$NAME" git clone --quiet --depth 1 "$REPO" /workspace
-fi
-
-echo "==> trivial command"
-docker exec -w /workspace "$NAME" bash -c 'ls -1 | head -20 && echo smoke-ok > /workspace/smoke.txt'
 
 if [ -n "${OPENCODE_API_KEY:-}" ]; then
   echo "==> trivial opencode run (model opencode/$MODEL)"
   echo 'Reply with exactly the text SMOKE_OK and nothing else.' \
-    | docker exec -i -w /workspace -e OPENCODE_API_KEY "$NAME" \
-        opencode run --format json --model "opencode/$MODEL" \
+    | docker exec -i -w /workspace -e OPENCODE_API_KEY "$PW_NAME" \
+        bash -lc "opencode run --format json --model \"opencode/$MODEL\"" \
     | tee /dev/stderr | grep -q 'SMOKE_OK'
 else
   echo "==> OPENCODE_API_KEY not set; skipping opencode run"
 fi
 
-echo "==> copying a file out"
-OUT="$(mktemp -d)"
-docker cp "$NAME:/workspace/smoke.txt" "$OUT/"
-test "$(cat "$OUT/smoke.txt")" = "smoke-ok"
-rm -rf "$OUT"
+echo "==> 2/3 smoke-testing injection into debian:bookworm-slim"
+docker run -d --rm --name "$DEB_NAME" --user 0 \
+  -v "${VOL}:/opt/sdlc-runtime:ro" \
+  --entrypoint /bin/sh \
+  debian:bookworm-slim \
+  /opt/sdlc-runtime/bin/bootstrap sleep infinity >/dev/null
+
+docker exec "$DEB_NAME" sh -lc '
+  set -eu
+  opencode --version
+  mise --version
+  /opt/sdlc-runtime/internal/node /opt/sdlc-runtime/worker-agent.mjs --version
+  ! command -v git >/dev/null 2>&1 || { echo "FATAL: expected git to be absent in debian:bookworm-slim" >&2; exit 1; }
+  bash -lc "command -v opencode >/dev/null && command -v mise >/dev/null"
+'
+
+echo "==> 3/3 smoke-testing injection into alpine:3.21"
+docker run -d --rm --name "$ALP_NAME" --user 0 \
+  -v "${VOL}:/opt/sdlc-runtime:ro" \
+  --entrypoint /bin/sh \
+  alpine:3.21 \
+  /opt/sdlc-runtime/bin/bootstrap sleep infinity >/dev/null
+
+docker exec "$ALP_NAME" sh -lc '
+  set -eu
+  for loader in /lib/ld-musl-*.so.1; do
+    test -e "$loader" || { echo "FATAL: missing $loader" >&2; exit 1; }
+    test ! -L "$loader" || { echo "FATAL: Alpine native loader $loader must NOT be overwritten with a symlink" >&2; exit 1; }
+  done
+  apk --version
+  opencode --version
+  mise --version
+  /opt/sdlc-runtime/internal/node /opt/sdlc-runtime/worker-agent.mjs --version
+  BASH_BIN="$(command -v bash)"
+  test "$BASH_BIN" = "/opt/sdlc-runtime/bin/bash" || { echo "FATAL: expected fallback bash at /opt/sdlc-runtime/bin/bash, got $BASH_BIN" >&2; exit 1; }
+  bash -lc "command -v opencode >/dev/null && command -v mise >/dev/null"
+'
 
 echo "smoke passed"

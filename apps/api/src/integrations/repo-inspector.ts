@@ -1,5 +1,6 @@
 import path from "node:path";
 import {
+  DEFAULT_RUNTIME_IMAGE,
   ProjectConfigV3Schema,
   redactSecrets,
   slugifyProject,
@@ -121,6 +122,12 @@ function detectPackageManager(treePaths: ReadonlySet<string>): "pnpm" | "yarn" |
   if (treePaths.has("pnpm-lock.yaml") || treePaths.has("pnpm-workspace.yaml")) return "pnpm";
   if (treePaths.has("yarn.lock")) return "yarn";
   return "npm";
+}
+
+function detectDotnetMajor(csprojText: string | null): string {
+  if (!csprojText) return "8";
+  const match = csprojText.match(/<TargetFrameworks?>\s*net(\d+)(?:\.\d+)?[^<]*<\/TargetFrameworks?>/i);
+  return match?.[1] ?? "8";
 }
 
 function runScriptCmd(pm: "pnpm" | "yarn" | "npm", script: string, filterPkg?: string): string {
@@ -427,7 +434,8 @@ export async function inspectGitHubRepo(
   const usedSlugs = new Set<string>();
   let detectedPresetId: string | null = null;
   let globalSetup: ProjectConfigV3["runtime"]["globalSetup"] = [];
-  let sandboxImage = "sdlc-ai-sandbox:local";
+  const toolchains: Record<string, string> = pm === "pnpm" ? { pnpm: "9.15.0" } : {};
+  const requireBins: string[] = [];
 
   if (wranglerFiles.length > 0 || hasAnyDep(rootPkg, ["wrangler", "@cloudflare/workers-types"])) {
     // Cloudflare Workers archetype
@@ -478,8 +486,9 @@ export async function inspectGitHubRepo(
   } else if (csprojFiles.length > 0) {
     // .NET backend (+ optional SPA frontend)
     detectedPresetId = "dotnet-spa-postgres";
-    sandboxImage = "sdlc-ai-sandbox:dotnet8";
     const firstCsproj = csprojFiles[0]!;
+    toolchains.dotnet = detectDotnetMajor(fileContents.get(firstCsproj) ?? null);
+    requireBins.push("dotnet");
     const beDir = path.posix.dirname(firstCsproj) === "." ? "." : path.posix.dirname(firstCsproj).split("/")[0]!;
     const beId = uniqueSlug(beDir === "." ? "backend" : beDir, usedSlugs);
     const hasTestsCsproj = blobPaths.some((p) => /\.Tests?\.csproj$/i.test(p));
@@ -768,7 +777,9 @@ export async function inspectGitHubRepo(
       branchTemplate: "task/{{id}}-{{slug}}",
     },
     runtime: {
-      image: sandboxImage,
+      image: DEFAULT_RUNTIME_IMAGE,
+      toolchains,
+      requireBins,
       globalSetup,
       sidecars,
     },

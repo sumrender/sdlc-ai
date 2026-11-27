@@ -5,7 +5,6 @@ import path from "node:path";
 import { resolveSecretRefsOrThrow } from "@sdlc-ai/shared";
 import { SandboxError } from "../errors.js";
 import type { ExecutionHandle, ExecutionPlane, ExecutionStatus, LaunchRunRequest } from "../ports.js";
-import { COMPATIBLE_LABEL } from "../sandbox/image-stamp.js";
 import { runProcess, type ProcessOptions } from "../sandbox/process.js";
 import type { ExecResult } from "../sandbox/process.js";
 
@@ -13,6 +12,7 @@ export type ProcessRunner = (bin: string, args: string[], options?: ProcessOptio
 
 export interface LocalDockerExecutorOptions {
   dockerBin?: string;
+  runtimeImage?: string;
   execProcess?: ProcessRunner;
   tempDir?: string;
   warn?: (message: string) => void;
@@ -45,6 +45,10 @@ export function workerContainerName(runId: string): string {
   return `sdlc-run-${sanitizeContainerPart(runId).slice(0, 8)}`;
 }
 
+export function runtimeVolumeName(runId: string): string {
+  return `sdlc-rt-${sanitizeContainerPart(runId).slice(0, 8)}`;
+}
+
 export function sidecarContainerName(runId: string, sidecarName: string): string {
   return `sdlc-sc-${sanitizeContainerPart(runId).slice(0, 8)}-${sanitizeContainerPart(sidecarName)}`;
 }
@@ -69,17 +73,20 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 export class LocalDockerExecutor implements ExecutionPlane {
   private readonly dockerBin: string;
+  private readonly runtimeImage: string;
   private readonly execProcess: ProcessRunner;
   private readonly tempDir: string;
-  private readonly warn: (message: string) => void;
   private readonly pendingEnvFiles = new Map<string, Set<string>>();
   private readonly launchingRunIds = new Set<string>();
+  private readonly inFlightStops = new Map<string, Promise<void>>();
 
   constructor(options: LocalDockerExecutorOptions = {}) {
     this.dockerBin = options.dockerBin ?? "docker";
+    this.runtimeImage = options.runtimeImage ?? "sdlc-ai-runtime:local";
+    assertValidImage(this.runtimeImage, "runtime image");
     this.execProcess = options.execProcess ?? runProcess;
     this.tempDir = options.tempDir ?? os.tmpdir();
-    this.warn = options.warn ?? ((msg) => console.warn(msg));
+    void options.warn;
   }
 
   private trackEnvFile(key: string, filePath: string): void {
@@ -133,31 +140,6 @@ export class LocalDockerExecutor implements ExecutionPlane {
     return filePath;
   }
 
-  private async checkImageCompatibility(image: string): Promise<void> {
-    try {
-      const res = await this.execProcess(this.dockerBin, [
-        "image",
-        "inspect",
-        "--format",
-        `{{index .Config.Labels "${COMPATIBLE_LABEL}"}}`,
-        image,
-      ]);
-      if (res.exitCode !== 0) {
-        this.warn(`[local-docker] Could not inspect image "${image}" compatibility (exit ${res.exitCode}); proceeding with launch`);
-        return;
-      }
-      if (res.stdout.trim() !== "true") {
-        this.warn(
-          `[local-docker] Image "${image}" is missing label ${COMPATIBLE_LABEL}="true"; worker-agent execution may fail`,
-        );
-      }
-    } catch (err) {
-      this.warn(
-        `[local-docker] Failed to check compatibility for image "${image}": ${err instanceof Error ? err.message : String(err)}`,
-      );
-    }
-  }
-
   async launch(req: LaunchRunRequest): Promise<ExecutionHandle> {
     assertValidIdentifier(req.runId, "runId");
     assertValidIdentifier(req.taskId, "taskId");
@@ -185,11 +167,60 @@ export class LocalDockerExecutor implements ExecutionPlane {
     });
 
     const workerName = workerContainerName(req.runId);
+    const rtVolName = runtimeVolumeName(req.runId);
     const trackingKeys = [req.runId, workerName];
 
     this.launchingRunIds.add(req.runId);
     try {
-      await this.checkImageCompatibility(req.image);
+      const volCreate = await this.execProcess(this.dockerBin, [
+        "volume",
+        "create",
+        "--label",
+        "sdlc.managed=true",
+        "--label",
+        "sdlc.ephemeral=true",
+        "--label",
+        `sdlc.run-id=${req.runId}`,
+        rtVolName,
+      ]);
+      if (volCreate.exitCode !== 0) {
+        throw new SandboxError(
+          `docker volume create "${rtVolName}" failed: ${volCreate.stderr.trim() || volCreate.stdout.trim() || `exit ${volCreate.exitCode}`}`,
+        );
+      }
+
+      const initArgs = [
+        "run",
+        "--rm",
+        "--user",
+        "0",
+        "--label",
+        "sdlc.managed=true",
+        "--label",
+        `sdlc.run-id=${req.runId}`,
+        "--label",
+        `sdlc.task-id=${req.taskId}`,
+        "--entrypoint",
+        "/bin/sh",
+        "-v",
+        `${rtVolName}:/target`,
+        this.runtimeImage,
+        "-c",
+        "cp -a /opt/sdlc-runtime/. /target/",
+      ];
+
+      try {
+        const initResult = await this.execProcess(this.dockerBin, initArgs);
+        if (initResult.exitCode !== 0) {
+          throw new SandboxError(
+            `docker init runtime injection failed: ${initResult.stderr.trim() || initResult.stdout.trim() || `exit ${initResult.exitCode}`}`,
+          );
+        }
+      } catch (err) {
+        await this.stopByRunIdAndRef(req.runId, workerName).catch(() => undefined);
+        if (err instanceof SandboxError) throw err;
+        throw new SandboxError(`failed to inject runtime volume: ${err instanceof Error ? err.message : String(err)}`);
+      }
 
       const workerEnvFile = this.writeTempEnvFile(trackingKeys, workerEnvEntries);
 
@@ -198,6 +229,8 @@ export class LocalDockerExecutor implements ExecutionPlane {
         "-d",
         "--name",
         workerName,
+        "--user",
+        "0",
         "--label",
         "sdlc.managed=true",
         "--label",
@@ -208,13 +241,16 @@ export class LocalDockerExecutor implements ExecutionPlane {
         ...resolvedSidecars.map(({ sidecar }) => `--add-host=${sidecar.name}:127.0.0.1`),
         "-v",
         `sdlc-cache-${req.projectSlug}:/cache`,
+        "-v",
+        `${rtVolName}:/opt/sdlc-runtime:ro`,
         `--cpus=${req.resources.cpu}`,
         `--memory=${req.resources.memoryMb}m`,
         "--env-file",
         workerEnvFile,
+        "--entrypoint",
+        "/bin/sh",
         req.image,
-        "node",
-        "/opt/sdlc-worker/worker-agent.mjs",
+        "/opt/sdlc-runtime/bin/bootstrap",
       ];
 
       try {
@@ -312,8 +348,10 @@ export class LocalDockerExecutor implements ExecutionPlane {
           if (trimmed) idsToRemove.add(trimmed);
         }
       }
-      if (executionRef.startsWith("sdlc-run-")) {
-        const prefix = executionRef.slice("sdlc-run-".length);
+      const prefix = executionRef.startsWith("sdlc-run-")
+        ? executionRef.slice("sdlc-run-".length)
+        : sanitizeContainerPart(executionRef).slice(0, 8);
+      if (prefix) {
         const psSc = await this.execProcess(this.dockerBin, [
           "ps",
           "-aq",
@@ -327,40 +365,96 @@ export class LocalDockerExecutor implements ExecutionPlane {
           }
         }
       }
-    }
-
-    if (executionRef) {
-      idsToRemove.add(executionRef);
+      if (idsToRemove.size === 0) {
+        idsToRemove.add(executionRef.startsWith("sdlc-run-") ? executionRef : workerContainerName(executionRef));
+      }
     }
 
     if (idsToRemove.size > 0) {
       await this.execProcess(this.dockerBin, ["rm", "-f", ...idsToRemove]).catch(() => undefined);
     }
 
+    await this.removeRuntimeVolumes(runId, executionRef);
+
     const keys = runId ? [runId, executionRef] : [executionRef];
     this.pruneTrackedEnvFiles(keys);
+  }
+
+  private async removeRuntimeVolumes(runId: string | null, executionRef: string): Promise<void> {
+    const volumesToRemove = new Set<string>();
+    const filterLabel = runId ?? executionRef;
+    if (filterLabel) {
+      const ls = await this.execProcess(this.dockerBin, [
+        "volume",
+        "ls",
+        "-q",
+        "--filter",
+        "label=sdlc.managed=true",
+        "--filter",
+        `label=sdlc.run-id=${filterLabel}`,
+      ]).catch(() => null);
+      if (ls && ls.exitCode === 0) {
+        for (const line of ls.stdout.split(/\r?\n/)) {
+          const trimmed = line.trim();
+          if (trimmed.startsWith("sdlc-rt-")) {
+            volumesToRemove.add(trimmed);
+          }
+        }
+      }
+    }
+    if (runId) {
+      volumesToRemove.add(runtimeVolumeName(runId));
+    } else if (executionRef.startsWith("sdlc-run-")) {
+      volumesToRemove.add(`sdlc-rt-${executionRef.slice("sdlc-run-".length)}`);
+    } else if (executionRef) {
+      volumesToRemove.add(runtimeVolumeName(executionRef));
+    }
+
+    if (volumesToRemove.size > 0) {
+      const volArgs = ["volume", "rm", "-f", ...volumesToRemove];
+      const volRes = await this.execProcess(this.dockerBin, volArgs).catch(() => null);
+      if (volRes && volRes.exitCode !== 0) {
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        await this.execProcess(this.dockerBin, volArgs).catch(() => undefined);
+      }
+    }
   }
 
   async stop(executionRef: string): Promise<void> {
     if (!executionRef) return;
     assertValidIdentifier(executionRef, "executionRef");
 
-    let runId: string | null = null;
-    const inspectRes = await this.execProcess(this.dockerBin, [
-      "inspect",
-      "--format",
-      '{{index .Config.Labels "sdlc.run-id"}}',
-      executionRef,
-    ]).catch(() => null);
-
-    if (inspectRes && inspectRes.exitCode === 0) {
-      const raw = inspectRes.stdout.trim();
-      if (raw && raw !== "<no value>") {
-        runId = raw;
-      }
+    const existing = this.inFlightStops.get(executionRef);
+    if (existing) {
+      await existing;
+      return;
     }
 
-    await this.stopByRunIdAndRef(runId, executionRef);
+    const promise = (async () => {
+      let runId: string | null = null;
+      const inspectRes = await this.execProcess(this.dockerBin, [
+        "inspect",
+        "--format",
+        '{{index .Config.Labels "sdlc.run-id"}}',
+        executionRef,
+      ]).catch(() => null);
+
+      if (inspectRes && inspectRes.exitCode === 0) {
+        const raw = inspectRes.stdout.trim();
+        if (raw && raw !== "<no value>") {
+          runId = raw;
+        }
+      }
+
+      await this.stopByRunIdAndRef(runId, executionRef);
+    })().finally(() => {
+      if (this.inFlightStops.get(executionRef) === promise) {
+        this.inFlightStops.delete(executionRef);
+      }
+    });
+
+    this.inFlightStops.set(executionRef, promise);
+    await promise;
   }
 
   async inspect(executionRef: string): Promise<ExecutionStatus> {
@@ -446,6 +540,47 @@ export class LocalDockerExecutor implements ExecutionPlane {
 
     if (orphanIds.length > 0) {
       await this.execProcess(this.dockerBin, ["rm", "-f", ...orphanIds]).catch(() => undefined);
+    }
+
+    const volRes = await this.execProcess(this.dockerBin, [
+      "volume",
+      "ls",
+      "--filter",
+      "label=sdlc.managed=true",
+      "--format",
+      '{{.Name}}\t{{.Label "sdlc.run-id"}}',
+    ]).catch(() => null);
+    if (!volRes || volRes.exitCode !== 0) return;
+
+    const orphanVolumes: string[] = [];
+    for (const line of volRes.stdout.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      const [volName = "", runId = ""] = trimmed.split("\t");
+      const cleanName = volName.trim();
+      const cleanRunId = runId.trim();
+      // Never touch persistent project cache volumes (sdlc-cache-*).
+      if (!cleanName.startsWith("sdlc-rt-")) continue;
+
+      const isLaunching =
+        (cleanRunId.length > 0 && this.launchingRunIds.has(cleanRunId)) ||
+        [...this.launchingRunIds].some((activeRunId) => runtimeVolumeName(activeRunId) === cleanName);
+
+      const isActive =
+        isLaunching ||
+        (cleanRunId.length > 0 && activeExecutionRefs.has(cleanRunId)) ||
+        (cleanRunId.length > 0 && activeExecutionRefs.has(workerContainerName(cleanRunId))) ||
+        [...activeExecutionRefs].some(
+          (ref) => ref.startsWith("sdlc-run-") && `sdlc-rt-${ref.slice("sdlc-run-".length)}` === cleanName,
+        );
+
+      if (!isActive) {
+        orphanVolumes.push(cleanName);
+      }
+    }
+
+    if (orphanVolumes.length > 0) {
+      await this.execProcess(this.dockerBin, ["volume", "rm", "-f", ...orphanVolumes]).catch(() => undefined);
     }
   }
 }

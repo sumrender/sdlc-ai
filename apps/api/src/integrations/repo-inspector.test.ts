@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { ProjectConfigV3Schema } from "@sdlc-ai/shared";
+import { DEFAULT_RUNTIME_IMAGE, ProjectConfigV3Schema } from "@sdlc-ai/shared";
 import { CloudflareDeployProvider } from "./cloudflare.js";
 import { GitHubActionsDeployProvider } from "./github-actions.js";
 import { renderBranchName } from "./github.js";
@@ -79,6 +79,8 @@ describe("inspectGitHubRepo", () => {
     assert.equal(result.detectedPresetId, "node-monorepo");
     const cfg = ProjectConfigV3Schema.parse(result.suggestedConfig);
 
+    assert.equal(cfg.runtime.image, DEFAULT_RUNTIME_IMAGE);
+    assert.deepEqual(cfg.runtime.toolchains, { pnpm: "9.15.0" });
     assert.equal(cfg.runtime.sidecars.length, 1);
     assert.equal(cfg.runtime.sidecars[0]?.name, "postgres");
     assert.deepEqual(cfg.contextFiles, ["AGENTS.md"]);
@@ -107,6 +109,8 @@ describe("inspectGitHubRepo", () => {
     const result = await inspectGitHubRepo(octokit, "sumrender", "lala");
     assert.equal(result.detectedPresetId, "cloudflare-workers");
     const cfg = ProjectConfigV3Schema.parse(result.suggestedConfig);
+    assert.equal(cfg.runtime.image, DEFAULT_RUNTIME_IMAGE);
+    assert.deepEqual(cfg.runtime.toolchains, { pnpm: "9.15.0" });
     assert.equal(cfg.deployTargets.length, 2);
     assert.equal(cfg.deployTargets[0]?.provider, "cloudflare-worker");
     assert.ok(cfg.pipeline.some((s) => s.kind === "DEPLOY"));
@@ -114,7 +118,7 @@ describe("inspectGitHubRepo", () => {
 
   it("detects .NET .csproj + Angular SPA and split FE+BE repos", async () => {
     const octokit = createFakeInspectOctokit("main", {
-      "be/Backend.csproj": "<Project Sdk=\"Microsoft.NET.Sdk.Web\" />",
+      "be/Backend.csproj": "<Project Sdk=\"Microsoft.NET.Sdk.Web\"><PropertyGroup><TargetFramework>net9.0</TargetFramework></PropertyGroup></Project>",
       "be/Tests/Backend.Tests.csproj": "<Project Sdk=\"Microsoft.NET.Sdk\" />",
       "fe/package.json": JSON.stringify({
         name: "meme-fe",
@@ -127,7 +131,9 @@ describe("inspectGitHubRepo", () => {
     const result = await inspectGitHubRepo(octokit, "sumrender", "meme");
     assert.equal(result.detectedPresetId, "dotnet-spa-postgres");
     const cfg = ProjectConfigV3Schema.parse(result.suggestedConfig);
-    assert.equal(cfg.runtime.image, "sdlc-ai-sandbox:dotnet8");
+    assert.equal(cfg.runtime.image, DEFAULT_RUNTIME_IMAGE);
+    assert.deepEqual(cfg.runtime.toolchains, { dotnet: "9" });
+    assert.deepEqual(cfg.runtime.requireBins, ["dotnet"]);
     assert.equal(cfg.components.length, 2);
     assert.ok(cfg.components.some((c) => c.verify?.runner === "playwright"));
   });

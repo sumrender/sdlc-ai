@@ -196,7 +196,7 @@ describe("WorkflowService & App v3 pipeline engine", () => {
 
     const registry = new ProjectRegistry({
       fakes: false,
-      env: { SANDBOX_IMAGE: "sdlc-ai-sandbox:local", MODEL_DEVELOPER: "dev-model", MODEL_FAST: "fast-model" },
+      env: { SANDBOX_IMAGE: "mcr.microsoft.com/playwright:v1.62.1-noble", MODEL_DEVELOPER: "dev-model", MODEL_FAST: "fast-model" },
       loadSecrets: async () => ({
         GITHUB_TOKEN: "ghp_test_token",
         DB_PASSWORD: "db-password-secret",
@@ -208,7 +208,7 @@ describe("WorkflowService & App v3 pipeline engine", () => {
     // Override buildRuntime deploy provider via fakes=true? Instead test with fakes=true for FakeDeployProvider
     const fakeRegistry = new ProjectRegistry({
       fakes: true,
-      env: { SANDBOX_IMAGE: "sdlc-ai-sandbox:local", MODEL_DEVELOPER: "dev-model", MODEL_FAST: "fast-model" },
+      env: { SANDBOX_IMAGE: "mcr.microsoft.com/playwright:v1.62.1-noble", MODEL_DEVELOPER: "dev-model", MODEL_FAST: "fast-model" },
       loadSecrets: async () => ({
         GITHUB_TOKEN: "ghp_test_token",
         DB_PASSWORD: "db-password-secret",

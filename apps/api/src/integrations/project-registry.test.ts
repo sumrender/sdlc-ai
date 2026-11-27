@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { ProjectConfigV3Schema, hashProjectConfig } from "@sdlc-ai/shared";
+import { DEFAULT_RUNTIME_IMAGE, ProjectConfigV3Schema, hashProjectConfig } from "@sdlc-ai/shared";
 import { SecretCrypto } from "../crypto/secrets.js";
 import type { ProjectRow } from "../db/schema.js";
 
@@ -119,7 +119,7 @@ describe("ProjectRegistry v3 multi-project isolation & secret rotation", () => {
     assert.equal(beta.secrets.GITHUB_TOKEN, undefined);
     assert.equal(beta.deployProvidersByTargetId.get("cf-worker")?.id, "cloudflare-worker");
     assert.equal(beta.deployProvidersByTargetId.get("health-check")?.id, "http-health");
-    assert.equal(beta.sandboxImage, "sdlc-ai-sandbox:local");
+    assert.equal(beta.sandboxImage, DEFAULT_RUNTIME_IMAGE);
     assert.deepEqual(beta.models, {
       developer: "opencode/muse-spark-1.3-contributor-free",
       fast: "opencode/muse-spark-1.3-contributor-free",

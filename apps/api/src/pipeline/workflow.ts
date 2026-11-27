@@ -199,6 +199,8 @@ export class WorkflowService {
   private readonly logBuffers = new Map<string, { chunks: string[]; bytes: number }>();
   private readonly missingOrExitedSince = new Map<string, number>();
   private readonly inFlightLaunches = new Set<string>();
+  private readonly pendingStopTimers = new Map<string, { taskId: string; timer: ReturnType<typeof setTimeout> }>();
+  private readonly inFlightStops = new Map<string, { taskId: string; promise: Promise<void> }>();
   private readonly reconcileGraceMs: number;
   private readonly maxGlobalConcurrentTasks: number;
   private readonly controlPlanePublicUrl: string;
@@ -476,6 +478,19 @@ export class WorkflowService {
     }
 
     const taskId = claimed.row.taskId;
+    const execRef = claimed.row.executionRef;
+    if (execRef) {
+      const existingStop = this.pendingStopTimers.get(execRef);
+      if (existingStop) {
+        clearTimeout(existingStop.timer);
+      }
+      const stopTimer = setTimeout(() => {
+        this.pendingStopTimers.delete(execRef);
+        void this.stopExecutionTracked(taskId, execRef);
+      }, 1500);
+      stopTimer.unref?.();
+      this.pendingStopTimers.set(execRef, { taskId, timer: stopTimer });
+    }
 
     await this.flushLogBufferArtifact(
       taskId,
@@ -2168,7 +2183,7 @@ export class WorkflowService {
         projectSlug: runtime.project.slug,
         stageId: stage.id,
         stageKind: stage.kind,
-        image: runtime.sandboxImage,
+        image: config.runtime.image?.trim() || runtime.sandboxImage || env.SANDBOX_IMAGE,
         resources: config.runtime.resources,
         sidecars: config.runtime.sidecars,
         env: config.runtime.env,
@@ -3056,6 +3071,55 @@ export class WorkflowService {
     return stopped.updated;
   }
 
+  private stopExecutionTracked(taskId: string, execRef: string): Promise<void> {
+    const existing = this.inFlightStops.get(execRef);
+    if (existing) return existing.promise;
+    const promise = this.deps.executionPlane
+      .stop(execRef)
+      .catch(() => undefined)
+      .finally(() => {
+        if (this.inFlightStops.get(execRef)?.promise === promise) {
+          this.inFlightStops.delete(execRef);
+        }
+      });
+    this.inFlightStops.set(execRef, { taskId, promise });
+    return promise;
+  }
+
+  async flushPendingStopsForTask(taskId: string): Promise<void> {
+    const promises: Promise<void>[] = [];
+    for (const [execRef, entry] of this.pendingStopTimers.entries()) {
+      if (entry.taskId === taskId) {
+        clearTimeout(entry.timer);
+        this.pendingStopTimers.delete(execRef);
+        promises.push(this.stopExecutionTracked(taskId, execRef));
+      }
+    }
+    for (const entry of this.inFlightStops.values()) {
+      if (entry.taskId === taskId) {
+        promises.push(entry.promise);
+      }
+    }
+    if (promises.length > 0) {
+      await Promise.all(promises);
+    }
+  }
+
+  async flushAllPendingStops(): Promise<void> {
+    const promises: Promise<void>[] = [];
+    for (const [execRef, entry] of this.pendingStopTimers.entries()) {
+      clearTimeout(entry.timer);
+      this.pendingStopTimers.delete(execRef);
+      promises.push(this.stopExecutionTracked(entry.taskId, execRef));
+    }
+    for (const entry of this.inFlightStops.values()) {
+      promises.push(entry.promise);
+    }
+    if (promises.length > 0) {
+      await Promise.all(promises);
+    }
+  }
+
   private async cleanupCancelledRuns(
     taskId: string,
     cancelledAgent: Array<{ id: string; stageId: string; executionRef: string | null }>,
@@ -3066,6 +3130,11 @@ export class WorkflowService {
       this.activeRunSpecs.delete(r.id);
       this.missingOrExitedSince.delete(r.id);
       if (r.executionRef) {
+        const pending = this.pendingStopTimers.get(r.executionRef);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.pendingStopTimers.delete(r.executionRef);
+        }
         await this.deps.executionPlane.stop(r.executionRef).catch(() => undefined);
       }
     }
@@ -3074,6 +3143,11 @@ export class WorkflowService {
       this.activeRunSpecs.delete(r.id);
       this.missingOrExitedSince.delete(r.id);
       if (r.executionRef) {
+        const pending = this.pendingStopTimers.get(r.executionRef);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.pendingStopTimers.delete(r.executionRef);
+        }
         await this.deps.executionPlane.stop(r.executionRef).catch(() => undefined);
       }
     }
@@ -3106,6 +3180,7 @@ export class WorkflowService {
       await this.stop(taskId).catch(() => undefined);
     }
     await this.cancelActiveRuns(taskId, "Task deleted");
+    await this.flushPendingStopsForTask(taskId);
 
     let issuesClosed = 0;
     let pullRequestsClosed = 0;
@@ -4021,6 +4096,7 @@ export class WorkflowService {
       }).catch((err) => {
         console.error(`[workflow] reconcile onWorkerComplete(${run.id}) failed:`, err);
       });
+      await this.deps.executionPlane.stop(run.executionRef).catch(() => undefined);
     }
   }
 }

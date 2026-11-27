@@ -841,6 +841,27 @@ function ConfigSummaryPreview({ config }: { config: ProjectConfigV3 }) {
             )}
           </div>
         </div>
+
+        <div className="sm:col-span-2">
+          <p className="mb-1.5 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+            Container Image, Toolchains &amp; Preflight
+          </p>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Badge variant="outline" className="font-mono text-[10px]">
+              Container image: {config.runtime.image}
+            </Badge>
+            {Object.entries(config.runtime.toolchains ?? {}).map(([name, version]) => (
+              <Badge key={name} variant="secondary" className="font-mono text-[10px]">
+                mise:{name}@{version}
+              </Badge>
+            ))}
+            {(config.runtime.requireBins ?? []).map((bin) => (
+              <Badge key={bin} variant="info" className="font-mono text-[10px]">
+                bin:{bin}
+              </Badge>
+            ))}
+          </div>
+        </div>
       </div>
     </div>
   );

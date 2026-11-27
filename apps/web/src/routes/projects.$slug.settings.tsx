@@ -347,14 +347,42 @@ function SettingsView({
           <Row label="Fast model">
             <span className="font-mono text-xs">{config.agent.models.fast}</span>
           </Row>
-          <Row label="Sandbox image">
+          <Row label="Container image">
+            <span className="font-mono text-xs">{config.runtime.image}</span>
+          </Row>
+          <Row label="SDLC runtime">
             <div className="flex flex-col gap-1">
               <div className="flex flex-wrap items-center gap-2">
-                <span className="font-mono text-xs">{config.runtime.image}</span>
                 {settings.sandboxImageStatus.ok ? <Badge variant="success">Up to date</Badge> : <Badge variant="warning">Stale</Badge>}
               </div>
               {settings.sandboxImageStatus.warning && <p className="text-xs text-amber-700">{settings.sandboxImageStatus.warning}</p>}
             </div>
+          </Row>
+          <Row label="Toolchains">
+            {Object.keys(config.runtime.toolchains ?? {}).length === 0 ? (
+              <span className="text-muted-foreground">None</span>
+            ) : (
+              <div className="flex flex-wrap gap-1">
+                {Object.entries(config.runtime.toolchains ?? {}).map(([name, version]) => (
+                  <Badge key={name} variant="secondary" className="font-mono text-[10px]">
+                    {name}@{version}
+                  </Badge>
+                ))}
+              </div>
+            )}
+          </Row>
+          <Row label="Required bins">
+            {(config.runtime.requireBins ?? []).length === 0 ? (
+              <span className="text-muted-foreground">None</span>
+            ) : (
+              <div className="flex flex-wrap gap-1">
+                {(config.runtime.requireBins ?? []).map((bin) => (
+                  <Badge key={bin} variant="outline" className="font-mono text-[10px]">
+                    {bin}
+                  </Badge>
+                ))}
+              </div>
+            )}
           </Row>
           <Row label="Resources">
             <span className="font-mono text-xs">

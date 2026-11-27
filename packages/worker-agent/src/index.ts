@@ -3,6 +3,7 @@ import { type RunSpec, type WorkerCompletePayload } from "@sdlc-ai/shared";
 import { fetchRunSpec, LogBatcher, postComplete } from "./client.js";
 import { setupRepo } from "./git.js";
 import { cleanupSdlcOpenCodeFiles, OpenCodeHarness } from "./harness/opencode.js";
+import { runPreflight } from "./preflight.js";
 import { waitForSidecars } from "./sidecars.js";
 import { runAgentReviewStage } from "./stages/agent-review.js";
 import {
@@ -139,6 +140,8 @@ async function main(): Promise<number> {
       `Starting run ${spec.runId} (stage=${spec.stageId}:${spec.stageKind}, kind=${spec.runKind}, attempt=${spec.attempt})`,
       "system",
     );
+
+    await runPreflight(spec.config.runtime, batcher.log, { signal: controller.signal });
 
     await waitForSidecars(spec.config.runtime.sidecars, spec.resolvedSecrets, batcher.log, {
       signal: controller.signal,

@@ -29,7 +29,7 @@ import {
 } from "../pipeline/projects-service.js";
 import { listProjectSecretsMeta, listProjects, requireProject } from "../pipeline/tasks.js";
 import type { WorkflowService } from "../pipeline/workflow.js";
-import { checkSandboxImage } from "../sandbox/image-stamp.js";
+import { checkRuntimeImage } from "../sandbox/image-stamp.js";
 import { parseBody } from "./app.js";
 
 const InspectRepoRequestSchema = z.object({
@@ -177,8 +177,8 @@ export function projectsRoutes(deps: Deps, workflow: WorkflowService) {
   });
 
   r.get("/:projectId/image-status", async (c) => {
-    const runtime = await deps.registry.forProject(c.req.param("projectId"));
-    return c.json(await readSandboxImageStatus(runtime.sandboxImage));
+    await deps.registry.forProject(c.req.param("projectId"));
+    return c.json(await readSandboxImageStatus());
   });
 
   return r;
@@ -199,7 +199,7 @@ async function readSettings(
     listProjectSecretsMeta(project.id, deps.db),
     workflow.activeTasks(project.id),
     workflow.activeTasks(),
-    readSandboxImageStatus(runtime.sandboxImage),
+    readSandboxImageStatus(),
   ]);
 
   const activeTasks = projectActive.map((t) => ({
@@ -238,7 +238,7 @@ async function readSettings(
   };
 }
 
-async function readSandboxImageStatus(image: string): Promise<SandboxImageStatus> {
+async function readSandboxImageStatus(): Promise<SandboxImageStatus> {
   if (env.SDLC_FAKES) return { ok: true, warning: null };
-  return checkSandboxImage(image, env.DOCKER_BIN);
+  return checkRuntimeImage(env.RUNTIME_IMAGE, env.DOCKER_BIN);
 }

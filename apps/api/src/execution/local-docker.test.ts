@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
+import { DEFAULT_RUNTIME_IMAGE } from "@sdlc-ai/shared";
 import type { LaunchRunRequest } from "../ports.js";
 import type { ExecResult } from "../sandbox/process.js";
 import { LocalDockerExecutor, type ProcessRunner } from "./local-docker.js";
@@ -34,7 +35,7 @@ function baseLaunchRequest(overrides: Partial<LaunchRunRequest> = {}): LaunchRun
     projectSlug: "my-app",
     stageId: "dev",
     stageKind: "DEVELOPMENT",
-    image: "sdlc-ai-sandbox:local",
+    image: DEFAULT_RUNTIME_IMAGE,
     resources: { cpu: 2, memoryMb: 4096 },
     sidecars: [],
     env: { SHOULD_NOT_BE_IN_CONTAINER_ENV: "nope" },
@@ -46,12 +47,11 @@ function baseLaunchRequest(overrides: Partial<LaunchRunRequest> = {}): LaunchRun
 }
 
 describe("LocalDockerExecutor", () => {
-  it("launches worker and sidecars with --env-file (0600, cleaned up), isolated cache, no CI=1, and zero docker exec", async () => {
+  it("injects runtimeImage via init container + :ro volume, launches worker & sidecars with --env-file (0600), and zero docker exec", async () => {
     const tempDir = makeTempDir();
     tempDirs.push(tempDir);
 
     const calls: RecordedDockerCall[] = [];
-    const warnings: string[] = [];
 
     const mockRun: ProcessRunner = async (bin, args): Promise<ExecResult> => {
       const record: RecordedDockerCall = { bin, args };
@@ -66,22 +66,19 @@ describe("LocalDockerExecutor", () => {
         };
       }
       calls.push(record);
-
-      if (args[0] === "image" && args[1] === "inspect") {
-        return { exitCode: 0, stdout: "true\n", stderr: "", timedOut: false };
-      }
-      return { exitCode: 0, stdout: "container-id\n", stderr: "", timedOut: false };
+      return { exitCode: 0, stdout: "ok\n", stderr: "", timedOut: false };
     };
 
     const executor = new LocalDockerExecutor({
       dockerBin: "docker",
+      runtimeImage: "custom-runtime:v2",
       execProcess: mockRun,
       tempDir,
-      warn: (m) => warnings.push(m),
     });
 
     const handle = await executor.launch(
       baseLaunchRequest({
+        image: "debian:bookworm-slim",
         sidecars: [
           {
             name: "postgres",
@@ -96,27 +93,51 @@ describe("LocalDockerExecutor", () => {
     );
 
     assert.equal(handle.executionRef, "sdlc-run-12345678");
-    assert.equal(warnings.length, 0);
 
-    // Zero docker exec calls anywhere
+    // Zero docker exec and zero docker image inspect calls
     assert.equal(calls.some((c) => c.args[0] === "exec"), false);
+    assert.equal(calls.some((c) => c.args[0] === "image" && c.args[1] === "inspect"), false);
 
     // Temp env files must all be deleted in finally
     assert.deepEqual(fs.readdirSync(tempDir), []);
 
+    // 1. Ephemeral runtime volume creation
+    const volCreate = calls.find((c) => c.args[0] === "volume" && c.args[1] === "create");
+    assert.ok(volCreate, "ephemeral runtime volume should be created");
+    assert.equal(volCreate.args.includes("sdlc.managed=true"), true);
+    assert.equal(volCreate.args.includes("sdlc.ephemeral=true"), true);
+    assert.equal(volCreate.args.includes("sdlc.run-id=12345678-aaaa-bbbb-cccc-1234567890ab"), true);
+    assert.equal(volCreate.args[volCreate.args.length - 1], "sdlc-rt-12345678");
+
+    // 2. Init container copy
+    const initRun = calls.find((c) => c.args[0] === "run" && c.args.includes("--rm"));
+    assert.ok(initRun, "init container should be invoked");
+    assert.equal(initRun.args.includes("--user"), true);
+    assert.equal(initRun.args.includes("sdlc-rt-12345678:/target"), true);
+    assert.equal(initRun.args.includes("custom-runtime:v2"), true);
+    assert.deepEqual(initRun.args.slice(-2), ["-c", "cp -a /opt/sdlc-runtime/. /target/"]);
+
+    // 3. Worker container
     const workerRun = calls.find((c) => c.args[0] === "run" && c.args.includes("sdlc-run-12345678"));
     assert.ok(workerRun, "worker docker run should be invoked");
     assert.equal(workerRun.args.includes("CI=1"), false);
     assert.equal(workerRun.args.some((a) => a.includes("CI=1")), false);
+    assert.equal(workerRun.args.includes("--user"), true);
     assert.equal(workerRun.args.includes("--add-host=host.docker.internal:host-gateway"), true);
     assert.equal(workerRun.args.includes("--add-host=postgres:127.0.0.1"), true);
     assert.equal(workerRun.args.includes("sdlc-cache-my-app:/cache"), true);
+    assert.equal(workerRun.args.includes("sdlc-rt-12345678:/opt/sdlc-runtime:ro"), true);
     assert.equal(workerRun.args.includes("--cpus=2"), true);
     assert.equal(workerRun.args.includes("--memory=4096m"), true);
     assert.equal(workerRun.args.includes("sdlc.managed=true"), true);
     assert.equal(workerRun.args.includes("sdlc.run-id=12345678-aaaa-bbbb-cccc-1234567890ab"), true);
     assert.equal(workerRun.args.includes("sdlc.task-id=task-9999"), true);
-    assert.deepEqual(workerRun.args.slice(-2), ["node", "/opt/sdlc-worker/worker-agent.mjs"]);
+    assert.deepEqual(workerRun.args.slice(-4), [
+      "--entrypoint",
+      "/bin/sh",
+      "debian:bookworm-slim",
+      "/opt/sdlc-runtime/bin/bootstrap",
+    ]);
 
     // Worker env-file has 0600 permissions and ONLY SDLC_RUN_SPEC_URL + SDLC_RUN_TOKEN
     assert.equal(workerRun.envFileSnapshot?.mode, 0o600);
@@ -125,6 +146,7 @@ describe("LocalDockerExecutor", () => {
       "SDLC_RUN_SPEC_URL=http://host.docker.internal:4000/internal/runs/12345678-aaaa-bbbb-cccc-1234567890ab/spec\nSDLC_RUN_TOKEN=jwt-token-value\n",
     );
 
+    // 4. Sidecar container
     const sidecarRun = calls.find((c) => c.args[0] === "run" && c.args.includes("sdlc-sc-12345678-postgres"));
     assert.ok(sidecarRun, "sidecar docker run should be invoked");
     assert.equal(sidecarRun.args.includes("--network"), true);
@@ -135,23 +157,21 @@ describe("LocalDockerExecutor", () => {
     assert.equal(sidecarRun.envFileSnapshot?.content, "POSTGRES_PASSWORD=s3cr3t-db-pw\nPOSTGRES_USER=app\n");
   });
 
-  it("warns cleanly when image lacks sdlc.compatible=true and cleans up worker if a sidecar fails", async () => {
+  it("rolls back containers and ephemeral sdlc-rt-* volume when init container or sidecar fails", async () => {
     const tempDir = makeTempDir();
     tempDirs.push(tempDir);
 
     const calls: string[][] = [];
-    const warnings: string[] = [];
-
     const mockRun: ProcessRunner = async (_bin, args): Promise<ExecResult> => {
       calls.push(args);
-      if (args[0] === "image" && args[1] === "inspect") {
-        return { exitCode: 0, stdout: "\n", stderr: "", timedOut: false };
-      }
       if (args[0] === "run" && args.includes("sdlc-sc-12345678-redis")) {
         return { exitCode: 125, stdout: "", stderr: "image pull failed", timedOut: false };
       }
       if (args[0] === "ps") {
         return { exitCode: 0, stdout: "cid-worker\ncid-pg\n", stderr: "", timedOut: false };
+      }
+      if (args[0] === "volume" && args[1] === "ls") {
+        return { exitCode: 0, stdout: "sdlc-rt-12345678\nsdlc-cache-my-app\n", stderr: "", timedOut: false };
       }
       return { exitCode: 0, stdout: "cid-ok\n", stderr: "", timedOut: false };
     };
@@ -159,7 +179,6 @@ describe("LocalDockerExecutor", () => {
     const executor = new LocalDockerExecutor({
       execProcess: mockRun,
       tempDir,
-      warn: (m) => warnings.push(m),
     });
 
     await assert.rejects(
@@ -175,14 +194,33 @@ describe("LocalDockerExecutor", () => {
       /docker run sidecar "redis" failed/,
     );
 
-    assert.equal(warnings.length, 1);
-    assert.match(warnings[0]!, /sdlc\.compatible/);
     assert.deepEqual(fs.readdirSync(tempDir), []);
 
     const rmCall = calls.find((a) => a[0] === "rm" && a[1] === "-f");
     assert.ok(rmCall, "stop cleanup should run docker rm -f");
     assert.equal(rmCall.includes("cid-worker"), true);
     assert.equal(rmCall.includes("cid-pg"), true);
+
+    const volRmCall = calls.find((a) => a[0] === "volume" && a[1] === "rm");
+    assert.ok(volRmCall, "rollback should remove ephemeral runtime volume");
+    assert.deepEqual(volRmCall, ["volume", "rm", "-f", "sdlc-rt-12345678"]);
+    assert.equal(volRmCall.includes("sdlc-cache-my-app"), false);
+
+    // Also verify init container failure cleans up the created runtime volume
+    calls.length = 0;
+    const initFailExec = new LocalDockerExecutor({
+      tempDir,
+      execProcess: async (_bin, args) => {
+        calls.push(args);
+        if (args[0] === "run" && args.includes("--rm")) {
+          return { exitCode: 1, stdout: "", stderr: "cp failed", timedOut: false };
+        }
+        return { exitCode: 0, stdout: "", stderr: "", timedOut: false };
+      },
+    });
+    await assert.rejects(() => initFailExec.launch(baseLaunchRequest()), /docker init runtime injection failed/);
+    const initVolRm = calls.find((a) => a[0] === "volume" && a[1] === "rm");
+    assert.deepEqual(initVolRm, ["volume", "rm", "-f", "sdlc-rt-12345678"]);
   });
 
   it("inspects container state into RUNNING, EXITED (with OOMKilled/Error), and MISSING", async () => {
@@ -210,7 +248,7 @@ describe("LocalDockerExecutor", () => {
     });
   });
 
-  it("stop removes all containers matching sdlc.run-id label and sweepOrphans removes only inactive containers", async () => {
+  it("stop and sweepOrphans remove containers first, then ephemeral sdlc-rt-* volumes, never touching sdlc-cache-*", async () => {
     const calls: string[][] = [];
     const mockRun: ProcessRunner = async (_bin, args): Promise<ExecResult> => {
       calls.push(args);
@@ -233,28 +271,70 @@ describe("LocalDockerExecutor", () => {
           timedOut: false,
         };
       }
+      if (args[0] === "volume" && args[1] === "ls" && args.includes("-q")) {
+        return { exitCode: 0, stdout: "sdlc-rt-12345678\nsdlc-cache-demo\n", stderr: "", timedOut: false };
+      }
+      if (args[0] === "volume" && args[1] === "ls") {
+        return {
+          exitCode: 0,
+          stdout: [
+            "sdlc-rt-run-acti\trun-active-1111",
+            "sdlc-rt-run-dead\trun-dead-9999",
+            "sdlc-cache-my-app\trun-dead-9999",
+          ].join("\n"),
+          stderr: "",
+          timedOut: false,
+        };
+      }
       return { exitCode: 0, stdout: "", stderr: "", timedOut: false };
     };
 
     const executor = new LocalDockerExecutor({ execProcess: mockRun });
 
     await executor.stop("sdlc-run-12345678");
-    const stopRm = calls.find((c) => c[0] === "rm");
-    assert.ok(stopRm);
-    assert.equal(stopRm.includes("c-worker"), true);
-    assert.equal(stopRm.includes("c-sidecar"), true);
+    const stopRmIdx = calls.findIndex((c) => c[0] === "rm");
+    const stopVolRmIdx = calls.findIndex((c) => c[0] === "volume" && c[1] === "rm");
+    assert.ok(stopRmIdx >= 0);
+    assert.ok(stopVolRmIdx > stopRmIdx, "volume rm must run after container rm");
+    assert.equal(calls[stopRmIdx]!.includes("c-worker"), true);
+    assert.equal(calls[stopRmIdx]!.includes("c-sidecar"), true);
+    assert.deepEqual(calls[stopVolRmIdx], ["volume", "rm", "-f", "sdlc-rt-12345678"]);
 
     calls.length = 0;
     await executor.sweepOrphans(new Set(["run-active-1111", "sdlc-run-run-acti"]));
-    const sweepRm = calls.find((c) => c[0] === "rm");
-    assert.ok(sweepRm);
-    assert.deepEqual(sweepRm, ["rm", "-f", "id-orphan-1", "id-orphan-2"]);
+    const sweepRmIdx = calls.findIndex((c) => c[0] === "rm");
+    const sweepVolRmIdx = calls.findIndex((c) => c[0] === "volume" && c[1] === "rm");
+    assert.ok(sweepRmIdx >= 0);
+    assert.ok(sweepVolRmIdx > sweepRmIdx, "sweep volume rm must run after container rm");
+    assert.deepEqual(calls[sweepRmIdx], ["rm", "-f", "id-orphan-1", "id-orphan-2"]);
+    assert.deepEqual(calls[sweepVolRmIdx], ["volume", "rm", "-f", "sdlc-rt-run-dead"]);
+
+    // Also verify stop(<runId>) when inspect fails and ps returns empty falls back cleanly
+    const rawRunCalls: string[][] = [];
+    const rawExec = new LocalDockerExecutor({
+      execProcess: async (_bin, args) => {
+        rawRunCalls.push(args);
+        if (args[0] === "inspect") {
+          return { exitCode: 1, stdout: "", stderr: "No such object", timedOut: false };
+        }
+        return { exitCode: 0, stdout: "", stderr: "", timedOut: false };
+      },
+    });
+    await rawExec.stop("abcdef12-3456-7890-abcd-ef1234567890");
+    const rawRmIdx = rawRunCalls.findIndex((c) => c[0] === "rm");
+    const rawVolRmIdx = rawRunCalls.findIndex((c) => c[0] === "volume" && c[1] === "rm");
+    assert.ok(rawRmIdx >= 0);
+    assert.ok(rawVolRmIdx > rawRmIdx);
+    assert.deepEqual(rawRunCalls[rawRmIdx], ["rm", "-f", "sdlc-run-abcdef12"]);
+    assert.deepEqual(rawRunCalls[rawVolRmIdx], ["volume", "rm", "-f", "sdlc-rt-abcdef12"]);
   });
 
-  it("rejects --env-file injection, unsafe projectSlug/sidecar names, duplicate sidecars, and flag injection", async () => {
+  it("rejects --env-file injection, unsafe projectSlug/sidecar names, duplicate sidecars, invalid runtimeImage, and flag injection", async () => {
     const tempDir = makeTempDir();
     tempDirs.push(tempDir);
     let spawnedDocker = false;
+
+    assert.throws(() => new LocalDockerExecutor({ runtimeImage: "--privileged" }), /Invalid runtime image/);
 
     const executor = new LocalDockerExecutor({
       tempDir,
@@ -264,7 +344,6 @@ describe("LocalDockerExecutor", () => {
       },
     });
 
-    // Env value containing newline injection
     await assert.rejects(
       () =>
         executor.launch(
@@ -278,13 +357,11 @@ describe("LocalDockerExecutor", () => {
       /newline or null bytes/,
     );
 
-    // Env value containing NUL or CR in worker env (runToken)
     await assert.rejects(
       () => executor.launch(baseLaunchRequest({ runToken: "tok\rEVIL=1" })),
       /newline or null bytes/,
     );
 
-    // Env key containing # or space or =
     await assert.rejects(
       () =>
         executor.launch(
@@ -297,13 +374,11 @@ describe("LocalDockerExecutor", () => {
       /Invalid environment variable name/,
     );
 
-    // Unsafe projectSlug (volume mount injection)
     await assert.rejects(
       () => executor.launch(baseLaunchRequest({ projectSlug: "app:/etc/passwd" })),
       /Invalid projectSlug/,
     );
 
-    // Unsafe sidecar.name (--add-host injection)
     await assert.rejects(
       () =>
         executor.launch(
@@ -314,7 +389,6 @@ describe("LocalDockerExecutor", () => {
       /Invalid sidecar name/,
     );
 
-    // Duplicate sidecar names
     await assert.rejects(
       () =>
         executor.launch(
@@ -328,7 +402,6 @@ describe("LocalDockerExecutor", () => {
       /Duplicate sidecar name/,
     );
 
-    // Flag injection via image or stop/inspect
     await assert.rejects(
       () => executor.launch(baseLaunchRequest({ image: "--privileged" })),
       /Invalid worker image/,
@@ -340,7 +413,7 @@ describe("LocalDockerExecutor", () => {
     assert.deepEqual(fs.readdirSync(tempDir), []);
   });
 
-  it("does not sweep containers for a run whose launch() is currently in progress", async () => {
+  it("does not sweep containers or runtime volumes for a run whose launch() is currently in progress", async () => {
     const tempDir = makeTempDir();
     tempDirs.push(tempDir);
 
@@ -350,12 +423,10 @@ describe("LocalDockerExecutor", () => {
     });
 
     const rmCalls: string[][] = [];
+    const volRmCalls: string[][] = [];
     const executor = new LocalDockerExecutor({
       tempDir,
       execProcess: async (_bin, args) => {
-        if (args[0] === "image" && args[1] === "inspect") {
-          return { exitCode: 0, stdout: "true\n", stderr: "", timedOut: false };
-        }
         if (args[0] === "run" && args.includes("sdlc-sc-run-infl-pg")) {
           await sidecarGate;
           return { exitCode: 0, stdout: "cid-sc\n", stderr: "", timedOut: false };
@@ -371,8 +442,22 @@ describe("LocalDockerExecutor", () => {
             timedOut: false,
           };
         }
+        if (args[0] === "volume" && args[1] === "ls") {
+          return {
+            exitCode: 0,
+            stdout: [
+              "sdlc-rt-run-infl\trun-inflight-1",
+              "sdlc-rt-run-dead\trun-dead-old",
+            ].join("\n"),
+            stderr: "",
+            timedOut: false,
+          };
+        }
         if (args[0] === "rm") {
           rmCalls.push(args);
+        }
+        if (args[0] === "volume" && args[1] === "rm") {
+          volRmCalls.push(args);
         }
         return { exitCode: 0, stdout: "cid\n", stderr: "", timedOut: false };
       },
@@ -385,10 +470,10 @@ describe("LocalDockerExecutor", () => {
       }),
     );
 
-    // Wait a tick so worker is running and sidecar is blocked at sidecarGate
     await new Promise((r) => setTimeout(r, 15));
     await executor.sweepOrphans(new Set());
     assert.deepEqual(rmCalls, [["rm", "-f", "id-dead"]]);
+    assert.deepEqual(volRmCalls, [["volume", "rm", "-f", "sdlc-rt-run-dead"]]);
 
     releaseSidecar();
     const handle = await launchPromise;

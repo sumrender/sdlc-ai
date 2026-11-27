@@ -1,4 +1,4 @@
-import { ProjectConfigV3Schema, type ProjectConfigV3 } from "./config";
+import { DEFAULT_RUNTIME_IMAGE, ProjectConfigV3Schema, type ProjectConfigV3 } from "./config";
 
 export interface PresetDefinition {
   id: string;
@@ -11,6 +11,7 @@ export interface PresetDefinition {
 const staticSpaConfig: ProjectConfigV3 = ProjectConfigV3Schema.parse({
   version: 3,
   runtime: {
+    toolchains: { pnpm: "9.15.0" },
     globalSetup: [{ name: "install", command: "pnpm install" }],
   },
   components: [
@@ -78,6 +79,7 @@ const staticSpaConfig: ProjectConfigV3 = ProjectConfigV3Schema.parse({
 const nodeMonorepoConfig: ProjectConfigV3 = ProjectConfigV3Schema.parse({
   version: 3,
   runtime: {
+    toolchains: { pnpm: "9.15.0" },
     globalSetup: [{ name: "install", command: "pnpm install" }],
     sidecars: [
       {
@@ -279,7 +281,9 @@ const fullstackPostgresConfig: ProjectConfigV3 = ProjectConfigV3Schema.parse({
 const dotnetSpaPostgresConfig: ProjectConfigV3 = ProjectConfigV3Schema.parse({
   version: 3,
   runtime: {
-    image: "sdlc-ai-sandbox:dotnet8",
+    image: DEFAULT_RUNTIME_IMAGE,
+    toolchains: { dotnet: "8" },
+    requireBins: ["dotnet", "node", "npm"],
     resources: { cpu: 2, memoryMb: 6144 },
     sidecars: [
       {
@@ -382,6 +386,7 @@ const dotnetSpaPostgresConfig: ProjectConfigV3 = ProjectConfigV3Schema.parse({
 const cloudflareWorkersConfig: ProjectConfigV3 = ProjectConfigV3Schema.parse({
   version: 3,
   runtime: {
+    toolchains: { pnpm: "9.15.0" },
     globalSetup: [{ name: "install", command: "pnpm install" }],
   },
   components: [
@@ -476,7 +481,7 @@ export const PRESETS: readonly PresetDefinition[] = [
   {
     id: "dotnet-spa-postgres",
     name: ".NET 8 + Angular SPA + Postgres",
-    description: "Angular frontend + .NET 8 backend with Postgres 15 sidecar using sdlc-ai-sandbox:dotnet8.",
+    description: "Angular frontend + .NET 8 backend with Postgres 15 sidecar and mise dotnet@8 toolchain.",
     tags: ["dotnet8", "angular", "postgres", "playwright"],
     config: dotnetSpaPostgresConfig,
   },
