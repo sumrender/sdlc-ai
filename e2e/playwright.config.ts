@@ -1,15 +1,19 @@
 import { defineConfig, devices } from "@playwright/test";
+import { resolveE2eEnv } from "./env";
 
-const baseURL = process.env.E2E_BASE_URL ?? "http://127.0.0.1:3000";
-const apiURL = process.env.E2E_API_URL ?? "http://127.0.0.1:4000";
-const startServer = process.env.E2E_START_SERVER === "true";
+const { startServer, baseURL, apiURL, apiPort, webPort, e2eDatabaseUrl, e2eArtifactsDir } = resolveE2eEnv();
 
-const apiPort = new URL(apiURL).port || "4000";
-const webPort = new URL(baseURL).port || "3000";
-const webDevCommand =
-  webPort === "3000"
-    ? `VITE_BE_ORIGIN=${apiURL} pnpm --filter @sdlc-ai/web dev`
-    : `VITE_BE_ORIGIN=${apiURL} pnpm --filter @sdlc-ai/web exec vite dev --port ${webPort}`;
+function cleanProcessEnv(): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value !== undefined) {
+      out[key] = value;
+    }
+  }
+  return out;
+}
+
+const serverBaseEnv = cleanProcessEnv();
 
 export default defineConfig({
   testDir: "./tests",
@@ -39,16 +43,31 @@ export default defineConfig({
     ? {
         webServer: [
           {
-            command: `SDLC_FAKES=true SDLC_RESUME_ON_START=false PORT=${apiPort} CONTROL_PLANE_URL=${baseURL} pnpm --filter @sdlc-ai/api dev`,
+            command: "pnpm --filter @sdlc-ai/api db:prepare-e2e && pnpm --filter @sdlc-ai/api dev",
             url: `${apiURL.replace(/\/+$/, "")}/health`,
-            reuseExistingServer: !process.env.CI,
+            reuseExistingServer: false,
             timeout: 60_000,
+            env: {
+              ...serverBaseEnv,
+              DATABASE_URL: e2eDatabaseUrl,
+              ARTIFACTS_DIR: e2eArtifactsDir,
+              SDLC_FAKES: "true",
+              SDLC_RESUME_ON_START: "false",
+              PORT: apiPort,
+              CONTROL_PLANE_URL: baseURL,
+              MODEL_DEVELOPER: "opencode/deepseek-v4.1-flash-free",
+              MODEL_FAST: "opencode/deepseek-v4.1-flash-free",
+            },
           },
           {
-            command: webDevCommand,
+            command: `pnpm --filter @sdlc-ai/web exec vite dev --port ${webPort} --strictPort`,
             url: baseURL,
-            reuseExistingServer: !process.env.CI,
+            reuseExistingServer: false,
             timeout: 60_000,
+            env: {
+              ...serverBaseEnv,
+              VITE_BE_ORIGIN: apiURL,
+            },
           },
         ],
       }

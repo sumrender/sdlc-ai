@@ -96,7 +96,7 @@ Use the root helper scripts (both are safe to re-run at any time):
 What `./start-sdlc.sh` does:
 1. Checks Docker & `pnpm` and cleanly stops any previously running SDLC API/Web processes.
 2. Starts Postgres (`docker compose up -d postgres`) and waits for `pg_isready`.
-3. Runs `pnpm db:migrate` (always idempotent) and optional `pnpm db:seed`.
+3. Runs `pnpm db:migrate` (always idempotent) and optional non-destructive `pnpm db:seed` (skips existing projects and preserves existing tasks; run `pnpm db:seed:reset` / `pnpm db:seed -- --reset` to explicitly reset the seeded projects and their tasks).
 4. Builds `sdlc-ai-runtime:local` (`pnpm sandbox:build`) when running live if not present yet.
 5. Starts `@sdlc-ai/api` (`:4000`) and `@sdlc-ai/web` (`:3000`), logs to `.sdlc-run/api.log` and `.sdlc-run/web.log`, and waits until both respond with HTTP 200.
 
@@ -154,9 +154,8 @@ pnpm --filter @sdlc-ai/api test
 # Production build
 pnpm build
 
-# End-to-end Playwright suite (boots Postgres + fake-mode API & Web automatically)
-pnpm db:up && pnpm db:migrate && pnpm db:seed
-E2E_START_SERVER=true pnpm test:e2e
+# End-to-end Playwright suite (boots an isolated sdlc_e2e DB + .sdlc-run/e2e-artifacts on ports 3100/4100 without touching your local sdlc DB or dev servers)
+pnpm db:up && E2E_START_SERVER=true pnpm test:e2e
 ```
 
 ---

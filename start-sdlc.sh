@@ -21,7 +21,7 @@ usage() {
   cat <<'EOF'
 Usage: ./start-sdlc.sh [options]
   --fakes            Start API in fake mode (SDLC_FAKES=true; no Docker sandboxes or LLM keys needed)
-  --seed             Run pnpm db:seed after migrations
+  --seed             Run non-destructive pnpm db:seed after migrations (preserves existing projects/tasks)
   --rebuild-runtime  Force rebuild of sdlc-ai-runtime:local init image
   -h, --help         Show this help
 EOF

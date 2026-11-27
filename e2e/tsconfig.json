@@ -1,5 +1,5 @@
 {
   "extends": "../tsconfig.base.json",
   "compilerOptions": {},
-  "include": ["playwright.config.ts", "tests/**/*.ts"]
+  "include": ["env.ts", "playwright.config.ts", "tests/**/*.ts"]
 }

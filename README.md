@@ -66,8 +66,8 @@ Worker runs execute in **any stock Linux Docker image** (`runtime.image`, defaul
 | `pnpm dev` | Web + API in watch mode (assumes Postgres is up) |
 | `pnpm typecheck` / `pnpm build` | Typecheck and build all workspace packages |
 | `pnpm sandbox:build` / `pnpm sandbox:smoke` | Build `sdlc-ai-runtime:local` and run multi-distro smoke checks |
-| `pnpm test:e2e` | Run Playwright E2E suite (`E2E_START_SERVER=true` boots local servers) |
-| `pnpm db:up` / `db:migrate` / `db:seed` / `db:generate` | Postgres & Drizzle migration lifecycle |
+| `pnpm test:e2e` | Run Playwright E2E suite (`E2E_START_SERVER=true` isolates DB `sdlc_e2e` & ports `3100`/`4100`) |
+| `pnpm db:up` / `db:migrate` / `db:seed` / `db:seed:reset` / `db:generate` | Postgres lifecycle (safe additive `db:seed`; explicit `--reset` via `db:seed:reset`) |
 
 ## API
 

@@ -1,4 +1,7 @@
 import { randomUUID } from "node:crypto";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { eq, inArray } from "drizzle-orm";
 import {
   PRESETS_BY_ID,
   ProjectConfigV3Schema,
@@ -12,8 +15,8 @@ import {
   type TaskStatus,
   type Verdict,
 } from "@sdlc-ai/shared";
-import { createArtifactStore } from "./artifacts/store.js";
-import { closeDb, db, runMigrations } from "./db/index.js";
+import { createArtifactStore, type ArtifactStore } from "./artifacts/store.js";
+import { closeDb, db, runMigrations, type Db } from "./db/index.js";
 import {
   agentRuns,
   approvals,
@@ -28,9 +31,59 @@ import {
 } from "./db/schema.js";
 import { env } from "./env.js";
 
-const store = createArtifactStore({ kind: "fs", dir: env.ARTIFACTS_DIR });
 const minutesAgo = (m: number) => new Date(Date.now() - m * 60_000);
 const sha = () => randomUUID().replace(/-/g, "") + "abcd1234";
+
+export interface SeedOptions {
+  reset: boolean;
+}
+
+export interface SeedSlugs {
+  sdlc: string;
+  readPunjabi: string;
+}
+
+export interface SeedDatabaseOptions {
+  dbInstance?: Db;
+  store?: ArtifactStore;
+  reset?: boolean;
+  slugs?: SeedSlugs;
+  quiet?: boolean;
+}
+
+export interface SeedResult {
+  projects: [ProjectRow, ProjectRow];
+  createdProjectSlugs: string[];
+  seededTaskCount: number;
+  deletedTaskCount: number;
+  reset: boolean;
+}
+
+const DEFAULT_SEED_SLUGS: SeedSlugs = {
+  sdlc: "sdlc-ai",
+  readPunjabi: "read-punjabi",
+};
+
+/** Parses CLI flags and env overrides; seeding is strictly non-destructive unless --reset or SDLC_SEED_RESET is set. */
+export function parseSeedOptions(
+  argv: readonly string[],
+  envObj: Readonly<Record<string, string | undefined>> = process.env,
+): SeedOptions {
+  const hasResetFlag = argv.includes("--reset");
+  const envReset = envObj.SDLC_SEED_RESET === "true" || envObj.SDLC_SEED_RESET === "1";
+  return { reset: hasResetFlag || envReset };
+}
+
+/** Formats a Postgres connection string as host:port/database without exposing credentials. */
+export function describeDatabaseTarget(databaseUrl: string): string {
+  try {
+    const parsed = new URL(databaseUrl);
+    const dbName = parsed.pathname.replace(/^\//, "");
+    return `${parsed.hostname}:${parsed.port || "5432"}/${dbName}`;
+  } catch {
+    return "<invalid-url>";
+  }
+}
 
 function buildSeedConfigs(): { sdlcConfig: ProjectConfigV3; readPunjabiConfig: ProjectConfigV3 } {
   const monorepoBase = PRESETS_BY_ID["node-monorepo"]!.config;
@@ -110,11 +163,22 @@ function buildSeedConfigs(): { sdlcConfig: ProjectConfigV3; readPunjabiConfig: P
   return { sdlcConfig, readPunjabiConfig };
 }
 
-async function syncSeedProjects(): Promise<ProjectRow[]> {
+interface SyncedProjectEntry {
+  row: ProjectRow;
+  created: boolean;
+}
+
+async function syncSeedProjects(options: {
+  dbInstance: Db;
+  reset: boolean;
+  slugs: SeedSlugs;
+  log: (msg: string) => void;
+}): Promise<SyncedProjectEntry[]> {
+  const { dbInstance, reset, slugs, log } = options;
   const { sdlcConfig, readPunjabiConfig } = buildSeedConfigs();
   const defs = [
     {
-      slug: "sdlc-ai",
+      slug: slugs.sdlc,
       name: "SDLC-AI Platform",
       owner: "sumrender",
       repo: "sdlc-ai",
@@ -124,7 +188,7 @@ async function syncSeedProjects(): Promise<ProjectRow[]> {
       maxConcurrentTasks: 3,
     },
     {
-      slug: "read-punjabi",
+      slug: slugs.readPunjabi,
       name: "Read Punjabi",
       owner: "sumrender",
       repo: "read-punjabi",
@@ -135,44 +199,76 @@ async function syncSeedProjects(): Promise<ProjectRow[]> {
     },
   ];
 
-  const out: ProjectRow[] = [];
+  const out: SyncedProjectEntry[] = [];
   for (const def of defs) {
-    const [row] = await db
-      .insert(projects)
-      .values(def)
-      .onConflictDoUpdate({
-        target: projects.slug,
-        set: {
-          name: def.name,
-          owner: def.owner,
-          repo: def.repo,
-          defaultBranch: def.defaultBranch,
-          config: def.config,
-          configHash: def.configHash,
-          maxConcurrentTasks: def.maxConcurrentTasks,
-          archivedAt: null,
-          updatedAt: new Date(),
-        },
+    const [existing] = await dbInstance.select().from(projects).where(eq(projects.slug, def.slug)).limit(1);
+    if (!existing) {
+      const [inserted] = await dbInstance.insert(projects).values(def).returning();
+      out.push({ row: inserted!, created: true });
+      continue;
+    }
+
+    if (!reset) {
+      log(`[seed] Project "${def.slug}" already exists — preserving existing config (pass --reset to reset seed projects and tasks).`);
+      out.push({ row: existing, created: false });
+      continue;
+    }
+
+    const [updated] = await dbInstance
+      .update(projects)
+      .set({
+        name: def.name,
+        owner: def.owner,
+        repo: def.repo,
+        defaultBranch: def.defaultBranch,
+        config: def.config,
+        configHash: def.configHash,
+        maxConcurrentTasks: def.maxConcurrentTasks,
+        archivedAt: null,
+        updatedAt: new Date(),
       })
+      .where(eq(projects.id, existing.id))
       .returning();
-    out.push(row!);
+    out.push({ row: updated!, created: false });
   }
   return out;
 }
 
-async function main(): Promise<void> {
-  await runMigrations();
-  const synced = await syncSeedProjects();
-  const sdlcProj = synced[0]!;
-  const punjabiProj = synced[1]!;
+/** Seeds sample projects and tasks; skips existing projects and leaves tasks untouched unless reset=true. */
+export async function seedDatabase(options: SeedDatabaseOptions = {}): Promise<SeedResult> {
+  const dbInstance = options.dbInstance ?? db;
+  const store = options.store ?? createArtifactStore({ kind: "fs", dir: env.ARTIFACTS_DIR });
+  const reset = options.reset ?? false;
+  const slugs = options.slugs ?? DEFAULT_SEED_SLUGS;
+  const log = options.quiet ? () => undefined : (msg: string) => console.log(msg);
 
-  const existingTasks = await db.select({ id: tasks.id }).from(tasks);
-  for (const t of existingTasks) {
-    await store.deletePrefix(`tasks/${t.id}/`).catch(() => undefined);
+  const synced = await syncSeedProjects({ dbInstance, reset, slugs, log });
+  const sdlcEntry = synced[0]!;
+  const punjabiEntry = synced[1]!;
+  const sdlcProj = sdlcEntry.row;
+  const punjabiProj = punjabiEntry.row;
+
+  let deletedTaskCount = 0;
+  if (reset) {
+    const seedProjectIds = [sdlcProj.id, punjabiProj.id];
+    const existingSeedTasks = await dbInstance
+      .select({ id: tasks.id })
+      .from(tasks)
+      .where(inArray(tasks.projectId, seedProjectIds));
+    for (const t of existingSeedTasks) {
+      await store.deletePrefix(`tasks/${t.id}/`).catch(() => undefined);
+    }
+    if (existingSeedTasks.length > 0) {
+      const deletedRows = await dbInstance
+        .delete(tasks)
+        .where(inArray(tasks.projectId, seedProjectIds))
+        .returning({ id: tasks.id });
+      deletedTaskCount = deletedRows.length;
+    }
   }
-  await db.delete(tasks);
 
   let prSeq = 120;
+  let seededTaskCount = 0;
 
   const createTaskRow = async (input: {
     project: ProjectRow;
@@ -193,7 +289,7 @@ async function main(): Promise<void> {
     const prNum = input.withPr ? ++prSeq : null;
     const config = ProjectConfigV3Schema.parse(input.project.config);
 
-    const [row] = await db
+    const [row] = await dbInstance
       .insert(tasks)
       .values({
         id,
@@ -218,6 +314,7 @@ async function main(): Promise<void> {
       })
       .returning();
 
+    seededTaskCount += 1;
     await emitEvent(row!, "TASK_CREATED", { taskId: row!.id, title: row!.title }, input.ageMinutes);
     return row!;
   };
@@ -228,7 +325,7 @@ async function main(): Promise<void> {
     payload: Record<string, unknown>,
     agoMinutes: number,
   ) => {
-    await db.insert(events).values({
+    await dbInstance.insert(events).values({
       taskId: task.id,
       type,
       payload,
@@ -249,7 +346,7 @@ async function main(): Promise<void> {
   }) => {
     const runId = randomUUID();
     const model = input.agent === "DEVELOPER" ? env.MODEL_DEVELOPER : env.MODEL_FAST;
-    const [row] = await db
+    const [row] = await dbInstance
       .insert(agentRuns)
       .values({
         id: runId,
@@ -275,7 +372,7 @@ async function main(): Promise<void> {
       input.logContent,
       "text/plain; charset=utf-8",
     );
-    await db.insert(artifacts).values({
+    await dbInstance.insert(artifacts).values({
       taskId: input.task.id,
       stageId: input.stageId,
       agentRunId: runId,
@@ -306,7 +403,7 @@ async function main(): Promise<void> {
   }) => {
     const runId = randomUUID();
     const summaryMarkdown = `Verification passed for **${input.componentId}**: 8 passed (14.2s).`;
-    const [row] = await db
+    const [row] = await dbInstance
       .insert(testRuns)
       .values({
         id: runId,
@@ -336,7 +433,7 @@ async function main(): Promise<void> {
       reportHtml,
       "text/html; charset=utf-8",
     );
-    await db.insert(artifacts).values({
+    await dbInstance.insert(artifacts).values({
       taskId: input.task.id,
       stageId: input.stageId,
       testRunId: runId,
@@ -377,7 +474,7 @@ async function main(): Promise<void> {
       logContent: `[reviewer:${input.reviewerId}] Verdict: ${input.verdict}\n`,
     });
 
-    const [row] = await db
+    const [row] = await dbInstance
       .insert(reviews)
       .values({
         taskId: input.task.id,
@@ -400,238 +497,264 @@ async function main(): Promise<void> {
     return row!;
   };
 
-  // 1. sdlc-ai: TODO / READY
-  await createTaskRow({
-    project: sdlcProj,
-    title: "Add pipeline stage duration metrics to task detail",
-    description: "Show per-stage elapsed time in the task detail timeline header.",
-    stageId: "TODO",
-    stageKind: "TODO",
-    stageVisit: 1,
-    status: "READY",
-    ageMinutes: 10,
-    stageEnteredMinutesAgo: 10,
-  });
-
-  // 2. sdlc-ai: PLANNING / WAITING (plan approval)
-  {
-    const plan = [
-      "1. Update `apps/api/src/pipeline/workflow.ts` to persist stage duration metadata.",
-      "2. Add unit tests in `apps/api/src/pipeline/workflow.test.ts`.",
-      "3. Run `pnpm --filter @sdlc-ai/api typecheck` and `pnpm --filter @sdlc-ai/api test`.",
-    ].join("\n");
-    const t = await createTaskRow({
+  if (reset || sdlcEntry.created) {
+    // 1. sdlc-ai: TODO / READY
+    await createTaskRow({
       project: sdlcProj,
-      title: "Support webhook notifications on stage transitions",
-      description: "Emit signed outbound webhook deliveries whenever a task enters HUMAN_REVIEW or DONE.",
-      stageId: "planning",
-      stageKind: "PLANNING",
+      title: "Add pipeline stage duration metrics to task detail",
+      description: "Show per-stage elapsed time in the task detail timeline header.",
+      stageId: "TODO",
+      stageKind: "TODO",
       stageVisit: 1,
-      status: "WAITING",
-      ageMinutes: 25,
-      stageEnteredMinutesAgo: 20,
-      plan,
+      status: "READY",
+      ageMinutes: 10,
+      stageEnteredMinutesAgo: 10,
     });
-    await seedAgentRun({
-      task: t,
-      stageId: "planning",
-      stageVisit: 1,
-      agent: "PLANNER",
-      status: "COMPLETED",
-      agoMinutes: 22,
-      logContent: "[planner] Explored repository\n[planner] Produced implementation plan.\n",
-    });
-    const [ap] = await db
-      .insert(approvals)
-      .values({
-        taskId: t.id,
+
+    // 2. sdlc-ai: PLANNING / WAITING (plan approval)
+    {
+      const plan = [
+        "1. Update `apps/api/src/pipeline/workflow.ts` to persist stage duration metadata.",
+        "2. Add unit tests in `apps/api/src/pipeline/workflow.test.ts`.",
+        "3. Run `pnpm --filter @sdlc-ai/api typecheck` and `pnpm --filter @sdlc-ai/api test`.",
+      ].join("\n");
+      const t = await createTaskRow({
+        project: sdlcProj,
+        title: "Support webhook notifications on stage transitions",
+        description: "Emit signed outbound webhook deliveries whenever a task enters HUMAN_REVIEW or DONE.",
+        stageId: "planning",
+        stageKind: "PLANNING",
+        stageVisit: 1,
+        status: "WAITING",
+        ageMinutes: 25,
+        stageEnteredMinutesAgo: 20,
+        plan,
+      });
+      await seedAgentRun({
+        task: t,
         stageId: "planning",
         stageVisit: 1,
-        status: "PENDING",
-        createdAt: minutesAgo(20),
-      })
-      .returning();
-    await emitEvent(t, "APPROVAL_REQUESTED", { approvalId: ap!.id, stageId: "planning", stageVisit: 1 }, 20);
+        agent: "PLANNER",
+        status: "COMPLETED",
+        agoMinutes: 22,
+        logContent: "[planner] Explored repository\n[planner] Produced implementation plan.\n",
+      });
+      const [ap] = await dbInstance
+        .insert(approvals)
+        .values({
+          taskId: t.id,
+          stageId: "planning",
+          stageVisit: 1,
+          status: "PENDING",
+          createdAt: minutesAgo(20),
+        })
+        .returning();
+      await emitEvent(t, "APPROVAL_REQUESTED", { approvalId: ap!.id, stageId: "planning", stageVisit: 1 }, 20);
+    }
+
+    // 3. sdlc-ai: HUMAN_REVIEW / WAITING (full history: planner, dev, verify, 3 reviews, approval)
+    {
+      const plan = [
+        "1. Enforce strict Zod validation on project secret names.",
+        "2. Add regression tests in `apps/api/src/routes/internal.test.ts`.",
+      ].join("\n");
+      const t = await createTaskRow({
+        project: sdlcProj,
+        title: "Harden secret redaction across internal proxy errors",
+        description: "Ensure upstream fetch errors never leak decrypted project tokens in logs or responses.",
+        stageId: "human-review",
+        stageKind: "HUMAN_REVIEW",
+        stageVisit: 1,
+        status: "WAITING",
+        ageMinutes: 90,
+        stageEnteredMinutesAgo: 15,
+        plan,
+        withPr: true,
+      });
+      await seedAgentRun({
+        task: t,
+        stageId: "planning",
+        stageVisit: 1,
+        agent: "PLANNER",
+        status: "COMPLETED",
+        agoMinutes: 85,
+        logContent: "[planner] Plan approved.\n",
+      });
+      await seedAgentRun({
+        task: t,
+        stageId: "development",
+        stageVisit: 1,
+        agent: "DEVELOPER",
+        status: "COMPLETED",
+        agoMinutes: 65,
+        logContent: "[developer] Updated error redaction and added unit tests.\n",
+      });
+      await seedVerifyRun({
+        task: t,
+        stageId: "verify-web",
+        stageVisit: 1,
+        componentId: "web",
+        command: "pnpm --filter @sdlc-ai/web test:e2e",
+        agoMinutes: 40,
+      });
+      await seedReview({
+        task: t,
+        stageId: "agent-review",
+        stageVisit: 1,
+        reviewerId: "backend",
+        verdict: "PASS",
+        findings: [
+          {
+            severity: "INFO",
+            message: "All proxy error paths redact candidate secrets cleanly.",
+            file: "apps/api/src/routes/internal.ts",
+            line: 444,
+          },
+        ],
+        agoMinutes: 25,
+      });
+      await seedReview({
+        task: t,
+        stageId: "agent-review",
+        stageVisit: 1,
+        reviewerId: "security",
+        verdict: "PASS",
+        findings: [],
+        agoMinutes: 24,
+      });
+      const [ap] = await dbInstance
+        .insert(approvals)
+        .values({
+          taskId: t.id,
+          stageId: "human-review",
+          stageVisit: 1,
+          status: "PENDING",
+          createdAt: minutesAgo(15),
+        })
+        .returning();
+      await emitEvent(t, "APPROVAL_REQUESTED", { approvalId: ap!.id, stageId: "human-review", stageVisit: 1 }, 15);
+    }
+  } else {
+    log(`[seed] Project "${sdlcProj.slug}" already exists — skipping sample tasks (pass --reset to recreate).`);
   }
 
-  // 3. sdlc-ai: HUMAN_REVIEW / WAITING (full history: planner, dev, verify, 3 reviews, approval)
-  {
-    const plan = [
-      "1. Enforce strict Zod validation on project secret names.",
-      "2. Add regression tests in `apps/api/src/routes/internal.test.ts`.",
-    ].join("\n");
-    const t = await createTaskRow({
-      project: sdlcProj,
-      title: "Harden secret redaction across internal proxy errors",
-      description: "Ensure upstream fetch errors never leak decrypted project tokens in logs or responses.",
-      stageId: "human-review",
-      stageKind: "HUMAN_REVIEW",
+  if (reset || punjabiEntry.created) {
+    // 4. read-punjabi: TODO / READY
+    await createTaskRow({
+      project: punjabiProj,
+      title: "Add keyboard shortcuts for Gurmukhi flashcards",
+      description: "Allow Space to flip the card and Left/Right arrows to move between lessons.",
+      stageId: "TODO",
+      stageKind: "TODO",
       stageVisit: 1,
-      status: "WAITING",
-      ageMinutes: 90,
-      stageEnteredMinutesAgo: 15,
-      plan,
-      withPr: true,
+      status: "READY",
+      ageMinutes: 12,
+      stageEnteredMinutesAgo: 12,
     });
-    await seedAgentRun({
-      task: t,
-      stageId: "planning",
-      stageVisit: 1,
-      agent: "PLANNER",
-      status: "COMPLETED",
-      agoMinutes: 85,
-      logContent: "[planner] Plan approved.\n",
-    });
-    await seedAgentRun({
-      task: t,
-      stageId: "development",
-      stageVisit: 1,
-      agent: "DEVELOPER",
-      status: "COMPLETED",
-      agoMinutes: 65,
-      logContent: "[developer] Updated error redaction and added unit tests.\n",
-    });
-    await seedVerifyRun({
-      task: t,
-      stageId: "verify-web",
-      stageVisit: 1,
-      componentId: "web",
-      command: "pnpm --filter @sdlc-ai/web test:e2e",
-      agoMinutes: 40,
-    });
-    await seedReview({
-      task: t,
-      stageId: "agent-review",
-      stageVisit: 1,
-      reviewerId: "backend",
-      verdict: "PASS",
-      findings: [
-        {
-          severity: "INFO",
-          message: "All proxy error paths redact candidate secrets cleanly.",
-          file: "apps/api/src/routes/internal.ts",
-          line: 444,
-        },
-      ],
-      agoMinutes: 25,
-    });
-    await seedReview({
-      task: t,
-      stageId: "agent-review",
-      stageVisit: 1,
-      reviewerId: "security",
-      verdict: "PASS",
-      findings: [],
-      agoMinutes: 24,
-    });
-    const [ap] = await db
-      .insert(approvals)
-      .values({
+
+    // 5. read-punjabi: DONE / COMPLETED
+    {
+      const plan = [
+        "1. Add audio playback rate selector (0.75x / 1.0x) to `src/components/LessonPlayer.tsx`.",
+        "2. Add Vitest unit test and Playwright E2E check.",
+      ].join("\n");
+      const t = await createTaskRow({
+        project: punjabiProj,
+        title: "Add playback speed toggle to lesson audio",
+        description: "Learners can slow down Gurmukhi pronunciation audio to 0.75x.",
+        stageId: "DONE",
+        stageKind: "DONE",
+        stageVisit: 1,
+        status: "COMPLETED",
+        ageMinutes: 180,
+        stageEnteredMinutesAgo: 110,
+        plan,
+        withPr: true,
+        merged: true,
+      });
+      await seedAgentRun({
+        task: t,
+        stageId: "planning",
+        stageVisit: 1,
+        agent: "PLANNER",
+        status: "COMPLETED",
+        agoMinutes: 175,
+        logContent: "[planner] Plan ready.\n",
+      });
+      await seedAgentRun({
+        task: t,
+        stageId: "development",
+        stageVisit: 1,
+        agent: "DEVELOPER",
+        status: "COMPLETED",
+        agoMinutes: 155,
+        logContent: "[developer] Implemented playback speed selector and Vitest specs.\n",
+      });
+      await seedVerifyRun({
+        task: t,
+        stageId: "verify-web",
+        stageVisit: 1,
+        componentId: "web",
+        command: "npx playwright test",
+        agoMinutes: 135,
+      });
+      await seedReview({
+        task: t,
+        stageId: "agent-review",
+        stageVisit: 1,
+        reviewerId: "frontend",
+        verdict: "PASS",
+        findings: [
+          {
+            severity: "INFO",
+            message: "Accessible aria-pressed state verified on speed toggle buttons.",
+            file: "src/components/LessonPlayer.tsx",
+            line: 42,
+          },
+        ],
+        agoMinutes: 125,
+      });
+      await dbInstance.insert(approvals).values({
         taskId: t.id,
         stageId: "human-review",
         stageVisit: 1,
-        status: "PENDING",
-        createdAt: minutesAgo(15),
-      })
-      .returning();
-    await emitEvent(t, "APPROVAL_REQUESTED", { approvalId: ap!.id, stageId: "human-review", stageVisit: 1 }, 15);
+        status: "APPROVED",
+        createdAt: minutesAgo(120),
+        decidedAt: minutesAgo(112),
+      });
+      await emitEvent(t, "MERGED", { sha: t.mergedCommitSha, pullRequestNumber: t.pullRequestNumber }, 111);
+      await emitEvent(t, "TASK_STATUS_CHANGED", { status: "COMPLETED", stageId: "DONE", stageKind: "DONE" }, 110);
+    }
+  } else {
+    log(`[seed] Project "${punjabiProj.slug}" already exists — skipping sample tasks (pass --reset to recreate).`);
   }
 
-  // 4. read-punjabi: TODO / READY
-  await createTaskRow({
-    project: punjabiProj,
-    title: "Add keyboard shortcuts for Gurmukhi flashcards",
-    description: "Allow Space to flip the card and Left/Right arrows to move between lessons.",
-    stageId: "TODO",
-    stageKind: "TODO",
-    stageVisit: 1,
-    status: "READY",
-    ageMinutes: 12,
-    stageEnteredMinutesAgo: 12,
-  });
-
-  // 5. read-punjabi: DONE / COMPLETED
-  {
-    const plan = [
-      "1. Add audio playback rate selector (0.75x / 1.0x) to `src/components/LessonPlayer.tsx`.",
-      "2. Add Vitest unit test and Playwright E2E check.",
-    ].join("\n");
-    const t = await createTaskRow({
-      project: punjabiProj,
-      title: "Add playback speed toggle to lesson audio",
-      description: "Learners can slow down Gurmukhi pronunciation audio to 0.75x.",
-      stageId: "DONE",
-      stageKind: "DONE",
-      stageVisit: 1,
-      status: "COMPLETED",
-      ageMinutes: 180,
-      stageEnteredMinutesAgo: 110,
-      plan,
-      withPr: true,
-      merged: true,
-    });
-    await seedAgentRun({
-      task: t,
-      stageId: "planning",
-      stageVisit: 1,
-      agent: "PLANNER",
-      status: "COMPLETED",
-      agoMinutes: 175,
-      logContent: "[planner] Plan ready.\n",
-    });
-    await seedAgentRun({
-      task: t,
-      stageId: "development",
-      stageVisit: 1,
-      agent: "DEVELOPER",
-      status: "COMPLETED",
-      agoMinutes: 155,
-      logContent: "[developer] Implemented playback speed selector and Vitest specs.\n",
-    });
-    await seedVerifyRun({
-      task: t,
-      stageId: "verify-web",
-      stageVisit: 1,
-      componentId: "web",
-      command: "npx playwright test",
-      agoMinutes: 135,
-    });
-    await seedReview({
-      task: t,
-      stageId: "agent-review",
-      stageVisit: 1,
-      reviewerId: "frontend",
-      verdict: "PASS",
-      findings: [
-        {
-          severity: "INFO",
-          message: "Accessible aria-pressed state verified on speed toggle buttons.",
-          file: "src/components/LessonPlayer.tsx",
-          line: 42,
-        },
-      ],
-      agoMinutes: 125,
-    });
-    await db.insert(approvals).values({
-      taskId: t.id,
-      stageId: "human-review",
-      stageVisit: 1,
-      status: "APPROVED",
-      createdAt: minutesAgo(120),
-      decidedAt: minutesAgo(112),
-    });
-    await emitEvent(t, "MERGED", { sha: t.mergedCommitSha, pullRequestNumber: t.pullRequestNumber }, 111);
-    await emitEvent(t, "TASK_STATUS_CHANGED", { status: "COMPLETED", stageId: "DONE", stageKind: "DONE" }, 110);
-  }
-
-  const count = await db.select({ id: tasks.id }).from(tasks);
-  console.log(`[seed] Seeded ${count.length} tasks across ${synced.length} projects (${sdlcProj.slug}, ${punjabiProj.slug})`);
+  const createdProjectSlugs = synced.filter((entry) => entry.created).map((entry) => entry.row.slug);
+  log(
+    `[seed] Done (created projects: ${createdProjectSlugs.length}, deleted tasks: ${deletedTaskCount}, seeded tasks: ${seededTaskCount}) across ${sdlcProj.slug}, ${punjabiProj.slug}`,
+  );
+  return {
+    projects: [sdlcProj, punjabiProj],
+    createdProjectSlugs,
+    seededTaskCount,
+    deletedTaskCount,
+    reset,
+  };
 }
 
-main()
-  .then(() => closeDb())
-  .catch(async (e) => {
-    console.error("[seed] failed:", e);
-    await closeDb().catch(() => undefined);
-    process.exit(1);
-  });
+const isDirectRun =
+  process.argv[1] !== undefined &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+
+if (isDirectRun) {
+  const { reset } = parseSeedOptions(process.argv.slice(2), process.env);
+  console.log(`[seed] Target DB: ${describeDatabaseTarget(env.DATABASE_URL)} (mode: ${reset ? "RESET" : "safe/additive"})`);
+  runMigrations()
+    .then(() => seedDatabase({ reset }))
+    .then(() => closeDb())
+    .catch(async (e) => {
+      console.error("[seed] failed:", e);
+      await closeDb().catch(() => undefined);
+      process.exit(1);
+    });
+}

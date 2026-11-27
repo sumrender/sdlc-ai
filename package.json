@@ -11,6 +11,7 @@
     "db:generate": "pnpm --filter @sdlc-ai/api db:generate",
     "db:migrate": "pnpm --filter @sdlc-ai/api db:migrate",
     "db:seed": "pnpm --filter @sdlc-ai/api db:seed",
+    "db:seed:reset": "pnpm --filter @sdlc-ai/api db:seed:reset",
     "test:e2e": "playwright test --config e2e/playwright.config.ts",
     "sandbox:build": "node sandbox/build.mjs",
     "sandbox:smoke": "bash sandbox/smoke.sh"
