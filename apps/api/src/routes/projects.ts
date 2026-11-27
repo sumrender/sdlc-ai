@@ -1,4 +1,3 @@
-import { eq } from "drizzle-orm";
 import { Hono } from "hono";
 import { z } from "zod";
 import {
@@ -14,7 +13,6 @@ import {
   type ProjectSummary,
   type SandboxImageStatus,
 } from "@sdlc-ai/shared";
-import { projects } from "../db/schema.js";
 import { env } from "../env.js";
 import { inspectGitHubRepo } from "../integrations/repo-inspector.js";
 import type { Deps } from "../pipeline/deps.js";
@@ -25,6 +23,7 @@ import {
   deleteProjectSecretRecord,
   restoreProjectRecord,
   updateProjectRecord,
+  updateProjectSettingsRecord,
   upsertProjectSecretRecord,
 } from "../pipeline/projects-service.js";
 import { listProjectSecretsMeta, listProjects, requireProject } from "../pipeline/tasks.js";
@@ -126,15 +125,8 @@ export function projectsRoutes(deps: Deps, workflow: WorkflowService) {
   r.patch("/:projectId/settings", async (c) => {
     const projectId = c.req.param("projectId");
     const input = await parseBody(c.req.raw, UpdateProjectSettingsSchema);
-    const project = await requireProject(projectId, deps.db);
-    if (input.maxConcurrentTasks !== undefined) {
-      await deps.db
-        .update(projects)
-        .set({ maxConcurrentTasks: input.maxConcurrentTasks, updatedAt: new Date() })
-        .where(eq(projects.id, project.id));
-    }
-    deps.registry.invalidateProject(project.id);
-    return c.json(await readSettings(deps, workflow, project.id));
+    const updated = await updateProjectSettingsRecord(deps, projectId, input);
+    return c.json(await readSettings(deps, workflow, updated.id));
   });
 
   r.post("/:projectId/archive", async (c) => {

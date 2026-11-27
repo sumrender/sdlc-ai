@@ -6,6 +6,7 @@ import { env } from "../env.js";
 import { HttpError } from "../errors.js";
 import { FakeExecutionPlane } from "../fakes/index.js";
 import { GitHubApiError } from "../integrations/github.js";
+import { listAvailableOpenCodeModels } from "../integrations/opencode-models.js";
 import type { Deps } from "../pipeline/deps.js";
 import type { WorkflowService } from "../pipeline/workflow.js";
 import { eventRoutes } from "./events.js";
@@ -108,6 +109,39 @@ export function createApp(workflow: WorkflowService, options: CreateAppOptions =
   const apiRouter = new Hono();
   apiRouter.get(API_PATHS.health, (c) => c.json({ ok: true, at: new Date().toISOString() }));
   apiRouter.get(API_PATHS.presets, (c) => c.json(PRESETS));
+  apiRouter.get(API_PATHS.models, async (c) => {
+    const projectId = c.req.query("projectId")?.trim() || undefined;
+    const refreshParam = c.req.query("refresh")?.trim().toLowerCase();
+    const refresh = refreshParam === "true" || refreshParam === "1";
+
+    const runtime = projectId ? await deps.registry.forProject(projectId) : null;
+    const goResolved = resolveConfiguredLlmProvider(
+      "opencode-go",
+      runtime?.config ?? null,
+      runtime?.secrets ?? {},
+      { OPENCODE_API_KEY: env.OPENCODE_API_KEY },
+    );
+    const zenResolved = resolveConfiguredLlmProvider(
+      "opencode",
+      runtime?.config ?? null,
+      runtime?.secrets ?? {},
+      { OPENCODE_API_KEY: env.OPENCODE_API_KEY },
+    );
+
+    const result = await listAvailableOpenCodeModels({
+      fakes: env.SDLC_FAKES,
+      goBaseUrl: goResolved?.baseUrl ?? runtime?.config.agent.providers["opencode-go"]?.baseUrl,
+      zenBaseUrl: zenResolved?.baseUrl ?? runtime?.config.agent.providers.opencode?.baseUrl,
+      goApiKey: goResolved?.apiKey,
+      zenApiKey: zenResolved?.apiKey,
+      defaultModels: {
+        developer: env.MODEL_DEVELOPER,
+        fast: env.MODEL_FAST,
+      },
+      refresh,
+    });
+    return c.json(result);
+  });
   apiRouter.route(API_PATHS.tasks, taskRoutes(deps, workflow));
   apiRouter.route(API_PATHS.projects, projectsRoutes(deps, workflow));
   apiRouter.route(API_PATHS.events, eventRoutes(deps.bus));

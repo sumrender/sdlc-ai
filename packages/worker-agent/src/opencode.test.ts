@@ -167,6 +167,22 @@ describe("OpenCodeHarness", () => {
     }
   });
 
+  it("configures opencode-go as a built-in provider routed through llmProxyUrl/opencode-go", () => {
+    const llmProxyUrl = "http://127.0.0.1:4000/internal/proxy/llm";
+    const cfg = buildOpenCodeConfig("opencode-go/claude-haiku-5-5", llmProxyUrl, "run-jwt-secret");
+
+    assert.equal(cfg.provider["opencode-go"]?.npm, undefined);
+    assert.equal(cfg.provider["opencode-go"]?.options.baseURL, `${llmProxyUrl}/opencode-go`);
+    assert.equal(cfg.provider["opencode-go"]?.options.apiKey, "run-jwt-secret");
+    assert.deepEqual(cfg.provider["opencode-go"]?.models?.["claude-haiku-5-5"], {
+      name: "claude-haiku-5-5",
+      options: {
+        baseURL: `${llmProxyUrl}/opencode-go`,
+        apiKey: "run-jwt-secret",
+      },
+    });
+  });
+
   it("extracts the final fenced JSON block or falls back to outer braces", () => {
     const fenced = 'preamble\n```json\n{"a":1}\n```\nmore\n```json\n{"verdict":"PASS","findings":[]}\n```';
     assert.deepEqual(extractJsonBlock(fenced), { verdict: "PASS", findings: [] });

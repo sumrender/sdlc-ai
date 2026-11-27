@@ -86,6 +86,7 @@ export interface OpenCodeConfig {
 // OpenCode can instantiate a compatible transport against `llmProxyUrl`.
 const BUILTIN_OPENCODE_PROVIDERS = new Set([
   "opencode",
+  "opencode-go",
   "anthropic",
   "openai",
   "google",

@@ -23,6 +23,7 @@ import {
   SecretNameSchema,
   extractSecretRefs,
   slugifyProject,
+  type AvailableModel,
   type CreateProjectInputRaw,
   type ProjectConfigV3,
   type ProjectSettings,
@@ -36,7 +37,9 @@ import { Button } from "~/components/ui/button";
 import { Input } from "~/components/ui/input";
 import { Label } from "~/components/ui/label";
 import { Textarea } from "~/components/ui/textarea";
+import { partitionModelsByTier, type PartitionedModels } from "~/lib/models";
 import {
+  useAvailableModels,
   useDeleteProjectSecret,
   useInspectRepo,
   useTestProjectConnection,
@@ -133,6 +136,9 @@ export function ProjectForm(props: ProjectFormProps) {
   const inspectRepo = useInspectRepo();
   const upsertSecret = useUpsertProjectSecret(initialProject?.id ?? "");
   const deleteSecret = useDeleteProjectSecret(initialProject?.id ?? "");
+  const modelsQuery = useAvailableModels(initialProject?.id);
+  const availableModels = hydrated ? (modelsQuery.data?.models ?? []) : [];
+  const partitionedModels = useMemo(() => partitionModelsByTier(availableModels), [availableModels]);
 
   const existingSecrets: SecretMeta[] = isEdit ? props.initial.secrets : [];
   const hasSavedGithubToken = existingSecrets.some((s) => s.name === "GITHUB_TOKEN");
@@ -223,6 +229,25 @@ export function ProjectForm(props: ProjectFormProps) {
     } catch {
       // Syntax error is already shown inline by configResult.
     }
+  };
+
+  const currentModels = configResult.ok ? configResult.config.agent.models : null;
+
+  const handleAgentModelChange = (role: "developer" | "fast", nextModelId: string) => {
+    if (!configResult.ok) return;
+    const nextConfig: ProjectConfigV3 = {
+      ...configResult.config,
+      agent: {
+        ...configResult.config.agent,
+        models: {
+          ...configResult.config.agent.models,
+          [role]: nextModelId,
+        },
+      },
+    };
+    setConfigJson(JSON.stringify(nextConfig, null, 2));
+    setSelectedPresetId("custom");
+    setValidationError(null);
   };
 
   const saveSecret = () => {
@@ -563,6 +588,41 @@ export function ProjectForm(props: ProjectFormProps) {
 
           {configResult.ok && <ConfigSummaryPreview config={configResult.config} />}
 
+          <div className="grid gap-4 sm:grid-cols-2">
+            <Field
+              label="Developer Model"
+              htmlFor="pf-model-developer"
+              hint="Synced with agent.models.developer in the Config JSON below."
+            >
+              <select
+                id="pf-model-developer"
+                data-testid="project-developer-model-select"
+                disabled={!currentModels}
+                value={currentModels?.developer ?? ""}
+                onChange={(e) => handleAgentModelChange("developer", e.target.value)}
+                className="h-9 w-full rounded-md border border-input bg-background px-3 font-mono text-xs shadow-xs focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
+              >
+                {renderGroupedModelOptions(currentModels?.developer, availableModels, partitionedModels)}
+              </select>
+            </Field>
+            <Field
+              label="Fast Model"
+              htmlFor="pf-model-fast"
+              hint="Synced with agent.models.fast in the Config JSON below."
+            >
+              <select
+                id="pf-model-fast"
+                data-testid="project-fast-model-select"
+                disabled={!currentModels}
+                value={currentModels?.fast ?? ""}
+                onChange={(e) => handleAgentModelChange("fast", e.target.value)}
+                className="h-9 w-full rounded-md border border-input bg-background px-3 font-mono text-xs shadow-xs focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
+              >
+                {renderGroupedModelOptions(currentModels?.fast, availableModels, partitionedModels)}
+              </select>
+            </Field>
+          </div>
+
           <Field label="ProjectConfigV3 JSON" htmlFor="pf-config-json">
             <Textarea
               id="pf-config-json"
@@ -864,6 +924,47 @@ function ConfigSummaryPreview({ config }: { config: ProjectConfigV3 }) {
         </div>
       </div>
     </div>
+  );
+}
+
+function renderGroupedModelOptions(
+  currentModelId: string | undefined,
+  availableModels: readonly AvailableModel[],
+  grouped: PartitionedModels,
+) {
+  return (
+    <>
+      {currentModelId && !availableModels.some((m) => m.id === currentModelId) && (
+        <option value={currentModelId}>{currentModelId} (Custom)</option>
+      )}
+      {grouped.go.length > 0 && (
+        <optgroup label="OpenCode Go">
+          {grouped.go.map((m) => (
+            <option key={m.id} value={m.id}>
+              {m.label} (Go)
+            </option>
+          ))}
+        </optgroup>
+      )}
+      {grouped.free.length > 0 && (
+        <optgroup label="Free Models">
+          {grouped.free.map((m) => (
+            <option key={m.id} value={m.id}>
+              {m.label} (Free)
+            </option>
+          ))}
+        </optgroup>
+      )}
+      {grouped.paid.length > 0 && (
+        <optgroup label="OpenCode Zen (Pay-as-you-go)">
+          {grouped.paid.map((m) => (
+            <option key={m.id} value={m.id}>
+              {m.label}
+            </option>
+          ))}
+        </optgroup>
+      )}
+    </>
   );
 }
 

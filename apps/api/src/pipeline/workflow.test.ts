@@ -5,8 +5,10 @@ import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { eq, like } from "drizzle-orm";
 import {
+  AvailableModelsResponseSchema,
   MAX_CONCURRENT_TASKS_ERROR_CODE,
   ProjectConfigV3Schema,
+  ProjectSettingsSchema,
   hashProjectConfig,
   type RunSpec,
   type WorkerCompletePayload,
@@ -768,5 +770,89 @@ describe("WorkflowService & App v3 pipeline engine", () => {
     assert.equal(finalDetail.error, "Stopped by operator");
     assert.equal(finalDetail.agentRuns[0]?.status, "CANCELLED");
     fakePlane.setManualCompletion(task.id, "development", false);
+  });
+
+  it("GET /api/models and PATCH /api/projects/:projectId/settings update models and recompute configHash", async () => {
+    const project = await createTestProject();
+    const initialHash = project.configHash;
+
+    const missingModelsRes = await app.request("/api/models?projectId=does-not-exist-project");
+    assert.equal(missingModelsRes.status, 404);
+
+    const modelsRes = await app.request(`/api/models?projectId=${encodeURIComponent(project.id)}`);
+    assert.equal(modelsRes.status, 200);
+    const modelsJson = AvailableModelsResponseSchema.parse(await modelsRes.json());
+    assert.ok(modelsJson.models.length >= 3);
+    assert.ok(modelsJson.models.some((m) => m.free));
+
+    const emptyPatch = await app.request(`/api/projects/${project.id}/settings`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    assert.equal(emptyPatch.status, 400);
+
+    const patchRes = await app.request(`/api/projects/${project.id}/settings`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        maxConcurrentTasks: 6,
+        models: {
+          developer: "opencode-go/gpt-5.6-luna",
+          fast: "opencode-go/claude-haiku-5-5",
+        },
+      }),
+    });
+    assert.equal(patchRes.status, 200);
+    const updatedSettings = ProjectSettingsSchema.parse(await patchRes.json());
+    assert.equal(updatedSettings.maxConcurrentTasks, 6);
+    assert.deepEqual(updatedSettings.project.config.agent.models, {
+      developer: "opencode-go/gpt-5.6-luna",
+      fast: "opencode-go/claude-haiku-5-5",
+    });
+    assert.notEqual(updatedSettings.project.configHash, initialHash);
+    assert.equal(updatedSettings.project.configHash, hashProjectConfig(updatedSettings.project.config));
+
+    // Concurrent settings updates serialize cleanly via row lock without losing either change
+    const [rConcurrency, rModels] = await Promise.all([
+      app.request(`/api/projects/${project.id}/settings`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ maxConcurrentTasks: 4 }),
+      }),
+      app.request(`/api/projects/${project.id}/settings`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          models: {
+            developer: "opencode/beam-free",
+            fast: "opencode/big-pickle",
+          },
+        }),
+      }),
+    ]);
+    assert.equal(rConcurrency.status, 200);
+    assert.equal(rModels.status, 200);
+
+    const invalidModelPatch = await app.request(`/api/projects/${project.id}/settings`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        models: {
+          developer: "opencode-go/bad\nmodel",
+          fast: "opencode-go/claude-haiku-5-5",
+        },
+      }),
+    });
+    assert.equal(invalidModelPatch.status, 400);
+
+    const latestRes = await app.request(`/api/projects/${project.id}`);
+    assert.equal(latestRes.status, 200);
+    const latestSettings = ProjectSettingsSchema.parse(await latestRes.json());
+    assert.equal(latestSettings.maxConcurrentTasks, 4);
+    assert.deepEqual(latestSettings.project.config.agent.models, {
+      developer: "opencode/beam-free",
+      fast: "opencode/big-pickle",
+    });
   });
 });

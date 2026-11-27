@@ -31,8 +31,8 @@ export const EnvSchema = z.object({
   ANTHROPIC_API_KEY: optional(),
   OPENAI_API_KEY: optional(),
   GEMINI_API_KEY: optional(),
-  MODEL_DEVELOPER: withDefault("opencode/big-pickle"),
-  MODEL_FAST: withDefault("opencode/big-pickle"),
+  MODEL_DEVELOPER: withDefault("opencode/deepseek-v4.1-flash-free"),
+  MODEL_FAST: withDefault("opencode/deepseek-v4.1-flash-free"),
   CONTROL_PLANE_URL: withDefault("http://localhost:3000"),
   WORKER_CONTROL_PLANE_URL: optional(),
   EXECUTION_PLANE: z.preprocess(

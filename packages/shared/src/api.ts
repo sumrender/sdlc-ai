@@ -143,9 +143,53 @@ export const ApiErrorSchema = z.object({
 });
 export type ApiError = z.infer<typeof ApiErrorSchema>;
 
-export const UpdateProjectSettingsSchema = z.object({
-  maxConcurrentTasks: MaxConcurrentTasksSchema.optional(),
+export const ModelTierSchema = z.enum(["go", "free", "paid"]);
+export type ModelTier = z.infer<typeof ModelTierSchema>;
+
+export const AvailableModelSchema = z.object({
+  id: z.string(),
+  rawId: z.string(),
+  provider: z.string(),
+  label: z.string(),
+  free: z.boolean(),
+  tier: ModelTierSchema.optional(),
 });
+export type AvailableModel = z.infer<typeof AvailableModelSchema>;
+
+export const AvailableModelsResponseSchema = z.object({
+  models: z.array(AvailableModelSchema),
+  defaultModels: z.object({
+    developer: z.string(),
+    fast: z.string(),
+  }),
+  source: z.enum(["opencode", "fakes", "fallback"]),
+  warning: z.string().nullable(),
+});
+export type AvailableModelsResponse = z.infer<typeof AvailableModelsResponseSchema>;
+
+export const ModelIdSchema = z
+  .string()
+  .trim()
+  .min(1, "Model ID must not be empty")
+  .refine(
+    (value) => !/[\s\x00-\x1f\x7f]/.test(value),
+    "Model ID must not contain whitespace or control characters",
+  );
+
+export const ProjectModelsUpdateSchema = z.object({
+  developer: ModelIdSchema,
+  fast: ModelIdSchema,
+});
+export type ProjectModelsUpdate = z.infer<typeof ProjectModelsUpdateSchema>;
+
+export const UpdateProjectSettingsSchema = z
+  .object({
+    maxConcurrentTasks: MaxConcurrentTasksSchema.optional(),
+    models: ProjectModelsUpdateSchema.optional(),
+  })
+  .refine((v) => v.maxConcurrentTasks !== undefined || v.models !== undefined, {
+    message: "maxConcurrentTasks or models is required",
+  });
 export type UpdateProjectSettingsInput = z.infer<typeof UpdateProjectSettingsSchema>;
 
 export const MAX_CONCURRENT_TASKS_ERROR_CODE = "MAX_CONCURRENT_TASKS" as const;
@@ -186,6 +230,14 @@ export type DeleteProjectResult = z.infer<typeof DeleteProjectResultSchema>;
 export const API_PATHS = {
   health: "/health",
   presets: "/presets",
+  models: "/models",
+  modelsForProject: (projectId?: string, refresh?: boolean) => {
+    const params = new URLSearchParams();
+    if (projectId) params.set("projectId", projectId);
+    if (refresh) params.set("refresh", "true");
+    const qs = params.toString();
+    return `/models${qs ? `?${qs}` : ""}`;
+  },
   tasks: "/tasks",
   task: (taskId: string) => `/tasks/${encodeURIComponent(taskId)}`,
   startTask: (taskId: string) => `/tasks/${encodeURIComponent(taskId)}/start`,

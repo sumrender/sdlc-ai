@@ -6,16 +6,18 @@ import {
   slugifyProject,
   type CreateProjectInput,
   type DeleteProjectResult,
+  type ProjectConfigV3,
   type SecretMeta,
   type SecretsWriteMap,
   type UpdateProjectInput,
+  type UpdateProjectSettingsInput,
 } from "@sdlc-ai/shared";
 import { secretCrypto } from "../crypto/secrets.js";
 import type { Db } from "../db/index.js";
 import { agentRuns, projectSecrets, projects, tasks, testRuns, type ProjectRow } from "../db/schema.js";
 import { HttpError } from "../errors.js";
 import type { Deps } from "./deps.js";
-import { requireProject } from "./tasks.js";
+import { isUuid, requireProject } from "./tasks.js";
 import type { WorkflowService } from "./workflow.js";
 
 function isUniqueViolation(err: unknown): boolean {
@@ -140,6 +142,66 @@ export async function updateProjectRecord(
   });
 
   deps.registry.invalidateProject(prev.id);
+  return updated;
+}
+
+export async function updateProjectSettingsRecord(
+  deps: Deps,
+  idOrSlug: string,
+  input: UpdateProjectSettingsInput,
+): Promise<ProjectRow> {
+  if (input.maxConcurrentTasks === undefined && input.models === undefined) {
+    throw new HttpError(400, "At least one of maxConcurrentTasks or models is required");
+  }
+
+  const updated = await deps.db.transaction(async (tx) => {
+    const [project] = await tx
+      .select()
+      .from(projects)
+      .where(isUuid(idOrSlug) ? eq(projects.id, idOrSlug) : eq(projects.slug, idOrSlug))
+      .for("update")
+      .limit(1);
+    if (!project) {
+      throw new HttpError(404, `Project not found: ${idOrSlug}`);
+    }
+
+    const now = new Date();
+    const setValues: {
+      maxConcurrentTasks?: number;
+      config?: ProjectConfigV3;
+      configHash?: string;
+      updatedAt: Date;
+    } = { updatedAt: now };
+
+    if (input.maxConcurrentTasks !== undefined) {
+      setValues.maxConcurrentTasks = input.maxConcurrentTasks;
+    }
+    if (input.models !== undefined) {
+      const prevConfig = ProjectConfigV3Schema.parse(project.config);
+      const nextConfig = ProjectConfigV3Schema.parse({
+        ...prevConfig,
+        agent: {
+          ...prevConfig.agent,
+          models: {
+            developer: input.models.developer,
+            fast: input.models.fast,
+          },
+        },
+      });
+      setValues.config = nextConfig;
+      setValues.configHash = hashProjectConfig(nextConfig);
+    }
+
+    const [row] = await tx
+      .update(projects)
+      .set(setValues)
+      .where(eq(projects.id, project.id))
+      .returning();
+
+    return row!;
+  });
+
+  deps.registry.invalidateProject(updated.id);
   return updated;
 }
 

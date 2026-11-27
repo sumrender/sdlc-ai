@@ -121,8 +121,8 @@ describe("ProjectRegistry v3 multi-project isolation & secret rotation", () => {
     assert.equal(beta.deployProvidersByTargetId.get("health-check")?.id, "http-health");
     assert.equal(beta.sandboxImage, DEFAULT_RUNTIME_IMAGE);
     assert.deepEqual(beta.models, {
-      developer: "opencode/big-pickle",
-      fast: "opencode/big-pickle",
+      developer: "opencode/deepseek-v4.1-flash-free",
+      fast: "opencode/deepseek-v4.1-flash-free",
     });
   });
 

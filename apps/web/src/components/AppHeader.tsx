@@ -2,6 +2,7 @@ import { useState, type ReactNode } from "react";
 import { Plus } from "lucide-react";
 import type { ProjectSummary } from "@sdlc-ai/shared";
 import { Button } from "~/components/ui/button";
+import { ModelSelector } from "./ModelSelector";
 import { NewTaskDialog } from "./NewTaskDialog";
 
 export function AppHeader({ nav, activeProject }: { nav?: ReactNode; activeProject?: ProjectSummary | null }) {
@@ -23,6 +24,7 @@ export function AppHeader({ nav, activeProject }: { nav?: ReactNode; activeProje
         </span>
         {nav}
         <div className="ml-auto flex items-center gap-2">
+          <ModelSelector activeProject={activeProject} />
           <Button size="sm" onClick={() => setNewTaskOpen(true)} disabled={!activeProject || activeProject.archivedAt !== null}>
             <Plus /> New Task
           </Button>

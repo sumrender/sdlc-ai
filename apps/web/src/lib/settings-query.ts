@@ -7,18 +7,21 @@ import type {
   ProjectSummary,
   TestConnectionInput,
   UpdateProjectInputRaw,
+  UpdateProjectSettingsInput,
   UpsertSecretInput,
 } from "@sdlc-ai/shared";
 import { useApi } from "./api-context";
 import {
   LAST_PROJECT_STORAGE_KEY,
+  allTasksQueryKey,
+  modelsQueryKey,
   projectSettingsQueryKey,
   projectsQueryKey,
   taskQueryKey,
   tasksQueryKey,
 } from "./query-keys";
 
-export { projectSettingsQueryKey, projectsQueryKey };
+export { modelsQueryKey, projectSettingsQueryKey, projectsQueryKey };
 
 function cacheProjectSettings(
   queryClient: QueryClient,
@@ -195,6 +198,31 @@ export function useDeleteProjectSecret(projectId: string) {
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: projectSettingsQueryKey(projectId) });
       void queryClient.invalidateQueries({ queryKey: ["project-settings"] });
+    },
+  });
+}
+
+/** GET /models: list available OpenCode models (optionally scoped to a project). */
+export function useAvailableModels(projectId?: string) {
+  const { client } = useApi();
+  return useQuery({
+    queryKey: modelsQueryKey(projectId),
+    queryFn: () => client.listModels(projectId),
+    staleTime: 5 * 60_000,
+  });
+}
+
+/** PATCH /projects/:projectId/settings: update concurrency limit and/or agent models. */
+export function useUpdateProjectSettings(projectId: string, projectSlug?: string) {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: UpdateProjectSettingsInput) => client.updateProjectSettings(projectId, input),
+    onSuccess: (settings) => {
+      cacheProjectSettings(queryClient, settings, projectSlug ?? projectId);
+      void queryClient.invalidateQueries({ queryKey: ["project-settings"] });
+      void queryClient.invalidateQueries({ queryKey: projectsQueryKey });
+      void queryClient.invalidateQueries({ queryKey: allTasksQueryKey });
     },
   });
 }

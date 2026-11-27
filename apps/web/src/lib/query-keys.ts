@@ -7,3 +7,6 @@ export const allTasksQueryKey = ["tasks"] as const;
 export const tasksQueryKey = (projectId: string) => ["tasks", projectId] as const;
 
 export const taskQueryKey = (taskId: string) => ["task", taskId] as const;
+
+export const modelsQueryKey = (projectId?: string) =>
+  projectId ? (["models", projectId] as const) : (["models"] as const);

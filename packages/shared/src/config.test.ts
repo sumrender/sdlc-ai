@@ -14,7 +14,13 @@ import {
   type ProjectConfigV3,
 } from "./config.js";
 import { PRESETS } from "./presets.js";
-import { CreateProjectSchema, UpdateProjectSchema } from "./api.js";
+import {
+  API_PATHS,
+  AvailableModelsResponseSchema,
+  CreateProjectSchema,
+  UpdateProjectSchema,
+  UpdateProjectSettingsSchema,
+} from "./api.js";
 
 function minimalConfig(overrides: Partial<Record<string, unknown>> = {}) {
   return {
@@ -753,5 +759,86 @@ describe("CreateProjectSchema & UpdateProjectSchema", () => {
     });
     assert.equal(updated.name, "Updated Name");
     assert.equal(updated.secrets?.OPENAI_API_KEY, "sk-test");
+  });
+
+  it("defaults ProjectConfigV3 agent.models to opencode/deepseek-v4.1-flash-free", () => {
+    const cfg = ProjectConfigV3Schema.parse(minimalConfig());
+    assert.deepEqual(cfg.agent.models, {
+      developer: "opencode/deepseek-v4.1-flash-free",
+      fast: "opencode/deepseek-v4.1-flash-free",
+    });
+  });
+
+  it("validates UpdateProjectSettingsSchema, AvailableModelsResponseSchema, and API_PATHS.modelsForProject", () => {
+    assert.equal(UpdateProjectSettingsSchema.safeParse({}).success, false);
+    assert.equal(
+      UpdateProjectSettingsSchema.safeParse({
+        models: { developer: "opencode/beam-free", fast: "opencode/deepseek-v4.1-flash-free" },
+      }).success,
+      true,
+    );
+    assert.equal(
+      UpdateProjectSettingsSchema.safeParse({
+        models: { developer: "opencode-go/claude-haiku-5-5", fast: "opencode/deepseek-v4.1-flash-free" },
+      }).success,
+      true,
+    );
+    assert.equal(
+      UpdateProjectSettingsSchema.safeParse({
+        maxConcurrentTasks: 5,
+        models: { developer: "  ", fast: "opencode/beam-free" },
+      }).success,
+      false,
+    );
+    for (const badModel of [
+      "opencode/model with space",
+      "opencode/model\nnewline",
+      "opencode/model\ttab",
+      "opencode/model\0null",
+      "opencode/model\x07ctrl",
+    ]) {
+      assert.equal(
+        UpdateProjectSettingsSchema.safeParse({
+          models: { developer: badModel, fast: "opencode/beam-free" },
+        }).success,
+        false,
+        `expected ${JSON.stringify(badModel)} to be rejected`,
+      );
+    }
+
+    const parsedModels = AvailableModelsResponseSchema.parse({
+      models: [
+        {
+          id: "opencode-go/claude-haiku-5-5",
+          rawId: "claude-haiku-5-5",
+          provider: "opencode-go",
+          label: "claude-haiku-5-5",
+          free: false,
+          tier: "go",
+        },
+        {
+          id: "opencode/deepseek-v4.1-flash-free",
+          rawId: "deepseek-v4.1-flash-free",
+          provider: "opencode",
+          label: "deepseek-v4.1-flash-free",
+          free: true,
+        },
+      ],
+      defaultModels: {
+        developer: "opencode/deepseek-v4.1-flash-free",
+        fast: "opencode/deepseek-v4.1-flash-free",
+      },
+      source: "opencode",
+      warning: null,
+    });
+    assert.equal(parsedModels.models.length, 2);
+    assert.equal(parsedModels.models[0]?.tier, "go");
+    assert.equal(parsedModels.models[1]?.tier, undefined);
+
+    assert.equal(API_PATHS.models, "/models");
+    assert.equal(API_PATHS.modelsForProject(), "/models");
+    assert.equal(API_PATHS.modelsForProject("proj 1"), "/models?projectId=proj+1");
+    assert.equal(API_PATHS.modelsForProject("proj-1", true), "/models?projectId=proj-1&refresh=true");
+    assert.equal(API_PATHS.modelsForProject(undefined, true), "/models?refresh=true");
   });
 });

@@ -829,6 +829,21 @@ describe("scoped LLM egress proxy", () => {
     assert.equal(upstreamCalls[0]!.url, "https://opencode.ai/zen/v1/chat/completions");
     assert.equal(upstreamCalls[0]!.headers.get("authorization"), "Bearer opencode-secret-key");
 
+    // 1b. OpenCode Go (Bearer -> https://opencode.ai/zen/go/v1, never sending runJwt upstream)
+    const goRes = await router.request("/internal/proxy/llm/opencode-go/messages", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${llmToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "claude-haiku-5-5", messages: [] }),
+    });
+    assert.equal(goRes.status, 200);
+    assert.equal(upstreamCalls[1]!.url, "https://opencode.ai/zen/go/v1/messages");
+    assert.equal(upstreamCalls[1]!.headers.get("authorization"), "Bearer opencode-secret-key");
+    assert.notEqual(upstreamCalls[1]!.headers.get("authorization"), `Bearer ${llmToken}`);
+    assert.equal(
+      resolveConfiguredLlmProvider("opencode-go", null, {}, {}),
+      null,
+    );
+
     // 2. Anthropic (x-api-key + SSE stream + preserve anthropic-version)
     const antRes = await router.request("/internal/proxy/llm/anthropic/messages", {
       method: "POST",
@@ -842,10 +857,10 @@ describe("scoped LLM egress proxy", () => {
     assert.equal(antRes.status, 200);
     assert.equal(antRes.headers.get("content-type"), "text/event-stream");
     assert.match(await antRes.text(), /message_start/);
-    assert.equal(upstreamCalls[1]!.url, "https://api.anthropic.com/v1/messages");
-    assert.equal(upstreamCalls[1]!.headers.get("x-api-key"), "anthropic-secret-key");
-    assert.equal(upstreamCalls[1]!.headers.get("authorization"), null);
-    assert.equal(upstreamCalls[1]!.headers.get("anthropic-version"), "2023-06-01");
+    assert.equal(upstreamCalls[2]!.url, "https://api.anthropic.com/v1/messages");
+    assert.equal(upstreamCalls[2]!.headers.get("x-api-key"), "anthropic-secret-key");
+    assert.equal(upstreamCalls[2]!.headers.get("authorization"), null);
+    assert.equal(upstreamCalls[2]!.headers.get("anthropic-version"), "2023-06-01");
 
     // 3. Custom provider ("agnes" from project.config.agent.providers)
     const agnesRes = await router.request("/internal/proxy/llm/agnes/chat/completions", {
@@ -854,8 +869,8 @@ describe("scoped LLM egress proxy", () => {
       body: JSON.stringify({ model: "agnes-2.5-flash", messages: [] }),
     });
     assert.equal(agnesRes.status, 200);
-    assert.equal(upstreamCalls[2]!.url, "https://apihub.agnes-ai.com/v1/chat/completions");
-    assert.equal(upstreamCalls[2]!.headers.get("authorization"), "Bearer agnes-secret-key");
+    assert.equal(upstreamCalls[3]!.url, "https://apihub.agnes-ai.com/v1/chat/completions");
+    assert.equal(upstreamCalls[3]!.headers.get("authorization"), "Bearer agnes-secret-key");
 
     // 4. Reject token without llm scope
     const noLlmToken = mintRunTokenForStage(

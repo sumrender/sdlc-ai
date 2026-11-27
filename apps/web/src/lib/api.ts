@@ -2,6 +2,7 @@ import {
   API_PATHS,
   ApiErrorSchema,
   ArtifactDtoSchema,
+  AvailableModelsResponseSchema,
   BoardTaskListSchema,
   BoardTaskSchema,
   DeleteProjectResultSchema,
@@ -16,6 +17,7 @@ import {
   TaskDetailSchema,
   type AnswerQuestionInput,
   type ArtifactDto,
+  type AvailableModelsResponse,
   type BoardTask,
   type CreateProjectInputRaw,
   type CreateTaskInput,
@@ -103,6 +105,10 @@ export interface ApiClient {
   sendReviewBack(taskId: string, reviewId: string, input: SendReviewBackInput): Promise<TaskDetail>;
   /** The Project, its GitHub connection, Secrets hints, and ProjectConfigV3. */
   getProjectSettings(projectId: string): Promise<ProjectSettings>;
+  /** Lists available OpenCode models (optionally scoped to a project). */
+  listModels(projectId?: string, refresh?: boolean): Promise<AvailableModelsResponse>;
+  /** Updates project settings (concurrency limit and/or agent models). Returns the refreshed Settings. */
+  updateProjectSettings(projectId: string, input: UpdateProjectSettingsInput): Promise<ProjectSettings>;
   /** Updates the max concurrent Tasks limit. Returns the refreshed Settings. */
   updateMaxConcurrentTasks(projectId: string, limit: number): Promise<ProjectSettings>;
   /** Lists Artifacts for a Task. */
@@ -178,6 +184,13 @@ export function createApiClient({ origin, fetch = globalThis.fetch }: ApiClientO
     updateReview: (taskId, reviewId, input) => request(API_PATHS.updateReview(taskId, reviewId), TaskDetailSchema, { method: "PATCH", body: JSON.stringify(input) }),
     sendReviewBack: (taskId, reviewId, input) => post(API_PATHS.sendReviewBack(taskId, reviewId), TaskDetailSchema, input),
     getProjectSettings: (projectId) => request(API_PATHS.project(projectId), ProjectSettingsSchema),
+    listModels: (projectId, refresh) =>
+      request(API_PATHS.modelsForProject(projectId, refresh), AvailableModelsResponseSchema),
+    updateProjectSettings: (projectId, input) =>
+      request(API_PATHS.updateProjectSettings(projectId), ProjectSettingsSchema, {
+        method: "PATCH",
+        body: JSON.stringify(input),
+      }),
     updateMaxConcurrentTasks: (projectId, limit) => {
       const body: UpdateProjectSettingsInput = { maxConcurrentTasks: limit };
       return request(API_PATHS.updateProjectSettings(projectId), ProjectSettingsSchema, { method: "PATCH", body: JSON.stringify(body) });

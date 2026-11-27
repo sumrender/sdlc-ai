@@ -7,7 +7,7 @@ export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'
 
 HERE="$(cd "$(dirname "$0")" && (pwd -W 2>/dev/null || pwd))"
 RUNTIME_IMAGE="${RUNTIME_IMAGE:-sdlc-ai-runtime:local}"
-MODEL="${MODEL_FAST:-big-pickle}"
+MODEL="${MODEL_FAST:-deepseek-v4.1-flash-free}"
 MODEL="${MODEL#opencode/}"
 VOL="sdlc-rt-smoke-$$"
 PW_NAME="sdlc-smoke-pw-$$"

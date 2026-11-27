@@ -55,6 +55,33 @@ test.describe("Smoke navigation and dynamic project boards", () => {
       page.getByTestId("kanban-column-human-review").getByText("Harden secret redaction across internal proxy errors"),
     ).toBeVisible();
 
+    // Model selector in header: visible, opens menu, lists OpenCode Go + Free models, switches model cleanly and restores
+    const modelTrigger = page.getByTestId("model-selector-trigger");
+    await expect(modelTrigger).toBeVisible();
+    await expect(modelTrigger).toContainText("deepseek-v4.1-flash-free");
+
+    await modelTrigger.click();
+    const modelMenu = page.getByTestId("model-selector-menu");
+    await expect(modelMenu).toBeVisible();
+    await expect(modelMenu.getByText("OpenCode Go")).toBeVisible();
+    await expect(modelMenu.getByText("Free Models")).toBeVisible();
+    await expect(modelMenu.getByTestId("model-option-opencode-go/claude-haiku-5-5")).toBeVisible();
+    await expect(modelMenu.getByTestId("model-option-opencode-go/gpt-5.6-luna")).toBeVisible();
+    await expect(modelMenu.getByTestId("model-option-opencode/deepseek-v4.1-flash-free")).toBeVisible();
+    await expect(modelMenu.getByTestId("model-option-opencode/beam-free")).toBeVisible();
+
+    await modelMenu.getByTestId("model-option-opencode-go/claude-haiku-5-5").click();
+    await expect(modelMenu).toBeHidden();
+    await expect(modelTrigger).toContainText("Go");
+    await expect(modelTrigger).toContainText("claude-haiku-5-5");
+
+    await modelTrigger.click();
+    await expect(modelMenu).toBeVisible();
+    await modelMenu.getByTestId("model-option-opencode/deepseek-v4.1-flash-free").click();
+    await expect(modelMenu).toBeHidden();
+    await expect(modelTrigger).toContainText("Free");
+    await expect(modelTrigger).toContainText("deepseek-v4.1-flash-free");
+
     // Switch to read-punjabi board (static-spa preset) and confirm columns change dynamically
     await sidebar.getByRole("link", { name: /Read Punjabi/i }).click();
     await expect(page).toHaveURL(/\/projects\/read-punjabi\/?$/);

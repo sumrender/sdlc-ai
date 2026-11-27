@@ -374,6 +374,15 @@ export function resolveConfiguredLlmProvider(
         authScheme: "bearer",
       };
     }
+    case "opencode-go": {
+      const key = apiKey ?? envKeys.OPENCODE_API_KEY;
+      if (!key) return null;
+      return {
+        baseUrl: entry?.baseUrl ?? "https://opencode.ai/zen/go/v1",
+        apiKey: key,
+        authScheme: "bearer",
+      };
+    }
     case "anthropic": {
       const key = apiKey ?? envKeys.ANTHROPIC_API_KEY;
       if (!key) return null;
