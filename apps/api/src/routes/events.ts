@@ -1,11 +1,11 @@
 import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
-import { bus, messageProjectId, messageTaskId } from "../events/bus.js";
+import { bus, messageProjectId, messageTaskId, type EventBus } from "../events/bus.js";
 import { findProject } from "../pipeline/tasks.js";
 
 const KEEPALIVE_MS = 15_000;
 
-export function eventRoutes() {
+export function eventRoutes(eventBus: EventBus = bus) {
   const r = new Hono();
 
   r.get("/", async (c) => {
@@ -14,7 +14,7 @@ export function eventRoutes() {
     const projectId = rawProjectId ? ((await findProject(rawProjectId))?.id ?? rawProjectId) : undefined;
     return streamSSE(c, async (stream) => {
       let open = true;
-      const unsubscribe = bus.subscribe((message) => {
+      const unsubscribe = eventBus.subscribe((message) => {
         if (!open) return;
         if (taskId && messageTaskId(message) !== taskId) return;
         if (projectId && messageProjectId(message) !== projectId) return;

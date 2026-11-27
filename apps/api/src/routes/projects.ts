@@ -1,19 +1,23 @@
+import { eq } from "drizzle-orm";
 import { Hono } from "hono";
+import { z } from "zod";
 import {
-  CreateProjectInputSchema,
-  TestConnectionInputSchema,
-  UpdateProjectInputSchema,
-  UpdateProjectSettingsInputSchema,
-  UpsertSecretInputSchema,
-  deployOverlapWarnings,
-  type Project,
+  CreateProjectSchema,
+  ProjectConfigV3Schema,
+  TaskStageKindSchema,
+  TestConnectionSchema,
+  UpdateProjectSchema,
+  UpdateProjectSettingsSchema,
+  UpsertSecretSchema,
+  type ProjectDetail,
   type ProjectSettings,
   type ProjectSummary,
   type SandboxImageStatus,
 } from "@sdlc-ai/shared";
+import { projects } from "../db/schema.js";
 import { env } from "../env.js";
-import { HttpError } from "../errors.js";
-import type { ProjectRegistry } from "../integrations/project-registry.js";
+import { inspectGitHubRepo } from "../integrations/repo-inspector.js";
+import type { Deps } from "../pipeline/deps.js";
 import {
   archiveProjectRecord,
   createProjectRecord,
@@ -26,13 +30,26 @@ import {
 import { listProjectSecretsMeta, listProjects, requireProject } from "../pipeline/tasks.js";
 import type { WorkflowService } from "../pipeline/workflow.js";
 import { checkSandboxImage } from "../sandbox/image-stamp.js";
-import { parseBody, readJson } from "./app.js";
+import { parseBody } from "./app.js";
 
-export function projectsRoutes(workflow: WorkflowService, registry: ProjectRegistry) {
+const InspectRepoRequestSchema = z.object({
+  owner: z.string().trim().min(1),
+  repo: z.string().trim().min(1),
+  branch: z.string().trim().min(1).optional(),
+  defaultBranch: z.string().trim().min(1).optional(),
+  token: z.string().trim().min(1).optional(),
+  githubToken: z.string().trim().min(1).optional(),
+  projectId: z.string().trim().min(1).optional(),
+});
+
+export function projectsRoutes(deps: Deps, workflow: WorkflowService) {
   const r = new Hono();
 
   r.get("/", async (c) => {
-    const [allProjects, activeAll] = await Promise.all([listProjects(), workflow.activeTasks()]);
+    const [allProjects, activeAll] = await Promise.all([
+      listProjects(deps.db),
+      workflow.activeTasks(),
+    ]);
     const counts = new Map<string, number>();
     for (const t of activeAll) {
       counts.set(t.projectId, (counts.get(t.projectId) ?? 0) + 1);
@@ -52,149 +69,175 @@ export function projectsRoutes(workflow: WorkflowService, registry: ProjectRegis
     return c.json(summaries);
   });
 
+  const handleInspect = async (rawRequest: Request) => {
+    const input = await parseBody(rawRequest, InspectRepoRequestSchema);
+    let token = input.token ?? input.githubToken;
+    if (!token && input.projectId) {
+      const runtime = await deps.registry.forProject(input.projectId);
+      token = runtime.secrets.GITHUB_TOKEN;
+    }
+    const octokit = deps.createInspectClient
+      ? deps.createInspectClient(token)
+      : (() => {
+          throw new Error("GitHub inspection client is not configured");
+        })();
+
+    return inspectGitHubRepo(
+      octokit,
+      input.owner,
+      input.repo,
+      input.branch ?? input.defaultBranch,
+      { tokenToRedact: token },
+    );
+  };
+
+  r.post("/inspect", async (c) => c.json(await handleInspect(c.req.raw)));
+  r.post("/inspect-repo", async (c) => c.json(await handleInspect(c.req.raw)));
+
   r.post("/test-connection", async (c) => {
-    const input = await parseBody(c.req.raw, TestConnectionInputSchema);
-    return c.json(await registry.testGitHubConnection(input));
+    const input = await parseBody(c.req.raw, TestConnectionSchema);
+    return c.json(await deps.registry.testGitHubConnection(input));
   });
 
   r.post("/", async (c) => {
-    const input = await parseBody(c.req.raw, CreateProjectInputSchema);
-    const created = await createProjectRecord(registry, input);
-    return c.json(await readSettings(workflow, registry, created.id), 201);
+    const input = await parseBody(c.req.raw, CreateProjectSchema);
+    const created = await createProjectRecord(deps, input);
+    return c.json(await readSettings(deps, workflow, created.id), 201);
   });
 
   r.get("/:projectId", async (c) => {
-    return c.json(await readSettings(workflow, registry, c.req.param("projectId")));
+    return c.json(await readSettings(deps, workflow, c.req.param("projectId")));
   });
 
   r.patch("/:projectId", async (c) => {
     const projectId = c.req.param("projectId");
-    const input = await parseBody(c.req.raw, UpdateProjectInputSchema);
-    const updated = await updateProjectRecord(workflow, registry, projectId, input);
-    return c.json(await readSettings(workflow, registry, updated.id));
+    const input = await parseBody(c.req.raw, UpdateProjectSchema);
+    const updated = await updateProjectRecord(deps, projectId, input);
+    return c.json(await readSettings(deps, workflow, updated.id));
+  });
+
+  r.put("/:projectId", async (c) => {
+    const projectId = c.req.param("projectId");
+    const input = await parseBody(c.req.raw, UpdateProjectSchema);
+    const updated = await updateProjectRecord(deps, projectId, input);
+    return c.json(await readSettings(deps, workflow, updated.id));
   });
 
   r.patch("/:projectId/settings", async (c) => {
     const projectId = c.req.param("projectId");
-    const input = await parseBody(c.req.raw, UpdateProjectSettingsInputSchema);
-    if (input.maxConcurrentTasks !== undefined) await workflow.updateMaxConcurrentTasks(projectId, input.maxConcurrentTasks);
-    if (input.reuseSandbox !== undefined) await workflow.updateReuseSandbox(projectId, input.reuseSandbox);
-    registry.invalidateProject((await requireProject(projectId)).id);
-    return c.json(await readSettings(workflow, registry, projectId));
+    const input = await parseBody(c.req.raw, UpdateProjectSettingsSchema);
+    const project = await requireProject(projectId, deps.db);
+    if (input.maxConcurrentTasks !== undefined) {
+      await deps.db
+        .update(projects)
+        .set({ maxConcurrentTasks: input.maxConcurrentTasks, updatedAt: new Date() })
+        .where(eq(projects.id, project.id));
+    }
+    deps.registry.invalidateProject(project.id);
+    return c.json(await readSettings(deps, workflow, project.id));
   });
 
   r.post("/:projectId/archive", async (c) => {
-    const archived = await archiveProjectRecord(workflow, registry, c.req.param("projectId"));
-    return c.json(await readSettings(workflow, registry, archived.id));
+    const archived = await archiveProjectRecord(deps, c.req.param("projectId"));
+    return c.json(await readSettings(deps, workflow, archived.id));
   });
 
   r.post("/:projectId/restore", async (c) => {
-    const restored = await restoreProjectRecord(registry, c.req.param("projectId"));
-    return c.json(await readSettings(workflow, registry, restored.id));
+    const restored = await restoreProjectRecord(deps, c.req.param("projectId"));
+    return c.json(await readSettings(deps, workflow, restored.id));
   });
 
   r.delete("/:projectId", async (c) => {
-    return c.json(await deleteProjectRecord(workflow, registry, c.req.param("projectId")));
+    return c.json(await deleteProjectRecord(deps, workflow, c.req.param("projectId")));
   });
 
   r.put("/:projectId/secrets/:name", async (c) => {
-    const input = await parseBody(c.req.raw, UpsertSecretInputSchema);
-    const meta = await upsertProjectSecretRecord(registry, c.req.param("projectId"), c.req.param("name"), input.value);
+    const input = await parseBody(c.req.raw, UpsertSecretSchema);
+    const meta = await upsertProjectSecretRecord(
+      deps,
+      c.req.param("projectId"),
+      c.req.param("name"),
+      input.value,
+    );
     return c.json(meta);
   });
 
   r.delete("/:projectId/secrets/:name", async (c) => {
-    await deleteProjectSecretRecord(registry, c.req.param("projectId"), c.req.param("name"));
+    await deleteProjectSecretRecord(deps, c.req.param("projectId"), c.req.param("name"));
     return c.json({ ok: true });
   });
 
-  r.get("/:projectId/manifest", async (c) => {
-    const project = await requireProject(c.req.param("projectId"));
+  r.get("/:projectId/config", async (c) => {
+    const project = await requireProject(c.req.param("projectId"), deps.db);
     return c.json({
-      ok: true as const,
-      manifest: project.manifest,
-      hash: project.configHash,
-      source: "database",
-      loadedAt: project.updatedAt.toISOString(),
+      config: ProjectConfigV3Schema.parse(project.config),
+      configHash: project.configHash,
+      updatedAt: project.updatedAt.toISOString(),
     });
   });
 
-  r.post("/:projectId/demo/run", async (c) => {
-    const task = await workflow.runDemo(c.req.param("projectId"));
-    return c.json(await workflow.boardTask(task.id), 201);
-  });
-
-  r.post("/:projectId/demo/reset", async (c) => {
-    const body = await readJson(c.req.raw);
-    if ((body as { confirm?: unknown })?.confirm !== true) throw new HttpError(400, 'Reset requires { "confirm": true }');
-    return c.json(await workflow.resetDemo(c.req.param("projectId")));
+  r.get("/:projectId/image-status", async (c) => {
+    const runtime = await deps.registry.forProject(c.req.param("projectId"));
+    return c.json(await readSandboxImageStatus(runtime.sandboxImage));
   });
 
   return r;
 }
 
-async function readSettings(workflow: WorkflowService, registry: ProjectRegistry, projectIdOrSlug: string): Promise<ProjectSettings> {
-  const runtime = await registry.forProject(projectIdOrSlug);
-  const { project } = runtime;
+async function readSettings(
+  deps: Deps,
+  workflow: WorkflowService,
+  projectIdOrSlug: string,
+): Promise<ProjectSettings> {
+  const runtime = await deps.registry.forProject(projectIdOrSlug);
+  const { project, config } = runtime;
   const [github, secretsMeta, projectActive, globalActive, sandboxImageStatus] = await Promise.all([
-    runtime.github.connectionStatus(),
-    listProjectSecretsMeta(project.id),
+    runtime.vcs.testConnection(
+      { owner: project.owner, repo: project.repo },
+      runtime.secrets.GITHUB_TOKEN ?? (env.SDLC_FAKES ? "fake-token" : ""),
+    ),
+    listProjectSecretsMeta(project.id, deps.db),
     workflow.activeTasks(project.id),
     workflow.activeTasks(),
     readSandboxImageStatus(runtime.sandboxImage),
   ]);
-  const active = projectActive.map((t) => ({ id: t.id, title: t.title, stage: t.stage }));
-  const deployWarnings = deployOverlapWarnings(project.deployTargets, project.manifest);
-  const apiProject: Project = {
+
+  const activeTasks = projectActive.map((t) => ({
+    id: t.id,
+    title: t.title,
+    stageId: t.stageId,
+    stageKind: TaskStageKindSchema.parse(t.stageKind),
+  }));
+
+  const detail: ProjectDetail = {
     id: project.id,
     slug: project.slug,
     name: project.name,
     owner: project.owner,
     repo: project.repo,
     defaultBranch: project.defaultBranch,
-    manifest: project.manifest,
-    deployTargets: project.deployTargets,
-    deployProviders: project.deployProviders,
-    models: project.models,
-    sandboxImage: project.sandboxImage,
+    config,
     configHash: project.configHash,
     maxConcurrentTasks: project.maxConcurrentTasks,
-    reuseSandbox: project.reuseSandbox,
     archivedAt: project.archivedAt ? project.archivedAt.toISOString() : null,
     createdAt: project.createdAt.toISOString(),
     updatedAt: project.updatedAt.toISOString(),
   };
+
   return {
-    project: apiProject,
+    project: detail,
     github,
-    manifest: {
-      ok: true,
-      manifest: project.manifest,
-      hash: project.configHash,
-      source: "database",
-      loadedAt: project.updatedAt.toISOString(),
-    },
     secrets: secretsMeta,
-    deployWarnings,
-    deployProviders: {
-      CLOUDFLARE: Boolean(runtime.deployProviders.CLOUDFLARE),
-      RENDER: Boolean(runtime.deployProviders.RENDER),
-    },
-    models: runtime.models,
-    sandboxImage: runtime.sandboxImage,
     sandboxImageStatus,
     fakes: env.SDLC_FAKES,
-    activeTask: active[0] ?? null,
-    activeTasks: active,
-    activeTaskCount: active.length,
-    maxConcurrentTasks: project.maxConcurrentTasks ?? 3,
-    reuseSandbox: project.reuseSandbox ?? true,
+    activeTasks,
+    activeTaskCount: activeTasks.length,
+    maxConcurrentTasks: project.maxConcurrentTasks,
     globalActiveTaskCount: globalActive.length,
     maxGlobalConcurrentTasks: env.MAX_GLOBAL_CONCURRENT_TASKS,
   };
 }
 
-/** With fakes there is no Docker host, so there is no image to be stale. */
 async function readSandboxImageStatus(image: string): Promise<SandboxImageStatus> {
   if (env.SDLC_FAKES) return { ok: true, warning: null };
   return checkSandboxImage(image, env.DOCKER_BIN);

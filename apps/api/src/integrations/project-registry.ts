@@ -1,138 +1,142 @@
-import { eq } from "drizzle-orm";
-import type { Provider, TestConnectionInput } from "@sdlc-ai/shared";
+import { createHash } from "node:crypto";
+import { asc, eq } from "drizzle-orm";
+import {
+  ProjectConfigV3Schema,
+  type DeployProviderKind,
+  type ProjectConfigV3,
+  type TestConnectionInput,
+} from "@sdlc-ai/shared";
 import { secretCrypto } from "../crypto/secrets.js";
 import { db } from "../db/index.js";
-import { projectSecrets, type ProjectRow } from "../db/schema.js";
+import { projectSecrets, projects, type ProjectRow } from "../db/schema.js";
 import type { Env } from "../env.js";
-import { FakeDeployProvider, FakeGitHubService } from "../fakes/index.js";
-import { requireProject } from "../pipeline/tasks.js";
-import type { DeployProvider, GitHubService } from "../ports.js";
+import { HttpError } from "../errors.js";
+import { FakeDeployProvider, FakeVcsProvider } from "../fakes/index.js";
+import type { DeployProvider, VcsConnectionStatus, VcsProvider } from "../ports.js";
 import { CloudflareDeployProvider } from "./cloudflare.js";
-import { OctokitGitHubService } from "./github.js";
+import { GitHubActionsDeployProvider } from "./github-actions.js";
+import { GitHubVcsProvider } from "./github.js";
+import { HttpHealthDeployProvider } from "./http-health.js";
 import { RenderDeployProvider } from "./render.js";
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export interface EncryptedSecretRow {
+  name: string;
+  ciphertext: string;
+}
 
 export interface ProjectRuntime {
   project: ProjectRow;
+  config: ProjectConfigV3;
+  configSignature: string;
+  vcs: VcsProvider;
+  deployProvidersByTargetId: Map<string, DeployProvider>;
   secrets: Record<string, string>;
-  github: GitHubService;
-  deployProviders: Partial<Record<Provider, DeployProvider>>;
-  sandboxImage: string;
   models: { developer: string; fast: string };
+  sandboxImage: string;
 }
 
 export interface ProjectRegistryOptions {
   fakes: boolean;
   env: Pick<Env, "SANDBOX_IMAGE" | "MODEL_DEVELOPER" | "MODEL_FAST">;
   resolveProject?: (idOrSlug: string) => Promise<ProjectRow>;
+  loadSecretRows?: (projectId: string) => Promise<EncryptedSecretRow[]>;
+  /** Test convenience hook when providing plaintext secrets directly without ciphertext rows. */
   loadSecrets?: (projectId: string) => Promise<Record<string, string>>;
-  onFakeGitHub?: (cloneUrl: string, github: FakeGitHubService) => void;
+  decryptSecret?: (ciphertext: string) => string;
+  vcsProvider?: VcsProvider;
+  onFakeVcs?: (projectId: string, vcs: FakeVcsProvider) => void;
 }
 
-class UnconfiguredGitHubService implements GitHubService {
-  constructor(
-    private readonly owner: string,
-    private readonly repo: string,
-  ) {}
-
-  private fail(): never {
-    throw new Error(`Missing encrypted GITHUB_TOKEN secret for ${this.owner}/${this.repo}. Add it in Project Settings.`);
+async function defaultResolveProject(idOrSlug: string): Promise<ProjectRow> {
+  const [row] = await db
+    .select()
+    .from(projects)
+    .where(UUID_RE.test(idOrSlug) ? eq(projects.id, idOrSlug) : eq(projects.slug, idOrSlug))
+    .limit(1);
+  if (!row) {
+    throw new HttpError(404, `Project not found: ${idOrSlug}`);
   }
-
-  cloneUrl(): string {
-    return `https://github.com/${this.owner}/${this.repo}.git`;
-  }
-  gitAuthHeader(): string {
-    return this.fail();
-  }
-  createIssue(): Promise<{ number: number; url: string }> {
-    return this.fail();
-  }
-  getIssue(): Promise<never> {
-    return this.fail();
-  }
-  createPullRequest(): Promise<{ number: number; url: string }> {
-    return this.fail();
-  }
-  getPullRequest(): Promise<never> {
-    return this.fail();
-  }
-  getChangedFiles(): Promise<string[]> {
-    return this.fail();
-  }
-  squashMerge(): Promise<{ sha: string }> {
-    return this.fail();
-  }
-  deleteBranch(): Promise<void> {
-    return this.fail();
-  }
-  branchExists(): Promise<boolean> {
-    return this.fail();
-  }
-  closeIssue(): Promise<void> {
-    return this.fail();
-  }
-  closePullRequest(): Promise<void> {
-    return this.fail();
-  }
-  listBranches(): Promise<string[]> {
-    return this.fail();
-  }
-  getFileContent(): Promise<string | null> {
-    return this.fail();
-  }
-  async connectionStatus() {
-    return { ok: false, error: "GITHUB_TOKEN is not configured for this project. Add it in Project Settings." };
-  }
-  createComment(): Promise<{ id: number; url: string }> {
-    return this.fail();
-  }
-  listComments(): Promise<Array<{ id: number; body: string }>> {
-    return this.fail();
-  }
-  updateComment(): Promise<void> {
-    return this.fail();
-  }
-  getPullRequestBody(): Promise<string> {
-    return this.fail();
-  }
-  updatePullRequestBody(): Promise<void> {
-    return this.fail();
-  }
+  return row;
 }
 
-async function defaultLoadSecrets(projectId: string): Promise<Record<string, string>> {
-  const rows = await db
+async function defaultLoadSecretRows(projectId: string): Promise<EncryptedSecretRow[]> {
+  return db
     .select({ name: projectSecrets.name, ciphertext: projectSecrets.ciphertext })
     .from(projectSecrets)
-    .where(eq(projectSecrets.projectId, projectId));
-  const out: Record<string, string> = {};
-  for (const row of rows) {
-    out[row.name] = secretCrypto.decrypt(row.ciphertext);
+    .where(eq(projectSecrets.projectId, projectId))
+    .orderBy(asc(projectSecrets.name));
+}
+
+export function computeConfigSignature(
+  project: Pick<ProjectRow, "slug" | "owner" | "repo" | "defaultBranch" | "configHash">,
+  secretRows: readonly EncryptedSecretRow[],
+  fakes: boolean,
+): string {
+  const sortedSecrets = [...secretRows].sort((a, b) =>
+    a.name < b.name ? -1 : a.name > b.name ? 1 : a.ciphertext < b.ciphertext ? -1 : a.ciphertext > b.ciphertext ? 1 : 0,
+  );
+  const hash = createHash("sha256");
+  hash.update(project.configHash);
+  hash.update("\0");
+  hash.update(project.slug);
+  hash.update("\0");
+  hash.update(project.owner);
+  hash.update("/");
+  hash.update(project.repo);
+  hash.update("@");
+  hash.update(project.defaultBranch);
+  hash.update("\0");
+  hash.update(fakes ? "fakes" : "live");
+  for (const row of sortedSecrets) {
+    hash.update("\0");
+    hash.update(row.name);
+    hash.update("=");
+    hash.update(row.ciphertext);
   }
-  return out;
+  return hash.digest("hex");
+}
+
+function createLiveDeployProvider(kind: DeployProviderKind): DeployProvider {
+  switch (kind) {
+    case "cloudflare-worker":
+      return new CloudflareDeployProvider();
+    case "render":
+      return new RenderDeployProvider();
+    case "github-actions":
+      return new GitHubActionsDeployProvider();
+    case "http-health":
+      return new HttpHealthDeployProvider();
+  }
 }
 
 export class ProjectRegistry {
-  private readonly cache = new Map<string, { signature: string; runtime: Omit<ProjectRuntime, "project"> }>();
+  private readonly cache = new Map<string, Omit<ProjectRuntime, "project">>();
   private readonly resolveProject: (idOrSlug: string) => Promise<ProjectRow>;
-  private readonly loadSecrets: (projectId: string) => Promise<Record<string, string>>;
+  private readonly loadSecretRows?: (projectId: string) => Promise<EncryptedSecretRow[]>;
+  private readonly loadPlainSecrets?: (projectId: string) => Promise<Record<string, string>>;
+  private readonly liveVcs: VcsProvider;
 
   constructor(private readonly options: ProjectRegistryOptions) {
-    this.resolveProject = options.resolveProject ?? requireProject;
-    this.loadSecrets = options.loadSecrets ?? defaultLoadSecrets;
+    this.resolveProject = options.resolveProject ?? defaultResolveProject;
+    this.loadSecretRows = options.loadSecretRows ?? (options.loadSecrets ? undefined : defaultLoadSecretRows);
+    this.loadPlainSecrets = options.loadSecrets;
+    this.liveVcs = options.vcsProvider ?? new GitHubVcsProvider();
   }
 
   async forProject(idOrSlug: string): Promise<ProjectRuntime> {
     const project = await this.resolveProject(idOrSlug);
-    const secrets = await this.loadSecrets(project.id);
-    const signature = this.runtimeSignature(project, secrets);
+    const { secretRows, secrets } = await this.readProjectSecrets(project.id);
+    const configSignature = computeConfigSignature(project, secretRows, this.options.fakes);
+
     const cached = this.cache.get(project.id);
-    if (cached && cached.signature === signature) {
-      return { project, ...cached.runtime };
+    if (cached && cached.configSignature === configSignature) {
+      return { project, ...cached };
     }
 
-    const runtime = this.buildRuntime(project, secrets);
-    this.cache.set(project.id, { signature, runtime });
+    const runtime = this.buildRuntime(project, secrets, configSignature);
+    this.cache.set(project.id, runtime);
     return { project, ...runtime };
   }
 
@@ -144,79 +148,91 @@ export class ProjectRegistry {
     this.cache.clear();
   }
 
-  async testGitHubConnection(input: TestConnectionInput): Promise<{ ok: boolean; login?: string; error?: string }> {
+  async testGitHubConnection(input: TestConnectionInput): Promise<VcsConnectionStatus> {
     if (this.options.fakes) {
       return { ok: true, login: "fake-bot" };
     }
     let token = input.token;
     if (!token && input.projectId) {
-      const project = await this.resolveProject(input.projectId);
-      const secrets = await this.loadSecrets(project.id);
-      token = secrets.GITHUB_TOKEN;
+      const runtime = await this.forProject(input.projectId);
+      token = runtime.secrets.GITHUB_TOKEN;
     }
     if (!token) {
       return { ok: false, error: "Provide a GitHub token to test the connection." };
     }
-    const gh = new OctokitGitHubService(token, input.owner, input.repo);
-    return gh.connectionStatus();
+    return this.liveVcs.testConnection({ owner: input.owner, repo: input.repo }, token);
   }
 
-  private runtimeSignature(project: ProjectRow, secrets: Record<string, string>): string {
-    const secretKeys = Object.keys(secrets).sort().map((k) => `${k}:${secrets[k]!.length}`);
-    return [
-      project.slug,
-      project.owner,
-      project.repo,
-      project.configHash,
-      project.updatedAt.toISOString(),
-      JSON.stringify(project.deployProviders ?? {}),
-      project.sandboxImage ?? this.options.env.SANDBOX_IMAGE,
-      project.models?.developer ?? this.options.env.MODEL_DEVELOPER,
-      project.models?.fast ?? this.options.env.MODEL_FAST,
-      secretKeys.join(","),
-      this.options.fakes ? "fakes" : "live",
-    ].join("|");
+  private async readProjectSecrets(
+    projectId: string,
+  ): Promise<{ secretRows: EncryptedSecretRow[]; secrets: Record<string, string> }> {
+    if (this.loadSecretRows) {
+      const rows = await this.loadSecretRows(projectId);
+      const decrypt = this.options.decryptSecret ?? ((ct: string) => secretCrypto.decrypt(ct));
+      const secrets: Record<string, string> = {};
+      for (const row of rows) {
+        secrets[row.name] = decrypt(row.ciphertext);
+      }
+      return { secretRows: rows, secrets };
+    }
+
+    const plain = (await this.loadPlainSecrets?.(projectId)) ?? {};
+    const syntheticRows: EncryptedSecretRow[] = Object.keys(plain)
+      .sort()
+      .map((name) => ({
+        name,
+        ciphertext: createHash("sha256").update(`${name}:${plain[name] ?? ""}`).digest("hex"),
+      }));
+    return { secretRows: syntheticRows, secrets: plain };
   }
 
-  private buildRuntime(project: ProjectRow, secrets: Record<string, string>): Omit<ProjectRuntime, "project"> {
-    const sandboxImage = project.sandboxImage ?? this.options.env.SANDBOX_IMAGE;
+  private buildRuntime(
+    project: ProjectRow,
+    secrets: Record<string, string>,
+    configSignature: string,
+  ): Omit<ProjectRuntime, "project"> {
+    const config = ProjectConfigV3Schema.parse(project.config);
+    const sandboxImage = config.runtime.image || this.options.env.SANDBOX_IMAGE;
     const models = {
-      developer: project.models?.developer ?? this.options.env.MODEL_DEVELOPER,
-      fast: project.models?.fast ?? this.options.env.MODEL_FAST,
+      developer: config.agent.models.developer || this.options.env.MODEL_DEVELOPER,
+      fast: config.agent.models.fast || this.options.env.MODEL_FAST,
     };
 
+    const deployProvidersByTargetId = new Map<string, DeployProvider>();
+
     if (this.options.fakes) {
-      const github = new FakeGitHubService(project.owner, project.repo);
-      this.options.onFakeGitHub?.(github.cloneUrl(), github);
-      const cfOrigin = project.deployProviders.cloudflare?.origin ?? `https://${project.slug}-fe.stage.example`;
-      const renderOrigin = project.deployProviders.render?.origin ?? `https://${project.slug}-be.stage.example`;
+      const vcs = new FakeVcsProvider(project.owner, project.repo);
+      this.options.onFakeVcs?.(project.id, vcs);
+      for (const target of config.deployTargets) {
+        const url =
+          target.config.url ??
+          target.config.healthUrl ??
+          `https://${project.slug}-${target.id}.stage.example`;
+        deployProvidersByTargetId.set(target.id, new FakeDeployProvider(url, target.provider));
+      }
       return {
+        config,
+        configSignature,
+        vcs,
+        deployProvidersByTargetId,
         secrets,
-        github,
-        deployProviders: {
-          CLOUDFLARE: new FakeDeployProvider(cfOrigin),
-          RENDER: new FakeDeployProvider(renderOrigin),
-        },
-        sandboxImage,
         models,
+        sandboxImage,
       };
     }
 
-    const githubToken = secrets.GITHUB_TOKEN;
-    const github: GitHubService = githubToken
-      ? new OctokitGitHubService(githubToken, project.owner, project.repo)
-      : new UnconfiguredGitHubService(project.owner, project.repo);
-
-    const deployProviders: Partial<Record<Provider, DeployProvider>> = {};
-    const render = project.deployProviders.render;
-    if (render && secrets.RENDER_API_KEY) {
-      deployProviders.RENDER = new RenderDeployProvider(secrets.RENDER_API_KEY, render.serviceId, render.origin);
-    }
-    const cf = project.deployProviders.cloudflare;
-    if (cf && secrets.CF_API_TOKEN && secrets.CF_ACCOUNT_ID) {
-      deployProviders.CLOUDFLARE = new CloudflareDeployProvider(secrets.CF_API_TOKEN, secrets.CF_ACCOUNT_ID, cf.workerName, cf.origin);
+    for (const target of config.deployTargets) {
+      deployProvidersByTargetId.set(target.id, createLiveDeployProvider(target.provider));
     }
 
-    return { secrets, github, deployProviders, sandboxImage, models };
+    return {
+      config,
+      configSignature,
+      vcs: this.liveVcs,
+      deployProvidersByTargetId,
+      secrets,
+      models,
+      sandboxImage,
+    };
   }
 }

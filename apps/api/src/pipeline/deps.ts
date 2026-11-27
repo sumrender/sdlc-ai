@@ -1,22 +1,83 @@
-import type { ArtifactStore } from "../artifacts/store.js";
-import type { ProjectRuntime } from "../integrations/project-registry.js";
-import type { SandboxRunner } from "../ports.js";
+import { createArtifactStore } from "../artifacts/store.js";
+import { db, type Db } from "../db/index.js";
+import { env } from "../env.js";
+import { bus, type EventBus } from "../events/bus.js";
+import { LocalDockerExecutor } from "../execution/local-docker.js";
+import { resolveRunTokenSecret, type RunTokenSecret } from "../execution/run-tokens.js";
+import { FakeExecutionPlane } from "../fakes/index.js";
+import type { InspectOctokitClient } from "../integrations/repo-inspector.js";
+import { ProjectRegistry } from "../integrations/project-registry.js";
+import type { ArtifactStore, ExecutionPlane } from "../ports.js";
+import { Octokit } from "octokit";
 
 export interface Deps {
-  sandboxes: SandboxRunner;
-  forProject: (projectId: string) => Promise<ProjectRuntime>;
+  db: Db;
+  executionPlane: ExecutionPlane;
   artifacts: ArtifactStore;
-  advance: (taskId: string) => Promise<void>;
+  bus: EventBus;
+  registry: ProjectRegistry;
+  runTokenSecret: RunTokenSecret;
+  workerControlPlaneUrl: string;
+  createInspectClient?: (token?: string) => InspectOctokitClient;
 }
 
 export const TIMEOUTS = {
-  PLANNER: 5 * 60_000,
-  DEVELOPER: 25 * 60_000,
-  CHECKS: 10 * 60_000,
-  TEST_RUN: 10 * 60_000,
-  REVIEWER: 5 * 60_000,
   DEPLOYMENT: 15 * 60_000,
-  // Workspace setup now includes manifest-owned toolchain installs (e.g. dotnet
-  // via apt on a cold container), so the budget covers apt + project deps.
-  WORKSPACE: 20 * 60_000,
+  RECONCILE_GRACE_MS: 15_000,
 } as const;
+
+export function createDeps(overrides: Partial<Deps> = {}): Deps {
+  const artifacts =
+    overrides.artifacts ??
+    createArtifactStore(
+      env.S3_ARTIFACTS_BUCKET
+        ? { kind: "s3", bucket: env.S3_ARTIFACTS_BUCKET, region: env.AWS_REGION }
+        : { kind: "fs", dir: env.ARTIFACTS_DIR },
+    );
+
+  let executionPlane: ExecutionPlane;
+  if (overrides.executionPlane) {
+    executionPlane = overrides.executionPlane;
+  } else if (env.SDLC_FAKES || env.EXECUTION_PLANE === "fake") {
+    executionPlane = new FakeExecutionPlane();
+  } else if (env.EXECUTION_PLANE === "docker") {
+    executionPlane = new LocalDockerExecutor({ dockerBin: env.DOCKER_BIN });
+  } else {
+    throw new Error(`Execution plane "${env.EXECUTION_PLANE}" is not configured in this build`);
+  }
+
+  const fakePlane = executionPlane instanceof FakeExecutionPlane ? executionPlane : null;
+
+  const registry =
+    overrides.registry ??
+    new ProjectRegistry({
+      fakes: env.SDLC_FAKES,
+      env,
+      onFakeVcs: fakePlane ? (projectId, vcs) => fakePlane.registerVcs(projectId, vcs) : undefined,
+    });
+
+  const runTokenSecret =
+    overrides.runTokenSecret ?? resolveRunTokenSecret(env.RUN_TOKEN_SECRET, env.SECRETS_ENCRYPTION_KEY);
+
+  const workerControlPlaneUrl =
+    overrides.workerControlPlaneUrl ??
+    env.WORKER_CONTROL_PLANE_URL ??
+    (env.EXECUTION_PLANE === "docker" && !env.SDLC_FAKES
+      ? `http://host.docker.internal:${env.PORT}`
+      : `http://127.0.0.1:${env.PORT}`);
+
+  const createInspectClient =
+    overrides.createInspectClient ??
+    ((token?: string): InspectOctokitClient => new Octokit(token ? { auth: token } : undefined));
+
+  return {
+    db: overrides.db ?? db,
+    executionPlane,
+    artifacts,
+    bus: overrides.bus ?? bus,
+    registry,
+    runTokenSecret,
+    workerControlPlaneUrl: workerControlPlaneUrl.replace(/\/+$/, ""),
+    createInspectClient,
+  };
+}

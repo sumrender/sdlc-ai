@@ -88,6 +88,14 @@ export interface VcsIssueRef {
   url: string;
 }
 
+export interface VcsIssueDetail {
+  number: number;
+  title: string;
+  body: string;
+  url: string;
+  state: string;
+}
+
 export interface VcsCreateOrUpdatePrInput {
   owner: string;
   repo: string;
@@ -101,6 +109,17 @@ export interface VcsPrRef {
   number: number;
   url: string;
   created: boolean;
+}
+
+export interface VcsPrDetail {
+  number: number;
+  title: string;
+  body: string;
+  url: string;
+  state: string;
+  head: string;
+  base: string;
+  merged: boolean;
 }
 
 export interface VcsMergePrInput {
@@ -119,25 +138,42 @@ export interface VcsConnectionStatus {
 
 export interface VcsProvider {
   createIssue(input: VcsCreateIssueInput, token: string): Promise<VcsIssueRef>;
+  getIssue(input: { owner: string; repo: string; issueNumber: number }, token: string): Promise<VcsIssueDetail>;
   commentOnIssue(
     input: { owner: string; repo: string; issueNumber: number; body: string },
     token: string,
   ): Promise<{ id: number; url: string }>;
+  closeIssue(input: { owner: string; repo: string; issueNumber: number }, token: string): Promise<void>;
   createOrUpdatePr(input: VcsCreateOrUpdatePrInput, token: string): Promise<VcsPrRef>;
+  getPullRequest(input: { owner: string; repo: string; pullNumber: number }, token: string): Promise<VcsPrDetail>;
   commentOnPr(
     input: { owner: string; repo: string; pullNumber: number; body: string },
     token: string,
   ): Promise<{ id: number; url: string }>;
+  closePullRequest(input: { owner: string; repo: string; pullNumber: number }, token: string): Promise<void>;
   mergePr(input: VcsMergePrInput, token: string): Promise<{ sha: string }>;
+  deleteBranch(input: { owner: string; repo: string; branch: string }, token: string): Promise<void>;
   branchExists(input: { owner: string; repo: string; branch: string }, token: string): Promise<boolean>;
   getDefaultBranchSha(
     input: { owner: string; repo: string; defaultBranch: string },
     token: string,
   ): Promise<string>;
+  listChangedFilesOnBranch(
+    input: { owner: string; repo: string; base: string; head: string },
+    token: string,
+  ): Promise<string[]>;
+  getPullRequestFiles(input: { owner: string; repo: string; pullNumber: number }, token: string): Promise<string[]>;
   testConnection(input: { owner: string; repo: string }, token: string): Promise<VcsConnectionStatus>;
 }
 
 // ---- DeployProvider ---------------------------------------------------------
+
+export interface DeployPollContext {
+  owner: string;
+  repo: string;
+  secrets: Record<string, string>;
+  fetch?: typeof fetch;
+}
 
 export interface DeployPollResult {
   status: DeploymentStatus;
@@ -151,6 +187,6 @@ export interface DeployProvider {
   triggerOrPoll(
     target: DeployTargetConfig,
     commitSha: string,
-    secrets: Record<string, string>,
+    context: DeployPollContext,
   ): Promise<DeployPollResult>;
 }

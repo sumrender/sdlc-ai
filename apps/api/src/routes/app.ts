@@ -1,40 +1,127 @@
 import { Hono } from "hono";
 import { cors } from "hono/cors";
 import type { ZodType, ZodTypeDef } from "zod";
-import { API_PATHS } from "@sdlc-ai/shared";
+import { API_PATHS, PRESETS, redactSecrets } from "@sdlc-ai/shared";
+import { env } from "../env.js";
 import { HttpError } from "../errors.js";
-import type { ProjectRegistry } from "../integrations/project-registry.js";
+import { FakeExecutionPlane } from "../fakes/index.js";
+import { GitHubApiError } from "../integrations/github.js";
+import type { Deps } from "../pipeline/deps.js";
 import type { WorkflowService } from "../pipeline/workflow.js";
 import { eventRoutes } from "./events.js";
+import { createInternalRouter, resolveConfiguredLlmProvider } from "./internal.js";
 import { projectsRoutes } from "./projects.js";
 import { taskRoutes } from "./tasks.js";
 
-export function createApp(workflow: WorkflowService, registry: ProjectRegistry) {
+export interface CreateAppOptions {
+  controlPlaneUrl?: string;
+}
+
+export function createApp(workflow: WorkflowService, options: CreateAppOptions = {}): Hono {
+  const deps: Deps = workflow.deps;
   const app = new Hono();
 
-  app.use("*", cors());
+  if (deps.executionPlane instanceof FakeExecutionPlane) {
+    deps.executionPlane.setCallbacks({
+      getRunSpec: (runId) => workflow.getRunSpec(runId),
+      onLogs: (runId, batch) => workflow.onWorkerLogs(runId, batch),
+      onComplete: (runId, payload) => workflow.onWorkerComplete(runId, payload),
+    });
+  }
+
+  const allowedOrigin = new URL(options.controlPlaneUrl ?? env.CONTROL_PLANE_URL).origin;
+
+  app.use("*", async (c, next) => {
+    const reqOrigin = c.req.header("origin");
+    if (reqOrigin !== undefined && reqOrigin !== allowedOrigin) {
+      return c.json({ error: "Origin not allowed" }, 403);
+    }
+    await next();
+  });
+
+  app.use(
+    "*",
+    cors({
+      origin: (origin) => (origin === allowedOrigin ? origin : ""),
+      allowMethods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+      allowHeaders: ["Content-Type", "Authorization"],
+    }),
+  );
 
   app.onError((err, c) => {
-    if (err instanceof HttpError) return c.json(err.code ? { error: err.message, code: err.code } : { error: err.message }, err.status as 400);
+    if (err instanceof HttpError) {
+      return c.json(err.code ? { error: err.message, code: err.code } : { error: err.message }, err.status as 400);
+    }
     if (isGitHubError(err)) {
-      console.error(`[api] ${c.req.method} ${c.req.path} — GitHub ${err.status}: ${err.message}`);
-      return c.json({ error: `GitHub rejected the request (${err.status}): ${err.message}. Check the Project's GitHub token and repository access.`, code: "GITHUB_ERROR" }, 502);
+      const safe = redactSecrets(err.message, []);
+      console.error(`[api] ${c.req.method} ${c.req.path} — GitHub ${err.status}: ${safe}`);
+      return c.json(
+        {
+          error: `GitHub rejected the request (${err.status}): ${safe}. Check the Project's GitHub token and repository access.`,
+          code: "GITHUB_ERROR",
+        },
+        502,
+      );
     }
     console.error(`[api] ${c.req.method} ${c.req.path}`, err);
     return c.json({ error: "Internal Server Error" }, 500);
   });
   app.notFound((c) => c.json({ error: "Not Found" }, 404));
 
-  app.get(API_PATHS.health, (c) => c.json({ ok: true, at: new Date().toISOString() }));
-  app.route(API_PATHS.tasks, taskRoutes(workflow, workflow.deps.artifacts));
-  app.route(API_PATHS.projects, projectsRoutes(workflow, registry));
-  app.route(API_PATHS.events, eventRoutes());
+  const internalRouter = createInternalRouter({
+    runTokenSecret: deps.runTokenSecret,
+    artifacts: deps.artifacts,
+    getRunSpec: (runId) => workflow.getRunSpec(runId),
+    getSecretsForRun: (projectId, runId) => workflow.getSecretsForRun(projectId, runId),
+    onLogs: (runId, batch) => workflow.onWorkerLogs(runId, batch),
+    recordArtifact: (input) => workflow.recordArtifact(input),
+    onComplete: (runId, payload) => workflow.onWorkerComplete(runId, payload),
+    getProjectGitTarget: async (projectId) => {
+      const runtime = await deps.registry.forProject(projectId).catch(() => null);
+      if (!runtime) return null;
+      const githubToken = runtime.secrets.GITHUB_TOKEN;
+      if (!githubToken) return null;
+      return {
+        owner: runtime.project.owner,
+        repo: runtime.project.repo,
+        githubToken,
+      };
+    },
+    resolveLlmProvider: async (projectId, provider) => {
+      const runtime = await deps.registry.forProject(projectId).catch(() => null);
+      return resolveConfiguredLlmProvider(
+        provider,
+        runtime?.config ?? null,
+        runtime?.secrets ?? {},
+        {
+          OPENCODE_API_KEY: env.OPENCODE_API_KEY,
+          ANTHROPIC_API_KEY: env.ANTHROPIC_API_KEY,
+          OPENAI_API_KEY: env.OPENAI_API_KEY,
+          GEMINI_API_KEY: env.GEMINI_API_KEY,
+        },
+      );
+    },
+  });
+
+  app.route("/", internalRouter);
+
+  const apiRouter = new Hono();
+  apiRouter.get(API_PATHS.health, (c) => c.json({ ok: true, at: new Date().toISOString() }));
+  apiRouter.get(API_PATHS.presets, (c) => c.json(PRESETS));
+  apiRouter.route(API_PATHS.tasks, taskRoutes(deps, workflow));
+  apiRouter.route(API_PATHS.projects, projectsRoutes(deps, workflow));
+  apiRouter.route(API_PATHS.events, eventRoutes(deps.bus));
+
+  app.route("/api", apiRouter);
+  app.route("/", apiRouter);
 
   return app;
 }
 
-// Octokit throws RequestError with a numeric status and the failing request attached.
 function isGitHubError(err: unknown): err is Error & { status: number } {
+  if (err instanceof GitHubApiError && typeof err.status === "number") {
+    return true;
+  }
   return err instanceof Error && typeof (err as { status?: unknown }).status === "number" && "request" in err;
 }
 
@@ -51,7 +138,10 @@ export async function readJson(request: Request): Promise<unknown> {
 export async function parseBody<T>(request: Request, schema: ZodType<T, ZodTypeDef, unknown>): Promise<T> {
   const result = schema.safeParse(await readJson(request));
   if (!result.success) {
-    throw new HttpError(400, result.error.issues.map((i) => `${i.path.join(".") || "body"}: ${i.message}`).join("; "));
+    throw new HttpError(
+      400,
+      result.error.issues.map((i) => `${i.path.join(".") || "body"}: ${i.message}`).join("; "),
+    );
   }
   return result.data;
 }

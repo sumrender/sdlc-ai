@@ -1,277 +1,616 @@
 import { randomBytes } from "node:crypto";
-import { MANIFEST_PATH, ProjectManifestSchema } from "@sdlc-ai/shared";
-import type { DeployLookup, DeployProvider, ExecOptions, ExecResult, GitHubService, Sandbox, SandboxRunner } from "../ports.js";
+import type {
+  DeployProviderKind,
+  DeployTargetConfig,
+  RunSpec,
+  WorkerCommandResult,
+  WorkerCompletePayload,
+  WorkerLogBatch,
+} from "@sdlc-ai/shared";
+import type {
+  DeployPollContext,
+  DeployPollResult,
+  DeployProvider,
+  ExecutionHandle,
+  ExecutionPlane,
+  ExecutionStatus,
+  LaunchRunRequest,
+  VcsConnectionStatus,
+  VcsCreateIssueInput,
+  VcsCreateOrUpdatePrInput,
+  VcsIssueDetail,
+  VcsIssueRef,
+  VcsMergePrInput,
+  VcsPrDetail,
+  VcsPrRef,
+  VcsProvider,
+} from "../ports.js";
 
-// Scripted in-memory fakes so the whole pipeline can be driven over HTTP without Docker, GitHub or OpenCode Zen.
+function fakeSha(): string {
+  return randomBytes(20).toString("hex");
+}
 
-const FAKE_MANIFEST_OBJ = ProjectManifestSchema.parse({
-  version: 2,
-  setup: ["npm ci"],
-  checks: [],
-  frontend: {
-    dir: "fe",
-    paths: ["fe/**"],
-    setup: ["npm ci --prefix fe"],
-    checks: ["npm run build --prefix fe"],
-    unitTests: { command: "npx ng test --watch=false --browsers=ChromeHeadless", cwd: "fe", optional: true },
-    integrations: [{ name: "Playwright E2E", notes: "npm run test:e2e in fe; E2E_START_SERVER boots ng serve" }],
-  },
-  backend: {
-    dir: "be",
-    paths: ["be/**"],
-    setup: [],
-    checks: [],
-    unitTests: null,
-    integrations: [],
-  },
-  e2e: {
-    command: "npm run test:e2e",
-    cwd: "fe",
-    env: { E2E_START_SERVER: "true" },
-    artifacts: ["fe/playwright-report", "fe/test-results"],
-  },
-});
-
-const FAKE_MANIFEST = JSON.stringify(FAKE_MANIFEST_OBJ, null, 2);
-
-const FAKE_DIFF = `diff --git a/fe/src/components/GalleryHeader.tsx b/fe/src/components/GalleryHeader.tsx
---- a/fe/src/components/GalleryHeader.tsx
-+++ b/fe/src/components/GalleryHeader.tsx
-@@ -3,6 +3,7 @@ export function GalleryHeader({ templates }: Props) {
-   return (
-     <header>
-       <h1>Templates</h1>
-+      <span data-testid="template-count">{templates.length} templates</span>
-     </header>
-   );
- }`;
-
-const fakeSha = () => randomBytes(20).toString("hex");
-const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
-export class FakeGitHubService implements GitHubService {
+export class FakeVcsProvider implements VcsProvider {
   readonly branches = new Set<string>();
-  private issues = 0;
-  private pulls = 100;
+  readonly changedFilesByBranch = new Map<string, string[]>();
+  readonly comments: Array<{ id: number; targetNumber: number; body: string }> = [];
   readonly log: string[] = [];
+
+  private issueSeq = 40;
+  private pullSeq = 120;
+  private commentSeq = 5000;
+  private readonly issues = new Map<number, VcsIssueDetail>();
+  private readonly pulls = new Map<number, VcsPrDetail>();
 
   constructor(
     readonly owner = "fake",
-    readonly repo = "meme",
+    readonly repo = "repo",
   ) {}
 
-  cloneUrl() {
-    return `https://github.com/${this.owner}/${this.repo}.git`;
+  setBranchChangedFiles(branch: string, files: string[]): void {
+    this.branches.add(branch);
+    this.changedFilesByBranch.set(branch, [...files]);
   }
-  gitAuthHeader() {
-    return "AUTHORIZATION: basic ZmFrZTpmYWtl";
-  }
-  async createIssue(title: string) {
-    const number = ++this.issues;
-    this.log.push(`issue #${number}: ${title}`);
-    return { number, url: `https://github.com/${this.owner}/${this.repo}/issues/${number}` };
-  }
-  async getIssue(number: number) {
-    return { number, title: `Fake issue #${number}`, body: `Fake issue body #${number}`, url: `https://github.com/${this.owner}/${this.repo}/issues/${number}`, state: "open" };
-  }
-  async createPullRequest(input: { title: string; head: string }) {
-    const number = ++this.pulls;
-    this.branches.add(input.head);
-    this.log.push(`pr #${number}: ${input.title}`);
-    return { number, url: `https://github.com/${this.owner}/${this.repo}/pull/${number}` };
-  }
-  async getPullRequest(number: number) {
-    return {
+
+  async createIssue(input: VcsCreateIssueInput, _token: string): Promise<VcsIssueRef> {
+    const number = ++this.issueSeq;
+    const url = `https://github.com/${input.owner}/${input.repo}/issues/${number}`;
+    this.issues.set(number, {
       number,
-      title: `Fake PR #${number}`,
-      body: `Fake PR body for #${number}`,
-      url: `https://github.com/${this.owner}/${this.repo}/pull/${number}`,
+      title: input.title,
+      body: input.body,
+      url,
       state: "open",
-      head: `sdlc/fake-pr-${number}`,
+    });
+    this.log.push(`issue #${number}: ${input.title}`);
+    return { number, url };
+  }
+
+  async getIssue(input: { owner: string; repo: string; issueNumber: number }, _token: string): Promise<VcsIssueDetail> {
+    const existing = this.issues.get(input.issueNumber);
+    if (existing) return existing;
+    return {
+      number: input.issueNumber,
+      title: `Fake issue #${input.issueNumber}`,
+      body: `Fake issue body #${input.issueNumber}`,
+      url: `https://github.com/${input.owner}/${input.repo}/issues/${input.issueNumber}`,
+      state: "open",
+    };
+  }
+
+  async commentOnIssue(
+    input: { owner: string; repo: string; issueNumber: number; body: string },
+    _token: string,
+  ): Promise<{ id: number; url: string }> {
+    const id = ++this.commentSeq;
+    this.comments.push({ id, targetNumber: input.issueNumber, body: input.body });
+    this.log.push(`comment on issue #${input.issueNumber}`);
+    return {
+      id,
+      url: `https://github.com/${input.owner}/${input.repo}/issues/${input.issueNumber}#issuecomment-${id}`,
+    };
+  }
+
+  async closeIssue(input: { owner: string; repo: string; issueNumber: number }, _token: string): Promise<void> {
+    const existing = this.issues.get(input.issueNumber);
+    if (existing) existing.state = "closed";
+    this.log.push(`closed issue #${input.issueNumber}`);
+  }
+
+  async createOrUpdatePr(input: VcsCreateOrUpdatePrInput, _token: string): Promise<VcsPrRef> {
+    this.branches.add(input.head);
+    for (const pr of this.pulls.values()) {
+      if (pr.head === input.head && pr.state === "open") {
+        pr.title = input.title;
+        pr.body = input.body;
+        this.log.push(`updated pr #${pr.number}: ${input.title}`);
+        return { number: pr.number, url: pr.url, created: false };
+      }
+    }
+    const number = ++this.pullSeq;
+    const url = `https://github.com/${input.owner}/${input.repo}/pull/${number}`;
+    this.pulls.set(number, {
+      number,
+      title: input.title,
+      body: input.body,
+      url,
+      state: "open",
+      head: input.head,
+      base: input.base,
+      merged: false,
+    });
+    this.log.push(`pr #${number}: ${input.title}`);
+    return { number, url, created: true };
+  }
+
+  async getPullRequest(
+    input: { owner: string; repo: string; pullNumber: number },
+    _token: string,
+  ): Promise<VcsPrDetail> {
+    const existing = this.pulls.get(input.pullNumber);
+    if (existing) return existing;
+    return {
+      number: input.pullNumber,
+      title: `Fake PR #${input.pullNumber}`,
+      body: `Fake PR body #${input.pullNumber}`,
+      url: `https://github.com/${input.owner}/${input.repo}/pull/${input.pullNumber}`,
+      state: "open",
+      head: `task/fake-pr-${input.pullNumber}`,
       base: "main",
       merged: false,
     };
   }
-  async getChangedFiles() {
-    return (this as { changedFiles?: string[] }).changedFiles ?? ["fe/src/components/GalleryHeader.tsx", "fe/e2e/gallery.spec.ts"];
+
+  async commentOnPr(
+    input: { owner: string; repo: string; pullNumber: number; body: string },
+    _token: string,
+  ): Promise<{ id: number; url: string }> {
+    const id = ++this.commentSeq;
+    this.comments.push({ id, targetNumber: input.pullNumber, body: input.body });
+    this.log.push(`comment on pr #${input.pullNumber}`);
+    return {
+      id,
+      url: `https://github.com/${input.owner}/${input.repo}/pull/${input.pullNumber}#issuecomment-${id}`,
+    };
   }
-  setChangedFiles(files: string[]) {
-    (this as { changedFiles?: string[] }).changedFiles = files;
+
+  async closePullRequest(input: { owner: string; repo: string; pullNumber: number }, _token: string): Promise<void> {
+    const existing = this.pulls.get(input.pullNumber);
+    if (existing) existing.state = "closed";
+    this.log.push(`closed pr #${input.pullNumber}`);
   }
-  async squashMerge(pullNumber: number) {
-    this.log.push(`merged pr #${pullNumber}`);
+
+  async mergePr(input: VcsMergePrInput, _token: string): Promise<{ sha: string }> {
+    const existing = this.pulls.get(input.pullNumber);
+    if (existing) {
+      existing.merged = true;
+      existing.state = "closed";
+    }
+    this.log.push(`merged pr #${input.pullNumber}`);
     return { sha: fakeSha() };
   }
-  async deleteBranch(name: string) {
-    this.branches.delete(name);
+
+  async deleteBranch(input: { owner: string; repo: string; branch: string }, _token: string): Promise<void> {
+    this.branches.delete(input.branch);
   }
-  async branchExists(name: string) {
-    return this.branches.has(name);
+
+  async branchExists(input: { owner: string; repo: string; branch: string }, _token: string): Promise<boolean> {
+    return this.branches.has(input.branch);
   }
-  async closeIssue(number: number) {
-    this.log.push(`closed issue #${number}`);
+
+  async getDefaultBranchSha(
+    _input: { owner: string; repo: string; defaultBranch: string },
+    _token: string,
+  ): Promise<string> {
+    return fakeSha();
   }
-  async closePullRequest(number: number) {
-    this.log.push(`closed pr #${number}`);
+
+  async listChangedFilesOnBranch(
+    input: { owner: string; repo: string; base: string; head: string },
+    _token: string,
+  ): Promise<string[]> {
+    return this.changedFilesByBranch.get(input.head) ?? ["src/index.ts"];
   }
-  async listBranches(prefix: string) {
-    return [...this.branches].filter((b) => b.startsWith(prefix));
+
+  async getPullRequestFiles(
+    input: { owner: string; repo: string; pullNumber: number },
+    _token: string,
+  ): Promise<string[]> {
+    const pr = this.pulls.get(input.pullNumber);
+    if (pr && this.changedFilesByBranch.has(pr.head)) {
+      return this.changedFilesByBranch.get(pr.head)!;
+    }
+    return ["src/index.ts"];
   }
-  async getFileContent(path: string) {
-    return path === MANIFEST_PATH ? FAKE_MANIFEST : null;
-  }
-  readonly comments: Array<{ id: number; body: string }> = [];
-  readonly prBodies = new Map<number, string>();
-  private commentSeq = 5000;
-  async createComment(pullNumber: number, body: string) {
-    const id = ++this.commentSeq;
-    this.comments.push({ id, body });
-    this.log.push(`comment on pr #${pullNumber}: ${body.slice(0, 80)}`);
-    return { id, url: `https://github.com/${this.owner}/${this.repo}/pull/${pullNumber}#issuecomment-${id}` };
-  }
-  async listComments() {
-    return [...this.comments];
-  }
-  async updateComment(commentId: number, body: string) {
-    const c = this.comments.find((c) => c.id === commentId);
-    if (c) c.body = body;
-    this.log.push(`updated comment ${commentId}`);
-  }
-  async getPullRequestBody(pullNumber: number) {
-    return this.prBodies.get(pullNumber) ?? `Fake PR body for #${pullNumber}`;
-  }
-  async updatePullRequestBody(pullNumber: number, body: string) {
-    this.prBodies.set(pullNumber, body);
-    this.log.push(`updated pr #${pullNumber} body`);
-  }
-  async connectionStatus() {
+
+  async testConnection(_input: { owner: string; repo: string }, _token: string): Promise<VcsConnectionStatus> {
     return { ok: true, login: "fake-bot" };
   }
 }
 
-export class FakeSandboxRunner implements SandboxRunner {
-  private readonly githubByCloneUrl = new Map<string, FakeGitHubService>();
-
-  constructor(private readonly defaultGithub?: FakeGitHubService) {}
-
-  registerGitHub(cloneUrl: string, github: FakeGitHubService): void {
-    this.githubByCloneUrl.set(cloneUrl, github);
-  }
-
-  async create({ name }: { name: string }): Promise<Sandbox> {
-    return new FakeSandbox(name, this.githubByCloneUrl, this.defaultGithub);
-  }
-}
-
-class FakeSandbox implements Sandbox {
-  private cloned = false;
-  private setupHash = "";
-  private activeGithub: FakeGitHubService | undefined;
-
-  constructor(
-    readonly name: string,
-    private readonly githubByCloneUrl: Map<string, FakeGitHubService>,
-    defaultGithub?: FakeGitHubService,
-  ) {
-    this.activeGithub = defaultGithub;
-  }
-
-  async exec(command: string, options: ExecOptions = {}): Promise<ExecResult> {
-    await delay(150);
-    const ok = (stdout = ""): ExecResult => {
-      for (const line of stdout.split("\n")) if (line) options.onLine?.(line, "stdout");
-      return { exitCode: 0, stdout, stderr: "", timedOut: false };
-    };
-
-    if (command.includes("opencode run")) return ok(this.opencode(command, options.stdin ?? ""));
-    if (command.includes("SDLC_PUSHED")) {
-      const branch = command.match(/refs\/heads\/'([^']+)'/)?.[1];
-      if (branch) this.activeGithub?.branches.add(branch);
-      return ok(`[${branch ?? "HEAD"}] ${fakeSha().slice(0, 7)} committed\nSDLC_PUSHED ${fakeSha()}`);
-    }
-    if (command.startsWith("git diff")) return ok(FAKE_DIFF);
-    // E2E suite: emit a Playwright-style summary. The --config overlay flag is accepted and ignored.
-    if (command.includes("test:e2e")) return ok("Running 3 tests using 1 worker\n\n  3 passed (2.1s)");
-    if (command.startsWith("ls playwright") || command.startsWith("ls config/playwright")) return ok("playwright.config.ts");
-    if (command.startsWith("cat playwright")) return ok("import { defineConfig } from '@playwright/test';\nexport default defineConfig({ testDir: './e2e' });");
-    if (command.startsWith("git status --porcelain") || command.startsWith("git diff --cached --name-only")) {
-      return ok(this.name.includes("e2e") ? "fe/e2e/generated-coverage.spec.ts" : "");
-    }
-    if (command.includes("test -d") && command.includes(".git")) return ok(this.cloned ? "SDLC_HAS_GIT" : "SDLC_NO_GIT");
-    if (command.startsWith("cat /tmp/.sdlc-setup-hash")) return ok(this.setupHash);
-    if (command.includes("git clone")) {
-      this.cloned = true;
-      const cloneMatch = command.match(/https:\/\/github\.com\/[^\s'"]+\.git/);
-      if (cloneMatch) {
-        this.activeGithub = this.githubByCloneUrl.get(cloneMatch[0]) ?? this.activeGithub;
-      }
-      return ok("Cloning into '/workspace'...");
-    }
-    return ok();
-  }
-
-  private opencode(command: string, prompt: string): string {
-    const agent = command.match(/--agent '?([^' ]+)'?/)?.[1] ?? "unknown";
-    const sessionID = `ses_fake_${agent}`;
-    let text: string;
-    if (agent.includes("planner")) {
-      const resumed = prompt.includes("The operator answered") || prompt.includes("Reply with ONLY");
-      text = resumed
-        ? 'Plan ready.\n\n```json\n{ "plan": "1. In fe/src/components/GalleryHeader.tsx render `{templates.length} templates` next to the title.\\n2. Add an E2E assertion in fe/e2e/gallery.spec.ts for data-testid=template-count.\\n3. Run `npm run build --prefix fe` and `npm run test:e2e`.", "question": null }\n```'
-        : 'One thing to clarify before I plan.\n\n```json\n{ "plan": null, "question": { "text": "Should the count include hidden/unpublished templates?", "options": ["Only published templates", "All templates"] } }\n```';
-    } else if (agent.includes("developer")) {
-      text = "Implemented the template count in fe/src/components/GalleryHeader.tsx and added an E2E assertion in fe/e2e/gallery.spec.ts. Build passes.";
-    } else if (agent.includes("e2e-test-writer")) {
-      text = "Wrote a focused spec for the template count header.\n\nSPEC_PATH: fe/e2e/generated-coverage.spec.ts";
-    } else if (agent.includes("frontend")) {
-      text = 'Reviewed.\n\n```json\n{ "verdict": "REJECT", "findings": [ { "severity": "HIGH", "message": "templates.length is rendered without a null guard; a failed fetch renders a crash", "file": "fe/src/components/GalleryHeader.tsx", "line": 6 } ] }\n```';
-    } else if (agent.includes("backend")) {
-      text = 'Reviewed.\n\n```json\n{ "verdict": "PASS", "findings": [ { "severity": "LOW", "message": "No backend paths touched; nothing to flag", "file": "be/Controllers/TemplatesController.cs" } ] }\n```';
-    } else {
-      text = 'Reviewed.\n\n```json\n{ "verdict": "PASS", "findings": [ { "severity": "LOW", "message": "Consider extracting the count label for i18n", "file": "fe/src/components/GalleryHeader.tsx", "line": 6 } ] }\n```';
-    }
-    return [
-      JSON.stringify({ type: "step-start", sessionID }),
-      JSON.stringify({ type: "tool", sessionID, part: { id: "prt_tool", type: "tool", tool: "read", state: { status: "completed", title: "fe/src/components/GalleryHeader.tsx" } } }),
-      JSON.stringify({ type: "text", sessionID, part: { id: "prt_text", type: "text", text } }),
-      JSON.stringify({ type: "step-finish", sessionID }),
-    ].join("\n");
-  }
-
-  async writeFile(path: string, content: string) {
-    if (path === "/tmp/.sdlc-setup-hash") this.setupHash = content;
-  }
-
-  async copyOut(containerPath: string, hostDir: string) {
-    // Materialize stub artifacts so importDir picks up a VIDEO + report.
-    try {
-      const { default: fs } = await import("node:fs/promises");
-      const { default: path } = await import("node:path");
-      await fs.mkdir(hostDir, { recursive: true });
-      if (containerPath.includes("test-results")) {
-        await fs.writeFile(path.join(hostDir, "generated-coverage-video.mp4"), "fake-mp4-bytes");
-        return true;
-      }
-      if (containerPath.includes("playwright-report")) {
-        await fs.writeFile(path.join(hostDir, "index.html"), "<html><body>Fake Playwright report</body></html>");
-        return true;
-      }
-    } catch {
-      // fall through to false
-    }
-    return false;
-  }
-
-  async destroy() {}
-}
-
 export class FakeDeployProvider implements DeployProvider {
   private readonly polls = new Map<string, number>();
-  constructor(private readonly url: string) {}
 
-  async getDeployment(commitSha: string): Promise<DeployLookup> {
-    const n = (this.polls.get(commitSha) ?? 0) + 1;
-    this.polls.set(commitSha, n);
-    return { status: n < 2 ? "BUILDING" : "LIVE", url: this.url, providerRef: `fake-${commitSha.slice(0, 7)}` };
+  constructor(
+    private readonly url: string,
+    readonly id: DeployProviderKind = "http-health",
+  ) {}
+
+  async triggerOrPoll(
+    target: DeployTargetConfig,
+    commitSha: string,
+    _context: DeployPollContext,
+  ): Promise<DeployPollResult> {
+    const key = `${target.id}:${commitSha}`;
+    const n = (this.polls.get(key) ?? 0) + 1;
+    this.polls.set(key, n);
+    return {
+      status: n < 2 ? "BUILDING" : "LIVE",
+      url: target.config.url ?? target.config.healthUrl ?? this.url,
+      providerRef: `fake-${target.id}-${commitSha.slice(0, 7)}`,
+    };
   }
+}
+
+export interface FakeExecutionCallbacks {
+  getRunSpec(runId: string): Promise<RunSpec | null>;
+  onLogs(runId: string, batch: WorkerLogBatch): Promise<void>;
+  onComplete(runId: string, payload: WorkerCompletePayload): Promise<void>;
+}
+
+interface FakeRunEntry {
+  state: "RUNNING" | "EXITED";
+  exitCode: number | null;
+  timer: ReturnType<typeof setTimeout> | null;
+  cancelled: boolean;
+}
+
+export class FakeExecutionPlane implements ExecutionPlane {
+  private readonly runs = new Map<string, FakeRunEntry>();
+  private readonly vcsByProject = new Map<string, FakeVcsProvider>();
+  private readonly manualStageKeys = new Set<string>();
+  private callbacks: FakeExecutionCallbacks | null = null;
+  private readonly stepDelayMs: number;
+
+  constructor(options?: { stepDelayMs?: number }) {
+    this.stepDelayMs = options?.stepDelayMs ?? 60;
+  }
+
+  /** Prevents scripted auto-completion for `(taskId, stageId)` so tests can drive `onWorkerComplete` directly. */
+  setManualCompletion(taskId: string, stageId: string, enabled = true): void {
+    const key = `${taskId}:${stageId}`;
+    if (enabled) {
+      this.manualStageKeys.add(key);
+    } else {
+      this.manualStageKeys.delete(key);
+    }
+  }
+
+  setCallbacks(callbacks: FakeExecutionCallbacks): void {
+    this.callbacks = callbacks;
+  }
+
+  registerVcs(projectId: string, vcs: FakeVcsProvider): void {
+    this.vcsByProject.set(projectId, vcs);
+  }
+
+  async launch(req: LaunchRunRequest): Promise<ExecutionHandle> {
+    const executionRef = `fake-${req.runId}`;
+    const entry: FakeRunEntry = {
+      state: "RUNNING",
+      exitCode: null,
+      timer: null,
+      cancelled: false,
+    };
+    this.runs.set(executionRef, entry);
+
+    entry.timer = setTimeout(() => {
+      void this.runScriptedWorker(req, executionRef, entry);
+    }, this.stepDelayMs);
+    entry.timer.unref?.();
+
+    return { executionRef };
+  }
+
+  async stop(executionRef: string): Promise<void> {
+    const entry = this.runs.get(executionRef);
+    if (!entry) return;
+    entry.cancelled = true;
+    entry.state = "EXITED";
+    entry.exitCode = 137;
+    if (entry.timer) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+  }
+
+  async inspect(executionRef: string): Promise<ExecutionStatus> {
+    const entry = this.runs.get(executionRef);
+    if (!entry) return { state: "MISSING" };
+    if (entry.state === "RUNNING") return { state: "RUNNING", exitCode: null, error: null };
+    return { state: "EXITED", exitCode: entry.exitCode, error: null };
+  }
+
+  async sweepOrphans(activeExecutionRefs: Set<string>): Promise<void> {
+    for (const [ref, entry] of this.runs.entries()) {
+      if (!activeExecutionRefs.has(ref)) {
+        if (entry.timer) clearTimeout(entry.timer);
+        this.runs.delete(ref);
+      }
+    }
+  }
+
+  private async runScriptedWorker(
+    req: LaunchRunRequest,
+    executionRef: string,
+    entry: FakeRunEntry,
+  ): Promise<void> {
+    const cb = this.callbacks;
+    if (!cb || entry.cancelled) return;
+
+    try {
+      const spec = await cb.getRunSpec(req.runId);
+      if (!spec || entry.cancelled) return;
+
+      const nowIso = () => new Date().toISOString();
+      const logLines = buildFakeLogLines(spec);
+      await cb.onLogs(req.runId, {
+        runId: req.runId,
+        entries: logLines.map((line, seq) => ({ seq, stream: "stdout", line, at: nowIso() })),
+      });
+
+      if (entry.cancelled) return;
+      if (this.manualStageKeys.has(`${spec.taskId}:${spec.stageId}`)) return;
+
+      const payload = this.buildFakeCompletePayload(spec);
+      entry.state = "EXITED";
+      entry.exitCode = payload.exitCode ?? 0;
+      await cb.onComplete(req.runId, payload);
+    } catch (err) {
+      if (!entry.cancelled) {
+        entry.state = "EXITED";
+        entry.exitCode = 1;
+        await cb
+          .onComplete(req.runId, {
+            runId: req.runId,
+            status: "FAILED",
+            exitCode: 1,
+            error: err instanceof Error ? err.message : String(err),
+            opencodeSessionId: null,
+            durationMs: this.stepDelayMs,
+            planner: null,
+            review: null,
+            testSummary: null,
+            commandResults: [],
+            commitSha: null,
+            changedFiles: [],
+            artifacts: [],
+          })
+          .catch(() => undefined);
+      }
+    }
+  }
+
+  private buildFakeCompletePayload(spec: RunSpec): WorkerCompletePayload {
+    const defaultComp = spec.config.components[0];
+    const sampleFile =
+      defaultComp && defaultComp.dir !== "." ? `${defaultComp.dir}/src/index.ts` : "src/index.ts";
+    const changedFiles = [sampleFile];
+
+    switch (spec.stageKind) {
+      case "PLANNING": {
+        const wantsQuestion =
+          (spec.agentPrompt?.includes("ASK_QUESTION") || spec.task.description.includes("ASK_QUESTION")) &&
+          !spec.agentPrompt?.includes("Operator Answer:");
+        return {
+          runId: spec.runId,
+          status: "COMPLETED",
+          exitCode: 0,
+          error: null,
+          opencodeSessionId: `ses_fake_planner_${spec.runId.slice(0, 8)}`,
+          durationMs: this.stepDelayMs,
+          planner: wantsQuestion
+            ? {
+                plan: null,
+                question: {
+                  text: "Should we include verification tests for this change?",
+                  options: ["Yes, add Playwright coverage", "No, unit tests only"],
+                },
+              }
+            : {
+                plan: `1. Implement "${spec.task.title}" in ${sampleFile}.\n2. Run component checks and unit tests.\n3. Verify end-to-end behavior.`,
+                question: null,
+              },
+          review: null,
+          testSummary: null,
+          commandResults: [],
+          commitSha: null,
+          changedFiles: [],
+          artifacts: [],
+        };
+      }
+
+      case "DEVELOPMENT": {
+        const vcs = this.vcsByProject.get(spec.projectId);
+        if (vcs && spec.repo.branchName) {
+          vcs.setBranchChangedFiles(spec.repo.branchName, changedFiles);
+        }
+        const checkResults: WorkerCommandResult[] = spec.config.components.flatMap((c) =>
+          [...c.checks, ...c.unitTests].map((cmd) => ({
+            name: cmd.name,
+            command: cmd.command,
+            componentId: c.id,
+            exitCode: 0,
+            durationMs: 35,
+            optional: cmd.optional ?? false,
+            passed: true,
+            error: null,
+          })),
+        );
+        return {
+          runId: spec.runId,
+          status: "COMPLETED",
+          exitCode: 0,
+          error: null,
+          opencodeSessionId: `ses_fake_dev_${spec.runId.slice(0, 8)}`,
+          durationMs: this.stepDelayMs,
+          planner: null,
+          review: null,
+          testSummary: null,
+          commandResults: checkResults,
+          commitSha: fakeSha(),
+          changedFiles,
+          artifacts: [],
+        };
+      }
+
+      case "VERIFY_COMPONENT": {
+        if (spec.runKind === "TEST_WRITER") {
+          const specFile = "e2e/generated-coverage.spec.ts";
+          const vcs = this.vcsByProject.get(spec.projectId);
+          if (vcs && spec.repo.branchName) {
+            vcs.setBranchChangedFiles(spec.repo.branchName, [...changedFiles, specFile]);
+          }
+          return {
+            runId: spec.runId,
+            status: "COMPLETED",
+            exitCode: 0,
+            error: null,
+            opencodeSessionId: `ses_fake_tw_${spec.runId.slice(0, 8)}`,
+            durationMs: this.stepDelayMs,
+            planner: null,
+            review: null,
+            testSummary: {
+              passed: null,
+              failed: null,
+              skipped: null,
+              summaryMarkdown: `Generated verification spec: \`${specFile}\``,
+              coverageChecked: true,
+              generatedSpecPath: specFile,
+            },
+            commandResults: [],
+            commitSha: fakeSha(),
+            changedFiles: [...changedFiles, specFile],
+            artifacts: [],
+          };
+        }
+
+        const comp = spec.config.components.find((c) => c.id === spec.verifyComponentId);
+        const testCmds = comp?.verify?.tests ?? [];
+        const commandResults: WorkerCommandResult[] = testCmds.map((cmd) => ({
+          name: cmd.name,
+          command: cmd.command,
+          componentId: comp?.id ?? null,
+          exitCode: 0,
+          durationMs: 120,
+          optional: cmd.optional ?? false,
+          passed: true,
+          error: null,
+        }));
+        return {
+          runId: spec.runId,
+          status: "COMPLETED",
+          exitCode: 0,
+          error: null,
+          opencodeSessionId: null,
+          durationMs: this.stepDelayMs,
+          planner: null,
+          review: null,
+          testSummary: {
+            passed: 4,
+            failed: 0,
+            skipped: 0,
+            summaryMarkdown: `Verification passed for **${comp?.name ?? spec.verifyComponentId ?? "component"}**: 4 passed (0.1s).`,
+            coverageChecked: Boolean(comp?.verify?.coverage?.enabled),
+            generatedSpecPath: null,
+          },
+          commandResults,
+          commitSha: null,
+          changedFiles: [],
+          artifacts: [],
+        };
+      }
+
+      case "COMMAND_GATE": {
+        const commandResults: WorkerCommandResult[] = spec.commandGateCommands.map((cmd) => ({
+          name: cmd.name,
+          command: cmd.command,
+          componentId: null,
+          exitCode: 0,
+          durationMs: 45,
+          optional: cmd.optional ?? false,
+          passed: true,
+          error: null,
+        }));
+        return {
+          runId: spec.runId,
+          status: "COMPLETED",
+          exitCode: 0,
+          error: null,
+          opencodeSessionId: null,
+          durationMs: this.stepDelayMs,
+          planner: null,
+          review: null,
+          testSummary: {
+            passed: commandResults.length,
+            failed: 0,
+            skipped: 0,
+            summaryMarkdown: `Command gate passed (${commandResults.length} command(s)).`,
+            coverageChecked: false,
+            generatedSpecPath: null,
+          },
+          commandResults,
+          commitSha: null,
+          changedFiles: [],
+          artifacts: [],
+        };
+      }
+
+      case "AGENT_REVIEW": {
+        const forceReject = spec.task.description.includes("FAKE_REVIEW_REJECT") && spec.stageVisit === 1;
+        return {
+          runId: spec.runId,
+          status: "COMPLETED",
+          exitCode: 0,
+          error: null,
+          opencodeSessionId: `ses_fake_rev_${spec.runId.slice(0, 8)}`,
+          durationMs: this.stepDelayMs,
+          planner: null,
+          review: forceReject
+            ? {
+                verdict: "REJECT",
+                findings: [
+                  {
+                    severity: "HIGH",
+                    message: "Missing null guard on component output",
+                    file: sampleFile,
+                    line: 12,
+                  },
+                ],
+              }
+            : {
+                verdict: "PASS",
+                findings: [
+                  {
+                    severity: "INFO",
+                    message: `Reviewer ${spec.reviewerId ?? "default"} found no blocking issues.`,
+                    file: sampleFile,
+                    line: 1,
+                  },
+                ],
+              },
+          testSummary: null,
+          commandResults: [],
+          commitSha: null,
+          changedFiles,
+          artifacts: [],
+        };
+      }
+
+      default:
+        return {
+          runId: spec.runId,
+          status: "FAILED",
+          exitCode: 1,
+          error: `Unsupported fake worker stage kind ${spec.stageKind}`,
+          opencodeSessionId: null,
+          durationMs: this.stepDelayMs,
+          planner: null,
+          review: null,
+          testSummary: null,
+          commandResults: [],
+          commitSha: null,
+          changedFiles: [],
+          artifacts: [],
+        };
+    }
+  }
+}
+
+function buildFakeLogLines(spec: RunSpec): string[] {
+  return [
+    `[fake-worker] Starting ${spec.runKind} for stage ${spec.stageId} (visit ${spec.stageVisit}, attempt ${spec.attempt})`,
+    `[fake-worker] Repository ${spec.repo.owner}/${spec.repo.repo} (branch=${spec.repo.branchName ?? spec.repo.defaultBranch})`,
+    `[fake-worker] Completed ${spec.runKind} cleanly`,
+  ];
 }

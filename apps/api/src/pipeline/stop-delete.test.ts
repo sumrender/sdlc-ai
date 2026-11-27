@@ -1,16 +1,9 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { stopAvailability } from "@sdlc-ai/shared";
-import { TaskSandboxPool } from "../sandbox/task-pool.js";
-import type { Sandbox } from "../ports.js";
+import { FakeExecutionPlane } from "../fakes/index.js";
 
-// See e2e.test.ts: the module graph reaches db/index.js, whose postgres client
-// is lazy, so a well-formed URL is enough to import it.
 process.env.DATABASE_URL ??= "postgres://sdlc:sdlc@127.0.0.1:5432/sdlc_test";
-
-// These suites exercise the pure/protocol pieces of Stop and Delete that do
-// not need a live Postgres: the availability gate and the sandbox pool's
-// bookkeeping (the part Stop leans on to free containers mid-run).
 
 describe("stopAvailability", () => {
   it("allows stopping a RUNNING task", () => {
@@ -26,69 +19,79 @@ describe("stopAvailability", () => {
   });
 });
 
-// A StubSandbox records destruction so tests can assert what Stop would free.
-class StubSandbox implements Sandbox {
-  destroyed = false;
-  constructor(readonly name: string) {}
-  async exec(): Promise<never> {
-    throw new Error("not used in this suite");
-  }
-  async writeFile(): Promise<void> {}
-  async copyOut(): Promise<boolean> {
-    return false;
-  }
-  async destroy(): Promise<void> {
-    this.destroyed = true;
-  }
-}
-
-describe("TaskSandboxPool owned-sandbox bookkeeping", () => {
-  it("destroyTask destroys the shared container", async () => {
-    const pool = new TaskSandboxPool({
-      create: async ({ name }: { name: string }) => new StubSandbox(name),
+describe("FakeExecutionPlane stop and sweepOrphans lifecycle", () => {
+  it("stops an active execution and prevents scheduled worker callbacks from firing", async () => {
+    let completed = false;
+    const plane = new FakeExecutionPlane({ stepDelayMs: 40 });
+    plane.setCallbacks({
+      getRunSpec: async () => null,
+      onLogs: async () => {},
+      onComplete: async () => {
+        completed = true;
+      },
     });
-    const shared = await pool.acquire("task-1");
-    await pool.destroyTask("task-1");
-    assert.equal((shared as StubSandbox).destroyed, true);
-    assert.equal(pool.has("task-1"), false);
+
+    const handle = await plane.launch({
+      runId: "run-stop-1",
+      taskId: "task-stop-1",
+      projectId: "proj-1",
+      projectSlug: "demo",
+      stageId: "planning",
+      stageKind: "PLANNING",
+      image: "sdlc-ai-sandbox:local",
+      resources: { cpu: 2, memoryMb: 4096 },
+      sidecars: [],
+      env: {},
+      resolvedSecrets: {},
+      runSpecUrl: "http://127.0.0.1:4000/internal/runs/run-stop-1/spec",
+      runToken: "tok",
+    });
+
+    assert.equal((await plane.inspect(handle.executionRef)).state, "RUNNING");
+    await plane.stop(handle.executionRef);
+    assert.equal((await plane.inspect(handle.executionRef)).state, "EXITED");
+
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(completed, false);
   });
 
-  it("destroyTask destroys owned per-run containers registered mid-run", async () => {
-    const pool = new TaskSandboxPool({
-      create: async ({ name }: { name: string }) => new StubSandbox(name),
+  it("sweeps only inactive execution refs", async () => {
+    const plane = new FakeExecutionPlane({ stepDelayMs: 200 });
+    const h1 = await plane.launch({
+      runId: "run-keep",
+      taskId: "t1",
+      projectId: "p1",
+      projectSlug: "demo",
+      stageId: "planning",
+      stageKind: "PLANNING",
+      image: "sdlc-ai-sandbox:local",
+      resources: { cpu: 2, memoryMb: 4096 },
+      sidecars: [],
+      env: {},
+      resolvedSecrets: {},
+      runSpecUrl: "http://127.0.0.1:4000/internal/runs/run-keep/spec",
+      runToken: "tok",
     });
-    const owned = new StubSandbox("sdlc-developer-owned");
-    const release = pool.registerOwned("task-2", owned);
-
-    await pool.destroyTask("task-2");
-    assert.equal(owned.destroyed, true);
-    assert.equal((owned as StubSandbox).destroyed, true);
-
-    // After release the registry is empty; destroying again is a no-op, not a crash.
-    release();
-    await pool.destroyTask("task-2");
-  });
-
-  it("destroyTask leaves other tasks' containers untouched", async () => {
-    const pool = new TaskSandboxPool({
-      create: async ({ name }: { name: string }) => new StubSandbox(name),
+    const h2 = await plane.launch({
+      runId: "run-orphan",
+      taskId: "t2",
+      projectId: "p1",
+      projectSlug: "demo",
+      stageId: "planning",
+      stageKind: "PLANNING",
+      image: "sdlc-ai-sandbox:local",
+      resources: { cpu: 2, memoryMb: 4096 },
+      sidecars: [],
+      env: {},
+      resolvedSecrets: {},
+      runSpecUrl: "http://127.0.0.1:4000/internal/runs/run-orphan/spec",
+      runToken: "tok",
     });
-    const keep = await pool.acquire("task-keep");
-    const other = new StubSandbox("owned-other");
-    pool.registerOwned("task-other", other);
 
-    await pool.destroyTask("task-gone");
-    assert.equal((keep as StubSandbox).destroyed, false);
-    assert.equal(other.destroyed, false);
-  });
+    await plane.sweepOrphans(new Set([h1.executionRef]));
+    assert.equal((await plane.inspect(h1.executionRef)).state, "RUNNING");
+    assert.equal((await plane.inspect(h2.executionRef)).state, "MISSING");
 
-  it("clear() also destroys owned containers", async () => {
-    const pool = new TaskSandboxPool({
-      create: async ({ name }: { name: string }) => new StubSandbox(name),
-    });
-    const owned = new StubSandbox("owned-clear");
-    pool.registerOwned("task-3", owned);
-    await pool.clear();
-    assert.equal(owned.destroyed, true);
+    await plane.stop(h1.executionRef);
   });
 });
