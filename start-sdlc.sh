@@ -10,6 +10,7 @@ RUN_DIR="$ROOT_DIR/.sdlc-run"
 API_PID_FILE="$RUN_DIR/api.pid"
 WEB_PID_FILE="$RUN_DIR/web.pid"
 PORT_FILE="$RUN_DIR/api.port"
+WEB_PORT_FILE="$RUN_DIR/web.port"
 API_LOG="$RUN_DIR/api.log"
 WEB_LOG="$RUN_DIR/web.log"
 
@@ -57,7 +58,11 @@ read_dotenv_val() {
 }
 
 PORT="${PORT:-$(read_dotenv_val PORT)}"
-PORT="${PORT:-4000}"
+PORT="${PORT:-3998}"
+WEB_PORT="${WEB_PORT:-$(read_dotenv_val WEB_PORT)}"
+WEB_PORT="${WEB_PORT:-3999}"
+CONTROL_PLANE_URL="${CONTROL_PLANE_URL:-$(read_dotenv_val CONTROL_PLANE_URL)}"
+CONTROL_PLANE_URL="${CONTROL_PLANE_URL:-http://localhost:${WEB_PORT}}"
 RUNTIME_IMAGE="${RUNTIME_IMAGE:-$(read_dotenv_val RUNTIME_IMAGE)}"
 RUNTIME_IMAGE="${RUNTIME_IMAGE:-sdlc-ai-runtime:local}"
 
@@ -111,6 +116,7 @@ if [ "$USE_FAKES" != "true" ] && [ "$USE_FAKES" != "1" ]; then
 fi
 
 echo "$PORT" > "$PORT_FILE"
+echo "$WEB_PORT" > "$WEB_PORT_FILE"
 : > "$API_LOG"
 : > "$WEB_LOG"
 
@@ -152,7 +158,7 @@ wait_for_http() {
 echo "==> Starting API server (port=$PORT, SDLC_FAKES=$USE_FAKES)"
 (
   cd "$ROOT_DIR"
-  nohup env PORT="$PORT" SDLC_FAKES="$USE_FAKES" RUNTIME_IMAGE="$RUNTIME_IMAGE" \
+  nohup env PORT="$PORT" CONTROL_PLANE_URL="$CONTROL_PLANE_URL" SDLC_FAKES="$USE_FAKES" RUNTIME_IMAGE="$RUNTIME_IMAGE" \
     pnpm --filter @sdlc-ai/api dev </dev/null >"$API_LOG" 2>&1 &
   echo $! > "$API_PID_FILE"
 )
@@ -162,22 +168,22 @@ if ! wait_for_http "API" "http://127.0.0.1:${PORT}/api/health" "$API_LOG" "$API_
   exit 1
 fi
 
-echo "==> Starting Web UI (port=3000, backend=http://127.0.0.1:${PORT})"
+echo "==> Starting Web UI (port=$WEB_PORT, backend=http://127.0.0.1:${PORT})"
 (
   cd "$ROOT_DIR"
   nohup env VITE_BE_ORIGIN="http://127.0.0.1:${PORT}" \
-    pnpm --filter @sdlc-ai/web dev </dev/null >"$WEB_LOG" 2>&1 &
+    pnpm --filter @sdlc-ai/web exec vite dev --port "$WEB_PORT" --strictPort </dev/null >"$WEB_LOG" 2>&1 &
   echo $! > "$WEB_PID_FILE"
 )
 
-if ! wait_for_http "Web UI" "http://127.0.0.1:3000" "$WEB_LOG" "$WEB_PID_FILE" 45; then
+if ! wait_for_http "Web UI" "http://127.0.0.1:${WEB_PORT}" "$WEB_LOG" "$WEB_PID_FILE" 45; then
   cleanup_on_fail
   exit 1
 fi
 
 echo ""
 echo "SDLC-AI is running!"
-echo "  Web UI : http://localhost:3000"
+echo "  Web UI : http://localhost:${WEB_PORT}"
 echo "  API    : http://localhost:${PORT}/api/health"
 echo "  Mode   : $([ "$USE_FAKES" = "true" ] || [ "$USE_FAKES" = "1" ] && echo "fakes (SDLC_FAKES=true)" || echo "live Docker ($RUNTIME_IMAGE)")"
 echo "  Logs   : tail -f .sdlc-run/api.log .sdlc-run/web.log"

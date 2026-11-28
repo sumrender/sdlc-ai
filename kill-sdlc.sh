@@ -11,6 +11,7 @@ RUN_DIR="$ROOT_DIR/.sdlc-run"
 API_PID_FILE="$RUN_DIR/api.pid"
 WEB_PID_FILE="$RUN_DIR/web.pid"
 PORT_FILE="$RUN_DIR/api.port"
+WEB_PORT_FILE="$RUN_DIR/web.port"
 
 KEEP_DB="false"
 WIPE_DB="false"
@@ -37,19 +38,24 @@ for arg in "$@"; do
   esac
 done
 
-read_dotenv_port() {
+read_dotenv_val() {
+  local key="$1"
   local file="$ROOT_DIR/.env"
   if [ ! -f "$file" ]; then return 0; fi
   local line
-  line="$(grep -E '^PORT=' "$file" | tail -n 1 || true)"
+  line="$(grep -E "^${key}=" "$file" | tail -n 1 || true)"
   if [ -n "$line" ]; then
     printf '%s' "${line#*=}" | tr -d "\"'"
   fi
 }
 
 PORT="${PORT:-$(cat "$PORT_FILE" 2>/dev/null || true)}"
-PORT="${PORT:-$(read_dotenv_port)}"
-PORT="${PORT:-4000}"
+PORT="${PORT:-$(read_dotenv_val PORT)}"
+PORT="${PORT:-3998}"
+
+WEB_PORT="${WEB_PORT:-$(cat "$WEB_PORT_FILE" 2>/dev/null || true)}"
+WEB_PORT="${WEB_PORT:-$(read_dotenv_val WEB_PORT)}"
+WEB_PORT="${WEB_PORT:-3999}"
 
 kill_tree() {
   local pid="$1"
@@ -101,8 +107,8 @@ stop_port_listener() {
 stop_pid_file "API server" "$API_PID_FILE"
 stop_pid_file "Web UI" "$WEB_PID_FILE"
 stop_port_listener "$PORT"
-stop_port_listener 3000
-rm -f "$PORT_FILE"
+stop_port_listener "$WEB_PORT"
+rm -f "$PORT_FILE" "$WEB_PORT_FILE"
 
 if docker info >/dev/null 2>&1; then
   MANAGED_CONTAINERS="$(docker ps -aq --filter label=sdlc.managed=true || true)"

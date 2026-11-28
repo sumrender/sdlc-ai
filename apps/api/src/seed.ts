@@ -140,8 +140,8 @@ function buildSeedConfigs(): { sdlcConfig: ProjectConfigV3; readPunjabiConfig: P
           runner: "playwright",
           prepare: [{ name: "db-migrate", command: "pnpm --filter @sdlc-ai/api db:migrate" }],
           processes: [
-            { name: "api", command: "pnpm --filter @sdlc-ai/api dev", readyUrl: "http://127.0.0.1:4000/health" },
-            { name: "web", command: "pnpm --filter @sdlc-ai/web dev", readyUrl: "http://127.0.0.1:3000" },
+            { name: "api", command: "pnpm --filter @sdlc-ai/api dev", readyUrl: "http://127.0.0.1:3998/health" },
+            { name: "web", command: "pnpm --filter @sdlc-ai/web dev", readyUrl: "http://127.0.0.1:3999" },
           ],
           tests: [{ name: "playwright", command: "pnpm --filter @sdlc-ai/web test:e2e" }],
           artifactsDir: "apps/web/test-results",

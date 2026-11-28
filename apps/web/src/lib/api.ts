@@ -247,4 +247,4 @@ async function toRequestError(res: Response, path: string): Promise<ApiRequestEr
   return new ApiRequestError(res.status, `${res.status} ${path}`);
 }
 
-export const BE_ORIGIN = import.meta.env.VITE_BE_ORIGIN ?? "http://localhost:4000";
+export const BE_ORIGIN = import.meta.env.VITE_BE_ORIGIN ?? "http://localhost:3998";

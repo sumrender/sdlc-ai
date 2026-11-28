@@ -43,16 +43,16 @@ export function deriveE2eDatabaseUrl(baseUrl: string): string {
 /** Resolves Playwright E2E URLs, ports, isolated Postgres DB, and isolated artifacts dir. */
 export function resolveE2eEnv(): ResolvedE2eEnv {
   const startServer = process.env.E2E_START_SERVER === "true";
-  const baseURL = process.env.E2E_BASE_URL ?? (startServer ? "http://127.0.0.1:3100" : "http://127.0.0.1:3000");
-  const apiURL = process.env.E2E_API_URL ?? (startServer ? "http://127.0.0.1:4100" : "http://127.0.0.1:4000");
-  const apiPort = new URL(apiURL).port || (startServer ? "4100" : "4000");
-  const webPort = new URL(baseURL).port || (startServer ? "3100" : "3000");
+  const baseURL = process.env.E2E_BASE_URL ?? (startServer ? "http://127.0.0.1:3100" : "http://127.0.0.1:3999");
+  const apiURL = process.env.E2E_API_URL ?? (startServer ? "http://127.0.0.1:4100" : "http://127.0.0.1:3998");
+  const apiPort = new URL(apiURL).port || (startServer ? "4100" : "3998");
+  const webPort = new URL(baseURL).port || (startServer ? "3100" : "3999");
 
   const repoRoot = typeof __dirname !== "undefined" ? path.resolve(__dirname, "..") : process.cwd();
   const baseDbUrl =
     process.env.DATABASE_URL ??
     readDotEnvDatabaseUrl(repoRoot) ??
-    "postgres://sdlc:sdlc@localhost:5959/sdlc";
+    "postgres://sdlc:sdlc@localhost:3997/sdlc";
 
   const e2eDatabaseUrl = process.env.E2E_DATABASE_URL ?? deriveE2eDatabaseUrl(baseDbUrl);
   const e2eArtifactsDir =

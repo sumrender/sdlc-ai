@@ -36,9 +36,9 @@ All environment variables are validated by [`apps/api/src/env.ts`](apps/api/src/
 
 | Variable | Required? | Default | Purpose |
 | --- | --- | --- | --- |
-| `DATABASE_URL` | **Yes** | `postgres://sdlc:sdlc@localhost:5959/sdlc` | PostgreSQL 16 connection string (matches [`docker-compose.yml`](docker-compose.yml)). |
-| `PORT` | No | `4000` | Control Plane API listen port. |
-| `CONTROL_PLANE_URL` | No | `http://localhost:3000` | Allowed Web UI origin for strict CORS. |
+| `DATABASE_URL` | **Yes** | `postgres://sdlc:sdlc@localhost:3997/sdlc` | PostgreSQL 16 connection string (matches [`docker-compose.yml`](docker-compose.yml)). |
+| `PORT` | No | `3998` | Control Plane API listen port. |
+| `CONTROL_PLANE_URL` | No | `http://localhost:3999` | Allowed Web UI origin for strict CORS. |
 | `SECRETS_ENCRYPTION_KEY` | **Required when `SDLC_FAKES=false`** | *(unset)* | 64-char hex (or 32-byte base64) key for AES-256-GCM encryption of `project_secrets` in Postgres. |
 | `SECRETS_ENCRYPTION_KEY_PREVIOUS` | No | *(unset)* | Previous encryption key for zero-downtime key rotation reads. |
 | `RUN_TOKEN_SECRET` | No | *(derived from `SECRETS_ENCRYPTION_KEY`)* | Optional dedicated HMAC secret for signing short-lived worker Run JWTs. |
@@ -98,9 +98,9 @@ What `./start-sdlc.sh` does:
 2. Starts Postgres (`docker compose up -d postgres`) and waits for `pg_isready`.
 3. Runs `pnpm db:migrate` (always idempotent) and optional non-destructive `pnpm db:seed` (skips existing projects and preserves existing tasks; run `pnpm db:seed:reset` / `pnpm db:seed -- --reset` to explicitly reset the seeded projects and their tasks).
 4. Builds `sdlc-ai-runtime:local` (`pnpm sandbox:build`) when running live if not present yet.
-5. Starts `@sdlc-ai/api` (`:4000`) and `@sdlc-ai/web` (`:3000`), logs to `.sdlc-run/api.log` and `.sdlc-run/web.log`, and waits until both respond with HTTP 200.
+5. Starts `@sdlc-ai/api` (`:3998`) and `@sdlc-ai/web` (`:3999`), logs to `.sdlc-run/api.log` and `.sdlc-run/web.log`, and waits until both respond with HTTP 200.
 
-Open **http://localhost:3000** once ready. Tail live logs with:
+Open **http://localhost:3999** once ready. Tail live logs with:
 
 ```bash
 tail -f .sdlc-run/api.log .sdlc-run/web.log
@@ -164,5 +164,5 @@ pnpm db:up && E2E_START_SERVER=true pnpm test:e2e
 
 - **`401 Unauthorized` on GitHub / `Inspect Repo`:** Ensure the `GITHUB_TOKEN` saved in the project's Secrets (or passed when inspecting) is valid and has `repo` scope (`gh auth token` prints your active CLI token if logged in with `gh`).
 - **`401 provider.auth` / LLM failure in `PLANNING` or `DEVELOPMENT`:** Confirm your `.env` (or per-project secret) has an active key for the provider matching `agent.models` (`provider/model`).
-- **Docker container cannot reach API:** Confirm API is running on `PORT=4000` (`curl http://127.0.0.1:4000/api/health`) and Docker Desktop allows `host.docker.internal`.
+- **Docker container cannot reach API:** Confirm API is running on `PORT=3998` (`curl http://127.0.0.1:3998/api/health`) and Docker Desktop allows `host.docker.internal`.
 - **Stale Postgres lock / messy dev state:** Run `./kill-sdlc.sh --wipe-db && ./start-sdlc.sh --seed` for a clean database.

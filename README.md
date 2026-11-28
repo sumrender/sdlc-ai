@@ -12,8 +12,8 @@ See **[`LOCAL_SETUP.md`](LOCAL_SETUP.md)** for full environment configuration an
 
 | Package | What |
 | --- | --- |
-| `apps/web` | TanStack Start + React 19 UI on **:3000** (dynamic Kanban board, Task detail workbench, Onboarding & Settings) |
-| `apps/api` | Hono + Drizzle API on **:4000** (workflow engine, PG `LISTEN/NOTIFY` SSE, execution plane, Git/LLM egress proxies) |
+| `apps/web` | TanStack Start + React 19 UI on **:3999** (dynamic Kanban board, Task detail workbench, Onboarding & Settings) |
+| `apps/api` | Hono + Drizzle API on **:3998** (workflow engine, PG `LISTEN/NOTIFY` SSE, execution plane, Git/LLM egress proxies) |
 | `packages/shared` | `ProjectConfigV3` Zod schemas, glob/DAG scope resolver, worker HTTP protocol, dynamic board/action helpers, starter templates |
 | `packages/worker-agent` | In-sandbox runner executing git ops, `mise` preflight, sidecar waits, `OpenCodeHarness`, process supervision, and stages |
 | `sandbox/` | Universal Alpine init-container runtime (`Dockerfile.runtime` + `bootstrap.sh`) and multi-distro `smoke.sh` |
@@ -37,7 +37,7 @@ cp .env.example .env        # set SECRETS_ENCRYPTION_KEY + LLM key (or run with 
 ./kill-sdlc.sh
 ```
 
-`./start-sdlc.sh` starts Postgres on **:5959**, waits for readiness, runs idempotent `pnpm db:migrate`, starts `@sdlc-ai/api` on **:4000** and `@sdlc-ai/web` on **:3000**, and logs output under `.sdlc-run/`.
+`./start-sdlc.sh` starts Postgres on **:3997**, waits for readiness, runs idempotent `pnpm db:migrate`, starts `@sdlc-ai/api` on **:3998** and `@sdlc-ai/web` on **:3999**, and logs output under `.sdlc-run/`.
 
 ## Universal container runtime (no language flavors)
 

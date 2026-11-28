@@ -20,7 +20,7 @@ const withDefault = (value: string) => z.preprocess(blankToUndefined, z.string()
 const flag = () => z.preprocess((v) => v === "true" || v === "1", z.boolean());
 
 export const EnvSchema = z.object({
-  PORT: z.preprocess(blankToUndefined, z.coerce.number().int().default(4000)),
+  PORT: z.preprocess(blankToUndefined, z.coerce.number().int().default(3998)),
   DATABASE_URL: z.string().min(1),
   // Master 32-byte key (64 hex chars or base64) used to AES-256-GCM encrypt per-project secrets in Postgres.
   SECRETS_ENCRYPTION_KEY: optional(),
@@ -33,7 +33,7 @@ export const EnvSchema = z.object({
   GEMINI_API_KEY: optional(),
   MODEL_DEVELOPER: withDefault("opencode/deepseek-v4.1-flash-free"),
   MODEL_FAST: withDefault("opencode/deepseek-v4.1-flash-free"),
-  CONTROL_PLANE_URL: withDefault("http://localhost:3000"),
+  CONTROL_PLANE_URL: withDefault("http://localhost:3999"),
   WORKER_CONTROL_PLANE_URL: optional(),
   EXECUTION_PLANE: z.preprocess(
     blankToUndefined,

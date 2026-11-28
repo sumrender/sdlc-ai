@@ -4,9 +4,9 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "vite dev --port 3000",
+    "dev": "vite dev --port 3999 --strictPort",
     "build": "vite build",
-    "start": "vite preview --port 3000",
+    "start": "vite preview --port 3999",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

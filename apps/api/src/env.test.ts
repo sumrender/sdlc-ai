@@ -5,9 +5,11 @@ import { EnvSchema, isDockerExecutionPlane } from "./env.js";
 
 describe("EnvSchema EXECUTION_PLANE & image defaults", () => {
   it("defaults EXECUTION_PLANE, RUNTIME_IMAGE, and SANDBOX_IMAGE and accepts local-docker and docker", () => {
-    const base = { DATABASE_URL: "postgres://sdlc:sdlc@localhost:5959/sdlc" };
+    const base = { DATABASE_URL: "postgres://sdlc:sdlc@localhost:3997/sdlc" };
 
     const defaulted = EnvSchema.parse(base);
+    assert.equal(defaulted.PORT, 3998);
+    assert.equal(defaulted.CONTROL_PLANE_URL, "http://localhost:3999");
     assert.equal(defaulted.EXECUTION_PLANE, "local-docker");
     assert.equal(defaulted.RUNTIME_IMAGE, "sdlc-ai-runtime:local");
     assert.equal(defaulted.SANDBOX_IMAGE, DEFAULT_RUNTIME_IMAGE);
