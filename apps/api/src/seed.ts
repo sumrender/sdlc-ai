@@ -85,7 +85,7 @@ export function describeDatabaseTarget(databaseUrl: string): string {
   }
 }
 
-function buildSeedConfigs(): { sdlcConfig: ProjectConfigV3; readPunjabiConfig: ProjectConfigV3 } {
+export function buildSeedConfigs(): { sdlcConfig: ProjectConfigV3; readPunjabiConfig: ProjectConfigV3 } {
   const monorepoBase = PRESETS_BY_ID["node-monorepo"]!.config;
   const sdlcConfig = ProjectConfigV3Schema.parse({
     ...monorepoBase,
@@ -158,6 +158,48 @@ function buildSeedConfigs(): { sdlcConfig: ProjectConfigV3; readPunjabiConfig: P
       createIssueOnTask: false,
       branchTemplate: "task/{{id}}-{{slug}}",
     },
+    scope: {
+      ...staticSpaBase.scope,
+      globalPaths: ["package.json", "package-lock.json", "angular.json", "tsconfig.json"],
+    },
+    runtime: {
+      ...staticSpaBase.runtime,
+      toolchains: {},
+      globalSetup: [{ name: "install", command: "npm ci" }],
+    },
+    components: [
+      {
+        id: "web",
+        name: "Read Punjabi Web",
+        dir: ".",
+        paths: ["src/**", "public/**", "scripts/**", "e2e/**", "angular.json", "package.json", "vite.config.*"],
+        checks: [
+          { name: "lint", command: "npm run lint" },
+          { name: "build", command: "npm run build" },
+        ],
+        unitTests: [{ name: "vitest", command: "npm test -- --run" }],
+        verify: {
+          runner: "playwright",
+          prepare: [{ name: "build", command: "npm run build" }],
+          processes: [
+            {
+              name: "web",
+              command: "npx serve --single --listen 4173 dist/read-punjabi/browser",
+              readyUrl: "http://127.0.0.1:4173",
+              readyTimeoutSec: 60,
+            },
+          ],
+          tests: [{ name: "playwright", command: "npx playwright test" }],
+          artifactsDir: "test-results",
+          coverage: {
+            enabled: true,
+            testDir: "e2e/specs",
+            writeTestsOnMiss: true,
+            maxRejectLoops: 1,
+          },
+        },
+      },
+    ],
   });
 
   return { sdlcConfig, readPunjabiConfig };
