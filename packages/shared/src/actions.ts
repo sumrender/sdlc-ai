@@ -27,7 +27,7 @@ export type ActionDetailInput = Partial<
   Pick<TaskDetail, "questions" | "approvals" | "reviews" | "configSnapshot" | "agentRuns">
 >;
 
-const SEND_BACK_STAGE_KINDS = new Set<string>(["VERIFY_COMPONENT", "COMMAND_GATE", "AGENT_REVIEW"]);
+const SEND_BACK_STAGE_KINDS = new Set<string>(["VERIFY_COMPONENT", "COMMAND_GATE", "GITHUB_CHECKS", "AGENT_REVIEW"]);
 const DIRECT_LLM_STAGE_KINDS = new Set<string>(["PLANNING", "DEVELOPMENT", "AGENT_REVIEW"]);
 
 export function startAvailability(task: ActionTaskInput): ActionAvailability {
@@ -159,7 +159,7 @@ export function sendBackAvailability(
   if (task.status !== "FAILED" || !SEND_BACK_STAGE_KINDS.has(task.stageKind)) {
     return {
       allowed: false,
-      reason: "Send back is only available for a Task that FAILED in VERIFY_COMPONENT, COMMAND_GATE, or AGENT_REVIEW.",
+      reason: "Send back is only available for a Task that FAILED in VERIFY_COMPONENT, COMMAND_GATE, GITHUB_CHECKS, or AGENT_REVIEW.",
     };
   }
   if (detail?.configSnapshot) {

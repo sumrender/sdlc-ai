@@ -5,6 +5,7 @@ import { agentRuns, projects, testRuns } from "./db/schema.js";
 import { env } from "./env.js";
 import { bus } from "./events/bus.js";
 import { createDeps } from "./pipeline/deps.js";
+import { isControlPlaneTestRunRef } from "./pipeline/github-checks.js";
 import { WorkflowService } from "./pipeline/workflow.js";
 import { createApp } from "./routes/app.js";
 
@@ -25,7 +26,9 @@ async function collectActiveExecutionRefs(): Promise<Set<string>> {
 
   const refs = new Set<string>();
   for (const row of [...liveAgents, ...liveTests]) {
-    if (row.executionRef) refs.add(row.executionRef);
+    if (row.executionRef && !isControlPlaneTestRunRef(row.executionRef)) {
+      refs.add(row.executionRef);
+    }
   }
   return refs;
 }
@@ -67,6 +70,7 @@ async function main(): Promise<void> {
 
   const deployTicker = setInterval(() => {
     void workflow.pollDeployments().catch((e) => console.error("[api] deployment poll failed", e));
+    void workflow.pollGitHubChecks().catch((e) => console.error("[api] github checks poll failed", e));
   }, DEPLOY_POLL_MS);
 
   const reconcileTicker = setInterval(() => {

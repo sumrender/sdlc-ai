@@ -150,10 +150,19 @@ function patchFor(event: EventDto): Patch | null | undefined {
         activeReviewerId: null,
         activeComponentId: null,
       });
+    case "GITHUB_CHECKS_STARTED":
+      return (task) => ({
+        ...task,
+        status: "RUNNING",
+        activeRunKind: "GITHUB_CHECKS",
+        activeReviewerId: null,
+        activeComponentId: null,
+      });
     case "AGENT_RUN_COMPLETED":
     case "AGENT_RUN_FAILED":
     case "VERIFY_COMPLETED":
     case "COMMAND_GATE_COMPLETED":
+    case "GITHUB_CHECKS_COMPLETED":
       return (task) => ({
         ...task,
         activeRunKind: null,

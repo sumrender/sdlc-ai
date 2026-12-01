@@ -10,6 +10,8 @@ import {
   ToolchainVersionSchema,
   extractSecretRefs,
   hashProjectConfig,
+  matchesCheckFilter,
+  matchesCheckPattern,
   slugifyProject,
   type ProjectConfigV3,
 } from "./config.js";
@@ -840,5 +842,60 @@ describe("CreateProjectSchema & UpdateProjectSchema", () => {
     assert.equal(API_PATHS.modelsForProject("proj 1"), "/models?projectId=proj+1");
     assert.equal(API_PATHS.modelsForProject("proj-1", true), "/models?projectId=proj-1&refresh=true");
     assert.equal(API_PATHS.modelsForProject(undefined, true), "/models?refresh=true");
+  });
+
+  it("validates GITHUB_CHECKS stage config and check filter matching", () => {
+    const valid = ProjectConfigV3Schema.parse(
+      minimalConfig({
+        pipeline: [
+          { id: "dev", name: "Development", kind: "DEVELOPMENT" },
+          {
+            id: "github-checks",
+            name: "GitHub PR Checks",
+            kind: "GITHUB_CHECKS",
+            include: ["*fallow*"],
+            exclude: ["Vercel*"],
+            requireAtLeastOne: true,
+            waitForAppearanceSec: 45,
+            timeoutSec: 600,
+          },
+          { id: "human-review", name: "Human Review", kind: "HUMAN_REVIEW" },
+        ],
+      }),
+    );
+    const ghStage = valid.pipeline[1];
+    assert.equal(ghStage?.kind, "GITHUB_CHECKS");
+    if (ghStage?.kind === "GITHUB_CHECKS") {
+      assert.deepEqual(ghStage.include, ["*fallow*"]);
+      assert.deepEqual(ghStage.exclude, ["Vercel*"]);
+      assert.equal(ghStage.requireAtLeastOne, true);
+    }
+
+    const rejectWithoutDev = ProjectConfigV3Schema.safeParse(
+      minimalConfig({
+        pipeline: [
+          { id: "gh", name: "GH Checks", kind: "GITHUB_CHECKS", onFailure: "reject_to_dev" },
+          { id: "dev", name: "Development", kind: "DEVELOPMENT" },
+        ],
+      }),
+    );
+    assert.equal(rejectWithoutDev.success, false);
+
+    const failWithoutDev = ProjectConfigV3Schema.safeParse(
+      minimalConfig({
+        pipeline: [{ id: "gh", name: "GH Checks", kind: "GITHUB_CHECKS", onFailure: "fail" }],
+      }),
+    );
+    assert.equal(failWithoutDev.success, true);
+
+    assert.equal(matchesCheckPattern("fallow", "*fallow*"), true);
+    assert.equal(matchesCheckPattern("Fallow Code Analysis", "*fallow*"), true);
+    assert.equal(matchesCheckPattern("Vercel – klar-app", "Vercel*"), true);
+    assert.equal(matchesCheckPattern("Fallow Code Analysis", "fallow"), true);
+    assert.equal(matchesCheckFilter("fallow", ["*fallow*"], ["Vercel*"]), true);
+    assert.equal(matchesCheckFilter("Fallow Code Analysis", ["*fallow*"], ["Vercel*"]), true);
+    assert.equal(matchesCheckFilter("Vercel – klar-app", ["*fallow*"], ["Vercel*"]), false);
+    assert.equal(matchesCheckFilter("Vercel – klar-app", [], ["Vercel*"]), false);
+    assert.equal(matchesCheckFilter("Proof", [], ["Vercel*"]), true);
   });
 });

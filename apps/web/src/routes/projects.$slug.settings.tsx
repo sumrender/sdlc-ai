@@ -16,11 +16,14 @@ import {
 import {
   MAX_CONCURRENT_TASKS_LIMIT,
   extractSecretRefs,
+  matchesCheckFilter,
   type CommandSpec,
   type Component,
   type DeployProviderKind,
+  type GitHubWorkflowSummary,
   type ProjectConfigV3,
   type ProjectSettings,
+  type ReviewerConfig,
   type StageConfig,
   type UpdateProjectInputRaw,
 } from "@sdlc-ai/shared";
@@ -33,12 +36,13 @@ import { Button } from "~/components/ui/button";
 import { Input } from "~/components/ui/input";
 import {
   useArchiveProject,
+  useProjectGitHubWorkflows,
   useProjectSettings,
   useRestoreProject,
   useUpdateMaxConcurrentTasks,
   useUpdateProject,
 } from "~/lib/settings-query";
-import { formatDateTime, resolveStageName } from "~/lib/task-detail";
+import { formatDateTime, resolveStageName, safeHttpUrl } from "~/lib/task-detail";
 import { cn } from "~/lib/utils";
 import { LAST_PROJECT_STORAGE_KEY } from "./index";
 
@@ -217,6 +221,7 @@ function SettingsView({
   const repoUrl = `https://github.com/${project.owner}/${project.repo}`;
   const savedSecretNames = new Set(secrets.map((s) => s.name));
   const missingSecrets = extractSecretRefs(config).filter((name) => !savedSecretNames.has(name));
+  const workflowsQuery = useProjectGitHubWorkflows(project.id, github.ok);
 
   return (
     <div className="grid gap-3 lg:grid-cols-2">
@@ -282,7 +287,7 @@ function SettingsView({
       <Section title="Pipeline" className="lg:col-span-2" aside={<span className="text-xs text-muted-foreground">{config.pipeline.length} stages</span>}>
         <ol className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
           {config.pipeline.map((stage, idx) => (
-            <li key={stage.id} className="flex flex-col gap-1 rounded-lg border border-border p-3 text-xs">
+            <li key={stage.id} className="flex flex-col gap-1.5 rounded-lg border border-border p-3 text-xs">
               <div className="flex items-center justify-between gap-2">
                 <span className="font-semibold">
                   {idx + 1}. {stage.name}
@@ -293,10 +298,21 @@ function SettingsView({
               </div>
               <span className="font-mono text-[11px] text-muted-foreground">id: {stage.id}</span>
               <span className="text-muted-foreground">{describeStage(stage)}</span>
+              <StageDetails stage={stage} config={config} />
             </li>
           ))}
         </ol>
       </Section>
+
+      <GitHubWorkflowsSection
+        githubOk={github.ok}
+        pipeline={config.pipeline}
+        workflows={workflowsQuery.data?.workflows ?? []}
+        error={workflowsQuery.data?.error ?? (workflowsQuery.isError ? workflowsQuery.error.message : null)}
+        isPending={workflowsQuery.isPending}
+        isFetching={workflowsQuery.isFetching}
+        onRefresh={() => void workflowsQuery.refetch()}
+      />
 
       <Section title="Components" className="lg:col-span-2" aside={<span className="text-xs text-muted-foreground">{config.components.length} configured</span>}>
         <div className="grid gap-3 md:grid-cols-2">
@@ -305,6 +321,16 @@ function SettingsView({
           ))}
         </div>
       </Section>
+
+      {config.reviewers.length > 0 && (
+        <Section title="Reviewers" className="lg:col-span-2" aside={<span className="text-xs text-muted-foreground">{config.reviewers.length} configured</span>}>
+          <div className="grid gap-3 md:grid-cols-3">
+            {config.reviewers.map((reviewer) => (
+              <ReviewerCard key={reviewer.id} reviewer={reviewer} />
+            ))}
+          </div>
+        </Section>
+      )}
 
       <Section title="Deploy Targets" className="lg:col-span-2" aside={<span className="text-xs text-muted-foreground">{config.deployTargets.length} configured</span>}>
         {config.deployTargets.length === 0 ? (
@@ -402,6 +428,17 @@ function SettingsView({
               </div>
             )}
           </Row>
+          {config.runtime.globalSetup.length > 0 && (
+            <Row label="Global setup">
+              <ul className="flex flex-col gap-1">
+                {config.runtime.globalSetup.map((cmd, idx) => (
+                  <li key={`${cmd.name}-${idx}`} className="rounded bg-secondary px-2 py-0.5 font-mono text-[11px]">
+                    $ {cmd.command}
+                  </li>
+                ))}
+              </ul>
+            </Row>
+          )}
           <Row label="Integrations">
             {settings.fakes ? <Badge variant="warning">Fakes (no Docker, GitHub, or deploy providers)</Badge> : <Badge variant="success">Live</Badge>}
           </Row>
@@ -528,6 +565,8 @@ function describeStage(stage: StageConfig): string {
       return `Component: ${stage.componentId} · on failure: ${stage.onFailure}`;
     case "COMMAND_GATE":
       return `${stage.commands.length} command(s) · on failure: ${stage.onFailure}`;
+    case "GITHUB_CHECKS":
+      return `PR checks · on failure: ${stage.onFailure} · timeout: ${stage.timeoutSec}s`;
     case "AGENT_REVIEW":
       return `Reviewers: ${stage.reviewerIds.join(", ")} · on reject: ${stage.onReject}`;
     case "HUMAN_REVIEW":
@@ -535,6 +574,217 @@ function describeStage(stage: StageConfig): string {
     case "DEPLOY":
       return `Targets: ${stage.deployTargetIds.join(", ")}`;
   }
+}
+
+function StageDetails({ stage, config }: { stage: StageConfig; config: ProjectConfigV3 }) {
+  switch (stage.kind) {
+    case "COMMAND_GATE":
+      return <CommandSpecList label="Commands" specs={stage.commands} />;
+    case "GITHUB_CHECKS":
+      return (
+        <div className="mt-0.5 flex flex-wrap gap-1">
+          {stage.include.length === 0 ? (
+            <Badge variant="secondary" className="font-mono text-[10px]">
+              include: all
+            </Badge>
+          ) : (
+            stage.include.map((pat) => (
+              <Badge key={`inc-${pat}`} variant="info" className="font-mono text-[10px]">
+                include: {pat}
+              </Badge>
+            ))
+          )}
+          {stage.exclude.map((pat) => (
+            <Badge key={`exc-${pat}`} variant="outline" className="font-mono text-[10px]">
+              exclude: {pat}
+            </Badge>
+          ))}
+          {stage.requireAtLeastOne && (
+            <Badge variant="secondary" className="text-[10px]">
+              require ≥ 1
+            </Badge>
+          )}
+        </div>
+      );
+    case "VERIFY_COMPONENT": {
+      const comp = config.components.find((c) => c.id === stage.componentId);
+      if (!comp?.verify) return null;
+      return (
+        <div className="mt-0.5 flex flex-col gap-1">
+          <CommandSpecList label="Verify tests" specs={comp.verify.tests} />
+          {comp.verify.processes.length > 0 && (
+            <p className="text-[11px] text-muted-foreground">
+              Processes: {comp.verify.processes.map((p) => p.name).join(", ")}
+            </p>
+          )}
+        </div>
+      );
+    }
+    case "AGENT_REVIEW": {
+      const names = stage.reviewerIds.map(
+        (id) => config.reviewers.find((r) => r.id === id)?.name ?? id,
+      );
+      return (
+        <div className="mt-0.5 flex flex-wrap gap-1">
+          {names.map((name, i) => (
+            <Badge key={`${stage.reviewerIds[i]}-${i}`} variant="secondary" className="text-[10px]">
+              {name}
+            </Badge>
+          ))}
+        </div>
+      );
+    }
+    default:
+      return null;
+  }
+}
+
+function isWorkflowGatedByPipeline(
+  wf: GitHubWorkflowSummary,
+  pipeline: readonly StageConfig[],
+): boolean {
+  const fileStem = wf.path
+    .split("/")
+    .pop()
+    ?.replace(/\.ya?ml$/i, "");
+  return pipeline.some((stage) => {
+    if (stage.kind !== "GITHUB_CHECKS") return false;
+    if (matchesCheckFilter(wf.name, stage.include, stage.exclude)) return true;
+    if (fileStem && matchesCheckFilter(fileStem, stage.include, stage.exclude)) return true;
+    return false;
+  });
+}
+
+function GitHubWorkflowsSection({
+  githubOk,
+  pipeline,
+  workflows,
+  error,
+  isPending,
+  isFetching,
+  onRefresh,
+}: {
+  githubOk: boolean;
+  pipeline: readonly StageConfig[];
+  workflows: readonly GitHubWorkflowSummary[];
+  error: string | null;
+  isPending: boolean;
+  isFetching: boolean;
+  onRefresh: () => void;
+}) {
+  const prCount = workflows.filter((w) => w.runsOnPullRequest).length;
+
+  return (
+    <Section
+      title="GitHub PR Workflows"
+      className="lg:col-span-2"
+      aside={
+        <div className="flex items-center gap-2">
+          {githubOk && !isPending && (
+            <span className="text-xs text-muted-foreground">
+              {workflows.length} total · {prCount} on PR
+            </span>
+          )}
+          <Button type="button" variant="outline" size="sm" onClick={onRefresh} disabled={!githubOk || isFetching}>
+            <RefreshCw className={cn("h-3.5 w-3.5", isFetching && "animate-spin")} /> Refresh
+          </Button>
+        </div>
+      }
+    >
+      {!githubOk ? (
+        <p className="text-sm text-muted-foreground">Connect GitHub to inspect repository workflows.</p>
+      ) : isPending ? (
+        <p className="text-sm text-muted-foreground">Loading workflows from GitHub…</p>
+      ) : error ? (
+        <p role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+          Could not load GitHub workflows: {error}
+        </p>
+      ) : workflows.length === 0 ? (
+        <p className="text-sm text-muted-foreground">No GitHub Actions workflows found in this repository.</p>
+      ) : (
+        <div className="grid gap-2 md:grid-cols-2">
+          {workflows.map((wf) => {
+            const href = safeHttpUrl(wf.htmlUrl);
+            const gated = wf.runsOnPullRequest && isWorkflowGatedByPipeline(wf, pipeline);
+            return (
+              <div key={wf.id} className="flex flex-col gap-1.5 rounded-lg border border-border p-3 text-xs">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    {href ? (
+                      <a
+                        href={href}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 font-semibold text-blue-700 hover:underline"
+                      >
+                        {wf.name} <ExternalLink className="h-3 w-3 shrink-0" aria-hidden />
+                      </a>
+                    ) : (
+                      <span className="font-semibold">{wf.name}</span>
+                    )}
+                    <p className="truncate font-mono text-[11px] text-muted-foreground" title={wf.path}>
+                      {wf.path}
+                    </p>
+                  </div>
+                  <div className="flex shrink-0 flex-wrap justify-end gap-1">
+                    <Badge variant={wf.state === "active" ? "success" : "secondary"} className="text-[10px]">
+                      {wf.state}
+                    </Badge>
+                    {wf.runsOnPullRequest && (
+                      <Badge variant={gated ? "info" : "outline"} className="text-[10px]">
+                        {gated ? "Gated by SDLC" : "Runs on PR (ungated)"}
+                      </Badge>
+                    )}
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-1">
+                  {wf.triggers.length > 0 ? (
+                    wf.triggers.map((tr) => (
+                      <Badge
+                        key={tr}
+                        variant={tr === "pull_request" || tr === "pull_request_target" ? "secondary" : "outline"}
+                        className="font-mono text-[10px]"
+                      >
+                        on: {tr}
+                      </Badge>
+                    ))
+                  ) : (
+                    <span className="text-[11px] text-muted-foreground">No active YAML triggers detected</span>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </Section>
+  );
+}
+
+function ReviewerCard({ reviewer }: { reviewer: ReviewerConfig }) {
+  return (
+    <div className="flex flex-col gap-1.5 rounded-lg border border-border p-3 text-xs">
+      <div className="flex items-center justify-between gap-2">
+        <span className="font-semibold">
+          {reviewer.name}{" "}
+          <span className="font-mono font-normal text-muted-foreground">({reviewer.id})</span>
+        </span>
+        {reviewer.preset && (
+          <Badge variant="secondary" className="font-mono text-[10px]">
+            {reviewer.preset}
+          </Badge>
+        )}
+      </div>
+      <p className="font-mono text-[11px] text-muted-foreground">
+        appliesTo: {Array.isArray(reviewer.appliesTo) ? reviewer.appliesTo.join(", ") : reviewer.appliesTo}
+      </p>
+      <ul className="list-disc space-y-0.5 pl-4 text-muted-foreground">
+        {reviewer.checklist.map((item, idx) => (
+          <li key={idx}>{item}</li>
+        ))}
+      </ul>
+    </div>
+  );
 }
 
 function ComponentCard({ component }: { component: Component }) {
@@ -553,6 +803,18 @@ function ComponentCard({ component }: { component: Component }) {
       <CommandSpecList label="Setup" specs={component.setup} />
       <CommandSpecList label="Checks" specs={component.checks} />
       <CommandSpecList label="Unit tests" specs={component.unitTests} />
+      {component.envFiles.length > 0 && (
+        <div>
+          <span className="text-[11px] font-medium text-muted-foreground">Env files:</span>
+          <div className="mt-0.5 flex flex-wrap gap-1">
+            {component.envFiles.map((ef) => (
+              <Badge key={ef.path} variant="outline" className="font-mono text-[10px]">
+                {ef.path}
+              </Badge>
+            ))}
+          </div>
+        </div>
+      )}
       {component.verify && (
         <div className="rounded bg-secondary/40 p-2">
           <p className="font-medium">

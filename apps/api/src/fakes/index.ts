@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import type {
   DeployProviderKind,
   DeployTargetConfig,
+  GitHubWorkflowSummary,
   RunSpec,
   TokenUsage,
   WorkerCommandResult,
@@ -21,6 +22,7 @@ import type {
   ExecutionPlaneCapabilities,
   ExecutionStatus,
   LaunchRunRequest,
+  VcsCheckRun,
   VcsConnectionStatus,
   VcsCreateIssueInput,
   VcsCreateOrUpdatePrInput,
@@ -39,8 +41,21 @@ function fakeSha(): string {
 export class FakeVcsProvider implements VcsProvider {
   readonly branches = new Set<string>();
   readonly changedFilesByBranch = new Map<string, string[]>();
+  readonly branchShas = new Map<string, string>();
+  readonly checksByRef = new Map<string, VcsCheckRun[]>();
   readonly comments: Array<{ id: number; targetNumber: number; body: string }> = [];
   readonly log: string[] = [];
+  workflows: GitHubWorkflowSummary[] = [
+    {
+      id: 1,
+      name: "CI",
+      path: ".github/workflows/ci.yaml",
+      state: "active",
+      htmlUrl: "https://github.com/fake/repo/actions/workflows/ci.yaml",
+      triggers: ["pull_request"],
+      runsOnPullRequest: true,
+    },
+  ];
 
   private issueSeq = 1000;
   private pullSeq = 1000;
@@ -55,7 +70,23 @@ export class FakeVcsProvider implements VcsProvider {
 
   setBranchChangedFiles(branch: string, files: string[]): void {
     this.branches.add(branch);
+    if (!this.branchShas.has(branch)) {
+      this.branchShas.set(branch, fakeSha());
+    }
     this.changedFilesByBranch.set(branch, [...files]);
+  }
+
+  setBranchHeadSha(branch: string, sha: string): void {
+    this.branches.add(branch);
+    this.branchShas.set(branch, sha);
+  }
+
+  setCommitChecks(ref: string, checks: VcsCheckRun[]): void {
+    this.checksByRef.set(ref, [...checks]);
+  }
+
+  setWorkflows(workflows: GitHubWorkflowSummary[]): void {
+    this.workflows = [...workflows];
   }
 
   async createIssue(input: VcsCreateIssueInput, _token: string): Promise<VcsIssueRef> {
@@ -105,6 +136,9 @@ export class FakeVcsProvider implements VcsProvider {
 
   async createOrUpdatePr(input: VcsCreateOrUpdatePrInput, _token: string): Promise<VcsPrRef> {
     this.branches.add(input.head);
+    if (!this.branchShas.has(input.head)) {
+      this.branchShas.set(input.head, fakeSha());
+    }
     for (const pr of this.pulls.values()) {
       if (pr.head === input.head && pr.state === "open") {
         pr.title = input.title;
@@ -184,6 +218,21 @@ export class FakeVcsProvider implements VcsProvider {
     return this.branches.has(input.branch);
   }
 
+  async getBranchHeadSha(
+    input: { owner: string; repo: string; branch: string },
+    _token: string,
+  ): Promise<string | null> {
+    if (!this.branches.has(input.branch) && !this.branchShas.has(input.branch)) {
+      return null;
+    }
+    let sha = this.branchShas.get(input.branch);
+    if (!sha) {
+      sha = fakeSha();
+      this.branchShas.set(input.branch, sha);
+    }
+    return sha;
+  }
+
   async getDefaultBranchSha(
     _input: { owner: string; repo: string; defaultBranch: string },
     _token: string,
@@ -207,6 +256,34 @@ export class FakeVcsProvider implements VcsProvider {
       return this.changedFilesByBranch.get(pr.head)!;
     }
     return ["src/index.ts"];
+  }
+
+  async listCommitChecks(
+    input: { owner: string; repo: string; ref: string },
+    _token: string,
+  ): Promise<VcsCheckRun[]> {
+    const configured = this.checksByRef.get(input.ref);
+    if (configured) return [...configured];
+    return [
+      {
+        id: "fake-check-1",
+        name: "ci",
+        source: "check_run",
+        status: "completed",
+        conclusion: "success",
+        htmlUrl: `https://github.com/${input.owner}/${input.repo}/runs/1`,
+        title: "CI Passed",
+        summary: null,
+        annotations: [],
+      },
+    ];
+  }
+
+  async listWorkflows(
+    _input: { owner: string; repo: string; ref?: string },
+    _token: string,
+  ): Promise<GitHubWorkflowSummary[]> {
+    return [...this.workflows];
   }
 
   async testConnection(_input: { owner: string; repo: string }, _token: string): Promise<VcsConnectionStatus> {

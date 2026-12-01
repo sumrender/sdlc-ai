@@ -10,6 +10,7 @@ import {
 } from "./config";
 import {
   FindingSchema,
+  GitHubWorkflowSummarySchema,
   HumanReviewDecisionSchema,
   ProjectDetailSchema,
   TaskStageKindSchema,
@@ -307,6 +308,7 @@ export const API_PATHS = {
   restoreProject: (projectId: string) => `/projects/${encodeURIComponent(projectId)}/restore`,
   updateProjectSettings: (projectId: string) => `/projects/${encodeURIComponent(projectId)}/settings`,
   projectConfig: (projectId: string) => `/projects/${encodeURIComponent(projectId)}/config`,
+  projectGitHubWorkflows: (projectId: string) => `/projects/${encodeURIComponent(projectId)}/github-workflows`,
   upsertProjectSecret: (projectId: string, name: string) =>
     `/projects/${encodeURIComponent(projectId)}/secrets/${encodeURIComponent(name)}`,
   deleteProjectSecret: (projectId: string, name: string) =>
@@ -320,6 +322,12 @@ export const GitHubConnectionSchema = z.object({
   error: z.string().optional(),
 });
 export type GitHubConnection = z.infer<typeof GitHubConnectionSchema>;
+
+export const GitHubWorkflowsResponseSchema = z.object({
+  workflows: z.array(GitHubWorkflowSummarySchema).default([]),
+  error: z.string().nullable().default(null),
+});
+export type GitHubWorkflowsResponse = z.infer<typeof GitHubWorkflowsResponseSchema>;
 
 export const SandboxImageStatusSchema = z.object({
   ok: z.boolean(),

@@ -8,6 +8,7 @@ import {
   DeleteProjectResultSchema,
   DeleteTaskResultSchema,
   GitHubConnectionSchema,
+  GitHubWorkflowsResponseSchema,
   InspectRepoResultSchema,
   ProjectConfigV3Schema,
   ProjectSettingsSchema,
@@ -26,6 +27,7 @@ import {
   type DeleteTaskInput,
   type DeleteTaskResult,
   type GitHubConnection,
+  type GitHubWorkflowsResponse,
   type HumanReviewInput,
   type InspectRepoInput,
   type PauseTaskInput,
@@ -77,6 +79,7 @@ export interface ApiClient {
   createProject(input: CreateProjectInputRaw): Promise<ProjectSettings>;
   updateProject(projectId: string, input: UpdateProjectInputRaw): Promise<ProjectSettings>;
   getProjectConfig(projectId: string): Promise<ProjectConfigResponse>;
+  getProjectGitHubWorkflows(projectId: string): Promise<GitHubWorkflowsResponse>;
   getProjectImageStatus(projectId: string): Promise<SandboxImageStatus>;
   archiveProject(projectId: string): Promise<ProjectSettings>;
   restoreProject(projectId: string): Promise<ProjectSettings>;
@@ -168,6 +171,8 @@ export function createApiClient({ origin, fetch = globalThis.fetch }: ApiClientO
     updateProject: (projectId, input) =>
       request(API_PATHS.updateProject(projectId), ProjectSettingsSchema, { method: "PATCH", body: JSON.stringify(input) }),
     getProjectConfig: (projectId) => request(API_PATHS.projectConfig(projectId), ProjectConfigResponseSchema),
+    getProjectGitHubWorkflows: (projectId) =>
+      request(API_PATHS.projectGitHubWorkflows(projectId), GitHubWorkflowsResponseSchema),
     getProjectImageStatus: (projectId) => request(`${API_PATHS.project(projectId)}/image-status`, SandboxImageStatusSchema),
     archiveProject: (projectId) => post(API_PATHS.archiveProject(projectId), ProjectSettingsSchema),
     restoreProject: (projectId) => post(API_PATHS.restoreProject(projectId), ProjectSettingsSchema),

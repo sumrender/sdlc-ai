@@ -15,6 +15,7 @@ import {
   LAST_PROJECT_STORAGE_KEY,
   allTasksQueryKey,
   modelsQueryKey,
+  projectGitHubWorkflowsQueryKey,
   projectSettingsQueryKey,
   projectsQueryKey,
   taskQueryKey,
@@ -72,6 +73,17 @@ export function useProjectSettings(projectId: string | undefined) {
     queryKey: projectSettingsQueryKey(projectId ?? ""),
     queryFn: () => client.getProjectSettings(projectId!),
     enabled: Boolean(projectId),
+  });
+}
+
+/** GET /projects/:projectId/github-workflows: live repo GitHub Actions workflows and PR triggers. */
+export function useProjectGitHubWorkflows(projectId: string | undefined, enabled = true) {
+  const { client } = useApi();
+  return useQuery({
+    queryKey: projectGitHubWorkflowsQueryKey(projectId ?? ""),
+    queryFn: () => client.getProjectGitHubWorkflows(projectId!),
+    enabled: Boolean(projectId) && enabled,
+    staleTime: 60_000,
   });
 }
 

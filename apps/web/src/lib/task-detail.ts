@@ -568,6 +568,9 @@ export function applyEventToDetail(detail: TaskDetail, event: EventDto): ApplyDe
     }
     case "VERIFY_COVERAGE_DECIDED":
     case "PR_COMMENT_POSTED":
+    case "GITHUB_CHECKS_STARTED":
+    case "GITHUB_CHECKS_UPDATED":
+    case "GITHUB_CHECKS_COMPLETED":
       return { detail: base, reconcile: true };
     default:
       return { detail: base, reconcile: true };
@@ -583,6 +586,7 @@ export const RUN_KIND_LABEL: Record<RunKind, string> = {
   TEST_WRITER: "Test Writer",
   VERIFY: "Verify",
   COMMAND_GATE: "Command Gate",
+  GITHUB_CHECKS: "GitHub Checks",
 };
 
 export function formatDuration(ms: number | null | undefined): string {

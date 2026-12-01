@@ -227,6 +227,7 @@ export function scopesForStage(stageKind: StageKind, runKind?: RunKind): RunToke
       return runKind === "VERIFY" ? [...DETERMINISTIC_CHECK_SCOPES] : [...READ_WRITE_AGENT_SCOPES];
     case "COMMAND_GATE":
       return [...DETERMINISTIC_CHECK_SCOPES];
+    case "GITHUB_CHECKS":
     case "HUMAN_REVIEW":
     case "DEPLOY":
       throw new RunTokenError(`Stage kind "${stageKind}" does not execute in a worker`, "FORBIDDEN_SCOPE");

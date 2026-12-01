@@ -68,6 +68,7 @@ async function executeStage(ctx: StageContext): Promise<StageOutcome> {
       return runCommandGateStage(ctx);
     case "AGENT_REVIEW":
       return runAgentReviewStage(ctx);
+    case "GITHUB_CHECKS":
     case "HUMAN_REVIEW":
     case "DEPLOY":
       return {

@@ -108,6 +108,13 @@ describe("availableActions", () => {
     assert.equal(failedGate.retry.allowed, true);
     assert.equal(failedGate.sendBack.allowed, true);
 
+    const failedGhChecks = availableActions(
+      { stageId: "gh-checks", stageKind: "GITHUB_CHECKS", status: "FAILED" },
+      { configSnapshot: configWithVerify },
+    );
+    assert.equal(failedGhChecks.retry.allowed, true);
+    assert.equal(failedGhChecks.sendBack.allowed, true);
+
     const failedDev = availableActions(
       { stageId: "development", stageKind: "DEVELOPMENT", status: "FAILED" },
       { configSnapshot: configWithVerify },

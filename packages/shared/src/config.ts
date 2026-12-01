@@ -229,6 +229,18 @@ export const StageConfigSchema = z.discriminatedUnion("kind", [
   z.object({
     id: SlugSchema,
     name: z.string().min(1),
+    kind: z.literal("GITHUB_CHECKS"),
+    include: z.array(z.string().min(1)).default([]),
+    exclude: z.array(z.string().min(1)).default([]),
+    requireAtLeastOne: z.boolean().default(false),
+    waitForAppearanceSec: z.number().int().min(0).max(600).default(30),
+    timeoutSec: z.number().int().min(30).max(7200).default(900),
+    onFailure: z.enum(["reject_to_dev", "fail"]).default("reject_to_dev"),
+    maxRejectLoops: z.number().int().min(0).default(1),
+  }),
+  z.object({
+    id: SlugSchema,
+    name: z.string().min(1),
     kind: z.literal("AGENT_REVIEW"),
     reviewerIds: z.array(SlugSchema).min(1),
     onReject: z.enum(["human_review", "reject_to_dev", "fail"]).default("human_review"),
@@ -611,6 +623,14 @@ export const ProjectConfigV3Schema = z
         });
       }
 
+      if (stage.kind === "GITHUB_CHECKS" && stage.onFailure === "reject_to_dev" && (firstDevIndex === -1 || firstDevIndex > i)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `GITHUB_CHECKS stage "${stage.id}" with onFailure "reject_to_dev" requires an earlier DEVELOPMENT stage in the pipeline`,
+          path: ["pipeline", i],
+        });
+      }
+
       if (stage.kind === "AGENT_REVIEW") {
         stage.reviewerIds.forEach((revId, j) => {
           if (!reviewerIds.has(revId)) {
@@ -949,4 +969,45 @@ function sha256Hex(input: string): string {
 /** Deterministic SHA-256 of the canonical ProjectConfigV3 JSON. */
 export function hashProjectConfig(config: ProjectConfigV3): string {
   return sha256Hex(stableStringify(config));
+}
+
+// ---- GitHub check filter helpers --------------------------------------------
+
+/**
+ * Matches a GitHub check/workflow name against a pattern:
+ * - Wildcard patterns containing `*` or `?` match case-insensitively across the full name.
+ * - Plain patterns match case-insensitively as a substring.
+ */
+export function matchesCheckPattern(name: string, pattern: string): boolean {
+  const trimmed = pattern.trim();
+  if (!trimmed) return false;
+  if (trimmed.includes("*") || trimmed.includes("?")) {
+    let regexStr = "^";
+    for (const ch of trimmed) {
+      if (ch === "*") regexStr += ".*";
+      else if (ch === "?") regexStr += ".";
+      else regexStr += escapeRegexLiteral(ch);
+    }
+    regexStr += "$";
+    return new RegExp(regexStr, "i").test(name);
+  }
+  return name.toLowerCase().includes(trimmed.toLowerCase());
+}
+
+/**
+ * Evaluates whether a GitHub check name is included by a `GITHUB_CHECKS` stage's
+ * `include` and `exclude` filters.
+ */
+export function matchesCheckFilter(
+  name: string,
+  include: readonly string[],
+  exclude: readonly string[],
+): boolean {
+  if (include.length > 0 && !include.some((pat) => matchesCheckPattern(name, pat))) {
+    return false;
+  }
+  if (exclude.some((pat) => matchesCheckPattern(name, pat))) {
+    return false;
+  }
+  return true;
 }

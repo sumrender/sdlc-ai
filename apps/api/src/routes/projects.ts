@@ -2,6 +2,7 @@ import { Hono } from "hono";
 import { z } from "zod";
 import {
   CreateProjectSchema,
+  GitHubWorkflowsResponseSchema,
   ProjectConfigV3Schema,
   TaskStageKindSchema,
   TestConnectionSchema,
@@ -14,6 +15,7 @@ import {
   type SandboxImageStatus,
 } from "@sdlc-ai/shared";
 import { env } from "../env.js";
+import { errorMessage } from "../errors.js";
 import { inspectGitHubRepo } from "../integrations/repo-inspector.js";
 import type { Deps } from "../pipeline/deps.js";
 import {
@@ -170,6 +172,37 @@ export function projectsRoutes(deps: Deps, workflow: WorkflowService) {
   r.get("/:projectId/image-status", async (c) => {
     await deps.registry.forProject(c.req.param("projectId"));
     return c.json(await readSandboxImageStatus(deps));
+  });
+
+  r.get("/:projectId/github-workflows", async (c) => {
+    const runtime = await deps.registry.forProject(c.req.param("projectId"));
+    const token = runtime.secrets.GITHUB_TOKEN ?? (env.SDLC_FAKES ? "fake-token" : "");
+    if (!token) {
+      return c.json(
+        GitHubWorkflowsResponseSchema.parse({
+          workflows: [],
+          error: "GITHUB_TOKEN is not configured",
+        }),
+      );
+    }
+    try {
+      const workflows = await runtime.vcs.listWorkflows(
+        {
+          owner: runtime.project.owner,
+          repo: runtime.project.repo,
+          ref: runtime.project.defaultBranch,
+        },
+        token,
+      );
+      return c.json(GitHubWorkflowsResponseSchema.parse({ workflows, error: null }));
+    } catch (err) {
+      return c.json(
+        GitHubWorkflowsResponseSchema.parse({
+          workflows: [],
+          error: errorMessage(err),
+        }),
+      );
+    }
   });
 
   return r;

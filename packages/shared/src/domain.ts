@@ -10,6 +10,7 @@ export const STAGE_KINDS = [
   "DEVELOPMENT",
   "VERIFY_COMPONENT",
   "COMMAND_GATE",
+  "GITHUB_CHECKS",
   "AGENT_REVIEW",
   "HUMAN_REVIEW",
   "DEPLOY",
@@ -28,6 +29,7 @@ export const RUN_KINDS = [
   "TEST_WRITER",
   "VERIFY",
   "COMMAND_GATE",
+  "GITHUB_CHECKS",
 ] as const;
 export const RunKindSchema = z.enum(RUN_KINDS);
 export type RunKind = z.infer<typeof RunKindSchema>;
@@ -126,6 +128,9 @@ export const EVENT_TYPES = [
   "VERIFY_COVERAGE_DECIDED",
   "COMMAND_GATE_STARTED",
   "COMMAND_GATE_COMPLETED",
+  "GITHUB_CHECKS_STARTED",
+  "GITHUB_CHECKS_UPDATED",
+  "GITHUB_CHECKS_COMPLETED",
   "REVIEW_COMPLETED",
   "REVIEW_ACCEPTED",
   "REVIEW_REJECTED",
@@ -167,6 +172,17 @@ export const ReviewOutputSchema = z.object({
 export type ReviewOutput = z.infer<typeof ReviewOutputSchema>;
 
 const iso = z.string();
+
+export const GitHubWorkflowSummarySchema = z.object({
+  id: z.number().int(),
+  name: z.string(),
+  path: z.string(),
+  state: z.string(),
+  htmlUrl: z.string().nullable().default(null),
+  triggers: z.array(z.string()).default([]),
+  runsOnPullRequest: z.boolean().default(false),
+});
+export type GitHubWorkflowSummary = z.infer<typeof GitHubWorkflowSummarySchema>;
 
 export const ProjectSummarySchema = z.object({
   id: z.string(),

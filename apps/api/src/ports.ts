@@ -2,6 +2,7 @@ import type {
   DeployProviderKind,
   DeployTargetConfig,
   DeploymentStatus,
+  GitHubWorkflowSummary,
   SandboxImageStatus,
   Sidecar,
   StageKind,
@@ -150,6 +151,25 @@ export interface VcsConnectionStatus {
   error?: string;
 }
 
+export interface VcsCheckAnnotation {
+  path: string;
+  startLine: number;
+  level: string;
+  message: string;
+}
+
+export interface VcsCheckRun {
+  id: string;
+  name: string;
+  source: "check_run" | "commit_status";
+  status: "queued" | "in_progress" | "completed";
+  conclusion: string | null;
+  htmlUrl: string | null;
+  title: string | null;
+  summary: string | null;
+  annotations: VcsCheckAnnotation[];
+}
+
 export interface VcsProvider {
   createIssue(input: VcsCreateIssueInput, token: string): Promise<VcsIssueRef>;
   getIssue(input: { owner: string; repo: string; issueNumber: number }, token: string): Promise<VcsIssueDetail>;
@@ -168,6 +188,7 @@ export interface VcsProvider {
   mergePr(input: VcsMergePrInput, token: string): Promise<{ sha: string }>;
   deleteBranch(input: { owner: string; repo: string; branch: string }, token: string): Promise<void>;
   branchExists(input: { owner: string; repo: string; branch: string }, token: string): Promise<boolean>;
+  getBranchHeadSha(input: { owner: string; repo: string; branch: string }, token: string): Promise<string | null>;
   getDefaultBranchSha(
     input: { owner: string; repo: string; defaultBranch: string },
     token: string,
@@ -177,6 +198,11 @@ export interface VcsProvider {
     token: string,
   ): Promise<string[]>;
   getPullRequestFiles(input: { owner: string; repo: string; pullNumber: number }, token: string): Promise<string[]>;
+  listCommitChecks(input: { owner: string; repo: string; ref: string }, token: string): Promise<VcsCheckRun[]>;
+  listWorkflows(
+    input: { owner: string; repo: string; ref?: string },
+    token: string,
+  ): Promise<GitHubWorkflowSummary[]>;
   testConnection(input: { owner: string; repo: string }, token: string): Promise<VcsConnectionStatus>;
 }
 

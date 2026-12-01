@@ -28,6 +28,9 @@ const LABEL: Record<EventType, string> = {
   VERIFY_COVERAGE_DECIDED: "Verify coverage decided",
   COMMAND_GATE_STARTED: "Command gate started",
   COMMAND_GATE_COMPLETED: "Command gate completed",
+  GITHUB_CHECKS_STARTED: "GitHub checks started",
+  GITHUB_CHECKS_UPDATED: "GitHub checks updated",
+  GITHUB_CHECKS_COMPLETED: "GitHub checks completed",
   REVIEW_COMPLETED: "Review completed",
   REVIEW_ACCEPTED: "Review accepted",
   REVIEW_REJECTED: "Review dismissed",
@@ -88,6 +91,17 @@ function summarize(event: EventDto): string | null {
       return str(p.stageId);
     case "COMMAND_GATE_COMPLETED":
       return [str(p.stageId), str(p.status)].filter(Boolean).join(" · ");
+    case "GITHUB_CHECKS_STARTED":
+      return [str(p.stageId), str(p.headSha)?.slice(0, 7)].filter(Boolean).join(" · ");
+    case "GITHUB_CHECKS_UPDATED":
+      return [
+        str(p.stageId),
+        p.passed !== undefined ? `${str(p.passed) ?? 0} passed, ${str(p.failed) ?? 0} failed` : null,
+      ]
+        .filter(Boolean)
+        .join(" · ");
+    case "GITHUB_CHECKS_COMPLETED":
+      return [str(p.stageId), str(p.status), str(p.error)].filter(Boolean).join(" · ");
     case "REVIEW_COMPLETED":
       return [str(p.reviewerId), str(p.verdict)].filter(Boolean).join(" · ");
     case "REVIEW_ACCEPTED":

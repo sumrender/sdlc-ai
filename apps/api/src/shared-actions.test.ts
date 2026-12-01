@@ -98,10 +98,17 @@ describe("retryAvailability / retryWithNewBranchAvailability / sendBackAvailabil
     assert.equal(retryWithNewBranchAvailability(task({ status: "FAILED", stageKind: "DEPLOY" })).allowed, false);
   });
 
-  it("keeps send-back restricted to FAILED in VERIFY_COMPONENT, COMMAND_GATE, or AGENT_REVIEW", () => {
+  it("keeps send-back restricted to FAILED in VERIFY_COMPONENT, COMMAND_GATE, GITHUB_CHECKS, or AGENT_REVIEW", () => {
     assert.equal(
       sendBackAvailability(
         task({ status: "FAILED", stageId: "verify-app", stageKind: "COMMAND_GATE" }),
+        { configSnapshot: sampleConfig },
+      ).allowed,
+      true,
+    );
+    assert.equal(
+      sendBackAvailability(
+        task({ status: "FAILED", stageId: "gh-checks", stageKind: "GITHUB_CHECKS" }),
         { configSnapshot: sampleConfig },
       ).allowed,
       true,

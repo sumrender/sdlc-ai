@@ -230,6 +230,7 @@ export const RunSpecSchema = z
           });
         }
         break;
+      case "GITHUB_CHECKS":
       case "HUMAN_REVIEW":
       case "DEPLOY":
         ctx.addIssue({

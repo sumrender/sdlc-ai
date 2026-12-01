@@ -74,6 +74,13 @@ import type { RecordArtifactInput } from "../routes/internal.js";
 import type { ProxyUsageDelta } from "../routes/llm-usage-tap.js";
 import { TIMEOUTS, type Deps } from "./deps.js";
 import { isTerminalDeployment, pollDeploymentsForStage } from "./deployments.js";
+import {
+  describeGitHubChecksCommand,
+  evaluateGitHubChecks,
+  extractHeadShaFromRef,
+  GITHUB_CHECKS_REF_PREFIX,
+  isControlPlaneTestRunRef,
+} from "./github-checks.js";
 import { renderPrDescription, renderVerificationComment } from "./pr-report.js";
 import {
   acquireTaskLock,
@@ -1385,7 +1392,7 @@ export class WorkflowService {
     task: TaskRow,
     runtime: ProjectRuntime,
     config: ProjectConfigV3,
-    stage: Extract<StageConfig, { kind: "VERIFY_COMPONENT" | "COMMAND_GATE" }>,
+    stage: Extract<StageConfig, { kind: "VERIFY_COMPONENT" | "COMMAND_GATE" | "GITHUB_CHECKS" }>,
     feedback: string,
   ): Promise<void> {
     const usedLoops = task.rejectCounts?.[stage.id] ?? 0;
@@ -1576,6 +1583,9 @@ export class WorkflowService {
         break;
       case "COMMAND_GATE":
         await this.dispatchCommandGate(task, runtime, config, stage);
+        break;
+      case "GITHUB_CHECKS":
+        await this.dispatchGitHubChecks(task, runtime, config, stage);
         break;
       case "AGENT_REVIEW":
         await this.dispatchAgentReview(task, runtime, config, stage);
@@ -1824,6 +1834,360 @@ export class WorkflowService {
     );
 
     await this.launchExecution(runId, "test", activeTask, runtime, config, stage, spec, runToken);
+  }
+
+  private async dispatchGitHubChecks(
+    task: TaskRow,
+    runtime: ProjectRuntime,
+    config: ProjectConfigV3,
+    stage: Extract<StageConfig, { kind: "GITHUB_CHECKS" }>,
+  ): Promise<void> {
+    let activeTask = task;
+    const branchName = activeTask.branchName;
+    if (!branchName) {
+      await failTask(
+        activeTask.id,
+        "GITHUB_CHECKS requires a task branch (run DEVELOPMENT first)",
+        this.deps.db,
+        this.deps.bus,
+        { stageId: stage.id, stageVisit: activeTask.stageVisit },
+      );
+      return;
+    }
+
+    const token = runtime.secrets.GITHUB_TOKEN ?? (env.SDLC_FAKES ? "fake-token" : "");
+    if (!token) {
+      await failTask(
+        activeTask.id,
+        "GITHUB_CHECKS requires GITHUB_TOKEN in Project Settings",
+        this.deps.db,
+        this.deps.bus,
+        { stageId: stage.id, stageVisit: activeTask.stageVisit },
+      );
+      return;
+    }
+
+    if (activeTask.pullRequestNumber == null) {
+      try {
+        const prBody = renderPrDescription({
+          task: activeTask,
+          plan: activeTask.plan,
+          changedFiles: [],
+          commandResults: [],
+          controlPlaneUrl: this.controlPlanePublicUrl,
+        });
+        const prRef = await runtime.vcs.createOrUpdatePr(
+          {
+            owner: runtime.project.owner,
+            repo: runtime.project.repo,
+            head: branchName,
+            base: runtime.project.defaultBranch,
+            title: activeTask.title,
+            body: prBody,
+          },
+          token,
+        );
+        activeTask = await updateTask(
+          activeTask.id,
+          { pullRequestNumber: prRef.number, pullRequestUrl: prRef.url },
+          this.deps.db,
+        );
+        if (prRef.created) {
+          await this.deps.bus.emit(
+            activeTask.id,
+            "PR_CREATED",
+            { number: prRef.number, url: prRef.url },
+            activeTask.projectId,
+          );
+        }
+      } catch (err) {
+        await failTask(
+          activeTask.id,
+          `GITHUB_CHECKS could not open pull request: ${errorMessage(err)}`,
+          this.deps.db,
+          this.deps.bus,
+          { stageId: stage.id, stageVisit: activeTask.stageVisit },
+        );
+        return;
+      }
+    }
+
+    let existingRun = await this.deps.db
+      .select()
+      .from(testRuns)
+      .where(
+        and(
+          eq(testRuns.taskId, activeTask.id),
+          eq(testRuns.stageId, stage.id),
+          eq(testRuns.stageVisit, activeTask.stageVisit),
+          inArray(testRuns.status, ["QUEUED", "RUNNING"]),
+        ),
+      )
+      .orderBy(desc(testRuns.createdAt))
+      .limit(1)
+      .then((rows) => rows[0] ?? null);
+
+    if (!existingRun) {
+      let headSha: string | null = null;
+      try {
+        headSha = await runtime.vcs.getBranchHeadSha(
+          {
+            owner: runtime.project.owner,
+            repo: runtime.project.repo,
+            branch: branchName,
+          },
+          token,
+        );
+      } catch (err) {
+        await failTask(
+          activeTask.id,
+          `GITHUB_CHECKS failed to resolve branch SHA for "${branchName}": ${errorMessage(err)}`,
+          this.deps.db,
+          this.deps.bus,
+          { stageId: stage.id, stageVisit: activeTask.stageVisit },
+        );
+        return;
+      }
+
+      if (!headSha) {
+        await failTask(
+          activeTask.id,
+          `Branch "${branchName}" was not found on GitHub`,
+          this.deps.db,
+          this.deps.bus,
+          { stageId: stage.id, stageVisit: activeTask.stageVisit },
+        );
+        return;
+      }
+
+      const runId = randomUUID();
+      const commandSummary = describeGitHubChecksCommand(stage);
+      const inserted = await this.deps.db.transaction(async (tx) => {
+        await acquireTaskLock(tx, activeTask.id);
+        const [fresh] = await tx.select().from(tasks).where(eq(tasks.id, activeTask.id)).for("update").limit(1);
+        if (
+          !fresh ||
+          fresh.status !== "RUNNING" ||
+          fresh.stageId !== stage.id ||
+          fresh.stageVisit !== activeTask.stageVisit
+        ) {
+          return null;
+        }
+        const attempt = await nextTestAttempt(fresh.id, tx);
+        const [row] = await tx
+          .insert(testRuns)
+          .values({
+            id: runId,
+            taskId: fresh.id,
+            stageId: stage.id,
+            stageVisit: fresh.stageVisit,
+            componentId: null,
+            command: commandSummary,
+            status: "RUNNING",
+            attempt,
+            executionRef: `${GITHUB_CHECKS_REF_PREFIX}${headSha}`,
+            startedAt: new Date(),
+          })
+          .returning();
+        return { fresh, row: row ?? null };
+      });
+
+      if (!inserted || !inserted.row) return;
+      activeTask = inserted.fresh;
+      existingRun = inserted.row;
+
+      await this.deps.bus.emit(
+        activeTask.id,
+        "GITHUB_CHECKS_STARTED",
+        { testRunId: existingRun.id, stageId: stage.id, headSha },
+        activeTask.projectId,
+      );
+    }
+
+    await this.evaluateGitHubChecksStage(activeTask, runtime, config, stage);
+  }
+
+  private async evaluateGitHubChecksStage(
+    task: TaskRow,
+    runtime: ProjectRuntime,
+    config: ProjectConfigV3,
+    stage: Extract<StageConfig, { kind: "GITHUB_CHECKS" }>,
+  ): Promise<void> {
+    const run = await this.deps.db
+      .select()
+      .from(testRuns)
+      .where(
+        and(
+          eq(testRuns.taskId, task.id),
+          eq(testRuns.stageId, stage.id),
+          eq(testRuns.stageVisit, task.stageVisit),
+          eq(testRuns.status, "RUNNING"),
+        ),
+      )
+      .orderBy(desc(testRuns.createdAt))
+      .limit(1)
+      .then((rows) => rows[0] ?? null);
+
+    if (!run) return;
+
+    const token = runtime.secrets.GITHUB_TOKEN ?? (env.SDLC_FAKES ? "fake-token" : "");
+    if (!token) {
+      const msg = "GITHUB_CHECKS requires GITHUB_TOKEN in Project Settings";
+      await this.deps.db
+        .update(testRuns)
+        .set({ status: "FAILED", exitCode: 1, error: msg, completedAt: new Date() })
+        .where(eq(testRuns.id, run.id));
+      await failTask(task.id, msg, this.deps.db, this.deps.bus, {
+        stageId: stage.id,
+        stageVisit: task.stageVisit,
+      });
+      return;
+    }
+
+    let headSha = extractHeadShaFromRef(run.executionRef);
+    if (!headSha && task.branchName) {
+      headSha = await runtime.vcs
+        .getBranchHeadSha(
+          { owner: runtime.project.owner, repo: runtime.project.repo, branch: task.branchName },
+          token,
+        )
+        .catch(() => null);
+    }
+    if (!headSha) {
+      const msg = "GITHUB_CHECKS could not determine commit SHA for branch";
+      await this.deps.db
+        .update(testRuns)
+        .set({ status: "FAILED", exitCode: 1, error: msg, completedAt: new Date() })
+        .where(eq(testRuns.id, run.id));
+      await failTask(task.id, msg, this.deps.db, this.deps.bus, {
+        stageId: stage.id,
+        stageVisit: task.stageVisit,
+      });
+      return;
+    }
+
+    const startedMs = (run.startedAt ?? task.stageEnteredAt).getTime();
+    const elapsedMs = Math.max(0, Date.now() - startedMs);
+
+    let checks;
+    try {
+      checks = await runtime.vcs.listCommitChecks(
+        { owner: runtime.project.owner, repo: runtime.project.repo, ref: headSha },
+        token,
+      );
+    } catch (err) {
+      const errMsg = errorMessage(err);
+      if (elapsedMs > stage.timeoutSec * 1000) {
+        const msg = `GITHUB_CHECKS failed querying GitHub checks after ${stage.timeoutSec}s: ${errMsg}`;
+        await this.deps.db
+          .update(testRuns)
+          .set({ status: "TIMED_OUT", exitCode: 1, durationMs: elapsedMs, error: msg, completedAt: new Date() })
+          .where(eq(testRuns.id, run.id));
+        await this.deps.bus.emit(
+          task.id,
+          "GITHUB_CHECKS_COMPLETED",
+          { testRunId: run.id, stageId: stage.id, status: "TIMED_OUT", error: msg },
+          task.projectId,
+        );
+        await this.handleRejectToDevOrFail(task, runtime, config, stage, msg);
+      } else {
+        console.warn(`[workflow] listCommitChecks(${task.id}) failed (will retry): ${errMsg}`);
+      }
+      return;
+    }
+
+    const evalRes = evaluateGitHubChecks(checks, stage, elapsedMs, headSha);
+
+    if (evalRes.state === "PENDING") {
+      await this.deps.db
+        .update(testRuns)
+        .set({
+          passed: evalRes.passed,
+          failed: evalRes.failed,
+          skipped: evalRes.skipped,
+          durationMs: elapsedMs,
+          summaryMarkdown: evalRes.summaryMarkdown,
+        })
+        .where(eq(testRuns.id, run.id));
+      if (evalRes.summaryMarkdown !== run.summaryMarkdown) {
+        await this.deps.bus.emit(
+          task.id,
+          "GITHUB_CHECKS_UPDATED",
+          {
+            testRunId: run.id,
+            stageId: stage.id,
+            passed: evalRes.passed,
+            failed: evalRes.failed,
+            skipped: evalRes.skipped,
+          },
+          task.projectId,
+        );
+      }
+      return;
+    }
+
+    if (evalRes.state === "PASSED") {
+      await this.deps.db
+        .update(testRuns)
+        .set({
+          status: "COMPLETED",
+          exitCode: 0,
+          passed: evalRes.passed,
+          failed: evalRes.failed,
+          skipped: evalRes.skipped,
+          durationMs: elapsedMs,
+          summaryMarkdown: evalRes.summaryMarkdown,
+          error: null,
+          completedAt: new Date(),
+        })
+        .where(eq(testRuns.id, run.id));
+      await this.deps.bus.emit(
+        task.id,
+        "GITHUB_CHECKS_COMPLETED",
+        {
+          testRunId: run.id,
+          stageId: stage.id,
+          status: "COMPLETED",
+          passed: evalRes.passed,
+          failed: evalRes.failed,
+          skipped: evalRes.skipped,
+        },
+        task.projectId,
+      );
+      await this.advanceToNextStage(task, runtime, config);
+      return;
+    }
+
+    const finalRunStatus = evalRes.state === "TIMED_OUT" ? ("TIMED_OUT" as const) : ("FAILED" as const);
+    await this.deps.db
+      .update(testRuns)
+      .set({
+        status: finalRunStatus,
+        exitCode: 1,
+        passed: evalRes.passed,
+        failed: evalRes.failed,
+        skipped: evalRes.skipped,
+        durationMs: elapsedMs,
+        summaryMarkdown: evalRes.summaryMarkdown,
+        error: evalRes.error,
+        completedAt: new Date(),
+      })
+      .where(eq(testRuns.id, run.id));
+    await this.deps.bus.emit(
+      task.id,
+      "GITHUB_CHECKS_COMPLETED",
+      {
+        testRunId: run.id,
+        stageId: stage.id,
+        status: finalRunStatus,
+        passed: evalRes.passed,
+        failed: evalRes.failed,
+        skipped: evalRes.skipped,
+        error: evalRes.error,
+      },
+      task.projectId,
+    );
+    await this.handleRejectToDevOrFail(task, runtime, config, stage, evalRes.feedback);
   }
 
   private async dispatchAgentReview(
@@ -3873,6 +4237,7 @@ export class WorkflowService {
   }
 
   private stopExecutionTracked(taskId: string, execRef: string): Promise<void> {
+    if (isControlPlaneTestRunRef(execRef)) return Promise.resolve();
     const existing = this.inFlightStops.get(execRef);
     if (existing) return existing.promise;
     const promise = this.deps.executionPlane
@@ -3930,7 +4295,7 @@ export class WorkflowService {
       await this.flushLogBufferArtifact(taskId, r.stageId, r.id, true).catch(() => undefined);
       this.activeRunSpecs.delete(r.id);
       this.missingOrExitedSince.delete(r.id);
-      if (r.executionRef) {
+      if (r.executionRef && !isControlPlaneTestRunRef(r.executionRef)) {
         const pending = this.pendingStopTimers.get(r.executionRef);
         if (pending) {
           clearTimeout(pending.timer);
@@ -3943,7 +4308,7 @@ export class WorkflowService {
       await this.flushLogBufferArtifact(taskId, r.stageId, r.id, false).catch(() => undefined);
       this.activeRunSpecs.delete(r.id);
       this.missingOrExitedSince.delete(r.id);
-      if (r.executionRef) {
+      if (r.executionRef && !isControlPlaneTestRunRef(r.executionRef)) {
         const pending = this.pendingStopTimers.get(r.executionRef);
         if (pending) {
           clearTimeout(pending.timer);
@@ -4687,7 +5052,12 @@ export class WorkflowService {
         activeReviewerId = activeAgent.reviewerId;
         activeComponentId = activeAgent.componentId;
       } else if (activeTest) {
-        activeRunKind = t.stageKind === "COMMAND_GATE" ? "COMMAND_GATE" : "VERIFY";
+        activeRunKind =
+          t.stageKind === "COMMAND_GATE"
+            ? "COMMAND_GATE"
+            : t.stageKind === "GITHUB_CHECKS"
+              ? "GITHUB_CHECKS"
+              : "VERIFY";
         activeComponentId = activeTest.componentId;
       }
 
@@ -4831,6 +5201,10 @@ export class WorkflowService {
     }
 
     for (const run of activeTests) {
+      if (isControlPlaneTestRunRef(run.executionRef)) {
+        adoptedTaskIds.add(run.taskId);
+        continue;
+      }
       const alive = run.executionRef
         ? (await this.deps.executionPlane.inspect(run.executionRef).catch(() => null))?.state === "RUNNING"
         : false;
@@ -4867,6 +5241,32 @@ export class WorkflowService {
         await this.evaluateDeployStage(fresh, runtime, config);
       }).catch((err) => {
         console.error(`[workflow] pollDeployments(${task.id}) failed:`, err);
+      });
+    }
+  }
+
+  async pollGitHubChecks(): Promise<void> {
+    const rows = await this.deps.db
+      .select()
+      .from(tasks)
+      .where(and(eq(tasks.stageKind, "GITHUB_CHECKS"), eq(tasks.status, "RUNNING")));
+
+    for (const task of rows) {
+      await this.withTaskChain(task.id, async () => {
+        const fresh = await this.deps.db
+          .select()
+          .from(tasks)
+          .where(eq(tasks.id, task.id))
+          .limit(1)
+          .then((r) => r[0]);
+        if (!fresh || fresh.stageKind !== "GITHUB_CHECKS" || fresh.status !== "RUNNING") return;
+        const runtime = await this.deps.registry.forProject(fresh.projectId);
+        const config = parseSnapshotConfig(fresh.configSnapshot) ?? runtime.config;
+        const stage = config.pipeline.find((s) => s.id === fresh.stageId);
+        if (!stage || stage.kind !== "GITHUB_CHECKS") return;
+        await this.evaluateGitHubChecksStage(fresh, runtime, config, stage);
+      }).catch((err) => {
+        console.error(`[workflow] pollGitHubChecks(${task.id}) failed:`, err);
       });
     }
   }
@@ -4930,6 +5330,10 @@ export class WorkflowService {
     }
 
     for (const run of activeRefs) {
+      if (isControlPlaneTestRunRef(run.executionRef)) {
+        this.missingOrExitedSince.delete(run.id);
+        continue;
+      }
       if (cancelledPauseRunIds.has(run.id)) {
         continue;
       }
