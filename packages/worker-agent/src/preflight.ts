@@ -137,11 +137,20 @@ export async function runPreflight(
     };
 
     try {
-      const installRes = await exec("mise", ["install", "--yes"], {
-        env: miseCmdEnv,
-        signal: options.signal,
-        onLine: (line, stream) => log(line, stream),
-      });
+      // Concurrent Fargate workers may share one EFS-backed cache; serialize
+      // `mise install` with flock so parallel installs cannot corrupt it.
+      const useFlock = await hasBinary("flock", exec, env, options.signal);
+      const installRes = useFlock
+        ? await exec("flock", ["/cache/.mise.lock", "mise", "install", "--yes"], {
+            env: miseCmdEnv,
+            signal: options.signal,
+            onLine: (line, stream) => log(line, stream),
+          })
+        : await exec("mise", ["install", "--yes"], {
+            env: miseCmdEnv,
+            signal: options.signal,
+            onLine: (line, stream) => log(line, stream),
+          });
 
       if (installRes.cancelled) {
         throw new Error("Preflight cancelled during mise install");

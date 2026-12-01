@@ -41,6 +41,46 @@ if [ -d "$PATHDIR" ]; then
   printf '%s\n' "$RT_MUSL_LIB" > "${PATHDIR}/sdlc-runtime.path"
 fi
 
+# Fargate parity: the project cache lives on an EFS mount and is exposed as /cache.
+if [ -n "${SDLC_CACHE_ROOT:-}" ]; then
+  case "$SDLC_CACHE_ROOT" in
+    /mnt/sdlc-cache/?*) ;;
+    *)
+      echo "FATAL: SDLC_CACHE_ROOT must live under /mnt/sdlc-cache/ (got: $SDLC_CACHE_ROOT)" >&2
+      exit 1
+      ;;
+  esac
+  case "$SDLC_CACHE_ROOT" in
+    *..*)
+      echo "FATAL: SDLC_CACHE_ROOT must not contain '..' (got: $SDLC_CACHE_ROOT)" >&2
+      exit 1
+      ;;
+  esac
+  mkdir -p "$SDLC_CACHE_ROOT"
+  if [ -L /cache ]; then
+    rm -f /cache
+  elif [ -d /cache ]; then
+    rm -rf /cache
+  fi
+  ln -s "$SDLC_CACHE_ROOT" /cache
+fi
+
+# Fargate parity: sidecars share the task network namespace, so their service
+# names resolve to loopback exactly like local `--add-host` entries.
+if [ -n "${SDLC_SIDECAR_HOSTS:-}" ]; then
+  for host in $(printf '%s' "$SDLC_SIDECAR_HOSTS" | tr ',' ' '); do
+    case "$host" in
+      "" | *[!A-Za-z0-9_.-]* | [!A-Za-z0-9]*)
+        echo "FATAL: invalid sidecar host \"$host\" in SDLC_SIDECAR_HOSTS" >&2
+        exit 1
+        ;;
+    esac
+    if ! grep -qxF "127.0.0.1 $host" /etc/hosts 2>/dev/null; then
+      printf '127.0.0.1 %s\n' "$host" >> /etc/hosts
+    fi
+  done
+fi
+
 mkdir -p \
   /workspace \
   /cache/mise \
@@ -81,7 +121,7 @@ sh_quote() {
 if [ -z "${CHROME_BIN:-}" ]; then
   for candidate in /ms-playwright/chromium-*/chrome-linux*/chrome; do
     if [ -x "$candidate" ]; then
-      printf '#!/bin/sh\nexec %s --no-sandbox "$@"\n' "$(sh_quote "$candidate")" > /tmp/sdlc-chrome
+      printf '#!/bin/sh\nexec %s --no-sandbox --disable-dev-shm-usage "$@"\n' "$(sh_quote "$candidate")" > /tmp/sdlc-chrome
       chmod 0755 /tmp/sdlc-chrome
       export CHROME_BIN=/tmp/sdlc-chrome
       break

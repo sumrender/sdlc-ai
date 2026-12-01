@@ -138,7 +138,7 @@ describe("preflight", () => {
 
     // Deduplicated requireBins check: dotnet and node checked once each
     const binChecks = calls.filter((c) => c.bin === "sh").map((c) => c.args[3]);
-    assert.deepEqual(binChecks, ["git", "mise", "dotnet", "node"]);
+    assert.deepEqual(binChecks, ["git", "mise", "flock", "dotnet", "node"]);
 
     // mise reshim invoked after env update
     assert.ok(calls.some((c) => c.bin === "mise" && c.args[0] === "reshim"));
@@ -159,7 +159,7 @@ describe("preflight", () => {
             miseProfileEnvPath: path.join(dir, "mise-env.sh"),
             execCommand: async (bin, args) => {
               if (bin === "sh") return okResult();
-              if (bin === "mise" && args[0] === "install") {
+              if (bin === "flock" || (bin === "mise" && args[0] === "install")) {
                 return {
                   exitCode: 1,
                   stdout: "",
@@ -280,7 +280,8 @@ describe("preflight", () => {
           miseProfileEnvPath,
           execCommand: async (bin, args) => {
             if (bin === "sh") return okResult();
-            if (bin === "mise" && args[0] === "install") {
+            // flock is available here, so the install runs as `flock … mise install --yes`.
+            if (bin === "flock" || (bin === "mise" && args[0] === "install")) {
               return { exitCode: 1, stdout: "", stderr: "boom", timedOut: false, cancelled: false, durationMs: 1 };
             }
             return okResult();
@@ -290,5 +291,29 @@ describe("preflight", () => {
     );
     assert.equal(fs.existsSync(miseConfigPath), false);
     assert.equal(fs.existsSync(miseProfileEnvPath), false);
+  });
+
+  it("serializes mise install with flock when flock is available", async () => {
+    const dir = makeTempDir();
+    const calls: Array<{ bin: string; args: readonly string[] }> = [];
+
+    await runPreflight(
+      makeRuntime({ toolchains: { node: "22" } }),
+      () => {},
+      {
+        env: { PATH: "/usr/bin:/bin:/opt/sdlc-runtime/bin" },
+        miseConfigPath: path.join(dir, "sdlc-mise.toml"),
+        miseProfileEnvPath: path.join(dir, "sdlc-mise-env.sh"),
+        execCommand: async (bin, args) => {
+          calls.push({ bin, args });
+          if (bin === "mise" && args[0] === "env") return okResult(JSON.stringify({}));
+          return okResult();
+        },
+      },
+    );
+
+    const install = calls.find((call) => call.bin === "flock");
+    assert.deepEqual(install?.args, ["/cache/.mise.lock", "mise", "install", "--yes"]);
+    assert.equal(calls.some((call) => call.bin === "mise" && call.args[0] === "install"), false);
   });
 });

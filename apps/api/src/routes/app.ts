@@ -33,11 +33,14 @@ export function createApp(workflow: WorkflowService, options: CreateAppOptions =
     });
   }
 
-  const allowedOrigin = new URL(options.controlPlaneUrl ?? env.CONTROL_PLANE_URL).origin;
+  const allowedOrigins = new Set([
+    new URL(options.controlPlaneUrl ?? env.CONTROL_PLANE_URL).origin,
+    ...parseOrigins(env.CORS_ALLOWED_ORIGINS),
+  ]);
 
   app.use("*", async (c, next) => {
     const reqOrigin = c.req.header("origin");
-    if (reqOrigin !== undefined && reqOrigin !== allowedOrigin) {
+    if (reqOrigin !== undefined && !allowedOrigins.has(reqOrigin)) {
       return c.json({ error: "Origin not allowed" }, 403);
     }
     await next();
@@ -46,7 +49,7 @@ export function createApp(workflow: WorkflowService, options: CreateAppOptions =
   app.use(
     "*",
     cors({
-      origin: (origin) => (origin === allowedOrigin ? origin : ""),
+      origin: (origin) => (allowedOrigins.has(origin) ? origin : ""),
       allowMethods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
       allowHeaders: ["Content-Type", "Authorization"],
     }),
@@ -110,6 +113,16 @@ export function createApp(workflow: WorkflowService, options: CreateAppOptions =
     },
   });
 
+  // Defense-in-depth: ALB blocks /internal/* at the edge, and this guard rejects
+  // anything that arrives through an external proxy (ALB/CloudFront/other
+  // reverse proxies always inject a trace or forwarded-for header).
+  app.use("/internal/*", async (c, next) => {
+    if (c.req.header("x-amzn-trace-id") || c.req.header("x-forwarded-for")) {
+      return c.json({ error: "Internal routes are not accessible via external proxy" }, 403);
+    }
+    await next();
+  });
+
   app.route("/", internalRouter);
 
   const apiRouter = new Hono();
@@ -156,6 +169,21 @@ export function createApp(workflow: WorkflowService, options: CreateAppOptions =
   app.route("/", apiRouter);
 
   return app;
+}
+
+function parseOrigins(raw: string | undefined): string[] {
+  if (!raw) return [];
+  const origins: string[] = [];
+  for (const entry of raw.split(",")) {
+    const trimmed = entry.trim();
+    if (!trimmed) continue;
+    try {
+      origins.push(new URL(trimmed).origin);
+    } catch {
+      // Ignore malformed origin entries rather than failing boot.
+    }
+  }
+  return origins;
 }
 
 function isGitHubError(err: unknown): err is Error & { status: number } {

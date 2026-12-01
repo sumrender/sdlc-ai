@@ -12,6 +12,8 @@ export function eventRoutes(eventBus: EventBus = bus) {
     const taskId = c.req.query("taskId");
     const rawProjectId = c.req.query("projectId");
     const projectId = rawProjectId ? ((await findProject(rawProjectId))?.id ?? rawProjectId) : undefined;
+    // Disable nginx/ALB response buffering so SSE events flush immediately.
+    c.header("X-Accel-Buffering", "no");
     return streamSSE(c, async (stream) => {
       let open = true;
       const unsubscribe = eventBus.subscribe((message) => {

@@ -1,5 +1,5 @@
 import type { WorkerCommandResult } from "@sdlc-ai/shared";
-import type { ArtifactRow, ReviewRow, TaskRow, TestRunRow } from "../db/schema.js";
+import type { ArtifactRow, TaskRow, TestRunRow } from "../db/schema.js";
 
 export interface VerificationReportInput {
   stageName: string;
@@ -53,7 +53,9 @@ export function renderVerificationComment(input: VerificationReportInput): strin
     const base = controlPlaneUrl.replace(/\/+$/, "");
     lines.push("#### Artifacts");
     for (const art of artifacts.slice(0, 10)) {
-      lines.push(`- [${art.name}](${base}/tasks/${testRun.taskId}/artifacts/${art.id}/content) (${art.type})`);
+      lines.push(
+        `- [${art.name}](${base}/api/tasks/${testRun.taskId}/artifacts/${art.id}/content) (${art.type})`,
+      );
     }
     lines.push("");
   }
@@ -114,24 +116,6 @@ export function renderPrDescription(input: PrDescriptionInput): string {
     lines.push("---", `Managed by SDLC Control Plane: ${base}/tasks/${task.id}`);
   }
 
-  return lines.join("\n").trim();
-}
-
-export function renderReviewsSummary(reviewRows: readonly ReviewRow[]): string {
-  if (reviewRows.length === 0) return "No automated review findings.";
-  const lines: string[] = [];
-  for (const r of reviewRows) {
-    lines.push(`#### Reviewer \`${r.reviewerId}\` — **${r.verdict}**`);
-    if (r.findings.length === 0) {
-      lines.push("- No findings.");
-    } else {
-      for (const f of r.findings) {
-        const loc = f.file ? ` (\`${f.file}${f.line ? `:${f.line}` : ""}\`)` : "";
-        lines.push(`- **[${f.severity}]** ${f.message}${loc}`);
-      }
-    }
-    lines.push("");
-  }
   return lines.join("\n").trim();
 }
 

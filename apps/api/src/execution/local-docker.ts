@@ -2,11 +2,19 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { resolveSecretRefsOrThrow } from "@sdlc-ai/shared";
+import type { SandboxImageStatus } from "@sdlc-ai/shared";
 import { SandboxError } from "../errors.js";
-import type { ExecutionHandle, ExecutionPlane, ExecutionStatus, LaunchRunRequest } from "../ports.js";
+import type {
+  ExecutionHandle,
+  ExecutionPlane,
+  ExecutionPlaneCapabilities,
+  ExecutionStatus,
+  LaunchRunRequest,
+} from "../ports.js";
+import { checkRuntimeImage } from "../sandbox/image-stamp.js";
 import { runProcess, type ProcessOptions } from "../sandbox/process.js";
 import type { ExecResult } from "../sandbox/process.js";
+import { assertValidIdentifier, assertValidImage, prepareLaunchSpec } from "./launch-spec.js";
 
 export type ProcessRunner = (bin: string, args: string[], options?: ProcessOptions) => Promise<ExecResult>;
 
@@ -15,30 +23,11 @@ export interface LocalDockerExecutorOptions {
   runtimeImage?: string;
   execProcess?: ProcessRunner;
   tempDir?: string;
-  warn?: (message: string) => void;
 }
 
 function sanitizeContainerPart(value: string): string {
   const clean = value.replace(/[^a-zA-Z0-9_.-]+/g, "-").replace(/^-+|-+$/g, "");
   return clean.length > 0 ? clean : "run";
-}
-
-const VALID_SLUG_RE = /^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,62}[A-Za-z0-9])?$/;
-const VALID_SIDECAR_NAME_RE = /^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9])?$/;
-
-function assertValidIdentifier(value: string, label: string, pattern?: RegExp): void {
-  if (!value || /[\s\0]/.test(value) || value.startsWith("-")) {
-    throw new SandboxError(`Invalid ${label} "${value}"`);
-  }
-  if (pattern && !pattern.test(value)) {
-    throw new SandboxError(`Invalid ${label} "${value}"`);
-  }
-}
-
-function assertValidImage(image: string, label: string): void {
-  if (!image || /[\s\0]/.test(image) || image.startsWith("-")) {
-    throw new SandboxError(`Invalid ${label} "${image}"`);
-  }
 }
 
 export function workerContainerName(runId: string): string {
@@ -72,6 +61,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 export class LocalDockerExecutor implements ExecutionPlane {
+  readonly kind = "local-docker" as const;
+  readonly capabilities: ExecutionPlaneCapabilities = {
+    survivesApiRestart: false,
+    reconcileGraceMs: 15_000,
+  };
+
   private readonly dockerBin: string;
   private readonly runtimeImage: string;
   private readonly execProcess: ProcessRunner;
@@ -86,7 +81,6 @@ export class LocalDockerExecutor implements ExecutionPlane {
     assertValidImage(this.runtimeImage, "runtime image");
     this.execProcess = options.execProcess ?? runProcess;
     this.tempDir = options.tempDir ?? os.tmpdir();
-    void options.warn;
   }
 
   private trackEnvFile(key: string, filePath: string): void {
@@ -141,29 +135,14 @@ export class LocalDockerExecutor implements ExecutionPlane {
   }
 
   async launch(req: LaunchRunRequest): Promise<ExecutionHandle> {
-    assertValidIdentifier(req.runId, "runId");
-    assertValidIdentifier(req.taskId, "taskId");
-    assertValidIdentifier(req.projectSlug, "projectSlug", VALID_SLUG_RE);
-    assertValidImage(req.image, "worker image");
-
-    const workerEnvEntries = {
-      SDLC_RUN_SPEC_URL: req.runSpecUrl,
-      SDLC_RUN_TOKEN: req.runToken,
-    };
+    const prepared = prepareLaunchSpec(req);
+    const workerEnvEntries = prepared.workerEnv;
     serializeEnvFile(workerEnvEntries);
 
-    const seenSidecars = new Set<string>();
-    const resolvedSidecars = req.sidecars.map((sidecar) => {
-      assertValidIdentifier(sidecar.name, "sidecar name", VALID_SIDECAR_NAME_RE);
-      assertValidImage(sidecar.image, `sidecar "${sidecar.name}" image`);
-      if (seenSidecars.has(sidecar.name)) {
-        throw new SandboxError(`Duplicate sidecar name "${sidecar.name}"`);
-      }
-      seenSidecars.add(sidecar.name);
-      const { resolved } = resolveSecretRefsOrThrow(sidecar.env, req.resolvedSecrets);
+    const resolvedSidecars = prepared.sidecars.map((sidecar) => {
       // Validate env serialization upfront before launching any containers.
-      serializeEnvFile(resolved);
-      return { sidecar, env: resolved };
+      serializeEnvFile(sidecar.env);
+      return { sidecar, env: sidecar.env };
     });
 
     const workerName = workerContainerName(req.runId);
@@ -499,6 +478,14 @@ export class LocalDockerExecutor implements ExecutionPlane {
       : rawError;
 
     return { state: "EXITED", exitCode, error };
+  }
+
+  async checkRuntimeHealth(): Promise<SandboxImageStatus> {
+    return checkRuntimeImage(this.runtimeImage, this.dockerBin, this.execProcess);
+  }
+
+  async onControlPlaneShutdown(): Promise<void> {
+    await this.sweepOrphans(new Set());
   }
 
   async sweepOrphans(activeExecutionRefs: Set<string>): Promise<void> {

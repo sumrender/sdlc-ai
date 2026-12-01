@@ -18,6 +18,8 @@ const blankToUndefined = (v: unknown) => (v === "" ? undefined : v);
 const optional = () => z.preprocess(blankToUndefined, z.string().optional());
 const withDefault = (value: string) => z.preprocess(blankToUndefined, z.string().default(value));
 const flag = () => z.preprocess((v) => v === "true" || v === "1", z.boolean());
+const flagWithDefault = (value: boolean) =>
+  z.preprocess((v) => (v === undefined || v === "" ? value : v === "true" || v === "1"), z.boolean());
 
 export const EnvSchema = z.object({
   PORT: z.preprocess(blankToUndefined, z.coerce.number().int().default(3998)),
@@ -34,6 +36,8 @@ export const EnvSchema = z.object({
   MODEL_DEVELOPER: withDefault("opencode/deepseek-v4.1-flash-free"),
   MODEL_FAST: withDefault("opencode/deepseek-v4.1-flash-free"),
   CONTROL_PLANE_URL: withDefault("http://localhost:3999"),
+  // Comma-separated extra browser origins allowed beyond CONTROL_PLANE_URL's origin.
+  CORS_ALLOWED_ORIGINS: optional(),
   WORKER_CONTROL_PLANE_URL: optional(),
   EXECUTION_PLANE: z.preprocess(
     blankToUndefined,
@@ -44,7 +48,27 @@ export const EnvSchema = z.object({
   DOCKER_BIN: withDefault("docker"),
   ARTIFACTS_DIR: withDefault("./artifacts"),
   S3_ARTIFACTS_BUCKET: optional(),
+  S3_ARTIFACTS_PREFIX: optional(),
   AWS_REGION: optional(),
+  // ---- ECS Fargate execution plane (required when EXECUTION_PLANE=ecs) -----
+  ECS_CLUSTER: optional(),
+  ECS_SUBNETS: optional(),
+  ECS_SECURITY_GROUPS: optional(),
+  ECS_ASSIGN_PUBLIC_IP: flagWithDefault(true),
+  ECS_TASK_EXECUTION_ROLE_ARN: optional(),
+  ECS_TASK_ROLE_ARN: optional(),
+  ECS_LOG_GROUP: optional(),
+  ECS_EFS_FILE_SYSTEM_ID: optional(),
+  ECS_EFS_ACCESS_POINT_ID: optional(),
+  ECS_TASK_FAMILY_PREFIX: withDefault("sdlc-worker"),
+  ECS_CPU_ARCHITECTURE: z.preprocess(
+    blankToUndefined,
+    z.enum(["X86_64", "ARM64"]).default("X86_64"),
+  ),
+  ECS_WORKER_EPHEMERAL_STORAGE_GIB: z.preprocess(
+    blankToUndefined,
+    z.coerce.number().int().min(21).max(200).default(50),
+  ),
   MAX_GLOBAL_CONCURRENT_TASKS: z.preprocess(blankToUndefined, z.coerce.number().int().min(1).max(50).default(4)),
   MAX_PAUSED_RUN_MIN: z.preprocess(blankToUndefined, z.coerce.number().int().min(1).max(120).default(30)),
   // Replaces Docker, GitHub and deploy providers with scripted in-memory fakes.

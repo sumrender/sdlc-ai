@@ -2,12 +2,11 @@ import { serve } from "@hono/node-server";
 import { inArray, isNull } from "drizzle-orm";
 import { closeDb, db, runMigrations } from "./db/index.js";
 import { agentRuns, projects, testRuns } from "./db/schema.js";
-import { env, isDockerExecutionPlane } from "./env.js";
+import { env } from "./env.js";
 import { bus } from "./events/bus.js";
 import { createDeps } from "./pipeline/deps.js";
 import { WorkflowService } from "./pipeline/workflow.js";
 import { createApp } from "./routes/app.js";
-import { checkRuntimeImage } from "./sandbox/image-stamp.js";
 
 const DEPLOY_POLL_MS = 5_000;
 const RECONCILE_INTERVAL_MS = 10_000;
@@ -50,28 +49,14 @@ async function main(): Promise<void> {
   });
 
   const dbProjects = await db.select().from(projects).where(isNull(projects.archivedAt));
-  for (const p of dbProjects) {
-    const runtime = await deps.registry.forProject(p.id);
-    const token = runtime.secrets.GITHUB_TOKEN ?? (env.SDLC_FAKES ? "fake-token" : "");
-    if (token) {
-      const github = await runtime.vcs.testConnection({ owner: p.owner, repo: p.repo }, token);
-      if (github.ok) {
-        console.log(`[api] [${p.slug}] GitHub connected as ${github.login} to ${p.owner}/${p.repo}`);
-      } else {
-        console.warn(`[api] [${p.slug}] GitHub check failed: ${github.error}`);
-      }
-    } else {
-      console.warn(`[api] [${p.slug}] GITHUB_TOKEN not yet configured in Project Settings`);
-    }
-  }
 
-  if (!env.SDLC_FAKES && isDockerExecutionPlane(env.EXECUTION_PLANE)) {
-    const runtimeImg = await checkRuntimeImage(env.RUNTIME_IMAGE, env.DOCKER_BIN);
-    if (runtimeImg.ok) {
-      console.log(`[api] runtime image ${env.RUNTIME_IMAGE} is up to date`);
-    } else {
-      console.warn(`[api] RUNTIME IMAGE WARNING (${env.RUNTIME_IMAGE}) — ${runtimeImg.warning}`);
-    }
+  const runtimeImg = await deps.executionPlane.checkRuntimeHealth();
+  if (runtimeImg.ok) {
+    console.log(`[api] execution plane ${deps.executionPlane.kind} runtime is healthy`);
+  } else {
+    console.warn(
+      `[api] RUNTIME IMAGE WARNING (${env.RUNTIME_IMAGE}, ${deps.executionPlane.kind}) — ${runtimeImg.warning}`,
+    );
   }
 
   if (env.SDLC_RESUME_ON_START) {
@@ -92,6 +77,29 @@ async function main(): Promise<void> {
     console.log(`[api] listening on http://localhost:${info.port} (${dbProjects.length} active project(s) in DB)`);
   });
 
+  // GitHub connectivity checks run after the port is bound so a slow GitHub API
+  // never fails the ALB health check during boot.
+  void (async () => {
+    for (const p of dbProjects) {
+      try {
+        const runtime = await deps.registry.forProject(p.id);
+        const token = runtime.secrets.GITHUB_TOKEN ?? (env.SDLC_FAKES ? "fake-token" : "");
+        if (token) {
+          const github = await runtime.vcs.testConnection({ owner: p.owner, repo: p.repo }, token);
+          if (github.ok) {
+            console.log(`[api] [${p.slug}] GitHub connected as ${github.login} to ${p.owner}/${p.repo}`);
+          } else {
+            console.warn(`[api] [${p.slug}] GitHub check failed: ${github.error}`);
+          }
+        } else {
+          console.warn(`[api] [${p.slug}] GITHUB_TOKEN not yet configured in Project Settings`);
+        }
+      } catch (err) {
+        console.warn(`[api] [${p.slug}] GitHub startup check failed:`, err);
+      }
+    }
+  })();
+
   let shuttingDown = false;
   const shutdown = () => {
     if (shuttingDown) return;
@@ -102,7 +110,7 @@ async function main(): Promise<void> {
     void (async () => {
       try {
         await workflow.flushAllPendingStops();
-        await deps.executionPlane.sweepOrphans(new Set());
+        await deps.executionPlane.onControlPlaneShutdown();
       } catch {
         // Ignore best-effort shutdown sweep errors.
       }

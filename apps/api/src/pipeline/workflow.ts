@@ -214,6 +214,7 @@ export class WorkflowService {
   private readonly activeRunSpecs = new Map<string, RunSpec>();
   private readonly logBuffers = new Map<string, { chunks: string[]; bytes: number }>();
   private readonly missingOrExitedSince = new Map<string, number>();
+  private adoptedTaskIds = new Set<string>();
   private readonly inFlightLaunches = new Set<string>();
   private readonly pendingStopTimers = new Map<string, { taskId: string; timer: ReturnType<typeof setTimeout> }>();
   private readonly inFlightStops = new Map<string, { taskId: string; promise: Promise<void> }>();
@@ -223,7 +224,8 @@ export class WorkflowService {
 
   constructor(deps: Deps, options: WorkflowServiceOptions = {}) {
     this.deps = deps;
-    this.reconcileGraceMs = options.reconcileGraceMs ?? TIMEOUTS.RECONCILE_GRACE_MS;
+    this.reconcileGraceMs =
+      options.reconcileGraceMs ?? deps.executionPlane.capabilities.reconcileGraceMs ?? TIMEOUTS.RECONCILE_GRACE_MS;
     this.maxGlobalConcurrentTasks = options.maxGlobalConcurrentTasks ?? env.MAX_GLOBAL_CONCURRENT_TASKS;
     this.controlPlanePublicUrl = (options.controlPlanePublicUrl ?? env.CONTROL_PLANE_URL).replace(/\/+$/, "");
   }
@@ -3506,6 +3508,19 @@ export class WorkflowService {
     if (!isUuid(runId)) return;
 
     const committed = await this.deps.db.transaction(async (tx) => {
+      // Take the per-task advisory lock BEFORE the agent_runs row lock to match
+      // the ordering in pauseTask/resumeTask/steerTask. Taking the row lock
+      // first here deadlocks (40P01) against a concurrent operator action that
+      // already holds the advisory lock and is waiting for this row.
+      const [runRef] = await tx
+        .select({ taskId: agentRuns.taskId })
+        .from(agentRuns)
+        .where(eq(agentRuns.id, runId))
+        .limit(1);
+      if (!runRef) return null;
+
+      await acquireTaskLock(tx, runRef.taskId);
+
       const [run] = await tx
         .select()
         .from(agentRuns)
@@ -3514,7 +3529,6 @@ export class WorkflowService {
         .limit(1);
       if (!run || !isActiveRun(run.status)) return null;
 
-      await acquireTaskLock(tx, run.taskId);
       const [task] = await tx.select().from(tasks).where(eq(tasks.id, run.taskId)).for("update").limit(1);
       if (!task) return null;
 
@@ -4729,24 +4743,39 @@ export class WorkflowService {
   // ---- Lifecycle / Recovery / Reconciler ----------------------------------
 
   async recover(): Promise<void> {
+    const survivesRestart = this.deps.executionPlane.capabilities.survivesApiRestart;
     const interrupted = {
       status: "CANCELLED" as const,
       completedAt: new Date(),
-      error: "API process restarted",
+      error: survivesRestart
+        ? "API process restarted; worker no longer running"
+        : "API process restarted",
     };
-    await this.deps.db
-      .update(agentRuns)
-      .set({ ...interrupted, pausedAt: null, controlState: "RUNNING" })
-      .where(inArray(agentRuns.status, ["QUEUED", "RUNNING", "PAUSED"]));
-    await this.deps.db
-      .update(testRuns)
-      .set(interrupted)
-      .where(inArray(testRuns.status, ["QUEUED", "RUNNING"]));
 
+    if (!survivesRestart) {
+      await this.deps.db
+        .update(agentRuns)
+        .set({ ...interrupted, pausedAt: null, controlState: "RUNNING" })
+        .where(inArray(agentRuns.status, ["QUEUED", "RUNNING", "PAUSED"]));
+      await this.deps.db
+        .update(testRuns)
+        .set(interrupted)
+        .where(inArray(testRuns.status, ["QUEUED", "RUNNING"]));
+    } else {
+      await this.adoptOrCancelRunningRuns(interrupted);
+    }
+
+    const unpauseConditions = [
+      eq(tasks.status, "PAUSED"),
+      notInArray(tasks.stageKind, ["TODO", "DONE"]),
+    ];
+    if (this.adoptedTaskIds.size > 0) {
+      unpauseConditions.push(notInArray(tasks.id, [...this.adoptedTaskIds]));
+    }
     await this.deps.db
       .update(tasks)
       .set({ status: "RUNNING", updatedAt: new Date() })
-      .where(and(eq(tasks.status, "PAUSED"), notInArray(tasks.stageKind, ["TODO", "DONE"])));
+      .where(and(...unpauseConditions));
 
     const open = await this.deps.db
       .select()
@@ -4754,10 +4783,68 @@ export class WorkflowService {
       .where(and(eq(tasks.status, "RUNNING"), notInArray(tasks.stageKind, ["TODO", "DONE"])));
 
     for (const t of open) {
+      if (this.adoptedTaskIds.has(t.id)) continue;
       await this.withTaskChain(t.id, () => this.dispatchStage(t)).catch((err) => {
         console.error(`[workflow] recover(${t.id}) failed:`, err);
       });
     }
+    this.adoptedTaskIds.clear();
+  }
+
+  /**
+   * For execution planes whose workers outlive the API (Fargate), re-adopt runs
+   * that are still RUNNING and cancel only the ones whose task is gone.
+   */
+  private async adoptOrCancelRunningRuns(interrupted: {
+    status: "CANCELLED";
+    completedAt: Date;
+    error: string;
+  }): Promise<void> {
+    const [activeAgents, activeTests] = await Promise.all([
+      this.deps.db
+        .select()
+        .from(agentRuns)
+        .where(inArray(agentRuns.status, ["QUEUED", "RUNNING", "PAUSED"])),
+      this.deps.db
+        .select()
+        .from(testRuns)
+        .where(inArray(testRuns.status, ["QUEUED", "RUNNING"])),
+    ]);
+
+    const adoptedTaskIds = new Set<string>();
+
+    for (const run of activeAgents) {
+      const alive = run.executionRef
+        ? (await this.deps.executionPlane.inspect(run.executionRef).catch(() => null))?.state === "RUNNING"
+        : false;
+      if (alive) {
+        const spec = await this.getRunSpec(run.id).catch(() => null);
+        if (spec) {
+          adoptedTaskIds.add(run.taskId);
+          continue;
+        }
+      }
+      await this.deps.db
+        .update(agentRuns)
+        .set({ ...interrupted, pausedAt: null, controlState: "RUNNING" })
+        .where(eq(agentRuns.id, run.id));
+    }
+
+    for (const run of activeTests) {
+      const alive = run.executionRef
+        ? (await this.deps.executionPlane.inspect(run.executionRef).catch(() => null))?.state === "RUNNING"
+        : false;
+      if (alive) {
+        const spec = await this.getRunSpec(run.id).catch(() => null);
+        if (spec) {
+          adoptedTaskIds.add(run.taskId);
+          continue;
+        }
+      }
+      await this.deps.db.update(testRuns).set(interrupted).where(eq(testRuns.id, run.id));
+    }
+
+    this.adoptedTaskIds = adoptedTaskIds;
   }
 
   async pollDeployments(): Promise<void> {

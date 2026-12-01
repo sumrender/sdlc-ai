@@ -29,20 +29,51 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+const SPEC_MAX_ATTEMPTS = 6;
+
+/**
+ * Fetches the RunSpec, retrying network failures and 5xx responses with
+ * exponential backoff (500ms, 1s, 2s, 4s, 8s). Auth/validation errors fail fast.
+ */
 export async function fetchRunSpec(specUrl: string, runToken: string): Promise<RunSpec> {
-  const response = await fetch(specUrl, {
-    method: "GET",
-    headers: {
-      Authorization: `Bearer ${runToken}`,
-      Accept: "application/json",
-    },
-  });
-  if (!response.ok) {
-    const body = await response.text().catch(() => "");
-    throw new Error(`Failed to fetch RunSpec (${response.status} ${response.statusText}): ${body.slice(0, 500)}`);
+  let lastError: Error | null = null;
+
+  for (let attempt = 1; attempt <= SPEC_MAX_ATTEMPTS; attempt += 1) {
+    let response: Response | null = null;
+    try {
+      response = await fetch(specUrl, {
+        method: "GET",
+        headers: {
+          Authorization: `Bearer ${runToken}`,
+          Accept: "application/json",
+        },
+      });
+    } catch (err) {
+      lastError = err instanceof Error ? err : new Error(String(err));
+    }
+
+    if (response) {
+      if (response.ok) {
+        const raw: unknown = await response.json();
+        return RunSpecSchema.parse(raw);
+      }
+
+      const body = await response.text().catch(() => "");
+      const error = new Error(
+        `Failed to fetch RunSpec (${response.status} ${response.statusText}): ${body.slice(0, 500)}`,
+      );
+      if (response.status < 500) {
+        throw error;
+      }
+      lastError = error;
+    }
+
+    if (attempt < SPEC_MAX_ATTEMPTS) {
+      await sleep(500 * 2 ** (attempt - 1));
+    }
   }
-  const raw: unknown = await response.json();
-  return RunSpecSchema.parse(raw);
+
+  throw lastError ?? new Error("Failed to fetch RunSpec after retries");
 }
 
 export interface LogBatcherOptions {

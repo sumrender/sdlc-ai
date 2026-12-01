@@ -1,0 +1,19 @@
+terraform {
+  required_version = ">= 1.9.0"
+
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 5.80"
+    }
+    random = {
+      source  = "hashicorp/random"
+      version = "~> 3.6"
+    }
+  }
+
+  # State is intentionally local-only (gitignored, kept on the operator's disk).
+  backend "local" {
+    path = "terraform.tfstate"
+  }
+}

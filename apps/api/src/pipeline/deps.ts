@@ -1,8 +1,7 @@
-import { createArtifactStore } from "../artifacts/store.js";
 import { db, type Db } from "../db/index.js";
-import { env, isDockerExecutionPlane } from "../env.js";
+import { env } from "../env.js";
 import { bus, type EventBus } from "../events/bus.js";
-import { LocalDockerExecutor } from "../execution/local-docker.js";
+import { createExecutionContext } from "../execution/factory.js";
 import { resolveRunTokenSecret, type RunTokenSecret } from "../execution/run-tokens.js";
 import { FakeExecutionPlane } from "../fakes/index.js";
 import type { InspectOctokitClient } from "../integrations/repo-inspector.js";
@@ -27,29 +26,15 @@ export const TIMEOUTS = {
 } as const;
 
 export function createDeps(overrides: Partial<Deps> = {}): Deps {
-  const artifacts =
-    overrides.artifacts ??
-    createArtifactStore(
-      env.S3_ARTIFACTS_BUCKET
-        ? { kind: "s3", bucket: env.S3_ARTIFACTS_BUCKET, region: env.AWS_REGION }
-        : { kind: "fs", dir: env.ARTIFACTS_DIR },
-    );
+  const resolvedDb = overrides.db ?? db;
 
-  let executionPlane: ExecutionPlane;
-  if (overrides.executionPlane) {
-    executionPlane = overrides.executionPlane;
-  } else if (env.SDLC_FAKES || env.EXECUTION_PLANE === "fake") {
-    executionPlane = new FakeExecutionPlane();
-  } else if (isDockerExecutionPlane(env.EXECUTION_PLANE)) {
-    executionPlane = new LocalDockerExecutor({
-      dockerBin: env.DOCKER_BIN,
-      runtimeImage: env.RUNTIME_IMAGE,
-    });
-  } else {
-    throw new Error(`Execution plane "${env.EXECUTION_PLANE}" is not configured in this build`);
-  }
+  const context = createExecutionContext(env, resolvedDb, {
+    executionPlane: overrides.executionPlane,
+    artifacts: overrides.artifacts,
+    workerControlPlaneUrl: overrides.workerControlPlaneUrl,
+  });
 
-  const fakePlane = executionPlane instanceof FakeExecutionPlane ? executionPlane : null;
+  const fakePlane = context.executionPlane instanceof FakeExecutionPlane ? context.executionPlane : null;
 
   const registry =
     overrides.registry ??
@@ -62,25 +47,18 @@ export function createDeps(overrides: Partial<Deps> = {}): Deps {
   const runTokenSecret =
     overrides.runTokenSecret ?? resolveRunTokenSecret(env.RUN_TOKEN_SECRET, env.SECRETS_ENCRYPTION_KEY);
 
-  const workerControlPlaneUrl =
-    overrides.workerControlPlaneUrl ??
-    env.WORKER_CONTROL_PLANE_URL ??
-    (isDockerExecutionPlane(env.EXECUTION_PLANE) && !env.SDLC_FAKES
-      ? `http://host.docker.internal:${env.PORT}`
-      : `http://127.0.0.1:${env.PORT}`);
-
   const createInspectClient =
     overrides.createInspectClient ??
     ((token?: string): InspectOctokitClient => new Octokit(token ? { auth: token } : undefined));
 
   return {
-    db: overrides.db ?? db,
-    executionPlane,
-    artifacts,
+    db: resolvedDb,
+    executionPlane: context.executionPlane,
+    artifacts: context.artifacts,
     bus: overrides.bus ?? bus,
     registry,
     runTokenSecret,
-    workerControlPlaneUrl: workerControlPlaneUrl.replace(/\/+$/, ""),
+    workerControlPlaneUrl: context.workerControlPlaneUrl,
     createInspectClient,
   };
 }

@@ -2,6 +2,7 @@ import type {
   DeployProviderKind,
   DeployTargetConfig,
   DeploymentStatus,
+  SandboxImageStatus,
   Sidecar,
   StageKind,
 } from "@sdlc-ai/shared";
@@ -43,11 +44,24 @@ export interface ExecutionStatus {
   error?: string | null;
 }
 
+export type ExecutionPlaneKind = "local-docker" | "ecs" | "fake";
+
+export interface ExecutionPlaneCapabilities {
+  /** True when workers keep running independently of the API process (e.g. AWS Fargate). */
+  readonly survivesApiRestart: boolean;
+  /** How long the reconciler tolerates a run without an execution ref before failing it. */
+  readonly reconcileGraceMs: number;
+}
+
 export interface ExecutionPlane {
+  readonly kind: ExecutionPlaneKind;
+  readonly capabilities: ExecutionPlaneCapabilities;
   launch(req: LaunchRunRequest): Promise<ExecutionHandle>;
   stop(executionRef: string): Promise<void>;
   inspect(executionRef: string): Promise<ExecutionStatus>;
   sweepOrphans(activeExecutionRefs: Set<string>): Promise<void>;
+  checkRuntimeHealth(): Promise<SandboxImageStatus>;
+  onControlPlaneShutdown(): Promise<void>;
 }
 
 // ---- ArtifactStore ----------------------------------------------------------

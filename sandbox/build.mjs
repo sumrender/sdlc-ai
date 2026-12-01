@@ -60,23 +60,30 @@ const dockerfileSha = createHash("sha256")
   .digest("hex");
 const workerSha = createHash("sha256").update(fs.readFileSync(stagedWorker)).digest("hex");
 
+const platform = process.env.DOCKER_PLATFORM;
+const push = process.env.DOCKER_PUSH === "true";
+
 console.log(
-  `==> building ${image} (sandbox/Dockerfile.runtime, ${DOCKERFILE_SHA_LABEL}=${dockerfileSha.slice(0, 12)}, ${WORKER_SHA_LABEL}=${workerSha.slice(0, 12)})`,
+  `==> building ${image} (sandbox/Dockerfile.runtime, ${DOCKERFILE_SHA_LABEL}=${dockerfileSha.slice(0, 12)}, ${WORKER_SHA_LABEL}=${workerSha.slice(0, 12)}${platform ? `, platform=${platform}` : ""}${push ? ", push" : ""})`,
 );
-const result = spawnSync(
-  docker,
-  [
-    "build",
-    "--label",
-    `${DOCKERFILE_SHA_LABEL}=${dockerfileSha}`,
-    "--label",
-    `${WORKER_SHA_LABEL}=${workerSha}`,
-    "-f",
-    dockerfile,
-    "-t",
-    image,
-    here,
-  ],
-  { stdio: "inherit" },
-);
+
+const labelArgs = [
+  "--label",
+  `${DOCKERFILE_SHA_LABEL}=${dockerfileSha}`,
+  "--label",
+  `${WORKER_SHA_LABEL}=${workerSha}`,
+];
+
+let dockerArgs;
+if (platform || push) {
+  // buildx path for cross-platform / registry pushes (used by scripts/aws-deploy.sh).
+  dockerArgs = ["buildx", "build"];
+  if (platform) dockerArgs.push("--platform", platform);
+  dockerArgs.push(push ? "--push" : "--load");
+  dockerArgs.push(...labelArgs, "-f", dockerfile, "-t", image, here);
+} else {
+  dockerArgs = ["build", ...labelArgs, "-f", dockerfile, "-t", image, here];
+}
+
+const result = spawnSync(docker, dockerArgs, { stdio: "inherit" });
 process.exit(result.status ?? 1);

@@ -1,0 +1,291 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import {
+  DescribeTasksCommand,
+  ListTasksCommand,
+  RegisterTaskDefinitionCommand,
+  RunTaskCommand,
+  StopTaskCommand,
+} from "@aws-sdk/client-ecs";
+import { SandboxError } from "../errors.js";
+import type { LaunchRunRequest } from "../ports.js";
+import type { TaskDefCache, TaskDefCacheRow } from "./ecs-task-def-store.js";
+import { EcsExecutor, type EcsClientLike } from "./ecs.js";
+
+class InMemoryTaskDefCache implements TaskDefCache {
+  readonly rows = new Map<string, TaskDefCacheRow>();
+  readonly deleted: string[] = [];
+
+  async findByShapeHash(shapeHash: string): Promise<TaskDefCacheRow | null> {
+    return this.rows.get(shapeHash) ?? null;
+  }
+
+  async upsert(row: { shapeHash: string; family: string; arn: string }): Promise<void> {
+    this.rows.set(row.shapeHash, { family: row.family, arn: row.arn });
+  }
+
+  async evict(shapeHash: string): Promise<void> {
+    this.deleted.push(shapeHash);
+    this.rows.delete(shapeHash);
+  }
+}
+
+interface FakeEcsOptions {
+  runTaskFailures?: Array<{ reason: string }>;
+  failFirstRunWithInactiveTaskDef?: boolean;
+  omitTaskDefinitionArn?: boolean;
+  describeTasks?: unknown[];
+  listTaskArns?: string[];
+  describeByArn?: Record<string, unknown>;
+}
+
+class FakeEcs implements EcsClientLike {
+  readonly calls: string[] = [];
+  readonly inputs: Array<{ command: string; input: Record<string, unknown> }> = [];
+  private registerCount = 0;
+  private runAttempts = 0;
+
+  constructor(private readonly options: FakeEcsOptions = {}) {}
+
+  async send(command: object): Promise<unknown> {
+    const input = (command as { input: Record<string, unknown> }).input;
+
+    if (command instanceof RegisterTaskDefinitionCommand) {
+      this.registerCount += 1;
+      this.calls.push("register");
+      this.inputs.push({ command: "register", input });
+      return {
+        taskDefinition: this.options.omitTaskDefinitionArn
+          ? { family: input.family }
+          : { taskDefinitionArn: `arn:task-def/${this.registerCount}`, family: input.family },
+      };
+    }
+    if (command instanceof RunTaskCommand) {
+      this.runAttempts += 1;
+      this.calls.push("run");
+      this.inputs.push({ command: "run", input });
+      if (this.options.failFirstRunWithInactiveTaskDef && this.runAttempts === 1) {
+        const err = Object.assign(new Error("TaskDefinition is inactive"), { name: "ClientException" });
+        throw err;
+      }
+      return {
+        tasks: [{ taskArn: "arn:task/abc" }],
+        failures: this.options.runTaskFailures ?? [],
+      };
+    }
+    if (command instanceof DescribeTasksCommand) {
+      this.calls.push("describe");
+      this.inputs.push({ command: "describe", input });
+      const tasks = input.tasks as string[];
+      if (this.options.describeByArn) {
+        return { tasks: tasks.map((arn) => this.options.describeByArn?.[arn]).filter(Boolean) };
+      }
+      return { tasks: this.options.describeTasks ?? [] };
+    }
+    if (command instanceof ListTasksCommand) {
+      this.calls.push("list");
+      this.inputs.push({ command: "list", input });
+      return { taskArns: this.options.listTaskArns ?? [] };
+    }
+    if (command instanceof StopTaskCommand) {
+      this.calls.push("stop");
+      this.inputs.push({ command: "stop", input });
+      return {};
+    }
+    throw new Error("unexpected command");
+  }
+}
+
+function makeExecutor(client: EcsClientLike, cache = new InMemoryTaskDefCache()) {
+  return new EcsExecutor({
+    client,
+    taskDefCache: cache,
+    cluster: "sdlc-cluster",
+    subnets: ["subnet-1", "subnet-2"],
+    securityGroups: ["sg-worker"],
+    assignPublicIp: true,
+    runtimeImage: "ecr/runtime:1",
+    executionRoleArn: "arn:exec",
+    taskRoleArn: "arn:task",
+    logGroup: "/ecs/workers",
+    efsFileSystemId: "fs-1",
+    efsAccessPointId: "fsap-1",
+    taskFamilyPrefix: "sdlc-worker",
+    cpuArchitecture: "X86_64",
+    workerEphemeralStorageGiB: 50,
+    region: "ap-south-1",
+  });
+}
+
+function makeRequest(overrides: Partial<LaunchRunRequest> = {}): LaunchRunRequest {
+  return {
+    runId: "run-1",
+    taskId: "task-1",
+    projectId: "project-1",
+    projectSlug: "demo-app",
+    stageId: "stage-1",
+    stageKind: "DEVELOPMENT",
+    image: "node:22",
+    resources: { cpu: 0.5, memoryMb: 1024 },
+    sidecars: [{ name: "postgres", image: "postgres:16", ports: [5432], env: { PGPASSWORD: "pw" }, readyTimeoutSec: 60 }],
+    env: {},
+    resolvedSecrets: {},
+    runSpecUrl: "http://api.internal/internal/runs/run-1/spec",
+    runToken: "token",
+    ...overrides,
+  };
+}
+
+describe("EcsExecutor", () => {
+  it("advertises restart-surviving capabilities", () => {
+    const executor = makeExecutor(new FakeEcs());
+    assert.equal(executor.kind, "ecs");
+    assert.equal(executor.capabilities.survivesApiRestart, true);
+    assert.equal(executor.capabilities.reconcileGraceMs, 45_000);
+  });
+
+  it("registers a task definition, runs it, and reuses the cache for the same shape", async () => {
+    const client = new FakeEcs();
+    const cache = new InMemoryTaskDefCache();
+    const executor = makeExecutor(client, cache);
+
+    const first = await executor.launch(makeRequest());
+    assert.deepEqual(first, { executionRef: "arn:task/abc" });
+
+    const second = await executor.launch(makeRequest({ runId: "run-2", taskId: "task-2" }));
+    assert.deepEqual(second, { executionRef: "arn:task/abc" });
+
+    assert.equal(client.calls.filter((c) => c === "register").length, 1);
+    assert.equal(client.calls.filter((c) => c === "run").length, 2);
+    assert.equal(cache.rows.size, 1);
+
+    const run = client.inputs.find((entry) => entry.command === "run");
+    assert.equal(run?.input.launchType, "FARGATE");
+    assert.equal(run?.input.cluster, "sdlc-cluster");
+    const overrides = run?.input.overrides as {
+      containerOverrides: Array<{ name: string; environment: Array<{ name: string; value: string }> }>;
+    };
+    const worker = overrides.containerOverrides.find((c) => c.name === "worker");
+    const env = Object.fromEntries(worker?.environment.map((e) => [e.name, e.value]) ?? []);
+    assert.equal(env.SDLC_CACHE_ROOT, "/mnt/sdlc-cache/demo-app");
+    assert.equal(env.SDLC_SIDECAR_HOSTS, "postgres");
+    assert.equal(env.SDLC_RUN_TOKEN, "token");
+
+    const sidecar = overrides.containerOverrides.find((c) => c.name === "sc-postgres");
+    assert.deepEqual(sidecar?.environment, [{ name: "PGPASSWORD", value: "pw" }]);
+
+    const tags = run?.input.tags as Array<{ key: string; value: string }>;
+    assert.equal(tags.find((t) => t.key === "sdlc:managed")?.value, "true");
+    assert.equal(tags.find((t) => t.key === "sdlc:run-id")?.value, "run-1");
+  });
+
+  it("throws when RunTask reports failures", async () => {
+    const client = new FakeEcs({ runTaskFailures: [{ reason: "RESOURCE:MEMORY" }] });
+    const executor = makeExecutor(client);
+    await assert.rejects(() => executor.launch(makeRequest()), SandboxError);
+  });
+
+  it("evicts cached task definition and re-registers once when RunTask rejects an inactive task definition", async () => {
+    const seedClient = new FakeEcs();
+    const cache = new InMemoryTaskDefCache();
+    await makeExecutor(seedClient, cache).launch(makeRequest());
+    assert.equal(cache.rows.size, 1);
+
+    const staleClient = new FakeEcs({ failFirstRunWithInactiveTaskDef: true });
+    const handle = await makeExecutor(staleClient, cache).launch(makeRequest({ runId: "run-2" }));
+
+    assert.deepEqual(handle, { executionRef: "arn:task/abc" });
+    assert.equal(cache.deleted.length, 1);
+    assert.equal(staleClient.calls.filter((c) => c === "register").length, 1);
+    assert.equal(staleClient.calls.filter((c) => c === "run").length, 2);
+  });
+
+  it("throws SandboxError if RegisterTaskDefinition returns no taskDefinitionArn", async () => {
+    const client = new FakeEcs({ omitTaskDefinitionArn: true });
+    const executor = makeExecutor(client);
+    await assert.rejects(() => executor.launch(makeRequest()), /no task definition ARN/);
+  });
+
+  it("reports RUNNING for non-stopped tasks and EXITED with worker reason otherwise", async () => {
+    const running = makeExecutor(
+      new FakeEcs({ describeTasks: [{ taskArn: "arn:task/abc", lastStatus: "RUNNING" }] }),
+    );
+    assert.deepEqual(await running.inspect("arn:task/abc"), { state: "RUNNING", exitCode: null, error: null });
+
+    const stopped = makeExecutor(
+      new FakeEcs({
+        describeTasks: [
+          {
+            taskArn: "arn:task/abc",
+            lastStatus: "STOPPED",
+            stoppedReason: "Essential container in task exited",
+            containers: [
+              { name: "worker", exitCode: 1, reason: "bootstrap failed" },
+              { name: "sdlc-runtime-init", exitCode: 0 },
+            ],
+          },
+        ],
+      }),
+    );
+    const status = await stopped.inspect("arn:task/abc");
+    assert.equal(status.state, "EXITED");
+    assert.equal(status.exitCode, 1);
+    assert.match(status.error ?? "", /bootstrap failed/);
+  });
+
+  it("returns MISSING when the task has disappeared", async () => {
+    const executor = makeExecutor(new FakeEcs({ describeTasks: [] }));
+    assert.deepEqual(await executor.inspect("arn:task/gone"), { state: "MISSING" });
+  });
+
+  it("sweeps only managed, non-service, old orphan tasks", async () => {
+    const old = new Date(Date.now() - 5 * 60_000).toISOString();
+    const fresh = new Date().toISOString();
+    const client = new FakeEcs({
+      listTaskArns: ["arn:orphan", "arn:active", "arn:service", "arn:unmanaged", "arn:fresh"],
+      describeByArn: {
+        "arn:orphan": {
+          taskArn: "arn:orphan",
+          group: "family:sdlc-worker",
+          createdAt: old,
+          tags: [
+            { key: "sdlc:managed", value: "true" },
+            { key: "sdlc:run-id", value: "run-orphan" },
+          ],
+        },
+        "arn:active": {
+          taskArn: "arn:active",
+          group: "family:sdlc-worker",
+          createdAt: old,
+          tags: [
+            { key: "sdlc:managed", value: "true" },
+            { key: "sdlc:run-id", value: "run-active" },
+          ],
+        },
+        "arn:service": {
+          taskArn: "arn:service",
+          group: "service:sdlc-api",
+          createdAt: old,
+          tags: [{ key: "sdlc:managed", value: "true" }],
+        },
+        "arn:unmanaged": {
+          taskArn: "arn:unmanaged",
+          group: "family:other",
+          createdAt: old,
+          tags: [{ key: "sdlc:managed", value: "false" }],
+        },
+        "arn:fresh": {
+          taskArn: "arn:fresh",
+          group: "family:sdlc-worker",
+          createdAt: fresh,
+          tags: [{ key: "sdlc:managed", value: "true" }],
+        },
+      },
+    });
+
+    await makeExecutor(client).sweepOrphans(new Set(["arn:active"]));
+
+    const stopped = client.inputs.filter((entry) => entry.command === "stop").map((entry) => entry.input.task);
+    assert.deepEqual(stopped, ["arn:orphan"]);
+  });
+});

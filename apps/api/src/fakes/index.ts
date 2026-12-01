@@ -11,12 +11,14 @@ import type {
   WorkerStateReport,
 } from "@sdlc-ai/shared";
 import type { ProxyUsageDelta } from "../routes/llm-usage-tap.js";
+import type { SandboxImageStatus } from "@sdlc-ai/shared";
 import type {
   DeployPollContext,
   DeployPollResult,
   DeployProvider,
   ExecutionHandle,
   ExecutionPlane,
+  ExecutionPlaneCapabilities,
   ExecutionStatus,
   LaunchRunRequest,
   VcsConnectionStatus,
@@ -253,6 +255,12 @@ interface FakeRunEntry {
 }
 
 export class FakeExecutionPlane implements ExecutionPlane {
+  readonly kind = "fake" as const;
+  readonly capabilities: ExecutionPlaneCapabilities = {
+    survivesApiRestart: false,
+    reconcileGraceMs: 15_000,
+  };
+
   private readonly runs = new Map<string, FakeRunEntry>();
   private readonly vcsByProject = new Map<string, FakeVcsProvider>();
   private readonly manualStageKeys = new Set<string>();
@@ -318,6 +326,14 @@ export class FakeExecutionPlane implements ExecutionPlane {
     if (!entry) return { state: "MISSING" };
     if (entry.state === "RUNNING") return { state: "RUNNING", exitCode: null, error: null };
     return { state: "EXITED", exitCode: entry.exitCode, error: null };
+  }
+
+  async checkRuntimeHealth(): Promise<SandboxImageStatus> {
+    return { ok: true, warning: null };
+  }
+
+  async onControlPlaneShutdown(): Promise<void> {
+    // Fake workers live in-process and die with the API already.
   }
 
   async sweepOrphans(activeExecutionRefs: Set<string>): Promise<void> {

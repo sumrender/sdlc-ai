@@ -2,6 +2,15 @@ import { randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { Readable } from "node:stream";
+import type { ReadableStream as WebReadableStream } from "node:stream/web";
+import {
+  DeleteObjectsCommand,
+  GetObjectCommand,
+  ListObjectsV2Command,
+  PutObjectCommand,
+  S3Client,
+} from "@aws-sdk/client-s3";
 import { HttpError } from "../errors.js";
 import type { ArtifactStore, GetArtifactStreamResult, PutArtifactResult } from "../ports.js";
 
@@ -202,37 +211,177 @@ export class LocalFsArtifactStore implements ArtifactStore {
   }
 }
 
+/** Minimal injectable S3 surface so unit tests need no AWS mocking library. */
+export interface S3ClientLike {
+  send<T>(command: unknown): Promise<T>;
+}
+
 export interface S3ArtifactStoreOptions {
   bucket: string;
   region?: string;
   prefix?: string;
+  client?: S3ClientLike;
 }
 
-/**
- * AWS S3 ArtifactStore placeholder/contract for Phase 7 ECS deployment.
- * Keeps Phase 3 zero-dependency while preserving the factory boundary.
- */
+const S3_DELETE_BATCH_SIZE = 1_000;
+
+interface S3ErrorLike {
+  name?: string;
+  $metadata?: { httpStatusCode?: number };
+}
+
+interface GetObjectResultLike {
+  Body?: unknown;
+  ContentType?: string;
+  ContentLength?: number;
+}
+
+interface ListObjectsResultLike {
+  Contents?: Array<{ Key?: string }>;
+  IsTruncated?: boolean;
+  NextContinuationToken?: string;
+}
+
+interface DeleteObjectsResultLike {
+  Errors?: Array<{ Key?: string; Code?: string; Message?: string }>;
+}
+
+function isS3NotFound(err: unknown): boolean {
+  if (typeof err !== "object" || err === null) return false;
+  const typed = err as S3ErrorLike;
+  return (
+    typed.name === "NoSuchKey" ||
+    typed.name === "NotFound" ||
+    typed.$metadata?.httpStatusCode === 404
+  );
+}
+
+function isWebReadableStream(value: unknown): value is WebReadableStream<Uint8Array> {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof (value as { getReader?: unknown }).getReader === "function"
+  );
+}
+
 export class S3ArtifactStore implements ArtifactStore {
   readonly bucket: string;
   readonly region?: string;
   readonly prefix?: string;
+  private readonly client: S3ClientLike;
 
   constructor(options: S3ArtifactStoreOptions) {
     this.bucket = options.bucket;
     this.region = options.region;
-    this.prefix = options.prefix;
+    this.prefix = options.prefix ? options.prefix.replace(/^\/+|\/+$/g, "") || undefined : undefined;
+    this.client =
+      options.client ?? (new S3Client({ region: options.region }) as unknown as S3ClientLike);
   }
 
-  async put(): Promise<PutArtifactResult> {
-    throw new Error("S3ArtifactStore is not implemented yet (Phase 7)");
+  private fullKey(normalizedKey: string): string {
+    return this.prefix ? `${this.prefix}/${normalizedKey}` : normalizedKey;
   }
 
-  async getStream(): Promise<GetArtifactStreamResult> {
-    throw new Error("S3ArtifactStore is not implemented yet (Phase 7)");
+  async put(
+    key: string,
+    body: Buffer | Uint8Array | string,
+    contentType: string,
+  ): Promise<PutArtifactResult> {
+    const normalizedKey = validateAndNormalizeKey(key, false);
+    const buffer =
+      typeof body === "string"
+        ? Buffer.from(body, "utf8")
+        : Buffer.isBuffer(body)
+          ? body
+          : Buffer.from(body.buffer, body.byteOffset, body.byteLength);
+
+    const effectiveContentType = contentType || "application/octet-stream";
+    await this.client.send(
+      new PutObjectCommand({
+        Bucket: this.bucket,
+        Key: this.fullKey(normalizedKey),
+        Body: buffer,
+        ContentType: effectiveContentType,
+      }),
+    );
+
+    return {
+      storageKey: normalizedKey,
+      sizeBytes: buffer.byteLength,
+      contentType: effectiveContentType,
+    };
   }
 
-  async deletePrefix(): Promise<void> {
-    throw new Error("S3ArtifactStore is not implemented yet (Phase 7)");
+  async getStream(key: string): Promise<GetArtifactStreamResult> {
+    const normalizedKey = validateAndNormalizeKey(key, false);
+    let result: GetObjectResultLike;
+    try {
+      result = await this.client.send<GetObjectResultLike>(
+        new GetObjectCommand({ Bucket: this.bucket, Key: this.fullKey(normalizedKey) }),
+      );
+    } catch (err) {
+      if (isS3NotFound(err)) {
+        throw new HttpError(404, `Artifact "${normalizedKey}" not found`);
+      }
+      throw err;
+    }
+
+    const body = result.Body;
+    if (!body) {
+      throw new HttpError(404, `Artifact "${normalizedKey}" has no content`);
+    }
+
+    const stream: NodeJS.ReadableStream = isWebReadableStream(body)
+      ? Readable.fromWeb(body)
+      : (body as NodeJS.ReadableStream);
+
+    return {
+      stream,
+      contentType: result.ContentType,
+      sizeBytes: result.ContentLength,
+    };
+  }
+
+  async deletePrefix(prefix: string): Promise<void> {
+    const cleanPrefix = validateAndNormalizeKey(prefix, true);
+    const directoryOnly = prefix.endsWith("/");
+    const fullCleanPrefix = this.fullKey(cleanPrefix);
+
+    const matches = (key: string): boolean =>
+      directoryOnly
+        ? key.startsWith(`${fullCleanPrefix}/`)
+        : key === fullCleanPrefix || key.startsWith(`${fullCleanPrefix}/`);
+
+    const keys: string[] = [];
+    let continuationToken: string | undefined;
+    do {
+      const page = await this.client.send<ListObjectsResultLike>(
+        new ListObjectsV2Command({
+          Bucket: this.bucket,
+          Prefix: fullCleanPrefix,
+          ...(continuationToken ? { ContinuationToken: continuationToken } : {}),
+        }),
+      );
+      for (const entry of page.Contents ?? []) {
+        if (entry.Key && matches(entry.Key)) keys.push(entry.Key);
+      }
+      continuationToken = page.IsTruncated ? page.NextContinuationToken : undefined;
+    } while (continuationToken);
+
+    for (let offset = 0; offset < keys.length; offset += S3_DELETE_BATCH_SIZE) {
+      const batch = keys.slice(offset, offset + S3_DELETE_BATCH_SIZE);
+      if (batch.length === 0) continue;
+      const res = await this.client.send<DeleteObjectsResultLike>(
+        new DeleteObjectsCommand({
+          Bucket: this.bucket,
+          Delete: { Objects: batch.map((key) => ({ Key: key })), Quiet: true },
+        }),
+      );
+      if (res.Errors && res.Errors.length > 0) {
+        const detail = res.Errors.map((e) => `${e.Key ?? "?"}: ${e.Code ?? e.Message ?? "error"}`).join("; ");
+        throw new Error(`S3 DeleteObjects failed for ${detail}`);
+      }
+    }
   }
 }
 
