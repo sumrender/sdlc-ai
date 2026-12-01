@@ -1,0 +1,30 @@
+aws_profile = "experiment"
+aws_region  = "ap-south-1"
+
+project_name = "sdlc-ai"
+environment  = "exp"
+
+# Leave empty for HTTP-only first deploy.
+domain_name = ""
+enable_https = false
+
+allowed_ingress_cidrs = ["0.0.0.0/0"]
+
+ecs_cpu_architecture           = "X86_64"
+image_tag                      = "latest"
+worker_ephemeral_storage_gib   = 50
+
+db_instance_class          = "db.t4g.micro"
+db_skip_final_snapshot     = true
+db_backup_retention_period = 0
+s3_force_destroy       = true
+
+max_global_concurrent_tasks = 4
+model_developer             = "opencode/deepseek-v4.1-flash-free"
+model_fast                  = "opencode/deepseek-v4.1-flash-free"
+
+# Optional LLM fallback keys (blank = not created).
+opencode_api_key  = ""
+anthropic_api_key = ""
+openai_api_key    = ""
+gemini_api_key    = ""

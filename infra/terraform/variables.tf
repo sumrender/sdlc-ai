@@ -1,0 +1,137 @@
+variable "aws_profile" {
+  type        = string
+  default     = "experiment"
+  description = "AWS CLI profile used by Terraform."
+}
+
+variable "aws_region" {
+  type        = string
+  default     = "ap-south-1"
+  description = "AWS region for all resources."
+}
+
+variable "project_name" {
+  type        = string
+  default     = "sdlc-ai"
+  description = "Prefix for resource names."
+}
+
+variable "environment" {
+  type        = string
+  default     = "exp"
+  description = "Environment suffix for resource names."
+}
+
+variable "domain_name" {
+  type        = string
+  default     = ""
+  description = "Optional custom domain (e.g. sdlc.example.com). Empty disables ACM."
+}
+
+variable "enable_https" {
+  type        = bool
+  default     = false
+  description = "Redirect :80 to :443 and serve HTTPS once the ACM certificate is validated."
+}
+
+variable "allowed_ingress_cidrs" {
+  type        = list(string)
+  default     = ["0.0.0.0/0"]
+  description = "CIDRs allowed to reach ALB ports 80/443."
+}
+
+variable "ecs_cpu_architecture" {
+  type        = string
+  default     = "X86_64"
+  description = "Fargate CPU architecture for API, web and worker tasks."
+  validation {
+    condition     = contains(["X86_64", "ARM64"], var.ecs_cpu_architecture)
+    error_message = "ecs_cpu_architecture must be X86_64 or ARM64."
+  }
+}
+
+variable "image_tag" {
+  type        = string
+  default     = "latest"
+  description = "Immutable image tag for api/web/runtime images."
+}
+
+variable "worker_ephemeral_storage_gib" {
+  type        = number
+  default     = 50
+  description = "Ephemeral storage attached to each Fargate worker task."
+  validation {
+    condition     = var.worker_ephemeral_storage_gib >= 21 && var.worker_ephemeral_storage_gib <= 200
+    error_message = "worker_ephemeral_storage_gib must be between 21 and 200."
+  }
+}
+
+variable "db_instance_class" {
+  type        = string
+  default     = "db.t4g.micro"
+  description = "RDS PostgreSQL instance class."
+}
+
+variable "db_skip_final_snapshot" {
+  type        = bool
+  default     = true
+  description = "Skip the final RDS snapshot on destroy (use true for throwaway envs)."
+}
+
+variable "db_backup_retention_period" {
+  type        = number
+  default     = 0
+  description = "RDS automated backup retention in days (0 disables automated backups, required on AWS Free Plan)."
+}
+
+variable "s3_force_destroy" {
+  type        = bool
+  default     = true
+  description = "Allow Terraform to delete a non-empty artifacts bucket."
+}
+
+variable "max_global_concurrent_tasks" {
+  type        = number
+  default     = 4
+  description = "Maximum concurrently running agent tasks across all projects."
+}
+
+variable "model_developer" {
+  type        = string
+  default     = "opencode/deepseek-v4.1-flash-free"
+  description = "Default developer agent model."
+}
+
+variable "model_fast" {
+  type        = string
+  default     = "opencode/deepseek-v4.1-flash-free"
+  description = "Default fast agent model."
+}
+
+variable "opencode_api_key" {
+  type        = string
+  default     = ""
+  sensitive   = true
+  description = "Optional LLM fallback key stored in SSM."
+}
+
+variable "anthropic_api_key" {
+  type        = string
+  default     = ""
+  sensitive   = true
+  description = "Optional LLM fallback key stored in SSM."
+}
+
+variable "openai_api_key" {
+  type        = string
+  default     = ""
+  sensitive   = true
+  description = "Optional LLM fallback key stored in SSM."
+}
+
+variable "gemini_api_key" {
+  type        = string
+  default     = ""
+  sensitive   = true
+  description = "Optional LLM fallback key stored in SSM."
+}

@@ -1,0 +1,1124 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, it } from "node:test";
+import zlib from "node:zlib";
+import {
+  ProjectConfigV3Schema,
+  WorkerUploadedArtifactSchema,
+  type RunSpec,
+  type WorkerCompletePayload,
+  type WorkerLogBatch,
+} from "@sdlc-ai/shared";
+import { LocalFsArtifactStore } from "../artifacts/store.js";
+import { mintRunTokenForStage, signRunToken } from "../execution/run-tokens.js";
+import {
+  createInternalRouter,
+  resolveConfiguredLlmProvider,
+  type InternalRouterDeps,
+  type RecordArtifactInput,
+} from "./internal.js";
+
+const SECRET = "test-internal-router-secret-32-bytes";
+const tempDirs: string[] = [];
+
+function makeTempStore(): LocalFsArtifactStore {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sdlc-internal-test-"));
+  tempDirs.push(dir);
+  return new LocalFsArtifactStore(dir);
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function buildSampleConfig() {
+  return ProjectConfigV3Schema.parse({
+    version: 3,
+    agent: {
+      providers: {
+        agnes: {
+          baseUrl: "https://apihub.agnes-ai.com/v1",
+          apiKeySecret: "${{ secrets.AGNES_API_KEY }}",
+        },
+      },
+    },
+    components: [{ id: "app", name: "App" }],
+    pipeline: [
+      { id: "plan", name: "Plan", kind: "PLANNING" },
+      { id: "dev", name: "Dev", kind: "DEVELOPMENT" },
+      { id: "review", name: "Review", kind: "AGENT_REVIEW", reviewerIds: ["sec"], onReject: "reject_to_dev" },
+    ],
+    reviewers: [{ id: "sec", name: "Security", checklist: ["Check auth"] }],
+  });
+}
+
+function buildSampleSpec(runId = "run-1"): RunSpec {
+  return {
+    runId,
+    runKind: "DEVELOPER",
+    taskId: "task-1",
+    projectId: "proj-1",
+    stageId: "dev",
+    stageKind: "DEVELOPMENT",
+    stageVisit: 1,
+    attempt: 1,
+    repo: {
+      owner: "acme",
+      repo: "widget",
+      defaultBranch: "main",
+      branchName: "task/1-widget",
+    },
+    task: {
+      title: "Add feature",
+      description: "Implement widget",
+      plan: "1. Edit src/index.ts",
+      pendingFeedback: null,
+      pullRequestNumber: null,
+      pullRequestUrl: null,
+    },
+    config: buildSampleConfig(),
+    gitProxyUrl: "http://host.docker.internal:4000/internal/proxy/git/proj-1/acme/widget.git",
+    llmProxyUrl: "http://host.docker.internal:4000/internal/proxy/llm",
+    artifactUploadUrl: `http://host.docker.internal:4000/internal/runs/${runId}/artifacts`,
+    logUrl: `http://host.docker.internal:4000/internal/runs/${runId}/logs`,
+    completeUrl: `http://host.docker.internal:4000/internal/runs/${runId}/complete`,
+    agentPrompt: "Implement the plan",
+    resolvedSecrets: {},
+    componentIds: ["app"],
+    commandGateCommands: [],
+    verifyComponentId: null,
+    reviewerId: null,
+    model: null,
+  };
+}
+
+function pktLine(text: string): Buffer {
+  const payload = Buffer.from(text, "utf8");
+  const totalLen = payload.length + 4;
+  const header = totalLen.toString(16).padStart(4, "0");
+  return Buffer.concat([Buffer.from(header, "ascii"), payload]);
+}
+
+function buildReceivePackBody(commands: string[]): Uint8Array<ArrayBuffer> {
+  const buf = Buffer.concat([
+    ...commands.map((cmd, idx) => pktLine(idx === 0 ? `${cmd}\0report-status side-band-64k\n` : `${cmd}\n`)),
+    Buffer.from("0000PACK\x00\x00\x00\x02", "ascii"),
+  ]);
+  return new Uint8Array(buf);
+}
+
+interface HarnessState {
+  logs: Array<{ runId: string; batch: WorkerLogBatch }>;
+  artifactsRecorded: RecordArtifactInput[];
+  completions: Array<{ runId: string; payload: WorkerCompletePayload }>;
+  upstreamCalls: Array<{ url: string; method: string; headers: Headers; body: Buffer }>;
+}
+
+function createTestRouter(overrides: Partial<InternalRouterDeps> = {}) {
+  const store = makeTempStore();
+  const state: HarnessState = {
+    logs: [],
+    artifactsRecorded: [],
+    completions: [],
+    upstreamCalls: [],
+  };
+
+  const spec = buildSampleSpec("run-1");
+  const config = spec.config;
+
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const method = init?.method ?? "GET";
+    const headers = new Headers(init?.headers);
+    const bodyBuf = init?.body ? Buffer.from(await new Response(init.body).arrayBuffer()) : Buffer.alloc(0);
+    state.upstreamCalls.push({ url, method, headers, body: bodyBuf });
+    return new Response(JSON.stringify({ ok: true, upstreamUrl: url }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+
+  const deps: InternalRouterDeps = {
+    runTokenSecret: SECRET,
+    artifacts: store,
+    async getRunSpec(runId) {
+      return runId === "run-1" ? spec : null;
+    },
+    async getSecretsForRun() {
+      return ["super-secret-db-password"];
+    },
+    async onLogs(runId, batch) {
+      state.logs.push({ runId, batch });
+    },
+    async recordArtifact(input) {
+      state.artifactsRecorded.push(input);
+    },
+    async onComplete(runId, payload) {
+      state.completions.push({ runId, payload });
+    },
+    async getProjectGitTarget(projectId) {
+      return projectId === "proj-1" ? { owner: "acme", repo: "widget", githubToken: "ghp_secret_github_token_1234" } : null;
+    },
+    async resolveLlmProvider(_projectId, provider) {
+      return resolveConfiguredLlmProvider(
+        provider,
+        config,
+        { AGNES_API_KEY: "agnes-secret-key" },
+        {
+          OPENCODE_API_KEY: "opencode-secret-key",
+          ANTHROPIC_API_KEY: "anthropic-secret-key",
+          OPENAI_API_KEY: "openai-secret-key",
+          GEMINI_API_KEY: "gemini-secret-key",
+        },
+      );
+    },
+    fetch: mockFetch,
+    ...overrides,
+  };
+
+  return { router: createInternalRouter(deps), store, state };
+}
+
+describe("internal run lifecycle routes", () => {
+  it("serves RunSpec only with valid runId and spec scope", async () => {
+    const { router } = createTestRouter();
+    const devToken = mintRunTokenForStage(
+      {
+        runId: "run-1",
+        taskId: "task-1",
+        projectId: "proj-1",
+        stageId: "dev",
+        stageKind: "DEVELOPMENT",
+        allowedBranch: "task/1-widget",
+      },
+      SECRET,
+    );
+    const wrongRunToken = signRunToken(
+      {
+        runId: "run-other",
+        taskId: "task-1",
+        projectId: "proj-1",
+        stageId: "dev",
+        allowedBranch: "task/1-widget",
+        scopes: ["spec"],
+      },
+      SECRET,
+    );
+    const noSpecScopeToken = signRunToken(
+      {
+        runId: "run-1",
+        taskId: "task-1",
+        projectId: "proj-1",
+        stageId: "dev",
+        allowedBranch: null,
+        scopes: ["logs"],
+      },
+      SECRET,
+    );
+
+    assert.equal((await router.request("/internal/runs/run-1/spec")).status, 401);
+    assert.equal(
+      (await router.request("/internal/runs/run-1/spec", { headers: { Authorization: `Bearer ${wrongRunToken}` } })).status,
+      403,
+    );
+    assert.equal(
+      (await router.request("/internal/runs/run-1/spec", { headers: { Authorization: `Bearer ${noSpecScopeToken}` } })).status,
+      403,
+    );
+
+    const okRes = await router.request("/internal/runs/run-1/spec", {
+      headers: { Authorization: `Bearer ${devToken}` },
+    });
+    assert.equal(okRes.status, 200);
+    const json = (await okRes.json()) as RunSpec;
+    assert.equal(json.runId, "run-1");
+  });
+
+  it("ingests logs with validation and redacts runToken + project secrets", async () => {
+    const { router, state } = createTestRouter();
+    const token = mintRunTokenForStage(
+      {
+        runId: "run-1",
+        taskId: "task-1",
+        projectId: "proj-1",
+        stageId: "dev",
+        stageKind: "DEVELOPMENT",
+        allowedBranch: "task/1-widget",
+      },
+      SECRET,
+    );
+
+    const res = await router.request("/internal/runs/run-1/logs", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        runId: "run-1",
+        entries: [
+          {
+            seq: 0,
+            stream: "stdout",
+            line: `Connected with super-secret-db-password and token ${token}`,
+            at: "2026-01-01T00:00:00.000Z",
+          },
+        ],
+      }),
+    });
+
+    assert.equal(res.status, 200);
+    assert.equal(state.logs.length, 1);
+    const line = state.logs[0]!.batch.entries[0]!.line;
+    assert.equal(line.includes("super-secret-db-password"), false);
+    assert.equal(line.includes(token), false);
+    assert.match(line, /<REDACTED>/);
+  });
+
+  it("accepts multipart formData matching worker-agent client, JSON, and raw binary artifact uploads", async () => {
+    const { router, store, state } = createTestRouter();
+    const token = mintRunTokenForStage(
+      {
+        runId: "run-1",
+        taskId: "task-1",
+        projectId: "proj-1",
+        stageId: "dev",
+        stageKind: "DEVELOPMENT",
+        allowedBranch: "task/1-widget",
+      },
+      SECRET,
+    );
+
+    // 1. Multipart formData matching packages/worker-agent/src/client.ts
+    const form = new FormData();
+    form.append("type", "REPORT");
+    form.append("name", "playwright-report/index.html");
+    form.append("contentType", "text/html; charset=utf-8");
+    form.append("file", new Blob([Buffer.from("<html>hi</html>")], { type: "text/html" }), "playwright-report/index.html");
+
+    const mpRes = await router.request("/internal/runs/run-1/artifacts", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "X-Artifact-Type": "REPORT",
+        "X-Artifact-Name": encodeURIComponent("playwright-report/index.html"),
+      },
+      body: form,
+    });
+    assert.equal(mpRes.status, 201);
+    const mpParsed = WorkerUploadedArtifactSchema.parse(await mpRes.json());
+    assert.equal(mpParsed.name, "playwright-report/index.html");
+    assert.equal(mpParsed.type, "REPORT");
+    assert.equal(mpParsed.sizeBytes, 15);
+
+    // 2. JSON upload
+    const jsonRes = await router.request("/internal/runs/run-1/artifacts", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        type: "PLAN",
+        name: "plan.md",
+        contentType: "text/markdown",
+        content: "# Plan",
+      }),
+    });
+    assert.equal(jsonRes.status, 201);
+    const jsonParsed = WorkerUploadedArtifactSchema.parse(await jsonRes.json());
+    assert.equal(jsonParsed.name, "plan.md");
+
+    // 3. Raw binary upload
+    const binRes = await router.request("/internal/runs/run-1/artifacts", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "image/png",
+        "X-Artifact-Type": "SCREENSHOT",
+        "X-Artifact-Name": "fail.png",
+      },
+      body: Buffer.from([0x89, 0x50, 0x4e, 0x47]),
+    });
+    assert.equal(binRes.status, 201);
+    assert.equal(state.artifactsRecorded.length, 3);
+
+    const storedStream = await store.getStream(mpParsed.storageKey);
+    assert.equal(storedStream.sizeBytes, 15);
+    const chunks: Buffer[] = [];
+    for await (const chunk of storedStream.stream) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    }
+    assert.equal(Buffer.concat(chunks).toString("utf8"), "<html>hi</html>");
+
+    // Reject path traversal in artifact name
+    const badRes = await router.request("/internal/runs/run-1/artifacts", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        type: "LOG",
+        name: "../../etc/passwd",
+        content: "nope",
+      }),
+    });
+    assert.equal(badRes.status, 400);
+  });
+
+  it("handles worker completion payloads with scope and schema validation", async () => {
+    const { router, state } = createTestRouter();
+    const token = mintRunTokenForStage(
+      {
+        runId: "run-1",
+        taskId: "task-1",
+        projectId: "proj-1",
+        stageId: "dev",
+        stageKind: "DEVELOPMENT",
+        allowedBranch: "task/1-widget",
+      },
+      SECRET,
+    );
+
+    const res = await router.request("/internal/runs/run-1/complete", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        runId: "run-1",
+        status: "COMPLETED",
+        exitCode: 0,
+        commitSha: "a".repeat(40),
+        changedFiles: ["src/index.ts"],
+      }),
+    });
+    assert.equal(res.status, 200);
+    assert.equal(state.completions.length, 1);
+    assert.equal(state.completions[0]!.payload.status, "COMPLETED");
+  });
+});
+
+describe("scoped Git Smart HTTP proxy", () => {
+  it("prompts 401 Basic on unauthenticated probe and allows clone/fetch with upstream githubToken", async () => {
+    const { router, state } = createTestRouter();
+    const planToken = mintRunTokenForStage(
+      {
+        runId: "run-1",
+        taskId: "task-1",
+        projectId: "proj-1",
+        stageId: "plan",
+        stageKind: "PLANNING",
+        allowedBranch: null,
+      },
+      SECRET,
+    );
+
+    const probe = await router.request("/internal/proxy/git/proj-1/acme/widget.git/info/refs?service=git-upload-pack");
+    assert.equal(probe.status, 401);
+    assert.equal(probe.headers.get("www-authenticate"), 'Basic realm="sdlc-git"');
+
+    const basicCreds = Buffer.from(`sdlc:${planToken}`).toString("base64");
+    const cloneRefs = await router.request(
+      "/internal/proxy/git/proj-1/acme/widget.git/info/refs?service=git-upload-pack",
+      {
+        headers: { Authorization: `Basic ${basicCreds}` },
+      },
+    );
+    assert.equal(cloneRefs.status, 200);
+    assert.equal(state.upstreamCalls.length, 1);
+    assert.equal(
+      state.upstreamCalls[0]!.url,
+      "https://github.com/acme/widget.git/info/refs?service=git-upload-pack",
+    );
+    assert.equal(
+      state.upstreamCalls[0]!.headers.get("authorization"),
+      `Basic ${Buffer.from("x-access-token:ghp_secret_github_token_1234").toString("base64")}`,
+    );
+  });
+
+  it("allows push to refs/heads/<allowedBranch> (plain and gzip) and rejects main, multi-ref, deletion, PLANNING, and wrong repo", async () => {
+    const { router, state } = createTestRouter();
+    const devToken = mintRunTokenForStage(
+      {
+        runId: "run-1",
+        taskId: "task-1",
+        projectId: "proj-1",
+        stageId: "dev",
+        stageKind: "DEVELOPMENT",
+        allowedBranch: "task/1-widget",
+      },
+      SECRET,
+    );
+    const planToken = mintRunTokenForStage(
+      {
+        runId: "run-2",
+        taskId: "task-1",
+        projectId: "proj-1",
+        stageId: "plan",
+        stageKind: "PLANNING",
+        allowedBranch: null,
+      },
+      SECRET,
+    );
+
+    const devAuth = `Basic ${Buffer.from(`:${devToken}`).toString("base64")}`;
+    const planAuth = `Basic ${Buffer.from(`sdlc:${planToken}`).toString("base64")}`;
+    const oldSha = "0".repeat(40);
+    const newSha = "a".repeat(40);
+
+    // Allowed plain push
+    const okPlain = await router.request("/internal/proxy/git/proj-1/acme/widget.git/git-receive-pack", {
+      method: "POST",
+      headers: { Authorization: devAuth, "Content-Type": "application/x-git-receive-pack-request" },
+      body: buildReceivePackBody([`${oldSha} ${newSha} refs/heads/task/1-widget`]),
+    });
+    assert.equal(okPlain.status, 200);
+
+    // Allowed gzipped push
+    const gzippedBody = zlib.gzipSync(buildReceivePackBody([`${oldSha} ${newSha} refs/heads/task/1-widget`]));
+    const okGzip = await router.request("/internal/proxy/git/proj-1/acme/widget.git/git-receive-pack", {
+      method: "POST",
+      headers: {
+        Authorization: devAuth,
+        "Content-Type": "application/x-git-receive-pack-request",
+        "Content-Encoding": "gzip",
+      },
+      body: gzippedBody,
+    });
+    assert.equal(okGzip.status, 200);
+    assert.equal(state.upstreamCalls.length, 2);
+
+    // Reject push to refs/heads/main
+    const badMain = await router.request("/internal/proxy/git/proj-1/acme/widget.git/git-receive-pack", {
+      method: "POST",
+      headers: { Authorization: devAuth, "Content-Type": "application/x-git-receive-pack-request" },
+      body: buildReceivePackBody([`${oldSha} ${newSha} refs/heads/main`]),
+    });
+    assert.equal(badMain.status, 403);
+
+    // Reject multi-ref push targeting allowedBranch + main
+    const badMulti = await router.request("/internal/proxy/git/proj-1/acme/widget.git/git-receive-pack", {
+      method: "POST",
+      headers: { Authorization: devAuth, "Content-Type": "application/x-git-receive-pack-request" },
+      body: buildReceivePackBody([
+        `${oldSha} ${newSha} refs/heads/task/1-widget`,
+        `${oldSha} ${newSha} refs/heads/main`,
+      ]),
+    });
+    assert.equal(badMulti.status, 403);
+
+    // Reject ref deletion (0000... newSha)
+    const badDelete = await router.request("/internal/proxy/git/proj-1/acme/widget.git/git-receive-pack", {
+      method: "POST",
+      headers: { Authorization: devAuth, "Content-Type": "application/x-git-receive-pack-request" },
+      body: buildReceivePackBody([`${newSha} ${"0".repeat(40)} refs/heads/task/1-widget`]),
+    });
+    assert.equal(badDelete.status, 403);
+
+    // Reject PLANNING token receive-pack discovery & push
+    const badPlanInfo = await router.request(
+      "/internal/proxy/git/proj-1/acme/widget.git/info/refs?service=git-receive-pack",
+      { headers: { Authorization: planAuth } },
+    );
+    assert.equal(badPlanInfo.status, 403);
+
+    const badPlanPost = await router.request("/internal/proxy/git/proj-1/acme/widget.git/git-receive-pack", {
+      method: "POST",
+      headers: { Authorization: planAuth, "Content-Type": "application/x-git-receive-pack-request" },
+      body: buildReceivePackBody([`${oldSha} ${newSha} refs/heads/task/1-widget`]),
+    });
+    assert.equal(badPlanPost.status, 403);
+
+    // Reject different repository path or traversal
+    const badOtherRepo = await router.request(
+      "/internal/proxy/git/proj-1/evil/other.git/info/refs?service=git-upload-pack",
+      { headers: { Authorization: devAuth } },
+    );
+    assert.equal(badOtherRepo.status, 403);
+
+    const badTraversal = await router.request(
+      "/internal/proxy/git/proj-1/acme/widget.git/../../evil/repo.git/info/refs",
+      { headers: { Authorization: devAuth } },
+    );
+    assert.equal(badTraversal.status, 403);
+
+    // Ensure none of the rejected calls hit upstream
+    assert.equal(state.upstreamCalls.length, 2);
+  });
+
+  it("redacts githubToken if upstream fetch fails", async () => {
+    const { router } = createTestRouter({
+      fetch: async () => {
+        throw new Error("connect failed using ghp_secret_github_token_1234");
+      },
+    });
+    const token = mintRunTokenForStage(
+      {
+        runId: "run-1",
+        taskId: "task-1",
+        projectId: "proj-1",
+        stageId: "plan",
+        stageKind: "PLANNING",
+        allowedBranch: null,
+      },
+      SECRET,
+    );
+
+    const res = await router.request("/internal/proxy/git/proj-1/acme/widget.git/info/refs?service=git-upload-pack", {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(res.status, 502);
+    const bodyText = await res.text();
+    assert.equal(bodyText.includes("ghp_secret_github_token_1234"), false);
+    assert.match(bodyText, /<REDACTED>/);
+  });
+
+  it("aborts chunked git-receive-pack streams exceeding limit without Content-Length", async () => {
+    let chunksPulled = 0;
+    const { router, state } = createTestRouter({ maxGitReceivePackBytes: 1024 });
+    const devToken = mintRunTokenForStage(
+      {
+        runId: "run-1",
+        taskId: "task-1",
+        projectId: "proj-1",
+        stageId: "dev",
+        stageKind: "DEVELOPMENT",
+        allowedBranch: "task/1-widget",
+      },
+      SECRET,
+    );
+
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        chunksPulled += 1;
+        if (chunksPulled > 20) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(new Uint8Array(512).fill(0x41));
+      },
+    });
+
+    const req = new Request("http://localhost/internal/proxy/git/proj-1/acme/widget.git/git-receive-pack", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${devToken}`,
+        "Content-Type": "application/x-git-receive-pack-request",
+      },
+      body: stream,
+      // @ts-expect-error Node fetch RequestInit supports duplex half for streaming bodies
+      duplex: "half",
+    });
+
+    const res = await router.request(req);
+    assert.equal(res.status, 413);
+    assert.ok(chunksPulled <= 4, `expected stream abort early, pulled ${chunksPulled} chunks`);
+    assert.equal(state.upstreamCalls.length, 0);
+  });
+
+  it("blocks encoded path/service bypasses, enforces pkt-line edge cases, normalizes repo case, and rejects redirects", async () => {
+    let redirectSeen: string | undefined;
+    const { router, state } = createTestRouter({
+      fetch: async (input, init) => {
+        redirectSeen = init?.redirect;
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        state.upstreamCalls.push({
+          url,
+          method: init?.method ?? "GET",
+          headers: new Headers(init?.headers),
+          body: Buffer.alloc(0),
+        });
+        if (url.includes("trigger-redirect")) {
+          return new Response(null, { status: 302, headers: { location: "https://evil.example/steal" } });
+        }
+        return new Response("ok", { status: 200 });
+      },
+    });
+
+    const planToken = mintRunTokenForStage(
+      {
+        runId: "run-1",
+        taskId: "task-1",
+        projectId: "proj-1",
+        stageId: "plan",
+        stageKind: "PLANNING",
+        allowedBranch: null,
+      },
+      SECRET,
+    );
+    const devToken = mintRunTokenForStage(
+      {
+        runId: "run-2",
+        taskId: "task-1",
+        projectId: "proj-1",
+        stageId: "dev",
+        stageKind: "DEVELOPMENT",
+        allowedBranch: "task/1-widget",
+      },
+      SECRET,
+    );
+
+    // Encoded %2d bypass attempt with PLANNING token -> 403
+    assert.equal(
+      (
+        await router.request("/internal/proxy/git/proj-1/acme/widget.git/git-receive%2dpack", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${planToken}` },
+          body: buildReceivePackBody([`${"0".repeat(40)} ${"a".repeat(40)} refs/heads/main`]),
+        })
+      ).status,
+      403,
+    );
+
+    // Duplicate service param bypass attempt -> 400
+    assert.equal(
+      (
+        await router.request(
+          "/internal/proxy/git/proj-1/acme/widget.git/info/refs?service=git-upload-pack&service=git-receive-pack",
+          { headers: { Authorization: `Bearer ${planToken}` } },
+        )
+      ).status,
+      400,
+    );
+
+    // Encoded %2e%2e, %2f, //, double-encoded %252e -> 403
+    for (const badPath of [
+      "/internal/proxy/git/proj-1/acme/widget.git/%2e%2e/%2e%2e/evil/repo.git/info/refs",
+      "/internal/proxy/git/proj-1/acme/widget.git/info%2frefs",
+      "/internal/proxy/git/proj-1/acme/widget.git//info/refs",
+      "/internal/proxy/git/proj-1/acme/widget.git/%252e%252e/info/refs",
+    ]) {
+      assert.equal(
+        (await router.request(badPath, { headers: { Authorization: `Bearer ${devToken}` } })).status,
+        403,
+        `expected ${badPath} to return 403`,
+      );
+    }
+
+    // Immediate 0000 flush-pkt (empty push) -> 400
+    assert.equal(
+      (
+        await router.request("/internal/proxy/git/proj-1/acme/widget.git/git-receive-pack", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${devToken}` },
+          body: new Uint8Array(Buffer.from("0000PACK", "ascii")),
+        })
+      ).status,
+      400,
+    );
+
+    // Missing 0000 flush terminator -> 400
+    assert.equal(
+      (
+        await router.request("/internal/proxy/git/proj-1/acme/widget.git/git-receive-pack", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${devToken}` },
+          body: new Uint8Array(pktLine(`${"0".repeat(40)} ${"a".repeat(40)} refs/heads/task/1-widget\n`)),
+        })
+      ).status,
+      400,
+    );
+
+    // Unsupported Content-Encoding on receive-pack -> 415
+    assert.equal(
+      (
+        await router.request("/internal/proxy/git/proj-1/acme/widget.git/git-receive-pack", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${devToken}`, "Content-Encoding": "deflate" },
+          body: buildReceivePackBody([`${"0".repeat(40)} ${"a".repeat(40)} refs/heads/task/1-widget`]),
+        })
+      ).status,
+      415,
+    );
+
+    // None of the above hit upstream
+    assert.equal(state.upstreamCalls.length, 0);
+
+    // Case-insensitive owner/repo routes to canonical target.owner/target.repo and sets redirect: "manual"
+    const caseOk = await router.request(
+      "/internal/proxy/git/proj-1/Acme/Widget.git/info/refs?service=git-upload-pack",
+      { headers: { Authorization: `Bearer ${planToken}` } },
+    );
+    assert.equal(caseOk.status, 200);
+    assert.equal(redirectSeen, "manual");
+    assert.equal(state.upstreamCalls[0]!.url, "https://github.com/acme/widget.git/info/refs?service=git-upload-pack");
+  });
+
+  it("rejects HTTP redirects from git upstream instead of forwarding Authorization", async () => {
+    const { router } = createTestRouter({
+      fetch: async () => new Response(null, { status: 302, headers: { location: "https://evil.example/leak" } }),
+    });
+    const token = mintRunTokenForStage(
+      {
+        runId: "run-1",
+        taskId: "task-1",
+        projectId: "proj-1",
+        stageId: "plan",
+        stageKind: "PLANNING",
+        allowedBranch: null,
+      },
+      SECRET,
+    );
+    const res = await router.request("/internal/proxy/git/proj-1/acme/widget.git/info/refs?service=git-upload-pack", {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(res.status, 502);
+    assert.match(await res.text(), /redirect/i);
+  });
+});
+
+describe("scoped LLM egress proxy", () => {
+  it("strips worker token, injects upstream provider auth, and streams SSE responses", async () => {
+    const encoder = new TextEncoder();
+    const upstreamCalls: Array<{ url: string; headers: Headers }> = [];
+
+    const { router } = createTestRouter({
+      fetch: async (input, init) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        const headers = new Headers(init?.headers);
+        upstreamCalls.push({ url, headers });
+
+        if (url.includes("anthropic.com")) {
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(encoder.encode('event: message_start\ndata: {"ok":true}\n\n'));
+              controller.enqueue(encoder.encode('event: message_stop\ndata: {}\n\n'));
+              controller.close();
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { "content-type": "text/event-stream", "cache-control": "no-cache" },
+          });
+        }
+
+        return new Response(JSON.stringify({ id: "resp-1" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+
+    const llmToken = mintRunTokenForStage(
+      {
+        runId: "run-1",
+        taskId: "task-1",
+        projectId: "proj-1",
+        stageId: "plan",
+        stageKind: "PLANNING",
+        allowedBranch: null,
+      },
+      SECRET,
+    );
+
+    // 1. OpenCode (Bearer)
+    const ocRes = await router.request("/internal/proxy/llm/opencode/chat/completions", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${llmToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "muse", messages: [] }),
+    });
+    assert.equal(ocRes.status, 200);
+    assert.equal(upstreamCalls[0]!.url, "https://opencode.ai/zen/v1/chat/completions");
+    assert.equal(upstreamCalls[0]!.headers.get("authorization"), "Bearer opencode-secret-key");
+
+    // 1b. OpenCode Go (Bearer -> https://opencode.ai/zen/go/v1, never sending runJwt upstream)
+    const goRes = await router.request("/internal/proxy/llm/opencode-go/messages", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${llmToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "claude-haiku-5-5", messages: [] }),
+    });
+    assert.equal(goRes.status, 200);
+    assert.equal(upstreamCalls[1]!.url, "https://opencode.ai/zen/go/v1/messages");
+    assert.equal(upstreamCalls[1]!.headers.get("authorization"), "Bearer opencode-secret-key");
+    assert.notEqual(upstreamCalls[1]!.headers.get("authorization"), `Bearer ${llmToken}`);
+    assert.equal(
+      resolveConfiguredLlmProvider("opencode-go", null, {}, {}),
+      null,
+    );
+
+    // 2. Anthropic (x-api-key + SSE stream + preserve anthropic-version)
+    const antRes = await router.request("/internal/proxy/llm/anthropic/messages", {
+      method: "POST",
+      headers: {
+        "x-api-key": llmToken,
+        "anthropic-version": "2023-06-01",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ model: "claude-sonnet-4", stream: true }),
+    });
+    assert.equal(antRes.status, 200);
+    assert.equal(antRes.headers.get("content-type"), "text/event-stream");
+    assert.match(await antRes.text(), /message_start/);
+    assert.equal(upstreamCalls[2]!.url, "https://api.anthropic.com/v1/messages");
+    assert.equal(upstreamCalls[2]!.headers.get("x-api-key"), "anthropic-secret-key");
+    assert.equal(upstreamCalls[2]!.headers.get("authorization"), null);
+    assert.equal(upstreamCalls[2]!.headers.get("anthropic-version"), "2023-06-01");
+
+    // 3. Custom provider ("agnes" from project.config.agent.providers)
+    const agnesRes = await router.request("/internal/proxy/llm/agnes/chat/completions", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${llmToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "agnes-2.5-flash", messages: [] }),
+    });
+    assert.equal(agnesRes.status, 200);
+    assert.equal(upstreamCalls[3]!.url, "https://apihub.agnes-ai.com/v1/chat/completions");
+    assert.equal(upstreamCalls[3]!.headers.get("authorization"), "Bearer agnes-secret-key");
+
+    // 4. Reject token without llm scope
+    const noLlmToken = mintRunTokenForStage(
+      {
+        runId: "run-9",
+        taskId: "task-1",
+        projectId: "proj-1",
+        stageId: "gate",
+        stageKind: "COMMAND_GATE",
+        allowedBranch: null,
+      },
+      SECRET,
+    );
+    const forbidden = await router.request("/internal/proxy/llm/openai/chat/completions", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${noLlmToken}` },
+      body: "{}",
+    });
+    assert.equal(forbidden.status, 403);
+  });
+
+  it("maps OpenCode v2.0.8 provider paths cleanly, strips hop-by-hop headers, sets redirect:error & signal, and redacts stream/fetch errors", async () => {
+    const seen: Array<{ url: string; headers: Headers; redirect?: RequestRedirect; hasSignal: boolean }> = [];
+    const { router } = createTestRouter({
+      fetch: async (input, init) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        seen.push({
+          url,
+          headers: new Headers(init?.headers),
+          redirect: init?.redirect,
+          hasSignal: Boolean(init?.signal),
+        });
+        if (url.includes("fail-secret")) {
+          throw new Error("upstream refused key=openai-secret-key");
+        }
+        if (url.includes("fail-stream")) {
+          const errStream = new ReadableStream<Uint8Array>({
+            pull() {
+              return Promise.reject(new Error("SSE aborted with openai-secret-key"));
+            },
+          });
+          return new Response(errStream, {
+            status: 200,
+            headers: { "content-type": "text/event-stream" },
+          });
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+
+    const llmToken = mintRunTokenForStage(
+      {
+        runId: "run-1",
+        taskId: "task-1",
+        projectId: "proj-1",
+        stageId: "plan",
+        stageKind: "PLANNING",
+        allowedBranch: null,
+      },
+      SECRET,
+    );
+
+    // OpenAI /responses (OpenCode v2.0.8) + /v1/chat/completions (dedup /v1)
+    await router.request("/internal/proxy/llm/openai/responses", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${llmToken}`,
+        "x-api-key": "spoof",
+        cookie: "session=secret",
+        "proxy-authorization": "Basic abc",
+      },
+      body: "{}",
+    });
+    assert.equal(seen[0]!.url, "https://api.openai.com/v1/responses");
+    assert.equal(seen[0]!.redirect, "error");
+    assert.equal(seen[0]!.hasSignal, true);
+    assert.equal(seen[0]!.headers.get("authorization"), "Bearer openai-secret-key");
+    assert.equal(seen[0]!.headers.get("x-api-key"), null);
+    assert.equal(seen[0]!.headers.get("cookie"), null);
+    assert.equal(seen[0]!.headers.get("proxy-authorization"), null);
+
+    await router.request("/internal/proxy/llm/openai/v1/chat/completions", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${llmToken}` },
+      body: "{}",
+    });
+    assert.equal(seen[1]!.url, "https://api.openai.com/v1/chat/completions");
+
+    // Anthropic ?beta=true
+    await router.request("/internal/proxy/llm/anthropic/messages?beta=true", {
+      method: "POST",
+      headers: { "x-api-key": llmToken },
+      body: "{}",
+    });
+    assert.equal(seen[2]!.url, "https://api.anthropic.com/v1/messages?beta=true");
+    assert.equal(seen[2]!.headers.get("x-api-key"), "anthropic-secret-key");
+
+    // Google Gemini streamGenerateContent?alt=sse
+    await router.request("/internal/proxy/llm/google/models/gemini-2.5-flash:streamGenerateContent?alt=sse", {
+      method: "POST",
+      headers: { "x-goog-api-key": llmToken },
+      body: "{}",
+    });
+    assert.equal(
+      seen[3]!.url,
+      "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
+    );
+    assert.equal(seen[3]!.headers.get("x-goog-api-key"), "gemini-secret-key");
+
+    // Upstream fetch failure redacts apiKey
+    const errRes = await router.request("/internal/proxy/llm/openai/fail-secret", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${llmToken}` },
+      body: "{}",
+    });
+    assert.equal(errRes.status, 502);
+    const errText = await errRes.text();
+    assert.equal(errText.includes("openai-secret-key"), false);
+    assert.match(errText, /<REDACTED>/);
+
+    // Mid-stream SSE failure redacts apiKey
+    const streamErrRes = await router.request("/internal/proxy/llm/openai/fail-stream", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${llmToken}` },
+      body: "{}",
+    });
+    assert.equal(streamErrRes.status, 200);
+    await assert.rejects(
+      () => streamErrRes.text(),
+      (err: unknown) =>
+        err instanceof Error &&
+        !err.message.includes("openai-secret-key") &&
+        err.message.includes("<REDACTED>"),
+    );
+
+    // Path traversal blocked (double-encoded %252e%252e, encoded slash %2f, double slash //)
+    assert.equal(
+      (
+        await router.request("/internal/proxy/llm/openai/v1/%252e%252e/admin", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${llmToken}` },
+          body: "{}",
+        })
+      ).status,
+      403,
+    );
+    assert.equal(
+      (
+        await router.request("/internal/proxy/llm/openai/v1%2fchat", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${llmToken}` },
+          body: "{}",
+        })
+      ).status,
+      403,
+    );
+    assert.equal(
+      (
+        await router.request("/internal/proxy/llm/openai//v1/chat", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${llmToken}` },
+          body: "{}",
+        })
+      ).status,
+      403,
+    );
+  });
+
+  it("enforces control scope on GET /control and POST /state and taps LLM proxy usage", async () => {
+    const proxyDeltas: Array<{ runId: string; inputTokens: number; outputTokens: number }> = [];
+    const stateReports: Array<{ runId: string; state: string }> = [];
+    const { router } = createTestRouter({
+      getRunControl: async (runId) =>
+        runId === "run-1"
+          ? { controlState: "PAUSE_REQUESTED", commands: [], maxIdlePauseMs: 1_800_000 }
+          : null,
+      onRunState: async (runId, report) => {
+        stateReports.push({ runId, state: report.state });
+      },
+      onProxyUsage: async (runId, delta) => {
+        proxyDeltas.push({ runId, inputTokens: delta.inputTokens, outputTokens: delta.outputTokens });
+      },
+      fetch: async () =>
+        new Response(
+          JSON.stringify({
+            id: "resp_1",
+            usage: { prompt_tokens: 400, completion_tokens: 75 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    });
+
+    const devToken = mintRunTokenForStage(
+      {
+        runId: "run-1",
+        taskId: "task-1",
+        projectId: "proj-1",
+        stageId: "dev",
+        stageKind: "DEVELOPMENT",
+        allowedBranch: "task/1",
+      },
+      SECRET,
+    );
+    const verifyToken = mintRunTokenForStage(
+      {
+        runId: "run-1",
+        taskId: "task-1",
+        projectId: "proj-1",
+        stageId: "verify",
+        stageKind: "VERIFY_COMPONENT",
+        runKind: "VERIFY",
+        allowedBranch: "task/1",
+      },
+      SECRET,
+    );
+
+    assert.equal(
+      (await router.request("/internal/runs/run-1/control", { headers: { Authorization: `Bearer ${verifyToken}` } })).status,
+      403,
+    );
+    const ctrlRes = await router.request("/internal/runs/run-1/control", {
+      headers: { Authorization: `Bearer ${devToken}` },
+    });
+    assert.equal(ctrlRes.status, 200);
+    assert.deepEqual(await ctrlRes.json(), {
+      controlState: "PAUSE_REQUESTED",
+      commands: [],
+      maxIdlePauseMs: 1_800_000,
+    });
+
+    const stateRes = await router.request("/internal/runs/run-1/state", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${devToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ runId: "run-1", state: "PAUSED", ackedCommandIds: ["c1"] }),
+    });
+    assert.equal(stateRes.status, 200);
+    assert.deepEqual(stateReports, [{ runId: "run-1", state: "PAUSED" }]);
+
+    const llmRes = await router.request("/internal/proxy/llm/openai/chat/completions", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${devToken}`, "Content-Type": "application/json" },
+      body: "{}",
+    });
+    assert.equal(llmRes.status, 200);
+    await llmRes.text();
+    assert.deepEqual(proxyDeltas, [{ runId: "run-1", inputTokens: 400, outputTokens: 75 }]);
+  });
+});

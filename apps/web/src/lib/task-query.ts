@@ -1,19 +1,124 @@
 import { useEffect, useState } from "react";
-import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
-import type { SseMessage, TaskDetail } from "@sdlc-ai/shared";
+import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import type { AgentRunDto, PauseTaskInput, ResumeTaskInput, SseMessage, SteerTaskInput, TaskDetail, TokenUsage } from "@sdlc-ai/shared";
 import { useApi } from "./api-context";
 import { connectEventStream, type EventStreamStatus } from "./event-stream";
+import { projectsQueryKey, taskQueryKey, tasksQueryKey } from "./query-keys";
 import { appendActivity, applyEventToDetail, type ActivityLine } from "./task-detail";
 
-export const taskQueryKey = (taskId: string) => ["task", taskId] as const;
+export { taskQueryKey };
+
+export function mergeMonotonicRunUsage(
+  prev: AgentRunDto,
+  next: Pick<
+    TokenUsage,
+    "inputTokens" | "outputTokens" | "reasoningTokens" | "cacheReadTokens" | "cacheWriteTokens" | "costUsd" | "pricingTier"
+  >,
+): AgentRunDto {
+  const inputTokens = Math.max(prev.inputTokens, next.inputTokens);
+  const outputTokens = Math.max(prev.outputTokens, next.outputTokens);
+  const reasoningTokens = Math.max(prev.reasoningTokens, next.reasoningTokens);
+  const cacheReadTokens = Math.max(prev.cacheReadTokens, next.cacheReadTokens);
+  const cacheWriteTokens = Math.max(prev.cacheWriteTokens, next.cacheWriteTokens);
+  const pricingTier = next.pricingTier ?? prev.pricingTier;
+
+  let costUsd: number | null;
+  if (pricingTier === "free") {
+    costUsd = 0;
+  } else if (pricingTier === "go") {
+    costUsd = null;
+  } else if (next.costUsd !== null && prev.costUsd !== null) {
+    costUsd = Math.max(prev.costUsd, next.costUsd);
+  } else {
+    costUsd = next.costUsd ?? prev.costUsd;
+  }
+
+  return {
+    ...prev,
+    inputTokens,
+    outputTokens,
+    reasoningTokens,
+    cacheReadTokens,
+    cacheWriteTokens,
+    costUsd,
+    pricingTier,
+  };
+}
+
+export function mergeMonotonicTaskDetail(prev: TaskDetail | undefined, next: TaskDetail): TaskDetail {
+  if (!prev || prev.id !== next.id) return next;
+  const prevById = new Map(prev.agentRuns.map((r) => [r.id, r]));
+  return {
+    ...next,
+    agentRuns: next.agentRuns.map((run) => {
+      const prior = prevById.get(run.id);
+      if (!prior) return run;
+      const merged = mergeMonotonicRunUsage(prior, run);
+      return {
+        ...run,
+        inputTokens: merged.inputTokens,
+        outputTokens: merged.outputTokens,
+        reasoningTokens: merged.reasoningTokens,
+        cacheReadTokens: merged.cacheReadTokens,
+        cacheWriteTokens: merged.cacheWriteTokens,
+        costUsd: merged.costUsd,
+        pricingTier: merged.pricingTier,
+      };
+    }),
+  };
+}
 
 export function useTaskQuery(taskId: string) {
   const { client } = useApi();
-  return useQuery({ queryKey: taskQueryKey(taskId), queryFn: () => client.getTask(taskId) });
+  const queryClient = useQueryClient();
+  return useQuery({
+    queryKey: taskQueryKey(taskId),
+    queryFn: async () => {
+      const fresh = await client.getTask(taskId);
+      const cached = queryClient.getQueryData<TaskDetail>(taskQueryKey(taskId));
+      return mergeMonotonicTaskDetail(cached, fresh);
+    },
+  });
 }
 
 export function setTaskDetail(queryClient: QueryClient, detail: TaskDetail) {
-  queryClient.setQueryData<TaskDetail>(taskQueryKey(detail.id), detail);
+  queryClient.setQueryData<TaskDetail>(taskQueryKey(detail.id), (prev) => mergeMonotonicTaskDetail(prev, detail));
+}
+
+export function usePauseTaskMutation(taskId: string) {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: PauseTaskInput = {}) => client.pauseTask(taskId, input),
+    onSuccess: (detail) => {
+      setTaskDetail(queryClient, detail);
+      void queryClient.invalidateQueries({ queryKey: tasksQueryKey(detail.projectId) });
+    },
+  });
+}
+
+export function useResumeTaskMutation(taskId: string) {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: ResumeTaskInput = {}) => client.resumeTask(taskId, input),
+    onSuccess: (detail) => {
+      setTaskDetail(queryClient, detail);
+      void queryClient.invalidateQueries({ queryKey: tasksQueryKey(detail.projectId) });
+    },
+  });
+}
+
+export function useSteerTaskMutation(taskId: string) {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: SteerTaskInput) => client.steerTask(taskId, input),
+    onSuccess: (detail) => {
+      setTaskDetail(queryClient, detail);
+      void queryClient.invalidateQueries({ queryKey: tasksQueryKey(detail.projectId) });
+    },
+  });
 }
 
 const RECONCILE_DELAY_MS = 250;
@@ -53,13 +158,34 @@ export function useTaskLive(taskId: string): TaskLive {
         if (message.taskId === taskId) setActivity((lines) => appendActivity(lines, message));
         return;
       }
+      if (message.kind === "agent_usage") {
+        if (message.taskId !== taskId) return;
+        queryClient.setQueryData<TaskDetail>(key, (current) => {
+          if (!current) return current;
+          return {
+            ...current,
+            agentRuns: current.agentRuns.map((run) =>
+              run.id === message.agentRunId ? mergeMonotonicRunUsage(run, message.usage) : run,
+            ),
+          };
+        });
+        return;
+      }
       if (message.event.taskId !== taskId) return;
-      // The Task itself is gone: drop the cache so the page shows its
-      // not-found state. The Event row is cascade-deleted server-side, so no
-      // refetch could ever rebuild anything here.
       if (message.event.type === "TASK_DELETED") {
         queryClient.removeQueries({ queryKey: key });
+        void queryClient.invalidateQueries({ queryKey: projectsQueryKey });
         return;
+      }
+      if (
+        message.event.type === "TASK_STAGE_CHANGED" ||
+        message.event.type === "STAGE_ENTERED" ||
+        message.event.type === "TASK_STATUS_CHANGED" ||
+        message.event.type === "TASK_FAILED"
+      ) {
+        void queryClient.invalidateQueries({ queryKey: tasksQueryKey(message.projectId) });
+        void queryClient.invalidateQueries({ queryKey: projectsQueryKey });
+        void queryClient.invalidateQueries({ queryKey: ["project-settings"] });
       }
       const current = queryClient.getQueryData<TaskDetail>(key);
       if (!current) return reconcile();
@@ -72,7 +198,11 @@ export function useTaskLive(taskId: string): TaskLive {
       client.eventsUrl({ taskId }),
       {
         onMessage,
-        onReconnect: () => void queryClient.invalidateQueries({ queryKey: key }),
+        onReconnect: () => {
+          void queryClient.invalidateQueries({ queryKey: key });
+          void queryClient.invalidateQueries({ queryKey: projectsQueryKey });
+          void queryClient.invalidateQueries({ queryKey: ["project-settings"] });
+        },
         onStatus: setStreamStatus,
       },
       createEventSource ? { createSource: createEventSource } : {},

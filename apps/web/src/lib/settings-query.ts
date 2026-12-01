@@ -1,14 +1,64 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { CreateProjectInputRaw, ProjectSettings, TestConnectionInput, UpdateProjectInputRaw, UpsertSecretInput } from "@sdlc-ai/shared";
+import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import type {
+  BoardTask,
+  CreateProjectInputRaw,
+  InspectRepoInput,
+  ProjectSettings,
+  ProjectSummary,
+  TestConnectionInput,
+  UpdateProjectInputRaw,
+  UpdateProjectSettingsInput,
+  UpsertSecretInput,
+} from "@sdlc-ai/shared";
 import { useApi } from "./api-context";
+import {
+  LAST_PROJECT_STORAGE_KEY,
+  allTasksQueryKey,
+  modelsQueryKey,
+  projectGitHubWorkflowsQueryKey,
+  projectSettingsQueryKey,
+  projectsQueryKey,
+  taskQueryKey,
+  tasksQueryKey,
+} from "./query-keys";
 
-export const projectsQueryKey = ["projects"] as const;
-export const projectSettingsQueryKey = (projectId: string) => ["project-settings", projectId] as const;
+export { modelsQueryKey, projectSettingsQueryKey, projectsQueryKey };
 
-function cacheProjectSettings(queryClient: ReturnType<typeof useQueryClient>, settings: ProjectSettings, previousKey?: string) {
+function cacheProjectSettings(
+  queryClient: QueryClient,
+  settings: ProjectSettings,
+  previousKey?: string,
+) {
   if (previousKey) queryClient.setQueryData(projectSettingsQueryKey(previousKey), settings);
   queryClient.setQueryData(projectSettingsQueryKey(settings.project.id), settings);
   queryClient.setQueryData(projectSettingsQueryKey(settings.project.slug), settings);
+}
+
+/**
+ * Removes all React Query cache entries belonging to a deleted project (its settings
+ * by both ID and slug, its board task list, and any cached individual task details).
+ * Pass `type: "inactive"` while a route observing the project is still mounted so active
+ * observers do not immediately re-fetch and hit 404 before navigation unmounts them.
+ */
+export function cleanupDeletedProjectCaches(
+  queryClient: QueryClient,
+  projectId: string,
+  projectSlug?: string,
+  filter: { type?: "active" | "inactive" | "all" } = {},
+): void {
+  const resolvedSlug =
+    projectSlug ?? queryClient.getQueryData<ProjectSettings>(projectSettingsQueryKey(projectId))?.project.slug;
+  const cachedTasks = queryClient.getQueryData<BoardTask[]>(tasksQueryKey(projectId));
+  if (cachedTasks) {
+    for (const task of cachedTasks) {
+      queryClient.removeQueries({ queryKey: taskQueryKey(task.id), ...filter });
+    }
+  }
+  queryClient.removeQueries({ queryKey: tasksQueryKey(projectId), ...filter });
+  queryClient.removeQueries({ queryKey: projectSettingsQueryKey(projectId), ...filter });
+  if (resolvedSlug) {
+    queryClient.removeQueries({ queryKey: projectSettingsQueryKey(resolvedSlug), ...filter });
+  }
 }
 
 export function useProjectsQuery() {
@@ -16,7 +66,7 @@ export function useProjectsQuery() {
   return useQuery({ queryKey: projectsQueryKey, queryFn: () => client.listProjects() });
 }
 
-/** GET /projects/:projectId: the Project, GitHub connection, Deploy Targets, and Manifest. */
+/** GET /projects/:projectId: the Project, GitHub connection, Secrets hints, and ProjectConfigV3. */
 export function useProjectSettings(projectId: string | undefined) {
   const { client } = useApi();
   return useQuery({
@@ -26,11 +76,30 @@ export function useProjectSettings(projectId: string | undefined) {
   });
 }
 
+/** GET /projects/:projectId/github-workflows: live repo GitHub Actions workflows and PR triggers. */
+export function useProjectGitHubWorkflows(projectId: string | undefined, enabled = true) {
+  const { client } = useApi();
+  return useQuery({
+    queryKey: projectGitHubWorkflowsQueryKey(projectId ?? ""),
+    queryFn: () => client.getProjectGitHubWorkflows(projectId!),
+    enabled: Boolean(projectId) && enabled,
+    staleTime: 60_000,
+  });
+}
+
 /** POST /projects/test-connection: verify GitHub repo access before saving. */
 export function useTestProjectConnection() {
   const { client } = useApi();
   return useMutation({
     mutationFn: (input: TestConnectionInput) => client.testProjectConnection(input),
+  });
+}
+
+/** POST /projects/inspect-repo: inspect a GitHub repository and suggest a ProjectConfigV3. */
+export function useInspectRepo() {
+  const { client } = useApi();
+  return useMutation({
+    mutationFn: (input: InspectRepoInput) => client.inspectRepo(input),
   });
 }
 
@@ -47,7 +116,7 @@ export function useCreateProject() {
   });
 }
 
-/** PATCH /projects/:projectId: update repository, manifest, deploy targets, providers, models, runtime, or secrets. */
+/** PATCH /projects/:projectId: update repository, config, concurrency, or secrets. */
 export function useUpdateProject(projectId: string) {
   const { client } = useApi();
   const queryClient = useQueryClient();
@@ -87,15 +156,33 @@ export function useRestoreProject(projectId: string) {
 }
 
 /** DELETE /projects/:projectId: permanently delete a project and its tasks. */
-export function useDeleteProject(projectId: string) {
+export function useDeleteProject(projectId: string, projectSlug?: string) {
   const { client } = useApi();
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: () => client.deleteProject(projectId),
     onSuccess: () => {
-      queryClient.removeQueries({ queryKey: projectSettingsQueryKey(projectId) });
+      const resolvedSlug =
+        projectSlug ?? queryClient.getQueryData<ProjectSettings>(projectSettingsQueryKey(projectId))?.project.slug;
+
+      if (typeof window !== "undefined" && resolvedSlug) {
+        if (window.localStorage.getItem(LAST_PROJECT_STORAGE_KEY) === resolvedSlug) {
+          window.localStorage.removeItem(LAST_PROJECT_STORAGE_KEY);
+        }
+      }
+
+      queryClient.setQueryData<ProjectSummary[]>(projectsQueryKey, (prev) =>
+        prev ? prev.filter((p) => p.id !== projectId && (!resolvedSlug || p.slug !== resolvedSlug)) : prev,
+      );
+
+      void queryClient.cancelQueries({ queryKey: projectSettingsQueryKey(projectId) });
+      if (resolvedSlug) {
+        void queryClient.cancelQueries({ queryKey: projectSettingsQueryKey(resolvedSlug) });
+      }
+      void queryClient.cancelQueries({ queryKey: tasksQueryKey(projectId) });
+
+      cleanupDeletedProjectCaches(queryClient, projectId, resolvedSlug, { type: "inactive" });
       void queryClient.invalidateQueries({ queryKey: projectsQueryKey });
-      void queryClient.invalidateQueries({ queryKey: ["project-settings"] });
     },
   });
 }
@@ -127,6 +214,31 @@ export function useDeleteProjectSecret(projectId: string) {
   });
 }
 
+/** GET /models: list available OpenCode models (optionally scoped to a project). */
+export function useAvailableModels(projectId?: string) {
+  const { client } = useApi();
+  return useQuery({
+    queryKey: modelsQueryKey(projectId),
+    queryFn: () => client.listModels(projectId),
+    staleTime: 5 * 60_000,
+  });
+}
+
+/** PATCH /projects/:projectId/settings: update concurrency limit and/or agent models. */
+export function useUpdateProjectSettings(projectId: string, projectSlug?: string) {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: UpdateProjectSettingsInput) => client.updateProjectSettings(projectId, input),
+    onSuccess: (settings) => {
+      cacheProjectSettings(queryClient, settings, projectSlug ?? projectId);
+      void queryClient.invalidateQueries({ queryKey: ["project-settings"] });
+      void queryClient.invalidateQueries({ queryKey: projectsQueryKey });
+      void queryClient.invalidateQueries({ queryKey: allTasksQueryKey });
+    },
+  });
+}
+
 /** PATCH /projects/:projectId/settings: change the max concurrent Tasks limit. */
 export function useUpdateMaxConcurrentTasks(projectId: string) {
   const { client } = useApi();
@@ -136,18 +248,6 @@ export function useUpdateMaxConcurrentTasks(projectId: string) {
     onSuccess: (settings) => {
       cacheProjectSettings(queryClient, settings, projectId);
       void queryClient.invalidateQueries({ queryKey: projectsQueryKey });
-    },
-  });
-}
-
-/** PATCH /projects/:projectId/settings: toggle single-container reuse for a Task. */
-export function useUpdateReuseSandbox(projectId: string) {
-  const { client } = useApi();
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (reuse: boolean) => client.updateReuseSandbox(projectId, reuse),
-    onSuccess: (settings) => {
-      cacheProjectSettings(queryClient, settings, projectId);
     },
   });
 }

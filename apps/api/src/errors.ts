@@ -18,8 +18,6 @@ export class AgentOutputError extends Error {}
 
 export class WorkspaceError extends Error {}
 
-export class ManifestError extends Error {}
-
 export function errorMessage(e: unknown): string {
   if (e instanceof Error) return e.message;
   return String(e);

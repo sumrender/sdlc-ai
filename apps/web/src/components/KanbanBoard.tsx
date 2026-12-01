@@ -3,7 +3,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { LayoutGroup } from "motion/react";
 import { MAX_CONCURRENT_TASKS_ERROR_CODE, type BoardTask } from "@sdlc-ai/shared";
-import { groupTasksByStage, startAvailability } from "~/lib/board";
+import { boardStartAvailability, groupTasksIntoColumns } from "~/lib/board";
 import { upsertTask, useBoardEvents, useTasksQuery } from "~/lib/board-query";
 import { useApi } from "~/lib/api-context";
 import { ApiRequestError } from "~/lib/api";
@@ -35,9 +35,15 @@ export function KanbanBoard({ projectId, projectSlug, onOpenTask }: KanbanBoardP
   const tasksQuery = useTasksQuery(projectId);
   const settingsQuery = useProjectSettings(projectId);
   const streamStatus = useBoardEvents(projectId);
-  const [limitAlert, setLimitAlert] = useState<string | null>(null);
+  const [blockedAlert, setBlockedAlert] = useState<{ title: string; description: string } | null>(null);
 
-  const openLimitAlert = (reason: string) => setLimitAlert(reason);
+  const openLimitAlert = (reason: string) =>
+    setBlockedAlert({ title: "Max task limit reached", description: reason });
+  const openBlockedAlert = (reason: string, projectArchived: boolean) =>
+    setBlockedAlert({
+      title: projectArchived ? "Project is archived" : "Cannot start task",
+      description: reason,
+    });
 
   const start = useMutation({
     mutationFn: (taskId: string) => client.startTask(taskId),
@@ -52,23 +58,34 @@ export function KanbanBoard({ projectId, projectSlug, onOpenTask }: KanbanBoardP
     },
   });
 
-  const tasks = tasksQuery.data ?? [];
-  const limit = settingsQuery.data?.maxConcurrentTasks;
-
-  if (tasksQuery.isPending) {
+  if (tasksQuery.isPending || settingsQuery.isPending) {
     return <p className="p-6 text-sm text-muted-foreground">Loading Tasks…</p>;
   }
   if (tasksQuery.isError) {
     return (
-      <p role="alert" className="p-6 text-sm text-red-300">
+      <p role="alert" className="p-6 text-sm text-red-700">
         Could not load Tasks: {tasksQuery.error.message}
       </p>
     );
   }
+  if (settingsQuery.isError) {
+    return (
+      <p role="alert" className="p-6 text-sm text-red-700">
+        Could not load project pipeline: {settingsQuery.error.message}
+      </p>
+    );
+  }
+
+  const tasks = tasksQuery.data;
+  const projectConfig = settingsQuery.data.project.config;
+  const projectArchived = settingsQuery.data.project.archivedAt !== null;
+  const limit = settingsQuery.data.maxConcurrentTasks;
+  const columns = groupTasksIntoColumns(projectConfig, tasks);
 
   return (
     <div className="flex flex-col gap-3">
-      {(streamStatus === "reconnecting" || (start.error && !(start.error instanceof ApiRequestError && start.error.code === MAX_CONCURRENT_TASKS_ERROR_CODE))) && (
+      {(streamStatus === "reconnecting" ||
+        (start.error && !(start.error instanceof ApiRequestError && start.error.code === MAX_CONCURRENT_TASKS_ERROR_CODE))) && (
         <div role="status" className="flex flex-wrap gap-4 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[13px]">
           {streamStatus === "reconnecting" && <span className="text-amber-800">Live updates disconnected. Reconnecting…</span>}
           {start.error && !(start.error instanceof ApiRequestError && start.error.code === MAX_CONCURRENT_TASKS_ERROR_CODE) && (
@@ -77,17 +94,17 @@ export function KanbanBoard({ projectId, projectSlug, onOpenTask }: KanbanBoardP
         </div>
       )}
 
-      <AlertDialog open={limitAlert !== null} onOpenChange={(open) => !open && setLimitAlert(null)}>
+      <AlertDialog open={blockedAlert !== null} onOpenChange={(open) => !open && setBlockedAlert(null)}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Max task limit reached</AlertDialogTitle>
-            <AlertDialogDescription>{limitAlert}</AlertDialogDescription>
+            <AlertDialogTitle>{blockedAlert?.title}</AlertDialogTitle>
+            <AlertDialogDescription>{blockedAlert?.description}</AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>Close</AlertDialogCancel>
             <AlertDialogAction
               onClick={() => {
-                setLimitAlert(null);
+                setBlockedAlert(null);
                 void navigate({ to: "/projects/$slug/settings", params: { slug: projectSlug } });
               }}
             >
@@ -98,24 +115,31 @@ export function KanbanBoard({ projectId, projectSlug, onOpenTask }: KanbanBoardP
       </AlertDialog>
 
       <LayoutGroup>
-        <div className="grid min-w-[1400px] grid-cols-7 gap-3 p-4 lg:p-5">
-          {groupTasksByStage(tasks).map(({ stage, tasks: inStage }) => (
-            <KanbanColumn key={stage} stage={stage} count={inStage.length}>
-              {inStage.length === 0 ? (
+        <div className="flex min-w-max gap-3 p-4 lg:p-5">
+          {columns.map((column) => (
+            <KanbanColumn
+              key={column.id}
+              id={column.id}
+              name={column.name}
+              kind={column.kind}
+              archived={column.archived}
+              count={column.tasks.length}
+            >
+              {column.tasks.length === 0 ? (
                 <p className="rounded-md border border-dashed border-border px-2 py-4 text-center text-[11px] text-muted-foreground">
                   No tasks
                 </p>
               ) : (
-                inStage.map((task) => (
+                column.tasks.map((task) => (
                   <TaskCard
                     key={task.id}
                     task={task}
                     start={
-                      task.stage === "TODO"
+                      task.stageKind === "TODO"
                         ? {
-                            availability: startAvailability(tasks, task, limit),
+                            availability: boardStartAvailability(tasks, task, limit, { projectArchived }),
                             onStart: () => start.mutate(task.id),
-                            onBlocked: openLimitAlert,
+                            onBlocked: (reason) => openBlockedAlert(reason, projectArchived),
                             pending: start.isPending && start.variables === task.id,
                           }
                         : undefined

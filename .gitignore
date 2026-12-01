@@ -6,6 +6,19 @@ dist/
 .env.meme
 *.log
 playwright-report/
+e2e/playwright-report/
 test-results/
+e2e/test-results/
 artifacts/
 PLAN.md
+sandbox/.build/
+.sdlc-run/
+
+# Terraform local state & vars (kept locally in repo dir only, never committed)
+infra/terraform/.terraform/
+infra/terraform/.terraform.lock.hcl
+infra/terraform/*.tfstate
+infra/terraform/*.tfstate.*
+infra/terraform/crash.log
+infra/terraform/*.tfvars
+!infra/terraform/terraform.tfvars.example

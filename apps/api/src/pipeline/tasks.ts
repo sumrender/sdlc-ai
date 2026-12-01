@@ -1,17 +1,50 @@
-import { and, asc, desc, eq, gte, ne, sql } from "drizzle-orm";
-import type { Agent, RunStatus, SecretMeta, Stage, TaskStatus } from "@sdlc-ai/shared";
-import { db } from "../db/index.js";
+import { and, asc, desc, eq, ne, notInArray, sql } from "drizzle-orm";
+import {
+  ProjectConfigV3Schema,
+  RunKindSchema,
+  TaskStageKindSchema,
+  type AgentRunCommandDto,
+  type AgentRunDto,
+  type ApprovalDto,
+  type ArtifactDto,
+  type DeploymentDto,
+  type DeployProvider,
+  type EventDto,
+  type EventType,
+  type ProjectConfigV3,
+  type QuestionDto,
+  type ReviewDto,
+  type RunKind,
+  type RunStatus,
+  type SecretMeta,
+  type TaskDetail,
+  type TaskStageKind,
+  type TaskStatus,
+  type TaskSummary,
+  type TestRunDto,
+  type TokenUsage,
+  EventTypeSchema,
+  DeployProviderSchema,
+} from "@sdlc-ai/shared";
+import { db, type Db } from "../db/index.js";
 import {
   agentRuns,
   approvals,
+  artifacts,
+  deployments,
+  events,
   projectSecrets,
   projects,
   questions,
   reviews,
   tasks,
   testRuns,
+  type AgentRunCommandRow,
   type AgentRunRow,
   type ApprovalRow,
+  type ArtifactRow,
+  type DeploymentRow,
+  type EventRow,
   type ProjectRow,
   type QuestionRow,
   type ReviewRow,
@@ -19,7 +52,14 @@ import {
   type TestRunRow,
 } from "../db/schema.js";
 import { HttpError } from "../errors.js";
-import { bus } from "../events/bus.js";
+import { bus, type EventBus } from "../events/bus.js";
+import { classifyPricingTier, computeCostUsd, getCachedModelPricing } from "../integrations/opencode-models.js";
+
+export type DbExecutor = Pick<Db, "select" | "insert" | "update" | "delete" | "execute">;
+
+export async function acquireTaskLock(tx: Pick<Db, "execute">, taskId: string): Promise<void> {
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${taskId}))`);
+}
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -27,8 +67,8 @@ export function isUuid(value: string): boolean {
   return UUID_RE.test(value);
 }
 
-export async function findProject(idOrSlug: string): Promise<ProjectRow | null> {
-  const [project] = await db
+export async function findProject(idOrSlug: string, database: DbExecutor = db): Promise<ProjectRow | null> {
+  const [project] = await database
     .select()
     .from(projects)
     .where(isUuid(idOrSlug) ? eq(projects.id, idOrSlug) : eq(projects.slug, idOrSlug))
@@ -36,21 +76,21 @@ export async function findProject(idOrSlug: string): Promise<ProjectRow | null> 
   return project ?? null;
 }
 
-export async function requireProject(idOrSlug: string): Promise<ProjectRow> {
-  const project = await findProject(idOrSlug);
+export async function requireProject(idOrSlug: string, database: DbExecutor = db): Promise<ProjectRow> {
+  const project = await findProject(idOrSlug, database);
   if (!project) throw new HttpError(404, `Project not found: ${idOrSlug}`);
   return project;
 }
 
-export async function listProjects(): Promise<ProjectRow[]> {
-  return db
+export async function listProjects(database: DbExecutor = db): Promise<ProjectRow[]> {
+  return database
     .select()
     .from(projects)
     .orderBy(sql`${projects.archivedAt} is not null`, asc(projects.createdAt));
 }
 
-export async function listProjectSecretsMeta(projectId: string): Promise<SecretMeta[]> {
-  const rows = await db
+export async function listProjectSecretsMeta(projectId: string, database: DbExecutor = db): Promise<SecretMeta[]> {
+  const rows = await database
     .select({
       name: projectSecrets.name,
       hint: projectSecrets.hint,
@@ -62,20 +102,25 @@ export async function listProjectSecretsMeta(projectId: string): Promise<SecretM
   return rows.map((r) => ({ name: r.name, hint: r.hint, updatedAt: r.updatedAt.toISOString() }));
 }
 
-export async function getTask(id: string): Promise<TaskRow | null> {
-  const [task] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
-  if (task) bus.bindTaskProject(task.id, task.projectId);
+export async function getTask(id: string, database: DbExecutor = db, eventBus: EventBus = bus): Promise<TaskRow | null> {
+  if (!isUuid(id)) return null;
+  const [task] = await database.select().from(tasks).where(eq(tasks.id, id)).limit(1);
+  if (task) eventBus.bindTaskProject(task.id, task.projectId);
   return task ?? null;
 }
 
-export async function requireTask(id: string): Promise<TaskRow> {
-  const task = await getTask(id);
+export async function requireTask(id: string, database: DbExecutor = db, eventBus: EventBus = bus): Promise<TaskRow> {
+  const task = await getTask(id, database, eventBus);
   if (!task) throw new HttpError(404, "Task not found");
   return task;
 }
 
-export async function updateTask(id: string, values: Partial<typeof tasks.$inferInsert>): Promise<TaskRow> {
-  const [row] = await db
+export async function updateTask(
+  id: string,
+  values: Partial<typeof tasks.$inferInsert>,
+  database: DbExecutor = db,
+): Promise<TaskRow> {
+  const [row] = await database
     .update(tasks)
     .set({ ...values, updatedAt: new Date() })
     .where(eq(tasks.id, id))
@@ -84,60 +129,212 @@ export async function updateTask(id: string, values: Partial<typeof tasks.$infer
   return row;
 }
 
-export async function setStatus(task: TaskRow, status: TaskStatus, payload: Record<string, unknown> = {}): Promise<TaskRow> {
+export async function setStatus(
+  task: TaskRow,
+  status: TaskStatus,
+  payload: Record<string, unknown> = {},
+  database: DbExecutor = db,
+  eventBus: EventBus = bus,
+): Promise<TaskRow> {
   if (task.status === status) return task;
-  const row = await updateTask(task.id, { status });
-  await bus.emit(task.id, "TASK_STATUS_CHANGED", { status, from: task.status, to: status, stage: task.stage, ...payload });
+  const now = new Date();
+  const [row] = await database
+    .update(tasks)
+    .set({ status, updatedAt: now })
+    .where(
+      and(
+        eq(tasks.id, task.id),
+        eq(tasks.stageId, task.stageId),
+        eq(tasks.stageVisit, task.stageVisit),
+        eq(tasks.status, task.status),
+      ),
+    )
+    .returning();
+  if (!row) {
+    return (await getTask(task.id, database, eventBus)) ?? task;
+  }
+  await eventBus.emit(
+    task.id,
+    "TASK_STATUS_CHANGED",
+    {
+      status,
+      from: task.status,
+      to: status,
+      stageId: task.stageId,
+      stageKind: task.stageKind,
+      stageVisit: task.stageVisit,
+      ...payload,
+    },
+    task.projectId,
+  );
   return row;
 }
 
-export async function transition(task: TaskRow, stage: Stage, status: TaskStatus): Promise<TaskRow> {
-  const row = await updateTask(task.id, { stage, status, stageEnteredAt: new Date(), error: null });
-  await bus.emit(task.id, "TASK_STAGE_CHANGED", { from: task.stage, to: stage, status });
+/**
+ * Atomically transitions `task` to `to` inside an existing transaction `tx`.
+ * Does NOT emit events — callers MUST call `emitStageTransitionEvents` AFTER `tx` commits
+ * to avoid FK self-deadlocks on `events.task_id -> tasks.id` and phantom events on rollback.
+ */
+export async function transitionStageInTx(
+  task: TaskRow,
+  to: { stageId: string; stageKind: TaskStageKind; stageVisit: number; status: TaskStatus },
+  extraPatch: Partial<typeof tasks.$inferInsert> = {},
+  tx: DbExecutor,
+  options?: { allowFromFailed?: boolean },
+): Promise<TaskRow | null> {
+  const now = new Date();
+  const statusCond = options?.allowFromFailed
+    ? eq(tasks.status, "FAILED")
+    : notInArray(tasks.status, ["FAILED", "COMPLETED"]);
+
+  const [row] = await tx
+    .update(tasks)
+    .set({
+      stageId: to.stageId,
+      stageKind: to.stageKind,
+      stageVisit: to.stageVisit,
+      status: to.status,
+      stageEnteredAt: now,
+      error: null,
+      ...extraPatch,
+      updatedAt: now,
+    })
+    .where(
+      and(
+        eq(tasks.id, task.id),
+        eq(tasks.stageId, task.stageId),
+        eq(tasks.stageVisit, task.stageVisit),
+        statusCond,
+      ),
+    )
+    .returning();
+
+  return row ?? null;
+}
+
+export async function transitionStageIfCurrent(
+  task: TaskRow,
+  to: { stageId: string; stageKind: TaskStageKind; stageVisit: number; status: TaskStatus },
+  extraPatch: Partial<typeof tasks.$inferInsert> = {},
+  database: DbExecutor = db,
+  eventBus: EventBus = bus,
+  options?: { allowFromFailed?: boolean; emitEvents?: boolean },
+): Promise<TaskRow | null> {
+  const row = await transitionStageInTx(task, to, extraPatch, database, options);
+  if (!row) return null;
+
+  if (options?.emitEvents !== false) {
+    await emitStageTransitionEvents(task, to, eventBus);
+  }
   return row;
 }
 
-export async function failTask(taskId: string, error: string): Promise<void> {
-  const task = await getTask(taskId);
-  if (!task || task.status === "FAILED" || task.status === "COMPLETED") return;
-  await updateTask(taskId, { status: "FAILED", error });
-  await bus.emit(taskId, "TASK_STATUS_CHANGED", { status: "FAILED", from: task.status, to: "FAILED", stage: task.stage });
-  await bus.emit(taskId, "TASK_FAILED", { stage: task.stage, error });
+export async function emitStageTransitionEvents(
+  fromTask: Pick<TaskRow, "id" | "projectId" | "stageId" | "stageKind">,
+  to: { stageId: string; stageKind: TaskStageKind; stageVisit: number; status: TaskStatus },
+  eventBus: EventBus = bus,
+): Promise<void> {
+  await eventBus.emit(
+    fromTask.id,
+    "TASK_STAGE_CHANGED",
+    {
+      fromStageId: fromTask.stageId,
+      fromStageKind: TaskStageKindSchema.parse(fromTask.stageKind),
+      toStageId: to.stageId,
+      toStageKind: to.stageKind,
+      stageVisit: to.stageVisit,
+      status: to.status,
+    },
+    fromTask.projectId,
+  );
+  if (to.stageKind !== "TODO" && to.stageKind !== "DONE") {
+    await eventBus.emit(
+      fromTask.id,
+      "STAGE_ENTERED",
+      {
+        stageId: to.stageId,
+        stageKind: to.stageKind,
+        stageVisit: to.stageVisit,
+      },
+      fromTask.projectId,
+    );
+  }
 }
 
-export async function getAgentRun(id: string): Promise<AgentRunRow | null> {
-  const [run] = await db.select().from(agentRuns).where(eq(agentRuns.id, id)).limit(1);
-  return run ?? null;
+export async function transitionStage(
+  task: TaskRow,
+  to: { stageId: string; stageKind: TaskStageKind; stageVisit: number; status: TaskStatus },
+  extraPatch: Partial<typeof tasks.$inferInsert> = {},
+  database: DbExecutor = db,
+  eventBus: EventBus = bus,
+): Promise<TaskRow> {
+  const row = await transitionStageIfCurrent(task, to, extraPatch, database, eventBus, {
+    allowFromFailed: task.status === "FAILED",
+  });
+  if (!row) {
+    throw new HttpError(409, `Task "${task.id}" already moved out of ${task.stageId} (${task.status})`);
+  }
+  return row;
 }
 
-export const isActiveRun = (status: RunStatus) => status === "QUEUED" || status === "RUNNING";
-export const isFailedRun = (status: RunStatus) => status === "FAILED" || status === "TIMED_OUT";
+export async function failTask(
+  taskId: string,
+  error: string,
+  database: DbExecutor = db,
+  eventBus: EventBus = bus,
+  expected?: { stageId: string; stageVisit: number },
+): Promise<TaskRow | null> {
+  if (!isUuid(taskId)) return null;
+  const now = new Date();
+  const conditions = [eq(tasks.id, taskId), notInArray(tasks.status, ["FAILED", "COMPLETED"])];
+  if (expected) {
+    conditions.push(eq(tasks.stageId, expected.stageId), eq(tasks.stageVisit, expected.stageVisit));
+  }
+  const [prev] = await database.select().from(tasks).where(and(...conditions)).limit(1);
+  if (!prev) return null;
 
-export async function latestAgentRun(taskId: string, agent: Agent, since: Date): Promise<AgentRunRow | null> {
-  const [run] = await db
-    .select()
-    .from(agentRuns)
-    .where(and(eq(agentRuns.taskId, taskId), eq(agentRuns.agent, agent), gte(agentRuns.createdAt, since), ne(agentRuns.status, "CANCELLED")))
-    .orderBy(desc(agentRuns.createdAt))
-    .limit(1);
-  return run ?? null;
+  const [updated] = await database
+    .update(tasks)
+    .set({ status: "FAILED", error, updatedAt: now })
+    .where(and(...conditions, eq(tasks.stageId, prev.stageId), eq(tasks.stageVisit, prev.stageVisit)))
+    .returning();
+  if (!updated) return null;
+
+  eventBus.bindTaskProject(updated.id, updated.projectId);
+  await eventBus.emit(
+    taskId,
+    "TASK_STATUS_CHANGED",
+    {
+      status: "FAILED",
+      from: prev.status,
+      to: "FAILED",
+      stageId: prev.stageId,
+      stageKind: prev.stageKind,
+      stageVisit: prev.stageVisit,
+    },
+    prev.projectId,
+  );
+  await eventBus.emit(
+    taskId,
+    "TASK_FAILED",
+    {
+      stageId: prev.stageId,
+      stageKind: prev.stageKind,
+      stageVisit: prev.stageVisit,
+      error,
+    },
+    prev.projectId,
+  );
+  return updated;
 }
 
-export async function latestTestRun(taskId: string, since?: Date): Promise<TestRunRow | null> {
-  const conditions = [eq(testRuns.taskId, taskId), ne(testRuns.status, "CANCELLED")];
-  if (since) conditions.push(gte(testRuns.createdAt, since));
-  const [run] = await db
-    .select()
-    .from(testRuns)
-    .where(and(...conditions))
-    .orderBy(desc(testRuns.createdAt))
-    .limit(1);
-  return run ?? null;
-}
+export const isActiveRun = (status: RunStatus): boolean =>
+  status === "QUEUED" || status === "RUNNING" || status === "PAUSED";
+export const isFailedRun = (status: RunStatus): boolean => status === "FAILED" || status === "TIMED_OUT";
 
 /** Next 1-based attempt number, counting CANCELLED runs so restarts never reuse "attempt 1". */
-export async function nextTestAttempt(taskId: string): Promise<number> {
-  const [row] = await db
+export async function nextTestAttempt(taskId: string, database: DbExecutor = db): Promise<number> {
+  const [row] = await database
     .select({ attempt: testRuns.attempt })
     .from(testRuns)
     .where(eq(testRuns.taskId, taskId))
@@ -146,9 +343,13 @@ export async function nextTestAttempt(taskId: string): Promise<number> {
   return (row?.attempt ?? 0) + 1;
 }
 
-/** Next 1-based attempt number for an agent, counting CANCELLED runs. */
-export async function nextAgentAttempt(taskId: string, agent: Agent): Promise<number> {
-  const [row] = await db
+/** Next 1-based attempt number for an agent kind, counting CANCELLED runs. */
+export async function nextAgentAttempt(
+  taskId: string,
+  agent: RunKind,
+  database: DbExecutor = db,
+): Promise<number> {
+  const [row] = await database
     .select({ attempt: agentRuns.attempt })
     .from(agentRuns)
     .where(and(eq(agentRuns.taskId, taskId), eq(agentRuns.agent, agent)))
@@ -157,42 +358,110 @@ export async function nextAgentAttempt(taskId: string, agent: Agent): Promise<nu
   return (row?.attempt ?? 0) + 1;
 }
 
-export async function pendingQuestion(taskId: string, since: Date): Promise<QuestionRow | null> {
-  const [q] = await db
-    .select()
-    .from(questions)
-    .where(and(eq(questions.taskId, taskId), eq(questions.status, "PENDING"), gte(questions.createdAt, since)))
-    .orderBy(desc(questions.createdAt))
-    .limit(1);
-  return q ?? null;
+/** Computes the next 1-based `stageVisit` for `(taskId, stageId)` across all stage-scoped tables. */
+export async function nextStageVisit(
+  taskId: string,
+  stageId: string,
+  database: DbExecutor = db,
+): Promise<number> {
+  const [aRow, tRow, apRow, qRow, dRow] = await Promise.all([
+    database
+      .select({ v: agentRuns.stageVisit })
+      .from(agentRuns)
+      .where(and(eq(agentRuns.taskId, taskId), eq(agentRuns.stageId, stageId)))
+      .orderBy(desc(agentRuns.stageVisit))
+      .limit(1),
+    database
+      .select({ v: testRuns.stageVisit })
+      .from(testRuns)
+      .where(and(eq(testRuns.taskId, taskId), eq(testRuns.stageId, stageId)))
+      .orderBy(desc(testRuns.stageVisit))
+      .limit(1),
+    database
+      .select({ v: approvals.stageVisit })
+      .from(approvals)
+      .where(and(eq(approvals.taskId, taskId), eq(approvals.stageId, stageId)))
+      .orderBy(desc(approvals.stageVisit))
+      .limit(1),
+    database
+      .select({ v: questions.stageVisit })
+      .from(questions)
+      .where(and(eq(questions.taskId, taskId), eq(questions.stageId, stageId)))
+      .orderBy(desc(questions.stageVisit))
+      .limit(1),
+    database
+      .select({ v: deployments.stageVisit })
+      .from(deployments)
+      .where(and(eq(deployments.taskId, taskId), eq(deployments.stageId, stageId)))
+      .orderBy(desc(deployments.stageVisit))
+      .limit(1),
+  ]);
+  const maxVisit = Math.max(
+    aRow[0]?.v ?? 0,
+    tRow[0]?.v ?? 0,
+    apRow[0]?.v ?? 0,
+    qRow[0]?.v ?? 0,
+    dRow[0]?.v ?? 0,
+  );
+  return maxVisit + 1;
 }
 
-export async function answeredQuestion(taskId: string, since: Date): Promise<QuestionRow | null> {
-  const [q] = await db
-    .select()
-    .from(questions)
-    .where(and(eq(questions.taskId, taskId), eq(questions.status, "ANSWERED"), gte(questions.createdAt, since)))
-    .orderBy(desc(questions.createdAt))
+/**
+ * Queries `reviews` belonging to the task's latest `AGENT_REVIEW` `(stageId, stageVisit)`.
+ * Fixes the v2 `reviewsSince(task.stageEnteredAt)` bug where entering `HUMAN_REVIEW`
+ * pushed `stageEnteredAt` past the `AGENT_REVIEW` reviews' `createdAt`.
+ */
+export async function reviewsForLatestReviewCycle(
+  taskId: string,
+  database: DbExecutor = db,
+): Promise<ReviewRow[]> {
+  const [latestReviewerRun] = await database
+    .select({
+      stageId: agentRuns.stageId,
+      stageVisit: agentRuns.stageVisit,
+    })
+    .from(agentRuns)
+    .where(and(eq(agentRuns.taskId, taskId), eq(agentRuns.agent, "REVIEWER"), ne(agentRuns.status, "CANCELLED")))
+    .orderBy(desc(agentRuns.createdAt))
     .limit(1);
-  return q ?? null;
-}
 
-export async function reviewsSince(taskId: string, since: Date): Promise<ReviewRow[]> {
-  return db
+  if (latestReviewerRun) {
+    return database
+      .select()
+      .from(reviews)
+      .where(
+        and(
+          eq(reviews.taskId, taskId),
+          eq(reviews.stageId, latestReviewerRun.stageId),
+          eq(reviews.stageVisit, latestReviewerRun.stageVisit),
+        ),
+      )
+      .orderBy(asc(reviews.createdAt));
+  }
+
+  const [latestReview] = await database
+    .select({
+      stageId: reviews.stageId,
+      stageVisit: reviews.stageVisit,
+    })
+    .from(reviews)
+    .where(eq(reviews.taskId, taskId))
+    .orderBy(desc(reviews.createdAt))
+    .limit(1);
+
+  if (!latestReview) return [];
+
+  return database
     .select()
     .from(reviews)
-    .where(and(eq(reviews.taskId, taskId), gte(reviews.createdAt, since)))
-    .orderBy(desc(reviews.createdAt));
-}
-
-export async function latestApproval(taskId: string, since: Date): Promise<ApprovalRow | null> {
-  const [a] = await db
-    .select()
-    .from(approvals)
-    .where(and(eq(approvals.taskId, taskId), gte(approvals.createdAt, since)))
-    .orderBy(desc(approvals.createdAt))
-    .limit(1);
-  return a ?? null;
+    .where(
+      and(
+        eq(reviews.taskId, taskId),
+        eq(reviews.stageId, latestReview.stageId),
+        eq(reviews.stageVisit, latestReview.stageVisit),
+      ),
+    )
+    .orderBy(asc(reviews.createdAt));
 }
 
 export function slugify(input: string): string {
@@ -207,4 +476,279 @@ export function slugify(input: string): string {
 
 export function tail(text: string, max: number): string {
   return text.length > max ? `…(truncated)…\n${text.slice(-max)}` : text;
+}
+
+// ---- DTO Mappers ------------------------------------------------------------
+
+export function toTaskSummary(row: TaskRow): TaskSummary {
+  return {
+    id: row.id,
+    projectId: row.projectId,
+    title: row.title,
+    description: row.description,
+    stageId: row.stageId,
+    stageKind: TaskStageKindSchema.parse(row.stageKind),
+    stageVisit: row.stageVisit,
+    status: row.status,
+    rejectCounts: row.rejectCounts ?? {},
+    plan: row.plan,
+    issueNumber: row.issueNumber,
+    issueUrl: row.issueUrl,
+    branchName: row.branchName,
+    pullRequestNumber: row.pullRequestNumber,
+    pullRequestUrl: row.pullRequestUrl,
+    mergedCommitSha: row.mergedCommitSha,
+    pendingFeedback: row.pendingFeedback,
+    error: row.error,
+    configHash: row.configHash,
+    stageEnteredAt: row.stageEnteredAt.toISOString(),
+    createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString(),
+  };
+}
+
+export function reconcileAgentRunUsage(
+  row: Pick<
+    AgentRunRow,
+    | "model"
+    | "inputTokens"
+    | "outputTokens"
+    | "reasoningTokens"
+    | "cacheReadTokens"
+    | "cacheWriteTokens"
+    | "proxyInputTokens"
+    | "proxyOutputTokens"
+    | "proxyReasoningTokens"
+    | "proxyCacheReadTokens"
+    | "proxyCacheWriteTokens"
+    | "costUsd"
+    | "pricingTier"
+  >,
+): TokenUsage {
+  const inputTokens = Math.max(row.inputTokens, row.proxyInputTokens);
+  const outputTokens = Math.max(row.outputTokens, row.proxyOutputTokens);
+  const reasoningTokens = Math.max(row.reasoningTokens, row.proxyReasoningTokens);
+  const cacheReadTokens = Math.max(row.cacheReadTokens, row.proxyCacheReadTokens);
+  const cacheWriteTokens = Math.max(row.cacheWriteTokens, row.proxyCacheWriteTokens);
+  const pricingTier = row.pricingTier ?? classifyPricingTier(row.model);
+  const computedCost = computeCostUsd(
+    { inputTokens, outputTokens, reasoningTokens, cacheReadTokens, cacheWriteTokens },
+    getCachedModelPricing(row.model),
+    pricingTier,
+  );
+  const costUsd = pricingTier === "free" ? 0 : pricingTier === "go" ? null : (computedCost ?? row.costUsd ?? null);
+  return {
+    inputTokens,
+    outputTokens,
+    reasoningTokens,
+    cacheReadTokens,
+    cacheWriteTokens,
+    costUsd,
+    pricingTier,
+  };
+}
+
+export function toAgentRunDto(row: AgentRunRow): AgentRunDto {
+  const usage = reconcileAgentRunUsage(row);
+  return {
+    id: row.id,
+    taskId: row.taskId,
+    stageId: row.stageId,
+    stageVisit: row.stageVisit,
+    agent: RunKindSchema.parse(row.agent),
+    reviewerId: row.reviewerId,
+    componentId: row.componentId,
+    status: row.status,
+    controlState: row.controlState,
+    pausedAt: row.pausedAt ? row.pausedAt.toISOString() : null,
+    totalPausedMs: row.totalPausedMs,
+    attempt: row.attempt,
+    opencodeSessionId: row.opencodeSessionId,
+    model: row.model,
+    executionRef: row.executionRef,
+    inputTokens: usage.inputTokens,
+    outputTokens: usage.outputTokens,
+    reasoningTokens: usage.reasoningTokens,
+    cacheReadTokens: usage.cacheReadTokens,
+    cacheWriteTokens: usage.cacheWriteTokens,
+    costUsd: usage.costUsd,
+    pricingTier: usage.pricingTier,
+    startedAt: row.startedAt ? row.startedAt.toISOString() : null,
+    completedAt: row.completedAt ? row.completedAt.toISOString() : null,
+    exitCode: row.exitCode,
+    error: row.error,
+    createdAt: row.createdAt.toISOString(),
+  };
+}
+
+export function toAgentRunCommandDto(row: AgentRunCommandRow): AgentRunCommandDto {
+  return {
+    id: row.id,
+    agentRunId: row.agentRunId,
+    taskId: row.taskId,
+    seq: row.seq,
+    kind: row.kind,
+    message: row.message,
+    status: row.status,
+    createdAt: row.createdAt.toISOString(),
+    ackedAt: row.ackedAt ? row.ackedAt.toISOString() : null,
+    appliedAt: row.appliedAt ? row.appliedAt.toISOString() : null,
+  };
+}
+
+export function toTestRunDto(row: TestRunRow): TestRunDto {
+  return {
+    id: row.id,
+    taskId: row.taskId,
+    stageId: row.stageId,
+    stageVisit: row.stageVisit,
+    componentId: row.componentId,
+    command: row.command,
+    status: row.status,
+    attempt: row.attempt,
+    executionRef: row.executionRef,
+    exitCode: row.exitCode,
+    passed: row.passed,
+    failed: row.failed,
+    skipped: row.skipped,
+    durationMs: row.durationMs,
+    summaryMarkdown: row.summaryMarkdown,
+    error: row.error,
+    coverageChecked: row.coverageChecked,
+    generatedSpecPath: row.generatedSpecPath,
+    startedAt: row.startedAt ? row.startedAt.toISOString() : null,
+    completedAt: row.completedAt ? row.completedAt.toISOString() : null,
+    createdAt: row.createdAt.toISOString(),
+  };
+}
+
+export function toQuestionDto(row: QuestionRow): QuestionDto {
+  return {
+    id: row.id,
+    taskId: row.taskId,
+    stageId: row.stageId,
+    stageVisit: row.stageVisit,
+    agentRunId: row.agentRunId,
+    text: row.text,
+    options: row.options,
+    status: row.status,
+    answer: row.answer,
+    createdAt: row.createdAt.toISOString(),
+    answeredAt: row.answeredAt ? row.answeredAt.toISOString() : null,
+  };
+}
+
+export function toReviewDto(row: ReviewRow): ReviewDto {
+  return {
+    id: row.id,
+    taskId: row.taskId,
+    stageId: row.stageId,
+    stageVisit: row.stageVisit,
+    agentRunId: row.agentRunId,
+    reviewerId: row.reviewerId,
+    verdict: row.verdict,
+    findings: row.findings,
+    humanDecision: row.humanDecision,
+    humanComment: row.humanComment,
+    humanDecidedAt: row.humanDecidedAt ? row.humanDecidedAt.toISOString() : null,
+    humanEdited: row.humanEdited,
+    originalVerdict: row.originalVerdict,
+    originalFindings: row.originalFindings,
+    createdAt: row.createdAt.toISOString(),
+  };
+}
+
+export function toApprovalDto(row: ApprovalRow): ApprovalDto {
+  return {
+    id: row.id,
+    taskId: row.taskId,
+    stageId: row.stageId,
+    stageVisit: row.stageVisit,
+    status: row.status,
+    feedback: row.feedback,
+    createdAt: row.createdAt.toISOString(),
+    decidedAt: row.decidedAt ? row.decidedAt.toISOString() : null,
+  };
+}
+
+export function toDeploymentDto(row: DeploymentRow): DeploymentDto {
+  const provider: DeployProvider = DeployProviderSchema.parse(row.provider);
+  return {
+    id: row.id,
+    taskId: row.taskId,
+    stageId: row.stageId,
+    stageVisit: row.stageVisit,
+    targetId: row.targetId,
+    componentId: row.componentId,
+    provider,
+    commitSha: row.commitSha,
+    providerRef: row.providerRef,
+    status: row.status,
+    url: row.url,
+    error: row.error,
+    lastPolledAt: row.lastPolledAt ? row.lastPolledAt.toISOString() : null,
+    createdAt: row.createdAt.toISOString(),
+  };
+}
+
+export function toArtifactDto(row: ArtifactRow): ArtifactDto {
+  return {
+    id: row.id,
+    taskId: row.taskId,
+    stageId: row.stageId,
+    agentRunId: row.agentRunId,
+    testRunId: row.testRunId,
+    type: row.type,
+    name: row.name,
+    storageKey: row.storageKey,
+    contentType: row.contentType,
+    sizeBytes: row.sizeBytes,
+    createdAt: row.createdAt.toISOString(),
+  };
+}
+
+export function toEventDto(row: EventRow): EventDto {
+  const type: EventType = EventTypeSchema.parse(row.type);
+  return {
+    id: row.id,
+    taskId: row.taskId,
+    type,
+    payload: row.payload,
+    createdAt: row.createdAt.toISOString(),
+  };
+}
+
+export function parseSnapshotConfig(raw: ProjectConfigV3 | null): ProjectConfigV3 | null {
+  if (!raw) return null;
+  const parsed = ProjectConfigV3Schema.safeParse(raw);
+  return parsed.success ? parsed.data : null;
+}
+
+export function buildTaskDetailDto(
+  task: TaskRow,
+  relations: {
+    agentRuns: AgentRunRow[];
+    runCommands?: AgentRunCommandRow[];
+    testRuns: TestRunRow[];
+    questions: QuestionRow[];
+    reviews: ReviewRow[];
+    approvals: ApprovalRow[];
+    deployments: DeploymentRow[];
+    artifacts: ArtifactRow[];
+    events: EventRow[];
+  },
+): TaskDetail {
+  return {
+    ...toTaskSummary(task),
+    configSnapshot: parseSnapshotConfig(task.configSnapshot),
+    agentRuns: relations.agentRuns.map(toAgentRunDto),
+    runCommands: (relations.runCommands ?? []).map(toAgentRunCommandDto),
+    testRuns: relations.testRuns.map(toTestRunDto),
+    questions: relations.questions.map(toQuestionDto),
+    reviews: relations.reviews.map(toReviewDto),
+    approvals: relations.approvals.map(toApprovalDto),
+    deployments: relations.deployments.map(toDeploymentDto),
+    artifacts: relations.artifacts.map(toArtifactDto),
+    events: relations.events.map(toEventDto),
+  };
 }

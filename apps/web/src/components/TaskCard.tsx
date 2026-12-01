@@ -1,34 +1,36 @@
 import { motion } from "motion/react";
-import { Loader2, MessageCircleQuestion, ShieldCheck } from "lucide-react";
-import type { Agent, BoardTask } from "@sdlc-ai/shared";
+import { Loader2, MessageCircleQuestion, PauseCircle, ShieldCheck } from "lucide-react";
+import type { ActionAvailability, BoardTask } from "@sdlc-ai/shared";
 import { Button } from "~/components/ui/button";
+import { RUN_KIND_LABEL } from "~/lib/task-detail";
 import { cn } from "~/lib/utils";
-import type { StartAvailability } from "~/lib/board";
 import { StatusBadge } from "./StatusBadge";
-
-export const AGENT_LABEL: Record<Agent, string> = {
-  PLANNER: "Planner",
-  DEVELOPER: "Developer",
-  E2E_TEST_WRITER: "E2E Test Writer",
-  REVIEWER_FRONTEND: "Frontend Reviewer",
-  REVIEWER_BACKEND: "Backend Reviewer",
-};
 
 export interface TaskCardProps {
   task: BoardTask;
   /** Present only for TODO cards. Blocked starts stay clickable so the board can explain the limit in an alert. */
-  start?: { availability: StartAvailability; onStart: () => void; onBlocked: (reason: string) => void; pending: boolean };
+  start?: { availability: ActionAvailability; onStart: () => void; onBlocked: (reason: string) => void; pending: boolean };
   /** Fallback when no onOpen is provided; the board always passes onOpen so every card opens its detail page. */
   onOpenPending?: () => void;
   /** Opens the Task detail page; used for every card in every stage and status. */
   onOpen?: () => void;
 }
 
+function activeRunSummary(task: BoardTask): string | null {
+  if (!task.activeRunKind) return null;
+  const base = RUN_KIND_LABEL[task.activeRunKind];
+  if (task.activeReviewerId) return `${base} · ${task.activeReviewerId}`;
+  if (task.activeComponentId) return `${base} · ${task.activeComponentId}`;
+  return base;
+}
+
 export function TaskCard({ task, start, onOpenPending, onOpen }: TaskCardProps) {
   const waiting = task.status === "WAITING";
+  const paused = task.status === "PAUSED";
   const titleId = `task-${task.id}-title`;
   const activate = onOpen ?? onOpenPending;
   const clickable = Boolean(activate);
+  const runSummary = task.status === "RUNNING" || paused ? activeRunSummary(task) : null;
 
   return (
     <motion.article
@@ -40,6 +42,8 @@ export function TaskCard({ task, start, onOpenPending, onOpen }: TaskCardProps) 
       transition={{ type: "spring", stiffness: 400, damping: 32 }}
       aria-labelledby={titleId}
       data-status={task.status}
+      data-stage-id={task.stageId}
+      data-testid={`task-card-${task.id}`}
       draggable={false}
       onClick={activate}
       onKeyDown={
@@ -59,6 +63,7 @@ export function TaskCard({ task, start, onOpenPending, onOpen }: TaskCardProps) 
         "select-none rounded-lg border border-border bg-card p-3 text-card-foreground",
         clickable && "cursor-pointer hover:border-input hover:bg-secondary/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
         waiting && "border-amber-300 bg-amber-50/60 hover:bg-amber-50 focus-visible:ring-amber-400",
+        paused && "border-amber-300 bg-amber-50/40 hover:bg-amber-50/70 focus-visible:ring-amber-400",
         task.status === "FAILED" && "border-red-300",
       )}
     >
@@ -69,10 +74,17 @@ export function TaskCard({ task, start, onOpenPending, onOpen }: TaskCardProps) 
         <StatusBadge status={task.status} />
       </div>
 
-      {task.status === "RUNNING" && task.activeAgent && (
+      {runSummary && !paused && (
         <p className="mt-2 flex items-center gap-1.5 text-xs text-blue-700">
           <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
-          <span>{AGENT_LABEL[task.activeAgent]}</span>
+          <span className="truncate">{runSummary}</span>
+        </p>
+      )}
+
+      {paused && (
+        <p className="mt-2 flex items-center gap-1.5 text-xs font-medium text-amber-700">
+          <PauseCircle className="h-3.5 w-3.5" aria-hidden />
+          <span className="truncate">{runSummary ? `Paused · ${runSummary}` : "Paused"}</span>
         </p>
       )}
 

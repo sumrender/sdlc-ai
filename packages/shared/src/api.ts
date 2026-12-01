@@ -1,77 +1,133 @@
 import { z } from "zod";
 import {
-  FindingSchema,
-  HumanReviewDecisionSchema,
+  DEFAULT_MAX_CONCURRENT_TASKS,
   MaxConcurrentTasksSchema,
-  ProjectSchema,
+  ProjectConfigV3Schema,
+  ProjectSlugSchema,
+  RepositorySchema,
   SecretMetaSchema,
+  SecretsWriteMapSchema,
+} from "./config";
+import {
+  FindingSchema,
+  GitHubWorkflowSummarySchema,
+  HumanReviewDecisionSchema,
+  ProjectDetailSchema,
+  TaskStageKindSchema,
   VerdictSchema,
 } from "./domain";
-import { ProjectManifestSchema } from "./manifest";
 
-export const CreateTaskInputSchema = z.object({
-  projectId: z.string().min(1),
-  title: z.string().trim().min(1).max(200).optional(),
-  description: z.string().trim().max(10_000).default(""),
-  issueRef: z.string().trim().min(1).max(300).optional(),
-  pullRef: z.string().trim().min(1).max(300).optional(),
-  force: z.boolean().optional(),
-}).refine((v) => v.title || v.issueRef || v.pullRef, { message: "title or issueRef/pullRef is required" });
-export type CreateTaskInput = z.infer<typeof CreateTaskInputSchema>;
+export const CreateProjectSchema = z.object({
+  slug: ProjectSlugSchema.optional(),
+  name: z.string().trim().min(1).max(120).optional(),
+  repository: RepositorySchema,
+  config: ProjectConfigV3Schema,
+  maxConcurrentTasks: MaxConcurrentTasksSchema.default(DEFAULT_MAX_CONCURRENT_TASKS),
+  secrets: SecretsWriteMapSchema.optional(),
+});
+export type CreateProjectInput = z.output<typeof CreateProjectSchema>;
+export type CreateProjectInputRaw = z.input<typeof CreateProjectSchema>;
 
-export const AnswerQuestionInputSchema = z.object({
+export const UpdateProjectSchema = z.object({
+  name: z.string().trim().min(1).max(120).optional(),
+  repository: RepositorySchema.optional(),
+  config: ProjectConfigV3Schema.optional(),
+  maxConcurrentTasks: MaxConcurrentTasksSchema.optional(),
+  secrets: SecretsWriteMapSchema.optional(),
+});
+export type UpdateProjectInput = z.output<typeof UpdateProjectSchema>;
+export type UpdateProjectInputRaw = z.input<typeof UpdateProjectSchema>;
+
+export const InspectRepoSchema = z.object({
+  owner: z.string().trim().min(1),
+  repo: z.string().trim().min(1),
+  branch: z.string().trim().min(1).optional(),
+  token: z.string().trim().min(1).optional(),
+  projectId: z.string().trim().min(1).optional(),
+});
+export type InspectRepoInput = z.infer<typeof InspectRepoSchema>;
+
+export const InspectRepoResultSchema = z.object({
+  detectedPresetId: z.string().nullable(),
+  suggestedConfig: ProjectConfigV3Schema,
+  filesSampled: z.array(z.string()),
+  notes: z.array(z.string()).default([]),
+});
+export type InspectRepoResult = z.infer<typeof InspectRepoResultSchema>;
+
+export const CreateTaskSchema = z
+  .object({
+    projectId: z.string().min(1),
+    title: z.string().trim().min(1).max(200).optional(),
+    description: z.string().trim().max(10_000).default(""),
+    issueRef: z.string().trim().min(1).max(300).optional(),
+    pullRef: z.string().trim().min(1).max(300).optional(),
+    force: z.boolean().optional(),
+  })
+  .refine((v) => v.title || v.issueRef || v.pullRef, {
+    message: "title or issueRef/pullRef is required",
+  });
+export type CreateTaskInput = z.infer<typeof CreateTaskSchema>;
+
+export const AnswerQuestionSchema = z.object({
   answer: z.string().trim().min(1).max(4_000),
 });
-export type AnswerQuestionInput = z.infer<typeof AnswerQuestionInputSchema>;
+export type AnswerQuestionInput = z.infer<typeof AnswerQuestionSchema>;
 
-export const DecideApprovalInputSchema = z.discriminatedUnion("decision", [
+export const HumanReviewSchema = z.discriminatedUnion("decision", [
   z.object({ decision: z.literal("APPROVED") }),
   z.object({ decision: z.literal("REJECTED"), feedback: z.string().trim().min(1).max(10_000) }),
 ]);
-export type DecideApprovalInput = z.infer<typeof DecideApprovalInputSchema>;
+export type HumanReviewInput = z.infer<typeof HumanReviewSchema>;
 
 /**
  * Human moderation of a single agent Review. ACCEPTED means "valid, keep it"
  * (optional insights comment); REJECTED means "invalid, ignore it" (comment
  * required so anyone opening the Task sees why). Does not move the Task.
  */
-export const DecideReviewInputSchema = z.object({
-  decision: HumanReviewDecisionSchema,
-  comment: z.string().trim().max(4_000).default(""),
-}).refine((v) => v.decision !== "REJECTED" || v.comment.length > 0, {
-  message: "A comment is required when marking a review invalid.",
-  path: ["comment"],
-});
-export type DecideReviewInput = z.infer<typeof DecideReviewInputSchema>;
+export const DecideReviewSchema = z
+  .object({
+    decision: HumanReviewDecisionSchema,
+    comment: z.string().trim().max(4_000).default(""),
+  })
+  .refine((v) => v.decision !== "REJECTED" || v.comment.length > 0, {
+    message: "A comment is required when marking a review invalid.",
+    path: ["comment"],
+  });
+export type DecideReviewInput = z.infer<typeof DecideReviewSchema>;
 
 /** Curate a Review before sending it back: overwrite verdict and/or findings. */
-export const UpdateReviewInputSchema = z.object({
-  verdict: VerdictSchema.optional(),
-  findings: z.array(FindingSchema).max(100).optional(),
-}).refine((v) => v.verdict !== undefined || v.findings !== undefined, { message: "verdict or findings is required" });
-export type UpdateReviewInput = z.infer<typeof UpdateReviewInputSchema>;
+export const UpdateReviewSchema = z
+  .object({
+    verdict: VerdictSchema.optional(),
+    findings: z.array(FindingSchema).max(100).optional(),
+  })
+  .refine((v) => v.verdict !== undefined || v.findings !== undefined, {
+    message: "verdict or findings is required",
+  });
+export type UpdateReviewInput = z.infer<typeof UpdateReviewSchema>;
 
 /**
  * Send one (possibly edited) Review back to the Developer. Applies the given
  * verdict/findings first when present, then rejects the pending Approval with
- * only this Review's findings plus the comment and moves to DEVELOPMENT.
+ * only this Review's findings plus the comment and moves back to DEVELOPMENT.
  */
-export const SendReviewBackInputSchema = z.object({
+export const SendReviewBackSchema = z.object({
   comment: z.string().trim().max(10_000).default(""),
   verdict: VerdictSchema.optional(),
   findings: z.array(FindingSchema).max(100).optional(),
 });
-export type SendReviewBackInput = z.infer<typeof SendReviewBackInputSchema>;
+export type SendReviewBackInput = z.infer<typeof SendReviewBackSchema>;
 
 /**
  * Body of DELETE /tasks/:id. Deleting a Task also stops it when runs are live;
  * these flags additionally close the Task's GitHub issue and/or pull request.
  */
-export const DeleteTaskInputSchema = z.object({
+export const DeleteTaskSchema = z.object({
   closeIssue: z.boolean().optional(),
   closePullRequest: z.boolean().optional(),
 });
-export type DeleteTaskInput = z.infer<typeof DeleteTaskInputSchema>;
+export type DeleteTaskInput = z.infer<typeof DeleteTaskSchema>;
 
 /** Response of DELETE /tasks/:id: the removed Task plus how much GitHub cleanup happened. */
 export const DeleteTaskResultSchema = z.object({
@@ -82,11 +138,22 @@ export const DeleteTaskResultSchema = z.object({
 });
 export type DeleteTaskResult = z.infer<typeof DeleteTaskResultSchema>;
 
-export const DEMO_TASK = {
-  title: "Show the template count in the gallery header",
-  description:
-    "Display the total number of available templates in the gallery page header so users can see how many templates exist at a glance.",
-} as const;
+export const PauseTaskSchema = z.object({
+  agentRunId: z.string().min(1).optional(),
+});
+export type PauseTaskInput = z.infer<typeof PauseTaskSchema>;
+
+export const ResumeTaskSchema = z.object({
+  agentRunId: z.string().min(1).optional(),
+});
+export type ResumeTaskInput = z.infer<typeof ResumeTaskSchema>;
+
+export const SteerTaskSchema = z.object({
+  message: z.string().trim().min(1).max(4_000),
+  agentRunId: z.string().min(1).optional(),
+  pauseFirst: z.boolean().optional(),
+});
+export type SteerTaskInput = z.infer<typeof SteerTaskSchema>;
 
 export const ApiErrorSchema = z.object({
   error: z.string(),
@@ -94,19 +161,72 @@ export const ApiErrorSchema = z.object({
 });
 export type ApiError = z.infer<typeof ApiErrorSchema>;
 
-export const ResetDemoResultSchema = z.object({
-  tasksDeleted: z.number().int(),
-  issuesClosed: z.number().int(),
-  pullRequestsClosed: z.number().int(),
-  branchesDeleted: z.number().int(),
-});
-export type ResetDemoResult = z.infer<typeof ResetDemoResultSchema>;
+export const ModelTierSchema = z.enum(["go", "free", "paid"]);
+export type ModelTier = z.infer<typeof ModelTierSchema>;
 
-export const UpdateProjectSettingsInputSchema = z.object({
-  maxConcurrentTasks: MaxConcurrentTasksSchema.optional(),
-  reuseSandbox: z.boolean().optional(),
+export const ModelCostRatesSchema = z.object({
+  input: z.number().nonnegative().optional(),
+  output: z.number().nonnegative().optional(),
+  cache: z
+    .object({
+      read: z.number().nonnegative().optional(),
+      write: z.number().nonnegative().optional(),
+    })
+    .optional(),
 });
-export type UpdateProjectSettingsInput = z.infer<typeof UpdateProjectSettingsInputSchema>;
+export type ModelCostRates = z.infer<typeof ModelCostRatesSchema>;
+
+export const ModelCostSchema = ModelCostRatesSchema.extend({
+  overrides: z.record(ModelCostRatesSchema).optional(),
+});
+export type ModelCost = z.infer<typeof ModelCostSchema>;
+
+export const AvailableModelSchema = z.object({
+  id: z.string(),
+  rawId: z.string(),
+  provider: z.string(),
+  label: z.string(),
+  free: z.boolean(),
+  tier: ModelTierSchema.optional(),
+  cost: ModelCostSchema.optional(),
+});
+export type AvailableModel = z.infer<typeof AvailableModelSchema>;
+
+export const AvailableModelsResponseSchema = z.object({
+  models: z.array(AvailableModelSchema),
+  defaultModels: z.object({
+    developer: z.string(),
+    fast: z.string(),
+  }),
+  source: z.enum(["opencode", "fakes", "fallback"]),
+  warning: z.string().nullable(),
+});
+export type AvailableModelsResponse = z.infer<typeof AvailableModelsResponseSchema>;
+
+export const ModelIdSchema = z
+  .string()
+  .trim()
+  .min(1, "Model ID must not be empty")
+  .refine(
+    (value) => !/[\s\x00-\x1f\x7f]/.test(value),
+    "Model ID must not contain whitespace or control characters",
+  );
+
+export const ProjectModelsUpdateSchema = z.object({
+  developer: ModelIdSchema,
+  fast: ModelIdSchema,
+});
+export type ProjectModelsUpdate = z.infer<typeof ProjectModelsUpdateSchema>;
+
+export const UpdateProjectSettingsSchema = z
+  .object({
+    maxConcurrentTasks: MaxConcurrentTasksSchema.optional(),
+    models: ProjectModelsUpdateSchema.optional(),
+  })
+  .refine((v) => v.maxConcurrentTasks !== undefined || v.models !== undefined, {
+    message: "maxConcurrentTasks or models is required",
+  });
+export type UpdateProjectSettingsInput = z.infer<typeof UpdateProjectSettingsSchema>;
 
 export const MAX_CONCURRENT_TASKS_ERROR_CODE = "MAX_CONCURRENT_TASKS" as const;
 export const DUPLICATE_TASK_ERROR_CODE = "DUPLICATE_TASK" as const;
@@ -121,18 +241,18 @@ export function parseGitHubRef(ref: string): number | null {
   return null;
 }
 
-export const TestConnectionInputSchema = z.object({
+export const TestConnectionSchema = z.object({
   owner: z.string().trim().min(1),
   repo: z.string().trim().min(1),
   token: z.string().trim().min(1).optional(),
   projectId: z.string().trim().min(1).optional(),
 });
-export type TestConnectionInput = z.infer<typeof TestConnectionInputSchema>;
+export type TestConnectionInput = z.infer<typeof TestConnectionSchema>;
 
-export const UpsertSecretInputSchema = z.object({
+export const UpsertSecretSchema = z.object({
   value: z.string().min(1),
 });
-export type UpsertSecretInput = z.infer<typeof UpsertSecretInputSchema>;
+export type UpsertSecretInput = z.infer<typeof UpsertSecretSchema>;
 
 export const DeleteProjectResultSchema = z.object({
   id: z.string(),
@@ -145,40 +265,56 @@ export type DeleteProjectResult = z.infer<typeof DeleteProjectResultSchema>;
 /** REST and SSE paths, relative to the API origin. Shared so client and server never drift. */
 export const API_PATHS = {
   health: "/health",
+  presets: "/presets",
+  models: "/models",
+  modelsForProject: (projectId?: string, refresh?: boolean) => {
+    const params = new URLSearchParams();
+    if (projectId) params.set("projectId", projectId);
+    if (refresh) params.set("refresh", "true");
+    const qs = params.toString();
+    return `/models${qs ? `?${qs}` : ""}`;
+  },
   tasks: "/tasks",
-  task: (taskId: string) => `/tasks/${taskId}`,
-  startTask: (taskId: string) => `/tasks/${taskId}/start`,
-  retryTask: (taskId: string) => `/tasks/${taskId}/retry`,
-  retryWithNewBranchTask: (taskId: string) => `/tasks/${taskId}/retry-with-new-branch`,
-  sendBackTask: (taskId: string) => `/tasks/${taskId}/send-back`,
-  stopTask: (taskId: string) => `/tasks/${taskId}/stop`,
-  deleteTask: (taskId: string) => `/tasks/${taskId}`,
-  answerQuestion: (taskId: string, questionId: string) => `/tasks/${taskId}/questions/${questionId}/answer`,
-  decideApproval: (taskId: string, approvalId: string) => `/tasks/${taskId}/approvals/${approvalId}/decide`,
-  decideReview: (taskId: string, reviewId: string) => `/tasks/${taskId}/reviews/${reviewId}/decision`,
-  updateReview: (taskId: string, reviewId: string) => `/tasks/${taskId}/reviews/${reviewId}`,
-  sendReviewBack: (taskId: string, reviewId: string) => `/tasks/${taskId}/reviews/${reviewId}/send-back`,
-  artifacts: (taskId: string) => `/tasks/${taskId}/artifacts`,
-  artifactContent: (taskId: string, artifactId: string) => `/tasks/${taskId}/artifacts/${artifactId}/content`,
+  task: (taskId: string) => `/tasks/${encodeURIComponent(taskId)}`,
+  startTask: (taskId: string) => `/tasks/${encodeURIComponent(taskId)}/start`,
+  retryTask: (taskId: string) => `/tasks/${encodeURIComponent(taskId)}/retry`,
+  retryWithNewBranchTask: (taskId: string) => `/tasks/${encodeURIComponent(taskId)}/retry-with-new-branch`,
+  sendBackTask: (taskId: string) => `/tasks/${encodeURIComponent(taskId)}/send-back`,
+  stopTask: (taskId: string) => `/tasks/${encodeURIComponent(taskId)}/stop`,
+  pauseTask: (taskId: string) => `/tasks/${encodeURIComponent(taskId)}/pause`,
+  resumeTask: (taskId: string) => `/tasks/${encodeURIComponent(taskId)}/resume`,
+  steerTask: (taskId: string) => `/tasks/${encodeURIComponent(taskId)}/steer`,
+  deleteTask: (taskId: string) => `/tasks/${encodeURIComponent(taskId)}`,
+  answerQuestion: (taskId: string, questionId: string) =>
+    `/tasks/${encodeURIComponent(taskId)}/questions/${encodeURIComponent(questionId)}/answer`,
+  decideApproval: (taskId: string, approvalId: string) =>
+    `/tasks/${encodeURIComponent(taskId)}/approvals/${encodeURIComponent(approvalId)}/decide`,
+  decideReview: (taskId: string, reviewId: string) =>
+    `/tasks/${encodeURIComponent(taskId)}/reviews/${encodeURIComponent(reviewId)}/decision`,
+  updateReview: (taskId: string, reviewId: string) =>
+    `/tasks/${encodeURIComponent(taskId)}/reviews/${encodeURIComponent(reviewId)}`,
+  sendReviewBack: (taskId: string, reviewId: string) =>
+    `/tasks/${encodeURIComponent(taskId)}/reviews/${encodeURIComponent(reviewId)}/send-back`,
+  artifacts: (taskId: string) => `/tasks/${encodeURIComponent(taskId)}/artifacts`,
+  artifactContent: (taskId: string, artifactId: string) =>
+    `/tasks/${encodeURIComponent(taskId)}/artifacts/${encodeURIComponent(artifactId)}/content`,
   projects: "/projects",
   testProjectConnection: "/projects/test-connection",
+  inspectRepo: "/projects/inspect-repo",
   project: (projectId: string) => `/projects/${encodeURIComponent(projectId)}`,
   updateProject: (projectId: string) => `/projects/${encodeURIComponent(projectId)}`,
   deleteProject: (projectId: string) => `/projects/${encodeURIComponent(projectId)}`,
   archiveProject: (projectId: string) => `/projects/${encodeURIComponent(projectId)}/archive`,
   restoreProject: (projectId: string) => `/projects/${encodeURIComponent(projectId)}/restore`,
   updateProjectSettings: (projectId: string) => `/projects/${encodeURIComponent(projectId)}/settings`,
-  projectManifest: (projectId: string) => `/projects/${encodeURIComponent(projectId)}/manifest`,
+  projectConfig: (projectId: string) => `/projects/${encodeURIComponent(projectId)}/config`,
+  projectGitHubWorkflows: (projectId: string) => `/projects/${encodeURIComponent(projectId)}/github-workflows`,
   upsertProjectSecret: (projectId: string, name: string) =>
     `/projects/${encodeURIComponent(projectId)}/secrets/${encodeURIComponent(name)}`,
   deleteProjectSecret: (projectId: string, name: string) =>
     `/projects/${encodeURIComponent(projectId)}/secrets/${encodeURIComponent(name)}`,
-  runDemo: (projectId: string) => `/projects/${encodeURIComponent(projectId)}/demo/run`,
-  resetDemo: (projectId: string) => `/projects/${encodeURIComponent(projectId)}/demo/reset`,
   events: "/events",
 } as const;
-
-// ---- Settings -------------------------------------------------------------
 
 export const GitHubConnectionSchema = z.object({
   ok: z.boolean(),
@@ -187,50 +323,30 @@ export const GitHubConnectionSchema = z.object({
 });
 export type GitHubConnection = z.infer<typeof GitHubConnectionSchema>;
 
-/** The Project Manifest stored in PostgreSQL (or config read error, if any). */
-export const ManifestReadSchema = z.discriminatedUnion("ok", [
-  z.object({
-    ok: z.literal(true),
-    manifest: ProjectManifestSchema,
-    /** sha256 rev of the canonical manifest; absent until first saved. */
-    hash: z.string().optional(),
-    /** Where the manifest came from: database. */
-    source: z.string().optional(),
-    loadedAt: z.string().optional(),
-  }),
-  z.object({ ok: z.literal(false), error: z.string() }),
-]);
-export type ManifestRead = z.infer<typeof ManifestReadSchema>;
+export const GitHubWorkflowsResponseSchema = z.object({
+  workflows: z.array(GitHubWorkflowSummarySchema).default([]),
+  error: z.string().nullable().default(null),
+});
+export type GitHubWorkflowsResponse = z.infer<typeof GitHubWorkflowsResponseSchema>;
 
-/**
- * Whether the Sandbox image on the Docker host was built from the Dockerfile currently on disk.
- * A stale image silently drops tooling (CHROME_BIN, opencode shims), so it is surfaced, never enforced.
- */
 export const SandboxImageStatusSchema = z.object({
   ok: z.boolean(),
   warning: z.string().nullable(),
 });
 export type SandboxImageStatus = z.infer<typeof SandboxImageStatusSchema>;
 
-/** Response of GET /projects/:projectId: everything the Settings page shows. Nothing here is hardcoded in the UI. */
 export const ProjectSettingsSchema = z.object({
-  project: ProjectSchema,
+  project: ProjectDetailSchema,
   github: GitHubConnectionSchema,
-  manifest: ManifestReadSchema,
   secrets: z.array(SecretMetaSchema).default([]),
-  deployProviders: z.object({ CLOUDFLARE: z.boolean(), RENDER: z.boolean() }),
-  models: z.object({ developer: z.string(), fast: z.string() }),
-  sandboxImage: z.string(),
   sandboxImageStatus: SandboxImageStatusSchema.default({ ok: true, warning: null }),
   fakes: z.boolean(),
-  activeTask: z.object({ id: z.string(), title: z.string(), stage: z.string() }).nullable(),
-  activeTasks: z.array(z.object({ id: z.string(), title: z.string(), stage: z.string() })).default([]),
+  activeTasks: z
+    .array(z.object({ id: z.string(), title: z.string(), stageId: z.string(), stageKind: TaskStageKindSchema }))
+    .default([]),
   activeTaskCount: z.number().int().default(0),
-  maxConcurrentTasks: MaxConcurrentTasksSchema.default(3),
-  reuseSandbox: z.boolean().default(true),
+  maxConcurrentTasks: MaxConcurrentTasksSchema.default(DEFAULT_MAX_CONCURRENT_TASKS),
   globalActiveTaskCount: z.number().int().default(0),
   maxGlobalConcurrentTasks: z.number().int().default(4),
-  /** Deploy targets whose pathPrefix overlaps no stack paths (warn-only). */
-  deployWarnings: z.array(z.string()).default([]),
 });
 export type ProjectSettings = z.infer<typeof ProjectSettingsSchema>;

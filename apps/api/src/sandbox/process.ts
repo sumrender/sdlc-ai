@@ -1,5 +1,13 @@
 import { spawn } from "node:child_process";
-import type { ExecResult, OutputStream } from "../ports.js";
+
+export type OutputStream = "stdout" | "stderr";
+
+export interface ExecResult {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+}
 
 export interface ProcessOptions {
   stdin?: string;

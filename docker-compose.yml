@@ -2,7 +2,7 @@ services:
   postgres:
     image: postgres:16-alpine
     ports:
-      - "5959:5432"
+      - "3997:5432"
     environment:
       POSTGRES_USER: sdlc
       POSTGRES_PASSWORD: sdlc

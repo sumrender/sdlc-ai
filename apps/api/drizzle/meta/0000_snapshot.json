@@ -1,5 +1,5 @@
 {
-  "id": "686926b5-d2a0-43d7-b7f3-1ea473b4628f",
+  "id": "5e5226b1-7426-46a0-8e8c-0fca6a9a10dd",
   "prevId": "00000000-0000-0000-0000-000000000000",
   "version": "7",
   "dialect": "postgresql",
@@ -21,12 +21,36 @@
           "primaryKey": false,
           "notNull": true
         },
-        "agent": {
-          "name": "agent",
-          "type": "agent",
-          "typeSchema": "public",
+        "stage_id": {
+          "name": "stage_id",
+          "type": "text",
           "primaryKey": false,
           "notNull": true
+        },
+        "stage_visit": {
+          "name": "stage_visit",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 1
+        },
+        "agent": {
+          "name": "agent",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "reviewer_id": {
+          "name": "reviewer_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "component_id": {
+          "name": "component_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
         },
         "status": {
           "name": "status",
@@ -54,6 +78,12 @@
           "type": "text",
           "primaryKey": false,
           "notNull": true
+        },
+        "execution_ref": {
+          "name": "execution_ref",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
         },
         "started_at": {
           "name": "started_at",
@@ -87,7 +117,35 @@
           "default": "now()"
         }
       },
-      "indexes": {},
+      "indexes": {
+        "agent_runs_task_stage_idx": {
+          "name": "agent_runs_task_stage_idx",
+          "columns": [
+            {
+              "expression": "task_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "stage_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "stage_visit",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
       "foreignKeys": {
         "agent_runs_task_id_tasks_id_fk": {
           "name": "agent_runs_task_id_tasks_id_fk",
@@ -126,6 +184,19 @@
           "primaryKey": false,
           "notNull": true
         },
+        "stage_id": {
+          "name": "stage_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "stage_visit": {
+          "name": "stage_visit",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 1
+        },
         "status": {
           "name": "status",
           "type": "approval_status",
@@ -154,7 +225,23 @@
           "notNull": false
         }
       },
-      "indexes": {},
+      "indexes": {
+        "approvals_task_id_idx": {
+          "name": "approvals_task_id_idx",
+          "columns": [
+            {
+              "expression": "task_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
       "foreignKeys": {
         "approvals_task_id_tasks_id_fk": {
           "name": "approvals_task_id_tasks_id_fk",
@@ -193,6 +280,12 @@
           "primaryKey": false,
           "notNull": true
         },
+        "stage_id": {
+          "name": "stage_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
         "agent_run_id": {
           "name": "agent_run_id",
           "type": "uuid",
@@ -218,11 +311,18 @@
           "primaryKey": false,
           "notNull": true
         },
-        "storage_path": {
-          "name": "storage_path",
+        "storage_key": {
+          "name": "storage_key",
           "type": "text",
           "primaryKey": false,
           "notNull": true
+        },
+        "content_type": {
+          "name": "content_type",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'application/octet-stream'"
         },
         "size_bytes": {
           "name": "size_bytes",
@@ -238,7 +338,23 @@
           "default": "now()"
         }
       },
-      "indexes": {},
+      "indexes": {
+        "artifacts_task_id_idx": {
+          "name": "artifacts_task_id_idx",
+          "columns": [
+            {
+              "expression": "task_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
       "foreignKeys": {
         "artifacts_task_id_tasks_id_fk": {
           "name": "artifacts_task_id_tasks_id_fk",
@@ -303,17 +419,34 @@
           "primaryKey": false,
           "notNull": true
         },
-        "target": {
-          "name": "target",
-          "type": "deploy_target",
-          "typeSchema": "public",
+        "stage_id": {
+          "name": "stage_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "stage_visit": {
+          "name": "stage_visit",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 1
+        },
+        "target_id": {
+          "name": "target_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "component_id": {
+          "name": "component_id",
+          "type": "text",
           "primaryKey": false,
           "notNull": true
         },
         "provider": {
           "name": "provider",
-          "type": "provider",
-          "typeSchema": "public",
+          "type": "text",
           "primaryKey": false,
           "notNull": true
         },
@@ -363,7 +496,23 @@
           "default": "now()"
         }
       },
-      "indexes": {},
+      "indexes": {
+        "deployments_task_id_idx": {
+          "name": "deployments_task_id_idx",
+          "columns": [
+            {
+              "expression": "task_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
       "foreignKeys": {
         "deployments_task_id_tasks_id_fk": {
           "name": "deployments_task_id_tasks_id_fk",
@@ -379,6 +528,44 @@
           "onUpdate": "no action"
         }
       },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.ecs_task_definitions": {
+      "name": "ecs_task_definitions",
+      "schema": "",
+      "columns": {
+        "shape_hash": {
+          "name": "shape_hash",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "family": {
+          "name": "family",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "arn": {
+          "name": "arn",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {},
       "compositePrimaryKeys": {},
       "uniqueConstraints": {},
       "policies": {},
@@ -404,8 +591,7 @@
         },
         "type": {
           "name": "type",
-          "type": "event_type",
-          "typeSchema": "public",
+          "type": "text",
           "primaryKey": false,
           "notNull": true
         },
@@ -424,7 +610,29 @@
           "default": "now()"
         }
       },
-      "indexes": {},
+      "indexes": {
+        "events_task_created_idx": {
+          "name": "events_task_created_idx",
+          "columns": [
+            {
+              "expression": "task_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "created_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
       "foreignKeys": {
         "events_task_id_tasks_id_fk": {
           "name": "events_task_id_tasks_id_fk",
@@ -432,6 +640,100 @@
           "tableTo": "tasks",
           "columnsFrom": [
             "task_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.project_secrets": {
+      "name": "project_secrets",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "project_id": {
+          "name": "project_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "name": {
+          "name": "name",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "ciphertext": {
+          "name": "ciphertext",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "hint": {
+          "name": "hint",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "project_secrets_project_name_key": {
+          "name": "project_secrets_project_name_key",
+          "columns": [
+            {
+              "expression": "project_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "name",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "project_secrets_project_id_projects_id_fk": {
+          "name": "project_secrets_project_id_projects_id_fk",
+          "tableFrom": "project_secrets",
+          "tableTo": "projects",
+          "columnsFrom": [
+            "project_id"
           ],
           "columnsTo": [
             "id"
@@ -456,6 +758,12 @@
           "primaryKey": true,
           "notNull": true,
           "default": "gen_random_uuid()"
+        },
+        "slug": {
+          "name": "slug",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
         },
         "name": {
           "name": "name",
@@ -482,15 +790,40 @@
           "notNull": true,
           "default": "'main'"
         },
-        "deploy_targets": {
-          "name": "deploy_targets",
+        "config": {
+          "name": "config",
           "type": "jsonb",
           "primaryKey": false,
+          "notNull": true
+        },
+        "config_hash": {
+          "name": "config_hash",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "max_concurrent_tasks": {
+          "name": "max_concurrent_tasks",
+          "type": "integer",
+          "primaryKey": false,
           "notNull": true,
-          "default": "'[]'::jsonb"
+          "default": 3
+        },
+        "archived_at": {
+          "name": "archived_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
         },
         "created_at": {
           "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updated_at": {
+          "name": "updated_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": true,
@@ -500,7 +833,15 @@
       "indexes": {},
       "foreignKeys": {},
       "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
+      "uniqueConstraints": {
+        "projects_slug_unique": {
+          "name": "projects_slug_unique",
+          "nullsNotDistinct": false,
+          "columns": [
+            "slug"
+          ]
+        }
+      },
       "policies": {},
       "checkConstraints": {},
       "isRLSEnabled": false
@@ -521,6 +862,19 @@
           "type": "uuid",
           "primaryKey": false,
           "notNull": true
+        },
+        "stage_id": {
+          "name": "stage_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "stage_visit": {
+          "name": "stage_visit",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 1
         },
         "agent_run_id": {
           "name": "agent_run_id",
@@ -568,7 +922,23 @@
           "notNull": false
         }
       },
-      "indexes": {},
+      "indexes": {
+        "questions_task_id_idx": {
+          "name": "questions_task_id_idx",
+          "columns": [
+            {
+              "expression": "task_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
       "foreignKeys": {
         "questions_task_id_tasks_id_fk": {
           "name": "questions_task_id_tasks_id_fk",
@@ -620,16 +990,28 @@
           "primaryKey": false,
           "notNull": true
         },
+        "stage_id": {
+          "name": "stage_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "stage_visit": {
+          "name": "stage_visit",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 1
+        },
         "agent_run_id": {
           "name": "agent_run_id",
           "type": "uuid",
           "primaryKey": false,
           "notNull": true
         },
-        "reviewer": {
-          "name": "reviewer",
-          "type": "reviewer",
-          "typeSchema": "public",
+        "reviewer_id": {
+          "name": "reviewer_id",
+          "type": "text",
           "primaryKey": false,
           "notNull": true
         },
@@ -647,6 +1029,45 @@
           "notNull": true,
           "default": "'[]'::jsonb"
         },
+        "human_decision": {
+          "name": "human_decision",
+          "type": "human_review_decision",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "human_comment": {
+          "name": "human_comment",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "human_decided_at": {
+          "name": "human_decided_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "human_edited": {
+          "name": "human_edited",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "original_verdict": {
+          "name": "original_verdict",
+          "type": "verdict",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "original_findings": {
+          "name": "original_findings",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -655,7 +1076,23 @@
           "default": "now()"
         }
       },
-      "indexes": {},
+      "indexes": {
+        "reviews_task_id_idx": {
+          "name": "reviews_task_id_idx",
+          "columns": [
+            {
+              "expression": "task_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
       "foreignKeys": {
         "reviews_task_id_tasks_id_fk": {
           "name": "reviews_task_id_tasks_id_fk",
@@ -720,13 +1157,26 @@
           "notNull": true,
           "default": "''"
         },
-        "stage": {
-          "name": "stage",
-          "type": "stage",
-          "typeSchema": "public",
+        "stage_id": {
+          "name": "stage_id",
+          "type": "text",
           "primaryKey": false,
           "notNull": true,
           "default": "'TODO'"
+        },
+        "stage_kind": {
+          "name": "stage_kind",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'TODO'"
+        },
+        "stage_visit": {
+          "name": "stage_visit",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 1
         },
         "status": {
           "name": "status",
@@ -735,6 +1185,13 @@
           "primaryKey": false,
           "notNull": true,
           "default": "'READY'"
+        },
+        "reject_counts": {
+          "name": "reject_counts",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'{}'::jsonb"
         },
         "plan": {
           "name": "plan",
@@ -778,13 +1235,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "e2e_reject_loop_used": {
-          "name": "e2e_reject_loop_used",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": false
-        },
         "pending_feedback": {
           "name": "pending_feedback",
           "type": "text",
@@ -794,6 +1244,18 @@
         "error": {
           "name": "error",
           "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "config_hash": {
+          "name": "config_hash",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "config_snapshot": {
+          "name": "config_snapshot",
+          "type": "jsonb",
           "primaryKey": false,
           "notNull": false
         },
@@ -819,7 +1281,88 @@
           "default": "now()"
         }
       },
-      "indexes": {},
+      "indexes": {
+        "tasks_stage_kind_idx": {
+          "name": "tasks_stage_kind_idx",
+          "columns": [
+            {
+              "expression": "stage_kind",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "tasks_project_stage_idx": {
+          "name": "tasks_project_stage_idx",
+          "columns": [
+            {
+              "expression": "project_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "stage_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "tasks_project_pull_request_number_key": {
+          "name": "tasks_project_pull_request_number_key",
+          "columns": [
+            {
+              "expression": "project_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "pull_request_number",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "where": "\"tasks\".\"pull_request_number\" is not null",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "tasks_project_branch_name_key": {
+          "name": "tasks_project_branch_name_key",
+          "columns": [
+            {
+              "expression": "project_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "branch_name",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "where": "\"tasks\".\"branch_name\" is not null",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
       "foreignKeys": {
         "tasks_project_id_projects_id_fk": {
           "name": "tasks_project_id_projects_id_fk",
@@ -858,6 +1401,25 @@
           "primaryKey": false,
           "notNull": true
         },
+        "stage_id": {
+          "name": "stage_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "stage_visit": {
+          "name": "stage_visit",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 1
+        },
+        "component_id": {
+          "name": "component_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "command": {
           "name": "command",
           "type": "text",
@@ -879,6 +1441,12 @@
           "primaryKey": false,
           "notNull": true,
           "default": 1
+        },
+        "execution_ref": {
+          "name": "execution_ref",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
         },
         "exit_code": {
           "name": "exit_code",
@@ -916,8 +1484,27 @@
           "primaryKey": false,
           "notNull": false
         },
+        "summary_markdown": {
+          "name": "summary_markdown",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "error": {
           "name": "error",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "coverage_checked": {
+          "name": "coverage_checked",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "generated_spec_path": {
+          "name": "generated_spec_path",
           "type": "text",
           "primaryKey": false,
           "notNull": false
@@ -942,7 +1529,35 @@
           "default": "now()"
         }
       },
-      "indexes": {},
+      "indexes": {
+        "test_runs_task_stage_idx": {
+          "name": "test_runs_task_stage_idx",
+          "columns": [
+            {
+              "expression": "task_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "stage_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "stage_visit",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
       "foreignKeys": {
         "test_runs_task_id_tasks_id_fk": {
           "name": "test_runs_task_id_tasks_id_fk",
@@ -966,18 +1581,6 @@
     }
   },
   "enums": {
-    "public.agent": {
-      "name": "agent",
-      "schema": "public",
-      "values": [
-        "PLANNER",
-        "DEVELOPER",
-        "REVIEWER_SECURITY",
-        "REVIEWER_ARCHITECTURE",
-        "REVIEWER_QUALITY",
-        "REVIEWER_PERFORMANCE"
-      ]
-    },
     "public.approval_status": {
       "name": "approval_status",
       "schema": "public",
@@ -992,19 +1595,12 @@
       "schema": "public",
       "values": [
         "LOG",
-        "SCREENSHOT",
-        "VIDEO",
-        "TEST_REPORT",
+        "PLAN",
+        "REPORT",
         "TRACE",
+        "VIDEO",
+        "SCREENSHOT",
         "DIFF"
-      ]
-    },
-    "public.deploy_target": {
-      "name": "deploy_target",
-      "schema": "public",
-      "values": [
-        "FE",
-        "BE"
       ]
     },
     "public.deployment_status": {
@@ -1018,38 +1614,12 @@
         "TIMED_OUT"
       ]
     },
-    "public.event_type": {
-      "name": "event_type",
+    "public.human_review_decision": {
+      "name": "human_review_decision",
       "schema": "public",
       "values": [
-        "TASK_CREATED",
-        "TASK_STAGE_CHANGED",
-        "TASK_STATUS_CHANGED",
-        "AGENT_RUN_STARTED",
-        "AGENT_RUN_COMPLETED",
-        "AGENT_RUN_FAILED",
-        "QUESTION_CREATED",
-        "QUESTION_ANSWERED",
-        "CHECKS_STARTED",
-        "CHECKS_COMPLETED",
-        "PR_CREATED",
-        "TEST_RUN_STARTED",
-        "TEST_RUN_COMPLETED",
-        "REVIEW_COMPLETED",
-        "APPROVAL_REQUESTED",
-        "APPROVAL_DECIDED",
-        "MERGED",
-        "DEPLOYMENT_UPDATED",
-        "TASK_FAILED",
-        "TASK_RETRIED"
-      ]
-    },
-    "public.provider": {
-      "name": "provider",
-      "schema": "public",
-      "values": [
-        "CLOUDFLARE",
-        "RENDER"
+        "ACCEPTED",
+        "REJECTED"
       ]
     },
     "public.question_status": {
@@ -1058,16 +1628,6 @@
       "values": [
         "PENDING",
         "ANSWERED"
-      ]
-    },
-    "public.reviewer": {
-      "name": "reviewer",
-      "schema": "public",
-      "values": [
-        "REVIEWER_SECURITY",
-        "REVIEWER_ARCHITECTURE",
-        "REVIEWER_QUALITY",
-        "REVIEWER_PERFORMANCE"
       ]
     },
     "public.run_status": {
@@ -1080,19 +1640,6 @@
         "FAILED",
         "TIMED_OUT",
         "CANCELLED"
-      ]
-    },
-    "public.stage": {
-      "name": "stage",
-      "schema": "public",
-      "values": [
-        "TODO",
-        "PLANNING",
-        "DEVELOPMENT",
-        "E2E",
-        "AGENT_REVIEW",
-        "HUMAN_REVIEW",
-        "STAGING"
       ]
     },
     "public.task_status": {

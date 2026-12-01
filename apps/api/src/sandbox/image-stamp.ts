@@ -6,30 +6,29 @@ import type { SandboxImageStatus } from "@sdlc-ai/shared";
 import { runProcess } from "./process.js";
 
 /**
- * A stale Sandbox image degrades every run silently: tools the Dockerfile adds
- * (CHROME_BIN for `ng test`, the opencode musl shim, ...) are simply absent, and
- * the pipeline logs `Optional check ... skipped (runner missing)` and moves on.
- *
- * `pnpm sandbox:build` stamps the image with the sha256 of the Dockerfile it was
- * built from (see sandbox/build.mjs). Comparing that stamp against the Dockerfile
- * on disk turns "stale image" into a visible warning. This never blocks a run.
+ * `pnpm sandbox:build` stamps `RUNTIME_IMAGE` (`sdlc-ai-runtime:local`) with the
+ * sha256 of `Dockerfile.runtime + "\n---\n" + bootstrap.sh` (see `sandbox/build.mjs`)
+ * and `sdlc.runtime="true"` from `Dockerfile.runtime`.
  */
 export const DOCKERFILE_SHA_LABEL = "sdlc.dockerfile-sha";
+export const RUNTIME_LABEL = "sdlc.runtime";
 
 const OK: SandboxImageStatus = { ok: true, warning: null };
 
-/** Mirrors sandbox/select-dockerfile.mjs, which the API cannot import (plain JS, outside its tsconfig). */
-function dockerfileVariant(): string {
-  return process.env.DOCKERFILE ?? (process.platform === "win32" ? "Dockerfile.windows" : "Dockerfile");
+interface RuntimeFiles {
+  dockerfile: string;
+  bootstrap: string;
 }
 
-/** Walks up from this module to the repo checkout. Returns null when running outside one. */
-function findDockerfile(): string | null {
-  const variant = dockerfileVariant();
-  let dir = path.dirname(fileURLToPath(import.meta.url));
+/** Walks up from this module (or `startDir`) to locate `sandbox/Dockerfile.runtime` and `sandbox/bootstrap.sh`. */
+function findRuntimeFiles(startDir?: string): RuntimeFiles | null {
+  let dir = startDir ?? path.dirname(fileURLToPath(import.meta.url));
   for (let depth = 0; depth < 8; depth += 1) {
-    const candidate = path.join(dir, "sandbox", variant);
-    if (fs.existsSync(candidate)) return candidate;
+    const dockerfile = path.join(dir, "sandbox", "Dockerfile.runtime");
+    const bootstrap = path.join(dir, "sandbox", "bootstrap.sh");
+    if (fs.existsSync(dockerfile) && fs.existsSync(bootstrap)) {
+      return { dockerfile, bootstrap };
+    }
     const parent = path.dirname(dir);
     if (parent === dir) break;
     dir = parent;
@@ -37,48 +36,71 @@ function findDockerfile(): string | null {
   return null;
 }
 
-/** sha256 of the Dockerfile on disk ("unknown" when unreadable). */
-export function getImageStamp(): string {
-  const dockerfile = findDockerfile();
-  if (!dockerfile) return "unknown";
+/** sha256 of `Dockerfile.runtime + "\n---\n" + bootstrap.sh` on disk ("unknown" when unreadable). */
+export function getRuntimeStamp(startDir?: string): string {
+  const files = findRuntimeFiles(startDir);
+  if (!files) return "unknown";
   try {
-    return createHash("sha256").update(fs.readFileSync(dockerfile)).digest("hex");
+    return createHash("sha256")
+      .update(fs.readFileSync(files.dockerfile))
+      .update("\n---\n")
+      .update(fs.readFileSync(files.bootstrap))
+      .digest("hex");
   } catch {
     return "unknown";
   }
 }
 
-export async function checkSandboxImage(image: string, dockerBin: string): Promise<SandboxImageStatus> {
-  const dockerfile = findDockerfile();
-  // No checkout to compare against (e.g. a packaged deploy): nothing to warn about.
-  if (!dockerfile) return OK;
-
-  const expected = getImageStamp();
-  const format = `{{index .Config.Labels "${DOCKERFILE_SHA_LABEL}"}}`;
+export async function checkRuntimeImage(
+  image: string,
+  dockerBin: string,
+  execProcess: typeof runProcess = runProcess,
+  options?: { startDir?: string },
+): Promise<SandboxImageStatus> {
+  const files = findRuntimeFiles(options?.startDir);
+  const expected = files ? getRuntimeStamp(options?.startDir) : null;
+  const format = `{{index .Config.Labels "${DOCKERFILE_SHA_LABEL}"}}|{{index .Config.Labels "${RUNTIME_LABEL}"}}`;
 
   let stdout: string;
   let exitCode: number;
   try {
-    const result = await runProcess(dockerBin, ["image", "inspect", "--format", format, image]);
+    const result = await execProcess(dockerBin, ["image", "inspect", "--format", format, image]);
     stdout = result.stdout;
     exitCode = result.exitCode;
   } catch (e) {
-    return { ok: false, warning: `could not run \`${dockerBin} image inspect ${image}\`: ${(e as Error).message}` };
+    if (!files) return OK;
+    return {
+      ok: false,
+      warning: `could not run \`${dockerBin} image inspect ${image}\`: ${e instanceof Error ? e.message : String(e)}`,
+    };
   }
 
   if (exitCode !== 0) {
-    return { ok: false, warning: `Sandbox image ${image} is not present locally. Run \`pnpm sandbox:build\`.` };
+    if (!files) return OK;
+    return { ok: false, warning: `SDLC runtime image ${image} is not present locally. Run \`pnpm sandbox:build\`.` };
   }
 
-  const stamp = stdout.trim();
-  if (stamp === expected) return OK;
+  const [rawStamp = "", rawRuntime = ""] = stdout.trim().split("|");
+  const stamp = rawStamp.trim();
+  const runtimeLabel = rawRuntime.trim();
 
-  const cause =
-    stamp === "" || stamp === "<no value>"
-      ? "it carries no build stamp, so it predates or bypassed `pnpm sandbox:build`"
-      : `it was built from a different sandbox/${dockerfileVariant()} (image ${stamp.slice(0, 12)}, on disk ${expected.slice(0, 12)})`;
-  return {
-    ok: false,
-    warning: `Sandbox image ${image} is stale: ${cause}. Checks that rely on image tooling (e.g. CHROME_BIN for \`ng test --browsers=ChromeHeadless\`) will be reported as "skipped (runner missing)". Run \`pnpm sandbox:build\`.`,
-  };
+  if (runtimeLabel !== "true") {
+    return {
+      ok: false,
+      warning: `SDLC runtime image ${image} is missing label ${RUNTIME_LABEL}="true". Run \`pnpm sandbox:build\`.`,
+    };
+  }
+
+  if (expected !== null && expected !== "unknown" && stamp !== expected) {
+    const cause =
+      stamp === "" || stamp === "<no value>"
+        ? "it carries no build stamp, so it predates or bypassed `pnpm sandbox:build`"
+        : `it was built from a different sandbox/Dockerfile.runtime or sandbox/bootstrap.sh (image ${stamp.slice(0, 12)}, on disk ${expected.slice(0, 12)})`;
+    return {
+      ok: false,
+      warning: `SDLC runtime image ${image} is stale: ${cause}. Run \`pnpm sandbox:build\`.`,
+    };
+  }
+
+  return OK;
 }

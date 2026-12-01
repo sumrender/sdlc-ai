@@ -1,43 +1,47 @@
 import {
   AgentRunStartedPayloadSchema,
   ApprovalRequestedPayloadSchema,
+  buildBoardColumns,
   DEFAULT_MAX_CONCURRENT_TASKS,
   findBlockingTasks,
   QuestionCreatedPayloadSchema,
-  STAGES,
+  startAvailability as sharedStartAvailability,
   TaskCreatedPayloadSchema,
   TaskDeletedPayloadSchema,
   TaskStageChangedPayloadSchema,
+  TaskStageKindSchema,
   TaskStatusChangedPayloadSchema,
+  type ActionAvailability,
+  type BoardColumn,
   type BoardTask,
-  type Event,
-  type Stage,
+  type EventDto,
+  type ProjectConfigV3,
 } from "@sdlc-ai/shared";
-
-export interface StageColumn {
-  stage: Stage;
-  tasks: BoardTask[];
-}
+import { z } from "zod";
 
 const byCreatedAt = (a: BoardTask, b: BoardTask) => a.createdAt.localeCompare(b.createdAt);
 
-export function groupTasksByStage(tasks: readonly BoardTask[]): StageColumn[] {
-  return STAGES.map((stage) => ({
-    stage,
-    tasks: tasks.filter((task) => task.stage === stage).sort(byCreatedAt),
-  }));
+/** Builds ordered Kanban columns from `ProjectConfigV3` with tasks sorted oldest-first per column. */
+export function groupTasksIntoColumns(
+  config: ProjectConfigV3,
+  tasks: readonly BoardTask[],
+): BoardColumn<BoardTask>[] {
+  const sorted = [...tasks].sort(byCreatedAt);
+  return buildBoardColumns(config, sorted);
 }
 
-export type StartAvailability = { allowed: true } | { allowed: false; reason: string };
-
-export function startAvailability(
+/** Checks whether a TODO task can be started under the project's archive state and concurrency limit. */
+export function boardStartAvailability(
   tasks: readonly BoardTask[],
   candidate: BoardTask,
   limit: number = DEFAULT_MAX_CONCURRENT_TASKS,
-): StartAvailability {
-  if (candidate.stage !== "TODO") {
-    return { allowed: false, reason: "Only TODO Tasks can be started." };
+  options?: { projectArchived?: boolean },
+): ActionAvailability {
+  if (options?.projectArchived) {
+    return { allowed: false, reason: "Project is archived. Restore it in Settings to start tasks." };
   }
+  const base = sharedStartAvailability(candidate);
+  if (!base.allowed) return base;
   const blockers = findBlockingTasks(tasks, candidate.id, limit);
   if (blockers.length > 0) {
     return {
@@ -56,43 +60,127 @@ export interface ApplyEventResult {
 
 type Patch = (task: BoardTask) => BoardTask;
 
+const StageEnteredPayloadSchema = z.object({
+  stageId: z.string(),
+  stageKind: TaskStageKindSchema,
+  stageVisit: z.number().int().positive(),
+});
+
+const VerifyStartedPayloadSchema = z.object({
+  componentId: z.string().nullable().optional(),
+});
+
+const TaskFailedPayloadSchema = z.object({
+  error: z.string().nullable().optional(),
+});
+
 /** Returns a patch for the given Event, or null when its payload does not validate. */
-function patchFor(event: Event): Patch | null | undefined {
+function patchFor(event: EventDto): Patch | null | undefined {
   switch (event.type) {
     case "TASK_STAGE_CHANGED": {
       const parsed = TaskStageChangedPayloadSchema.safeParse(event.payload);
       if (!parsed.success) return null;
-      const { to, status } = parsed.data;
+      const { toStageId, toStageKind, stageVisit, status } = parsed.data;
       return (task) => ({
         ...task,
-        stage: to,
+        stageId: toStageId,
+        stageKind: toStageKind,
+        stageVisit,
         status,
         stageEnteredAt: event.createdAt,
-        activeAgent: null,
+        error: null,
+        activeRunKind: null,
+        activeReviewerId: null,
+        activeComponentId: null,
         pendingQuestion: null,
         pendingApprovalId: null,
+      });
+    }
+    case "STAGE_ENTERED": {
+      const parsed = StageEnteredPayloadSchema.safeParse(event.payload);
+      if (!parsed.success) return null;
+      const { stageId, stageKind, stageVisit } = parsed.data;
+      return (task) => ({
+        ...task,
+        stageId,
+        stageKind,
+        stageVisit,
+        stageEnteredAt: event.createdAt,
       });
     }
     case "TASK_STATUS_CHANGED": {
       const parsed = TaskStatusChangedPayloadSchema.safeParse(event.payload);
       if (!parsed.success) return null;
       const { status } = parsed.data;
-      return (task) => ({ ...task, status, activeAgent: status === "RUNNING" ? task.activeAgent : null });
+      return (task) => ({
+        ...task,
+        status,
+        activeRunKind: status === "RUNNING" || status === "PAUSED" ? task.activeRunKind : null,
+        activeReviewerId: status === "RUNNING" || status === "PAUSED" ? task.activeReviewerId : null,
+        activeComponentId: status === "RUNNING" || status === "PAUSED" ? task.activeComponentId : null,
+      });
     }
     case "AGENT_RUN_STARTED": {
       const parsed = AgentRunStartedPayloadSchema.safeParse(event.payload);
       if (!parsed.success) return null;
-      const { agent } = parsed.data;
-      return (task) => ({ ...task, status: "RUNNING", activeAgent: agent });
+      const { agent, reviewerId, componentId } = parsed.data;
+      return (task) => ({
+        ...task,
+        status: "RUNNING",
+        activeRunKind: agent,
+        activeReviewerId: reviewerId ?? null,
+        activeComponentId: componentId ?? null,
+      });
     }
+    case "VERIFY_STARTED": {
+      const parsed = VerifyStartedPayloadSchema.safeParse(event.payload);
+      return (task) => ({
+        ...task,
+        status: "RUNNING",
+        activeRunKind: "VERIFY",
+        activeReviewerId: null,
+        activeComponentId: parsed.success ? (parsed.data.componentId ?? null) : null,
+      });
+    }
+    case "COMMAND_GATE_STARTED":
+      return (task) => ({
+        ...task,
+        status: "RUNNING",
+        activeRunKind: "COMMAND_GATE",
+        activeReviewerId: null,
+        activeComponentId: null,
+      });
+    case "GITHUB_CHECKS_STARTED":
+      return (task) => ({
+        ...task,
+        status: "RUNNING",
+        activeRunKind: "GITHUB_CHECKS",
+        activeReviewerId: null,
+        activeComponentId: null,
+      });
     case "AGENT_RUN_COMPLETED":
     case "AGENT_RUN_FAILED":
-      return (task) => ({ ...task, activeAgent: null });
+    case "VERIFY_COMPLETED":
+    case "COMMAND_GATE_COMPLETED":
+    case "GITHUB_CHECKS_COMPLETED":
+      return (task) => ({
+        ...task,
+        activeRunKind: null,
+        activeReviewerId: null,
+        activeComponentId: null,
+      });
     case "QUESTION_CREATED": {
       const parsed = QuestionCreatedPayloadSchema.safeParse(event.payload);
       if (!parsed.success) return null;
       const { question } = parsed.data;
-      return (task) => ({ ...task, status: "WAITING", activeAgent: null, pendingQuestion: question });
+      return (task) => ({
+        ...task,
+        status: "WAITING",
+        activeRunKind: null,
+        activeReviewerId: null,
+        activeComponentId: null,
+        pendingQuestion: question,
+      });
     }
     case "QUESTION_ANSWERED":
       return (task) => ({ ...task, pendingQuestion: null });
@@ -100,16 +188,34 @@ function patchFor(event: Event): Patch | null | undefined {
       const parsed = ApprovalRequestedPayloadSchema.safeParse(event.payload);
       if (!parsed.success) return null;
       const { approvalId } = parsed.data;
-      return (task) => ({ ...task, status: "WAITING", activeAgent: null, pendingApprovalId: approvalId });
+      return (task) => ({
+        ...task,
+        status: "WAITING",
+        activeRunKind: null,
+        activeReviewerId: null,
+        activeComponentId: null,
+        pendingApprovalId: approvalId,
+      });
     }
     case "APPROVAL_DECIDED":
       return (task) => ({ ...task, pendingApprovalId: null });
+    case "TASK_FAILED": {
+      const parsed = TaskFailedPayloadSchema.safeParse(event.payload);
+      return (task) => ({
+        ...task,
+        status: "FAILED",
+        activeRunKind: null,
+        activeReviewerId: null,
+        activeComponentId: null,
+        error: parsed.success ? (parsed.data.error ?? task.error) : task.error,
+      });
+    }
     default:
       return undefined;
   }
 }
 
-export function applyEventToTasks(tasks: readonly BoardTask[], event: Event): ApplyEventResult {
+export function applyEventToTasks(tasks: readonly BoardTask[], event: EventDto): ApplyEventResult {
   const unchanged = { tasks: [...tasks], reconcile: true };
 
   if (event.type === "TASK_CREATED") {
@@ -120,9 +226,6 @@ export function applyEventToTasks(tasks: readonly BoardTask[], event: Event): Ap
     return { tasks: exists ? [...tasks] : [...tasks, created], reconcile: false };
   }
 
-  // The Task's rows are gone; drop the card. The persisted Event is
-  // cascade-deleted with the Task, so this only ever arrives live — a refetch
-  // after reconnect naturally shows the Task gone as well.
   if (event.type === "TASK_DELETED") {
     if (!TaskDeletedPayloadSchema.safeParse(event.payload).success) return unchanged;
     return { tasks: tasks.filter((task) => task.id !== event.taskId), reconcile: false };

@@ -1,23 +1,59 @@
 import { AnimatePresence } from "motion/react";
 import type { ReactNode } from "react";
-import type { Stage } from "@sdlc-ai/shared";
+import type { TaskStageKind } from "@sdlc-ai/shared";
+import { Badge } from "~/components/ui/badge";
 
-export const STAGE_LABEL: Record<Stage, string> = {
+export const STAGE_KIND_BADGE: Record<TaskStageKind, string> = {
   TODO: "TODO",
   PLANNING: "PLANNING",
   DEVELOPMENT: "DEVELOPMENT",
-  E2E: "E2E",
-  AGENT_REVIEW: "AGENT REVIEW",
+  VERIFY_COMPONENT: "VERIFY",
+  COMMAND_GATE: "GATE",
+  GITHUB_CHECKS: "GH CHECKS",
+  AGENT_REVIEW: "REVIEW",
   HUMAN_REVIEW: "HUMAN REVIEW",
-  STAGING: "STAGING",
+  DEPLOY: "DEPLOY",
+  DONE: "DONE",
 };
 
-export function KanbanColumn({ stage, count, children }: { stage: Stage; count: number; children: ReactNode }) {
+export interface KanbanColumnProps {
+  id: string;
+  name: string;
+  kind: TaskStageKind;
+  archived: boolean;
+  count: number;
+  children: ReactNode;
+}
+
+export function KanbanColumn({ id, name, kind, archived, count, children }: KanbanColumnProps) {
   return (
-    <section aria-label={STAGE_LABEL[stage]} className="flex min-w-0 flex-col overflow-hidden rounded-lg border border-border bg-card">
-      <header className="flex items-center justify-between gap-2 border-b border-border bg-secondary/50 px-3 py-2">
-        <h2 className="truncate text-[13px] font-medium text-foreground">{STAGE_LABEL[stage]}</h2>
-        <span className="rounded-md bg-secondary px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-secondary-foreground">{count}</span>
+    <section
+      aria-label={name}
+      data-stage-id={id}
+      data-stage-kind={kind}
+      data-testid={`kanban-column-${id}`}
+      className="flex min-w-[240px] flex-1 flex-col overflow-hidden rounded-lg border border-border bg-card"
+    >
+      <header className="flex flex-col gap-1 border-b border-border bg-secondary/50 px-3 py-2">
+        <div className="flex items-center justify-between gap-2">
+          <h2 className="truncate text-[13px] font-medium text-foreground">{name}</h2>
+          <span className="shrink-0 rounded-md bg-secondary px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-secondary-foreground">
+            {count}
+          </span>
+        </div>
+        <div className="flex flex-wrap items-center gap-1">
+          <span
+            title={kind}
+            className="inline-flex items-center rounded bg-secondary px-1.5 py-0.5 font-mono text-[10px] font-medium text-muted-foreground"
+          >
+            {STAGE_KIND_BADGE[kind]}
+          </span>
+          {archived && (
+            <Badge variant="warning" className="px-1.5 py-0 text-[10px]">
+              Archived stage
+            </Badge>
+          )}
+        </div>
       </header>
       <div className="flex flex-1 flex-col gap-2 p-2">
         <AnimatePresence mode="popLayout" initial={false}>

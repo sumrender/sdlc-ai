@@ -1,0 +1,57 @@
+FROM node:22-alpine AS builder
+
+ARG MISE_VERSION=2026.11.14
+RUN apk add --no-cache bash curl
+
+RUN set -eu; \
+  ARCH="$(uname -m)"; \
+  case "$ARCH" in \
+    x86_64) MISE_ARCH="x64" ;; \
+    aarch64|arm64) MISE_ARCH="arm64" ;; \
+    *) echo "FATAL: unsupported architecture $ARCH" >&2; exit 1 ;; \
+  esac; \
+  mkdir -p /opt/sdlc-runtime/bin /opt/sdlc-runtime/internal /opt/sdlc-runtime/musl/lib; \
+  curl -fsSL "https://github.com/jdx/mise/releases/download/v${MISE_VERSION}/mise-v${MISE_VERSION}-linux-${MISE_ARCH}-musl.tar.gz" \
+    | tar -xz --strip-components=2 -C /opt/sdlc-runtime/bin mise/bin/mise; \
+  chmod 0755 /opt/sdlc-runtime/bin/mise; \
+  cp -L /usr/local/bin/node /opt/sdlc-runtime/internal/node; \
+  chmod 0755 /opt/sdlc-runtime/internal/node; \
+  cp -L /bin/bash /opt/sdlc-runtime/bin/bash; \
+  chmod 0755 /opt/sdlc-runtime/bin/bash; \
+  cp -L "/lib/ld-musl-${ARCH}.so.1" "/opt/sdlc-runtime/musl/ld-musl-${ARCH}.so.1"; \
+  chmod 0755 "/opt/sdlc-runtime/musl/ld-musl-${ARCH}.so.1"; \
+  for lib in libstdc++.so.6 libgcc_s.so.1 libreadline.so.8 libncursesw.so.6; do \
+    cp -L "/usr/lib/${lib}" "/opt/sdlc-runtime/musl/lib/${lib}"; \
+  done
+
+COPY --from=ghcr.io/anomalyco/opencode:2.0.8 /usr/local/bin/opencode /opt/sdlc-runtime/bin/opencode
+COPY bootstrap.sh /opt/sdlc-runtime/bin/bootstrap
+COPY .build/worker-agent.mjs /opt/sdlc-runtime/worker-agent.mjs
+
+RUN set -eu; \
+  ARCH="$(uname -m)"; \
+  sed -i 's/\r$//' /opt/sdlc-runtime/bin/bootstrap; \
+  chmod 0755 /opt/sdlc-runtime/bin/bootstrap /opt/sdlc-runtime/bin/opencode; \
+  head -c 4 /opt/sdlc-runtime/bin/opencode | od -An -c | grep -q 'E   L   F' \
+    || { echo "FATAL: /opt/sdlc-runtime/bin/opencode is not an ELF binary; wrapper scripts break 'opencode run'" >&2; exit 1; }; \
+  for bin in /opt/sdlc-runtime/bin/opencode /opt/sdlc-runtime/internal/node /opt/sdlc-runtime/bin/bash; do \
+    for dep in $(ldd "$bin" | awk '/=>/ {print $1}'); do \
+      case "$dep" in \
+        libc.musl-*.so.1) \
+          test -e "/opt/sdlc-runtime/musl/ld-musl-${ARCH}.so.1" \
+            || { echo "FATAL: missing musl loader for ${bin} (${dep})" >&2; exit 1; } ;; \
+        *) \
+          test -e "/opt/sdlc-runtime/musl/lib/${dep}" \
+            || { echo "FATAL: missing musl library ${dep} required by ${bin} in /opt/sdlc-runtime/musl/lib" >&2; exit 1; } ;; \
+      esac; \
+    done; \
+  done; \
+  /opt/sdlc-runtime/bin/opencode --version; \
+  /opt/sdlc-runtime/bin/mise --version; \
+  /opt/sdlc-runtime/bin/bash --version; \
+  /opt/sdlc-runtime/internal/node /opt/sdlc-runtime/worker-agent.mjs --version; \
+  chmod -R a+rX /opt/sdlc-runtime
+
+FROM alpine:3.21
+COPY --from=builder /opt/sdlc-runtime /opt/sdlc-runtime
+LABEL sdlc.runtime="true"

@@ -1,8 +1,7 @@
 import { useState } from "react";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { ArrowLeft, FileDiff, MessageCircleQuestion } from "lucide-react";
-import { type Artifact, type TaskDetail } from "@sdlc-ai/shared";
-import { ApiRequestError } from "~/lib/api";
+import type { ArtifactDto, TaskDetail } from "@sdlc-ai/shared";
 import { AgentActivity, runLabel } from "~/components/AgentActivity";
 import { ApprovalPanel, DecidedApproval } from "~/components/ApprovalPanel";
 import { ArtifactViewer } from "~/components/ArtifactViewer";
@@ -13,17 +12,28 @@ import { LogViewer } from "~/components/LogViewer";
 import { Markdown } from "~/components/Markdown";
 import { PlanViewer } from "~/components/PlanViewer";
 import { QuestionDialog } from "~/components/QuestionDialog";
-import { ReviewPanel, summarizeReviews } from "~/components/ReviewPanel";
+import { ReviewPanel } from "~/components/ReviewPanel";
 import { RunHistory } from "~/components/RunHistory";
 import { Section } from "~/components/Section";
-import { StageTimeline, STAGE_LABEL } from "~/components/StageTimeline";
+import { StageTimeline } from "~/components/StageTimeline";
 import { StatusBadge } from "~/components/StatusBadge";
 import { TaskActions } from "~/components/TaskActions";
 import { TestRunResults } from "~/components/TestRunResults";
 import { Button } from "~/components/ui/button";
+import { ApiRequestError } from "~/lib/api";
 import { useProjectSettings } from "~/lib/settings-query";
-import { buildTimeline, formatDateTime, logArtifactFor, splitApprovals, type Run } from "~/lib/task-detail";
+import {
+  buildTimeline,
+  formatDateTime,
+  logArtifactFor,
+  resolveStageConfig,
+  resolveStageName,
+  splitApprovals,
+  summarizeReviews,
+  type Run,
+} from "~/lib/task-detail";
 import { useTaskLive, useTaskQuery } from "~/lib/task-query";
+import { formatTaskCostLabel, formatTokenCount, sumTaskUsage } from "~/lib/usage-format";
 
 export const Route = createFileRoute("/tasks/$id")({
   component: TaskDetailPage,
@@ -50,19 +60,11 @@ function TaskDetailPage() {
       </div>
     );
   }
-  return <TaskDetailView task={query.data} live={live} />;
-}
-
-function BackLink() {
-  return (
-    <Link to="/" className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground">
-      <ArrowLeft className="h-3.5 w-3.5" aria-hidden /> Kanban
-    </Link>
-  );
+  return <TaskDetailView key={query.data.id} task={query.data} live={live} />;
 }
 
 interface OpenLog {
-  artifact: Artifact;
+  artifact: ArtifactDto;
   subtitle: string;
 }
 
@@ -85,18 +87,22 @@ function PreviousDecisions({ approvals }: { approvals: TaskDetail["approvals"] }
 
 function TaskDetailView({ task, live }: { task: TaskDetail; live: ReturnType<typeof useTaskLive> }) {
   const [openLog, setOpenLog] = useState<OpenLog | null>(null);
-  const [openArtifact, setOpenArtifact] = useState<Artifact | null>(null);
+  const [openArtifact, setOpenArtifact] = useState<ArtifactDto | null>(null);
   const [questionOpen, setQuestionOpen] = useState(false);
   const settings = useProjectSettings(task.projectId);
+  const projectConfig = settings.data?.project.config ?? null;
   const projectSlug = settings.data?.project.slug;
 
+  const effectiveConfig = task.configSnapshot ?? projectConfig;
+  const stageName = resolveStageName(task.stageId, task.stageKind, effectiveConfig);
+  const currentStageConfig = resolveStageConfig(task, projectConfig);
+
   const pendingQuestion = task.questions.find((q) => q.status === "PENDING") ?? null;
-  // Only the current decision renders full-size; superseded REJECTEDs fold
-  // under "Previous decisions" (derived each render, so live
-  // APPROVAL_REQUESTED/APPROVAL_DECIDED patches re-fold immediately).
   const { pendingApproval, currentDecided, olderDecided } = splitApprovals(task.approvals);
-  const reviewSummary = summarizeReviews(task.reviews);
+  const reviewSummary = summarizeReviews(task, projectConfig);
   const diffs = task.artifacts.filter((a) => a.type === "DIFF");
+  const usageTotals = sumTaskUsage(task.agentRuns);
+  const showUsageTotals = usageTotals.totalTokens > 0 || usageTotals.tiers.length > 0;
 
   const openRunLog = (run: Run) => {
     const artifact = logArtifactFor(task, run);
@@ -123,9 +129,19 @@ function TaskDetailView({ task, live }: { task: TaskDetail; live: ReturnType<typ
           <div className="mt-1.5 flex flex-wrap items-center gap-2">
             <h1 className="text-xl font-semibold tracking-tight">{task.title}</h1>
             <StatusBadge status={task.status} />
+            {showUsageTotals && (
+              <span
+                data-testid="task-usage-summary"
+                className="rounded-full border border-border bg-secondary/60 px-2.5 py-0.5 text-xs font-medium text-muted-foreground"
+                title={`Input: ${usageTotals.inputTokens.toLocaleString()} · Output: ${usageTotals.outputTokens.toLocaleString()} · Reasoning: ${usageTotals.reasoningTokens.toLocaleString()} · Cache read: ${usageTotals.cacheReadTokens.toLocaleString()}`}
+              >
+                {formatTokenCount(usageTotals.inputTokens)} in · {formatTokenCount(usageTotals.outputTokens)} out ·{" "}
+                {formatTaskCostLabel(usageTotals)}
+              </span>
+            )}
           </div>
           <p className="mt-1 text-[13px] text-muted-foreground">
-            in {STAGE_LABEL[task.stage]} · Created {formatDateTime(task.createdAt)} · entered {STAGE_LABEL[task.stage]} {formatDateTime(task.stageEnteredAt)}
+            in {stageName} · Created {formatDateTime(task.createdAt)} · entered {stageName} {formatDateTime(task.stageEnteredAt)}
           </p>
           {task.description && (
             <div className="mt-2 max-w-3xl text-muted-foreground">
@@ -139,7 +155,7 @@ function TaskDetailView({ task, live }: { task: TaskDetail; live: ReturnType<typ
               Live updates disconnected. Reconnecting…
             </span>
           )}
-          <TaskActions task={task} />
+          <TaskActions task={task} projectConfig={projectConfig} />
         </div>
       </div>
 
@@ -163,36 +179,39 @@ function TaskDetailView({ task, live }: { task: TaskDetail; live: ReturnType<typ
         </div>
       )}
 
-      <div className="overflow-x-auto rounded-lg border border-border bg-card">
-        <div className="flex min-w-max items-center gap-1 border-b border-border bg-secondary/40 px-3 pt-2 text-[13px]">
-          <span className="rounded-t-md bg-card px-3 py-1.5 font-medium text-foreground shadow-[inset_0_1px_0_hsl(var(--border)),inset_1px_0_0_hsl(var(--border)),inset_-1px_0_0_hsl(var(--border))]">Overview</span>
-          <span className="px-3 py-1.5 text-muted-foreground">Plan</span>
-          <span className="px-3 py-1.5 text-muted-foreground">Reviews · {reviewSummary.passed}/{reviewSummary.completed}</span>
-          <span className="px-3 py-1.5 text-muted-foreground">Tests</span>
-          <span className="px-3 py-1.5 text-muted-foreground">Deployments</span>
-          <span className="px-3 py-1.5 text-muted-foreground">Activity</span>
-        </div>
-        <div className="p-4">
-          <StageTimeline entries={buildTimeline(task)} status={task.status} />
-        </div>
+      <div className="overflow-x-auto rounded-lg border border-border bg-card p-4">
+        <StageTimeline entries={buildTimeline(task, projectConfig)} status={task.status} />
       </div>
 
       <Section
         title="Decision"
-        aside={pendingApproval ? <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-medium text-amber-800">Awaiting your decision</span> : undefined}
+        aside={
+          pendingApproval ? (
+            <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-medium text-amber-800">
+              Awaiting your decision
+            </span>
+          ) : undefined
+        }
       >
         {pendingApproval ? (
           <div className="flex max-w-2xl flex-col gap-3">
-            <ApprovalPanel task={task} approval={pendingApproval} defaultBranch={settings.data?.project.defaultBranch} />
+            <ApprovalPanel
+              task={task}
+              approval={pendingApproval}
+              stageConfig={currentStageConfig}
+              defaultBranch={settings.data?.project.defaultBranch}
+            />
             {olderDecided.length > 0 && <PreviousDecisions approvals={olderDecided} />}
           </div>
         ) : currentDecided ? (
           <div className="flex max-w-2xl flex-col gap-2">
-            <DecidedApproval key={currentDecided.id} approval={currentDecided} />
+            <DecidedApproval key={currentDecided.id} approval={currentDecided} stageKind={task.stageKind} />
             {olderDecided.length > 0 && <PreviousDecisions approvals={olderDecided} />}
           </div>
         ) : (
-          <p className="text-sm text-muted-foreground">The workflow engine has not requested an Approval yet. It appears here when the Task reaches HUMAN REVIEW.</p>
+          <p className="text-sm text-muted-foreground">
+            No pending approval right now. Approvals appear during PLANNING (when required) and HUMAN REVIEW.
+          </p>
         )}
       </Section>
 
@@ -204,15 +223,14 @@ function TaskDetailView({ task, live }: { task: TaskDetail; live: ReturnType<typ
           <Section
             title="Reviews"
             aside={
-              <span className="text-xs text-muted-foreground">
-                {reviewSummary.completed} of 4 · {reviewSummary.passed} PASS · {reviewSummary.rejected} REJECT
+              <span className="text-xs text-muted-foreground" data-testid="review-summary-counts">
+                {reviewSummary.completed} of {reviewSummary.total} · {reviewSummary.passed} PASS · {reviewSummary.rejected} REJECT
               </span>
             }
           >
             <ReviewPanel
-              reviews={task.reviews}
-              agentRuns={task.agentRuns}
-              taskId={task.id}
+              task={task}
+              projectConfig={projectConfig}
               pendingApprovalId={pendingApproval?.id ?? null}
               onOpenRun={(agentRunId) => {
                 const run = task.agentRuns.find((r) => r.id === agentRunId);
@@ -223,10 +241,10 @@ function TaskDetailView({ task, live }: { task: TaskDetail; live: ReturnType<typ
           <Section title="Plan">
             <PlanViewer plan={task.plan} pendingFeedback={task.pendingFeedback} />
           </Section>
-          <Section title="Test Runs">
+          <Section title="Test & Verification Runs">
             <TestRunResults
               task={task}
-              onOpenLog={(artifact, run) => setOpenLog({ artifact, subtitle: `Test Run · attempt ${run.attempt}` })}
+              onOpenLog={(artifact, run) => setOpenLog({ artifact, subtitle: `${run.stageId} · attempt ${run.attempt}` })}
               onOpenArtifact={setOpenArtifact}
             />
           </Section>
@@ -240,7 +258,13 @@ function TaskDetailView({ task, live }: { task: TaskDetail; live: ReturnType<typ
             {diffs.length > 0 && (
               <div className="mt-3 flex flex-wrap gap-2">
                 {diffs.map((a) => (
-                  <Button key={a.id} variant="outline" size="sm" onClick={() => setOpenLog({ artifact: a, subtitle: "Diff Artifact" })} title={a.name}>
+                  <Button
+                    key={a.id}
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setOpenLog({ artifact: a, subtitle: "Diff Artifact" })}
+                    title={a.name}
+                  >
                     <FileDiff /> {a.name.split("/").pop()}
                   </Button>
                 ))}
@@ -256,7 +280,7 @@ function TaskDetailView({ task, live }: { task: TaskDetail; live: ReturnType<typ
         </div>
       </div>
 
-      <LogViewer taskId={task.id} artifact={openLog?.artifact ?? null} subtitle={openLog?.subtitle} onClose={() => setOpenLog(null)} />
+      <LogViewer key={openLog?.artifact.id ?? "closed"} taskId={task.id} artifact={openLog?.artifact ?? null} subtitle={openLog?.subtitle} onClose={() => setOpenLog(null)} />
       <ArtifactViewer taskId={task.id} artifact={openArtifact} onClose={() => setOpenArtifact(null)} />
       {pendingQuestion && (
         <QuestionDialog key={pendingQuestion.id} task={task} question={pendingQuestion} open={questionOpen} onOpenChange={setQuestionOpen} />

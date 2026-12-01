@@ -10,21 +10,25 @@
     "test": "tsx --test \"src/**/*.test.ts\"",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate",
-    "db:seed": "tsx src/seed.ts"
+    "db:seed": "tsx src/seed.ts",
+    "db:seed:reset": "tsx src/seed.ts --reset",
+    "db:prepare-e2e": "tsx src/db/prepare-e2e.ts"
   },
   "dependencies": {
+    "@aws-sdk/client-ecs": "^3.750.0",
+    "@aws-sdk/client-s3": "^3.750.0",
     "@hono/node-server": "^1.13.0",
     "@sdlc-ai/shared": "workspace:*",
     "drizzle-orm": "^0.38.0",
     "hono": "^4.6.0",
     "octokit": "^4.0.0",
     "postgres": "^3.4.0",
+    "tsx": "^4.19.0",
     "zod": "^3.24.0"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
     "drizzle-kit": "^0.30.0",
-    "tsx": "^4.19.0",
     "typescript": "^5.7.0"
   }
 }

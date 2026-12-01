@@ -1,0 +1,224 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { PRESETS_BY_ID } from "./presets.js";
+import {
+  RunSpecSchema,
+  WorkerCompletePayloadSchema,
+  WorkerControlResponseSchema,
+  WorkerLogBatchSchema,
+  WorkerStateReportSchema,
+} from "./worker-protocol.js";
+import { SseMessageSchema } from "./domain.js";
+import { PauseTaskSchema, ResumeTaskSchema, SteerTaskSchema } from "./api.js";
+
+describe("worker-protocol schemas", () => {
+  const config = PRESETS_BY_ID["node-monorepo"]!.config;
+
+  it("parses RunSpecSchema for an LLM run and a deterministic VERIFY run", () => {
+    const devSpec = RunSpecSchema.parse({
+      runId: "run-1",
+      runKind: "DEVELOPER",
+      taskId: "task-1",
+      projectId: "proj-1",
+      stageId: "development",
+      stageKind: "DEVELOPMENT",
+      stageVisit: 1,
+      attempt: 1,
+      repo: { owner: "org", repo: "app", defaultBranch: "main", branchName: "task/1-feat" },
+      task: { title: "Add feature", description: "Details", plan: "Step 1" },
+      config,
+      gitProxyUrl: "http://host.docker.internal:4000/worker/runs/run-1/git",
+      llmProxyUrl: "http://host.docker.internal:4000/worker/runs/run-1/llm",
+      artifactUploadUrl: "http://host.docker.internal:4000/worker/runs/run-1/artifacts",
+      logUrl: "http://host.docker.internal:4000/worker/runs/run-1/logs",
+      completeUrl: "http://host.docker.internal:4000/worker/runs/run-1/complete",
+      agentPrompt: "Implement feature",
+      resolvedSecrets: { APP_SECRET: "val" },
+      componentIds: ["api", "web"],
+    });
+    assert.equal(devSpec.runKind, "DEVELOPER");
+    assert.deepEqual(devSpec.commandGateCommands, []);
+    assert.equal(devSpec.verifyComponentId, null);
+
+    const verifySpec = RunSpecSchema.parse({
+      runId: "run-2",
+      runKind: "VERIFY",
+      taskId: "task-1",
+      projectId: "proj-1",
+      stageId: "verify-web",
+      stageKind: "VERIFY_COMPONENT",
+      stageVisit: 1,
+      attempt: 1,
+      repo: { owner: "org", repo: "app", defaultBranch: "main", branchName: "task/1-feat" },
+      task: { title: "Add feature", description: "Details" },
+      config,
+      gitProxyUrl: "http://host.docker.internal:4000/worker/runs/run-2/git",
+      llmProxyUrl: "http://host.docker.internal:4000/worker/runs/run-2/llm",
+      artifactUploadUrl: "http://host.docker.internal:4000/worker/runs/run-2/artifacts",
+      logUrl: "http://host.docker.internal:4000/worker/runs/run-2/logs",
+      completeUrl: "http://host.docker.internal:4000/worker/runs/run-2/complete",
+      verifyComponentId: "web",
+    });
+    assert.equal(verifySpec.agentPrompt, null);
+    assert.equal(verifySpec.verifyComponentId, "web");
+
+    // PLANNING may omit branchName, while AGENT_REVIEW requires reviewerId + prompt + branch
+    const planSpec = RunSpecSchema.parse({
+      runId: "run-3",
+      runKind: "PLANNER",
+      taskId: "task-1",
+      projectId: "proj-1",
+      stageId: "planning",
+      stageKind: "PLANNING",
+      stageVisit: 1,
+      attempt: 1,
+      repo: { owner: "org", repo: "app", defaultBranch: "main", branchName: null },
+      task: { title: "Add feature", description: "Details" },
+      config,
+      gitProxyUrl: "http://host.docker.internal:4000/worker/runs/run-3/git",
+      llmProxyUrl: "http://host.docker.internal:4000/worker/runs/run-3/llm",
+      artifactUploadUrl: "http://host.docker.internal:4000/worker/runs/run-3/artifacts",
+      logUrl: "http://host.docker.internal:4000/worker/runs/run-3/logs",
+      completeUrl: "http://host.docker.internal:4000/worker/runs/run-3/complete",
+      agentPrompt: "Plan this feature",
+    });
+    assert.equal(planSpec.repo.branchName, null);
+
+    // Reject contradictory stageKind/runKind, missing reviewerId, non-http URL, and HUMAN_REVIEW
+    assert.equal(
+      RunSpecSchema.safeParse({ ...devSpec, runKind: "PLANNER" }).success,
+      false,
+    );
+    assert.equal(
+      RunSpecSchema.safeParse({
+        ...devSpec,
+        stageKind: "AGENT_REVIEW",
+        runKind: "REVIEWER",
+        reviewerId: null,
+      }).success,
+      false,
+    );
+    assert.equal(
+      RunSpecSchema.safeParse({ ...devSpec, gitProxyUrl: "ftp://bad-host/git" }).success,
+      false,
+    );
+    assert.equal(
+      RunSpecSchema.safeParse({ ...devSpec, stageKind: "HUMAN_REVIEW" }).success,
+      false,
+    );
+  });
+
+  it("validates WorkerLogBatchSchema and rejects empty batches", () => {
+    const batch = WorkerLogBatchSchema.parse({
+      runId: "run-1",
+      entries: [{ seq: 0, stream: "stdout", line: "hello", at: "2026-01-01T00:00:00Z" }],
+    });
+    assert.equal(batch.entries.length, 1);
+
+    assert.equal(
+      WorkerLogBatchSchema.safeParse({ runId: "run-1", entries: [] }).success,
+      false,
+    );
+  });
+
+  it("validates WorkerCompletePayloadSchema for planner, commandResults, review, testSummary, and artifacts", () => {
+    const plannerPayload = WorkerCompletePayloadSchema.parse({
+      runId: "run-plan",
+      status: "COMPLETED",
+      planner: { plan: null, question: { text: "REST or GraphQL?", options: ["REST", "GraphQL"] } },
+    });
+    assert.equal(plannerPayload.planner?.question?.text, "REST or GraphQL?");
+
+    const payload = WorkerCompletePayloadSchema.parse({
+      runId: "run-1",
+      status: "COMPLETED",
+      exitCode: 0,
+      durationMs: 1234,
+      commandResults: [
+        {
+          name: "typecheck",
+          command: "pnpm typecheck",
+          componentId: "api",
+          exitCode: 0,
+          durationMs: 420,
+          passed: true,
+        },
+      ],
+      review: {
+        verdict: "REJECT",
+        findings: [{ severity: "HIGH", message: "Missing validation", file: "apps/api/src/index.ts", line: 42 }],
+      },
+      testSummary: {
+        passed: 10,
+        failed: 0,
+        skipped: 1,
+        summaryMarkdown: "10 passed",
+      },
+      changedFiles: ["apps/api/src/index.ts"],
+      artifacts: [
+        {
+          type: "REPORT",
+          name: "playwright-report.html",
+          storageKey: "tasks/t1/runs/r1/playwright-report.html",
+          contentType: "text/html",
+          sizeBytes: 2048,
+        },
+      ],
+    });
+    assert.equal(payload.commandResults[0]?.passed, true);
+    assert.equal(payload.review?.verdict, "REJECT");
+    assert.equal(payload.artifacts[0]?.type, "REPORT");
+    assert.equal(payload.usage, null);
+  });
+
+  it("validates control/state schemas, usage SSE messages, and pause/resume/steer API schemas", () => {
+    const ctrl = WorkerControlResponseSchema.parse({
+      controlState: "PAUSE_REQUESTED",
+      commands: [
+        {
+          id: "cmd-1",
+          agentRunId: "run-1",
+          taskId: "task-1",
+          seq: 1,
+          kind: "PAUSE_AND_STEER",
+          message: "Focus on unit tests first",
+          status: "PENDING",
+          createdAt: "2026-01-01T00:00:00Z",
+        },
+      ],
+      maxIdlePauseMs: 1_800_000,
+    });
+    assert.equal(ctrl.commands[0]?.kind, "PAUSE_AND_STEER");
+
+    const state = WorkerStateReportSchema.parse({
+      runId: "run-1",
+      state: "PAUSED",
+      opencodeSessionId: "ses_123",
+      ackedCommandIds: ["cmd-1"],
+      usage: {
+        inputTokens: 1200,
+        outputTokens: 350,
+        reasoningTokens: 40,
+        cacheReadTokens: 800,
+        cacheWriteTokens: 0,
+        costUsd: 0.0042,
+      },
+    });
+    assert.equal(state.usage?.inputTokens, 1200);
+
+    const sse = SseMessageSchema.parse({
+      kind: "agent_usage",
+      projectId: "proj-1",
+      taskId: "task-1",
+      agentRunId: "run-1",
+      usage: { inputTokens: 100, outputTokens: 50, costUsd: 0.001, pricingTier: "paid" },
+      at: "2026-01-01T00:00:00Z",
+    });
+    assert.equal(sse.kind, "agent_usage");
+
+    assert.equal(PauseTaskSchema.safeParse({ agentRunId: "run-1" }).success, true);
+    assert.equal(ResumeTaskSchema.safeParse({}).success, true);
+    assert.equal(SteerTaskSchema.safeParse({ message: "  Use zod  " }).success, true);
+    assert.equal(SteerTaskSchema.safeParse({ message: "   " }).success, false);
+  });
+});

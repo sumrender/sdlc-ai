@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { DEFAULT_RUNTIME_IMAGE } from "@sdlc-ai/shared";
 import { z } from "zod";
 
 for (const candidate of [path.resolve(process.cwd(), ".env"), path.resolve(process.cwd(), "../../.env")]) {
@@ -17,21 +18,59 @@ const blankToUndefined = (v: unknown) => (v === "" ? undefined : v);
 const optional = () => z.preprocess(blankToUndefined, z.string().optional());
 const withDefault = (value: string) => z.preprocess(blankToUndefined, z.string().default(value));
 const flag = () => z.preprocess((v) => v === "true" || v === "1", z.boolean());
+const flagWithDefault = (value: boolean) =>
+  z.preprocess((v) => (v === undefined || v === "" ? value : v === "true" || v === "1"), z.boolean());
 
-const EnvSchema = z.object({
-  PORT: z.preprocess(blankToUndefined, z.coerce.number().int().default(4000)),
+export const EnvSchema = z.object({
+  PORT: z.preprocess(blankToUndefined, z.coerce.number().int().default(3998)),
   DATABASE_URL: z.string().min(1),
   // Master 32-byte key (64 hex chars or base64) used to AES-256-GCM encrypt per-project secrets in Postgres.
   SECRETS_ENCRYPTION_KEY: optional(),
   SECRETS_ENCRYPTION_KEY_PREVIOUS: optional(),
+  // HMAC secret for signing short-lived worker run JWTs (derived from SECRETS_ENCRYPTION_KEY if unset).
+  RUN_TOKEN_SECRET: optional(),
   OPENCODE_API_KEY: optional(),
-  MODEL_DEVELOPER: withDefault("muse-spark-1.3-contributor-free"),
-  MODEL_FAST: withDefault("muse-spark-1.3-contributor-free"),
-  CONTROL_PLANE_URL: withDefault("http://localhost:3000"),
-  SANDBOX_IMAGE: withDefault("sdlc-ai-sandbox:local"),
+  ANTHROPIC_API_KEY: optional(),
+  OPENAI_API_KEY: optional(),
+  GEMINI_API_KEY: optional(),
+  MODEL_DEVELOPER: withDefault("opencode/deepseek-v4.1-flash-free"),
+  MODEL_FAST: withDefault("opencode/deepseek-v4.1-flash-free"),
+  CONTROL_PLANE_URL: withDefault("http://localhost:3999"),
+  // Comma-separated extra browser origins allowed beyond CONTROL_PLANE_URL's origin.
+  CORS_ALLOWED_ORIGINS: optional(),
+  WORKER_CONTROL_PLANE_URL: optional(),
+  EXECUTION_PLANE: z.preprocess(
+    blankToUndefined,
+    z.enum(["local-docker", "docker", "ecs", "fake"]).default("local-docker"),
+  ),
+  RUNTIME_IMAGE: withDefault("sdlc-ai-runtime:local"),
+  SANDBOX_IMAGE: withDefault(DEFAULT_RUNTIME_IMAGE),
   DOCKER_BIN: withDefault("docker"),
   ARTIFACTS_DIR: withDefault("./artifacts"),
+  S3_ARTIFACTS_BUCKET: optional(),
+  S3_ARTIFACTS_PREFIX: optional(),
+  AWS_REGION: optional(),
+  // ---- ECS Fargate execution plane (required when EXECUTION_PLANE=ecs) -----
+  ECS_CLUSTER: optional(),
+  ECS_SUBNETS: optional(),
+  ECS_SECURITY_GROUPS: optional(),
+  ECS_ASSIGN_PUBLIC_IP: flagWithDefault(true),
+  ECS_TASK_EXECUTION_ROLE_ARN: optional(),
+  ECS_TASK_ROLE_ARN: optional(),
+  ECS_LOG_GROUP: optional(),
+  ECS_EFS_FILE_SYSTEM_ID: optional(),
+  ECS_EFS_ACCESS_POINT_ID: optional(),
+  ECS_TASK_FAMILY_PREFIX: withDefault("sdlc-worker"),
+  ECS_CPU_ARCHITECTURE: z.preprocess(
+    blankToUndefined,
+    z.enum(["X86_64", "ARM64"]).default("X86_64"),
+  ),
+  ECS_WORKER_EPHEMERAL_STORAGE_GIB: z.preprocess(
+    blankToUndefined,
+    z.coerce.number().int().min(21).max(200).default(50),
+  ),
   MAX_GLOBAL_CONCURRENT_TASKS: z.preprocess(blankToUndefined, z.coerce.number().int().min(1).max(50).default(4)),
+  MAX_PAUSED_RUN_MIN: z.preprocess(blankToUndefined, z.coerce.number().int().min(1).max(120).default(30)),
   // Replaces Docker, GitHub and deploy providers with scripted in-memory fakes.
   SDLC_FAKES: flag(),
   // Set to false to leave seeded Tasks untouched on boot (frontend work against seed data).
@@ -39,6 +78,10 @@ const EnvSchema = z.object({
 });
 
 export type Env = z.infer<typeof EnvSchema>;
+
+export function isDockerExecutionPlane(plane: Env["EXECUTION_PLANE"]): boolean {
+  return plane === "local-docker" || plane === "docker";
+}
 
 const parsed = EnvSchema.safeParse(process.env);
 if (!parsed.success) {

@@ -1,43 +1,109 @@
-import type { DeploymentStatus } from "@sdlc-ai/shared";
+import type {
+  DeployProviderKind,
+  DeployTargetConfig,
+  DeploymentStatus,
+  GitHubWorkflowSummary,
+  SandboxImageStatus,
+  Sidecar,
+  StageKind,
+} from "@sdlc-ai/shared";
 
-export type OutputStream = "stdout" | "stderr";
+// ---- ExecutionPlane ---------------------------------------------------------
 
-export interface ExecOptions {
-  cwd?: string;
-  env?: Record<string, string>;
-  stdin?: string;
-  timeoutMs?: number;
-  onLine?: (line: string, stream: OutputStream) => void;
+export type SidecarConfig = Sidecar;
+
+export interface ResourceLimits {
+  cpu: number;
+  memoryMb: number;
 }
 
-export interface ExecResult {
-  exitCode: number;
-  stdout: string;
-  stderr: string;
-  timedOut: boolean;
+export interface LaunchRunRequest {
+  runId: string;
+  taskId: string;
+  projectId: string;
+  projectSlug: string;
+  stageId: string;
+  stageKind: StageKind;
+  image: string;
+  resources: ResourceLimits;
+  sidecars: SidecarConfig[];
+  env: Record<string, string>;
+  resolvedSecrets: Record<string, string>;
+  runSpecUrl: string;
+  runToken: string;
 }
 
-export interface Sandbox {
-  readonly name: string;
-  exec(command: string, options?: ExecOptions): Promise<ExecResult>;
-  writeFile(path: string, content: string): Promise<void>;
-  copyOut(containerPath: string, hostDir: string): Promise<boolean>;
-  destroy(): Promise<void>;
+export interface ExecutionHandle {
+  executionRef: string;
 }
 
-export interface SandboxCreateOptions {
-  name: string;
-  image?: string;
-  // Named volume for OpenCode's session store. Only set for runs that must resume a session
-  // started in an earlier Sandbox; the store is SQLite and does not tolerate concurrent Sandboxes.
-  sessionVolume?: string;
+export type ExecutionState = "RUNNING" | "EXITED" | "MISSING";
+
+export interface ExecutionStatus {
+  state: ExecutionState;
+  exitCode?: number | null;
+  error?: string | null;
 }
 
-export interface SandboxRunner {
-  create(options: SandboxCreateOptions): Promise<Sandbox>;
+export type ExecutionPlaneKind = "local-docker" | "ecs" | "fake";
+
+export interface ExecutionPlaneCapabilities {
+  /** True when workers keep running independently of the API process (e.g. AWS Fargate). */
+  readonly survivesApiRestart: boolean;
+  /** How long the reconciler tolerates a run without an execution ref before failing it. */
+  readonly reconcileGraceMs: number;
 }
 
-export interface GitHubIssue {
+export interface ExecutionPlane {
+  readonly kind: ExecutionPlaneKind;
+  readonly capabilities: ExecutionPlaneCapabilities;
+  launch(req: LaunchRunRequest): Promise<ExecutionHandle>;
+  stop(executionRef: string): Promise<void>;
+  inspect(executionRef: string): Promise<ExecutionStatus>;
+  sweepOrphans(activeExecutionRefs: Set<string>): Promise<void>;
+  checkRuntimeHealth(): Promise<SandboxImageStatus>;
+  onControlPlaneShutdown(): Promise<void>;
+}
+
+// ---- ArtifactStore ----------------------------------------------------------
+
+export interface PutArtifactResult {
+  storageKey: string;
+  sizeBytes: number;
+  contentType: string;
+}
+
+export interface GetArtifactStreamResult {
+  stream: NodeJS.ReadableStream;
+  contentType?: string;
+  sizeBytes?: number;
+}
+
+export interface ArtifactStore {
+  put(
+    key: string,
+    body: Buffer | Uint8Array | string,
+    contentType: string,
+  ): Promise<PutArtifactResult>;
+  getStream(key: string): Promise<GetArtifactStreamResult>;
+  deletePrefix(prefix: string): Promise<void>;
+}
+
+// ---- VcsProvider ------------------------------------------------------------
+
+export interface VcsCreateIssueInput {
+  owner: string;
+  repo: string;
+  title: string;
+  body: string;
+}
+
+export interface VcsIssueRef {
+  number: number;
+  url: string;
+}
+
+export interface VcsIssueDetail {
   number: number;
   title: string;
   body: string;
@@ -45,7 +111,22 @@ export interface GitHubIssue {
   state: string;
 }
 
-export interface GitHubPullRequest {
+export interface VcsCreateOrUpdatePrInput {
+  owner: string;
+  repo: string;
+  head: string;
+  base: string;
+  title: string;
+  body: string;
+}
+
+export interface VcsPrRef {
+  number: number;
+  url: string;
+  created: boolean;
+}
+
+export interface VcsPrDetail {
   number: number;
   title: string;
   body: string;
@@ -56,36 +137,96 @@ export interface GitHubPullRequest {
   merged: boolean;
 }
 
-export interface GitHubService {
-  cloneUrl(): string;
-  gitAuthHeader(): string;
-  createIssue(title: string, body: string): Promise<{ number: number; url: string }>;
-  getIssue(number: number): Promise<GitHubIssue>;
-  createPullRequest(input: { title: string; head: string; base: string; body: string }): Promise<{ number: number; url: string }>;
-  getPullRequest(number: number): Promise<GitHubPullRequest>;
-  getChangedFiles(pullNumber: number): Promise<string[]>;
-  squashMerge(pullNumber: number, commitTitle: string): Promise<{ sha: string }>;
-  deleteBranch(name: string): Promise<void>;
-  branchExists(name: string): Promise<boolean>;
-  closeIssue(number: number): Promise<void>;
-  closePullRequest(number: number): Promise<void>;
-  listBranches(prefix: string): Promise<string[]>;
-  getFileContent(path: string, ref: string): Promise<string | null>;
-  connectionStatus(): Promise<{ ok: boolean; login?: string; error?: string }>;
-  createComment(pullNumber: number, body: string): Promise<{ id: number; url: string }>;
-  listComments(pullNumber: number): Promise<Array<{ id: number; body: string }>>;
-  updateComment(commentId: number, body: string): Promise<void>;
-  getPullRequestBody(pullNumber: number): Promise<string>;
-  updatePullRequestBody(pullNumber: number, body: string): Promise<void>;
+export interface VcsMergePrInput {
+  owner: string;
+  repo: string;
+  pullNumber: number;
+  commitTitle?: string;
+  mergeMethod?: "merge" | "squash" | "rebase";
 }
 
-export interface DeployLookup {
-  status: DeploymentStatus;
-  url: string | null;
-  providerRef: string | null;
+export interface VcsConnectionStatus {
+  ok: boolean;
+  login?: string;
   error?: string;
 }
 
+export interface VcsCheckAnnotation {
+  path: string;
+  startLine: number;
+  level: string;
+  message: string;
+}
+
+export interface VcsCheckRun {
+  id: string;
+  name: string;
+  source: "check_run" | "commit_status";
+  status: "queued" | "in_progress" | "completed";
+  conclusion: string | null;
+  htmlUrl: string | null;
+  title: string | null;
+  summary: string | null;
+  annotations: VcsCheckAnnotation[];
+}
+
+export interface VcsProvider {
+  createIssue(input: VcsCreateIssueInput, token: string): Promise<VcsIssueRef>;
+  getIssue(input: { owner: string; repo: string; issueNumber: number }, token: string): Promise<VcsIssueDetail>;
+  commentOnIssue(
+    input: { owner: string; repo: string; issueNumber: number; body: string },
+    token: string,
+  ): Promise<{ id: number; url: string }>;
+  closeIssue(input: { owner: string; repo: string; issueNumber: number }, token: string): Promise<void>;
+  createOrUpdatePr(input: VcsCreateOrUpdatePrInput, token: string): Promise<VcsPrRef>;
+  getPullRequest(input: { owner: string; repo: string; pullNumber: number }, token: string): Promise<VcsPrDetail>;
+  commentOnPr(
+    input: { owner: string; repo: string; pullNumber: number; body: string },
+    token: string,
+  ): Promise<{ id: number; url: string }>;
+  closePullRequest(input: { owner: string; repo: string; pullNumber: number }, token: string): Promise<void>;
+  mergePr(input: VcsMergePrInput, token: string): Promise<{ sha: string }>;
+  deleteBranch(input: { owner: string; repo: string; branch: string }, token: string): Promise<void>;
+  branchExists(input: { owner: string; repo: string; branch: string }, token: string): Promise<boolean>;
+  getBranchHeadSha(input: { owner: string; repo: string; branch: string }, token: string): Promise<string | null>;
+  getDefaultBranchSha(
+    input: { owner: string; repo: string; defaultBranch: string },
+    token: string,
+  ): Promise<string>;
+  listChangedFilesOnBranch(
+    input: { owner: string; repo: string; base: string; head: string },
+    token: string,
+  ): Promise<string[]>;
+  getPullRequestFiles(input: { owner: string; repo: string; pullNumber: number }, token: string): Promise<string[]>;
+  listCommitChecks(input: { owner: string; repo: string; ref: string }, token: string): Promise<VcsCheckRun[]>;
+  listWorkflows(
+    input: { owner: string; repo: string; ref?: string },
+    token: string,
+  ): Promise<GitHubWorkflowSummary[]>;
+  testConnection(input: { owner: string; repo: string }, token: string): Promise<VcsConnectionStatus>;
+}
+
+// ---- DeployProvider ---------------------------------------------------------
+
+export interface DeployPollContext {
+  owner: string;
+  repo: string;
+  secrets: Record<string, string>;
+  fetch?: typeof fetch;
+}
+
+export interface DeployPollResult {
+  status: DeploymentStatus;
+  url: string | null;
+  providerRef: string | null;
+  error?: string | null;
+}
+
 export interface DeployProvider {
-  getDeployment(commitSha: string): Promise<DeployLookup>;
+  readonly id: DeployProviderKind;
+  triggerOrPoll(
+    target: DeployTargetConfig,
+    commitSha: string,
+    context: DeployPollContext,
+  ): Promise<DeployPollResult>;
 }

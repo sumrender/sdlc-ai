@@ -1,80 +1,125 @@
-import { eq } from "drizzle-orm";
-import type { DeployTargetConfig } from "@sdlc-ai/shared";
-import { db } from "../db/index.js";
+import { and, eq } from "drizzle-orm";
+import { DeployProviderSchema } from "@sdlc-ai/shared";
 import { deployments, type DeploymentRow, type TaskRow } from "../db/schema.js";
 import { errorMessage } from "../errors.js";
-import { bus } from "../events/bus.js";
+import type { ProjectRuntime } from "../integrations/project-registry.js";
 import type { Deps } from "./deps.js";
+import { parseSnapshotConfig } from "./tasks.js";
 
-const MIN_POLL_INTERVAL_MS = 4_000;
+const MIN_POLL_INTERVAL_MS = 3_000;
 
-export function computeTouchedTargets(changedFiles: string[], targets: DeployTargetConfig[]): DeployTargetConfig[] {
-  // Matched targets only. The old fallback ("no prefix match → deploy all")
-  // turned an empty/unknown diff into real provider deployments that each had
-  // to go LIVE within 15 minutes or fail the task. No matches → no deployments;
-  // STAGING then completes immediately without provider work.
-  return targets.filter((t) => changedFiles.some((f) => f.startsWith(t.pathPrefix)));
-}
+export const isTerminalDeployment = (d: DeploymentRow): boolean =>
+  d.status === "LIVE" || d.status === "FAILED" || d.status === "TIMED_OUT";
 
-export const isTerminalDeployment = (d: DeploymentRow) => d.status === "LIVE" || d.status === "FAILED" || d.status === "TIMED_OUT";
+export async function pollDeploymentsForStage(
+  deps: Deps,
+  task: TaskRow,
+  runtime?: ProjectRuntime,
+  options?: { ignorePollInterval?: boolean },
+): Promise<DeploymentRow[]> {
+  const rows = await deps.db
+    .select()
+    .from(deployments)
+    .where(
+      and(
+        eq(deployments.taskId, task.id),
+        eq(deployments.stageId, task.stageId),
+        eq(deployments.stageVisit, task.stageVisit),
+      ),
+    );
 
-export async function pollDeployments(deps: Deps, task: TaskRow): Promise<DeploymentRow[]> {
-  const rows = await db.select().from(deployments).where(eq(deployments.taskId, task.id));
-  const now = new Date();
   const pending = rows.filter((d) => !isTerminalDeployment(d));
-  const { deployProviders } = pending.length > 0 ? await deps.forProject(task.projectId) : { deployProviders: {} as Partial<Record<DeploymentRow["provider"], import("../ports.js").DeployProvider>> };
+  if (pending.length === 0) return rows;
 
-  for (const d of rows) {
-    if (isTerminalDeployment(d)) continue;
-    if (d.lastPolledAt && now.getTime() - d.lastPolledAt.getTime() < MIN_POLL_INTERVAL_MS) continue;
+  const rt = runtime ?? (await deps.registry.forProject(task.projectId));
+  const config = parseSnapshotConfig(task.configSnapshot) ?? rt.config;
+  const now = new Date();
 
-    const provider = deployProviders[d.provider];
-    if (!provider) {
-      // Fail fast instead of polling to the 15-minute deployment timeout: a
-      // configured target without provider credentials won't resolve on its
-      // own. retry() resets FAILED deployments to PENDING for a clean re-poll.
-      const error = `provider ${d.provider} is not configured`;
-      if (d.status !== "FAILED" || d.error !== error) {
-        await db.update(deployments).set({ status: "FAILED", error, lastPolledAt: now }).where(eq(deployments.id, d.id));
-        if (d.status !== "FAILED") {
-          await bus.emit(task.id, "DEPLOYMENT_UPDATED", {
-            deploymentId: d.id,
-            target: d.target,
-            provider: d.provider,
-            from: d.status,
-            to: "FAILED",
-          });
-        }
-      }
+  for (const d of pending) {
+    if (
+      !options?.ignorePollInterval &&
+      d.lastPolledAt &&
+      now.getTime() - d.lastPolledAt.getTime() < MIN_POLL_INTERVAL_MS
+    ) {
+      continue;
+    }
+
+    const targetConfig = config.deployTargets.find((t) => t.id === d.targetId);
+    const provider = rt.deployProvidersByTargetId.get(d.targetId);
+
+    if (!targetConfig || !provider) {
+      const error = `Deploy target "${d.targetId}" (${d.provider}) is not configured`;
+      await deps.db
+        .update(deployments)
+        .set({ status: "FAILED", error, lastPolledAt: now })
+        .where(eq(deployments.id, d.id));
+      await deps.bus.emit(
+        task.id,
+        "DEPLOYMENT_UPDATED",
+        {
+          deploymentId: d.id,
+          targetId: d.targetId,
+          provider: DeployProviderSchema.parse(d.provider),
+          from: d.status,
+          to: "FAILED",
+          error,
+        },
+        task.projectId,
+      );
       continue;
     }
 
     try {
-      const lookup = await provider.getDeployment(d.commitSha);
-      await db
+      const result = await provider.triggerOrPoll(targetConfig, d.commitSha, {
+        owner: rt.project.owner,
+        repo: rt.project.repo,
+        secrets: rt.secrets,
+      });
+
+      const nextUrl = result.url ?? d.url;
+      const [updated] = await deps.db
         .update(deployments)
         .set({
-          status: lookup.status,
-          url: lookup.url ?? d.url,
-          providerRef: lookup.providerRef ?? d.providerRef,
-          error: lookup.error ?? null,
+          status: result.status,
+          url: nextUrl,
+          providerRef: result.providerRef ?? d.providerRef,
+          error: result.error ?? null,
           lastPolledAt: now,
         })
-        .where(eq(deployments.id, d.id));
-      if (lookup.status !== d.status) {
-        await bus.emit(task.id, "DEPLOYMENT_UPDATED", {
-          deploymentId: d.id,
-          target: d.target,
-          provider: d.provider,
-          from: d.status,
-          to: lookup.status,
-          url: lookup.url ?? d.url,
-        });
+        .where(and(eq(deployments.id, d.id), eq(deployments.status, d.status)))
+        .returning();
+
+      if (updated && result.status !== d.status) {
+        await deps.bus.emit(
+          task.id,
+          "DEPLOYMENT_UPDATED",
+          {
+            deploymentId: d.id,
+            targetId: d.targetId,
+            provider: targetConfig.provider,
+            from: d.status,
+            to: result.status,
+            url: nextUrl,
+          },
+          task.projectId,
+        );
       }
-    } catch (e) {
-      await db.update(deployments).set({ error: errorMessage(e), lastPolledAt: now }).where(eq(deployments.id, d.id));
+    } catch (err) {
+      await deps.db
+        .update(deployments)
+        .set({ error: errorMessage(err), lastPolledAt: now })
+        .where(eq(deployments.id, d.id));
     }
   }
 
-  return db.select().from(deployments).where(eq(deployments.taskId, task.id));
+  return deps.db
+    .select()
+    .from(deployments)
+    .where(
+      and(
+        eq(deployments.taskId, task.id),
+        eq(deployments.stageId, task.stageId),
+        eq(deployments.stageVisit, task.stageVisit),
+      ),
+    );
 }
