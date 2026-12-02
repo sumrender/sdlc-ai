@@ -230,7 +230,7 @@ resource "aws_lb_listener_rule" "api" {
   }
 }
 
-resource "aws_lb_listener_rule" "web" {
+resource "aws_lb_listener_rule" "web_https" {
   count = local.preview_enabled ? 1 : 0
 
   listener_arn = aws_lb_listener.https[0].arn

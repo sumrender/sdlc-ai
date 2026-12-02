@@ -128,7 +128,7 @@ resource "aws_security_group" "api" {
 
 resource "aws_security_group" "worker" {
   name        = "${var.project_name}-${var.environment}-worker"
-  description = "Ephemeral Fargate workers (preview bridge via standalone SG rule)"
+  description = "Ephemeral Fargate workers (no ingress)"
   vpc_id      = aws_vpc.main.id
 
   egress {
