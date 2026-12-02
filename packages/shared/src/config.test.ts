@@ -22,6 +22,7 @@ import {
   CreateProjectSchema,
   UpdateProjectSchema,
   UpdateProjectSettingsSchema,
+  parseGitHubRef,
 } from "./api.js";
 
 function minimalConfig(overrides: Partial<Record<string, unknown>> = {}) {
@@ -897,5 +898,40 @@ describe("CreateProjectSchema & UpdateProjectSchema", () => {
     assert.equal(matchesCheckFilter("Vercel – klar-app", ["*fallow*"], ["Vercel*"]), false);
     assert.equal(matchesCheckFilter("Vercel – klar-app", [], ["Vercel*"]), false);
     assert.equal(matchesCheckFilter("Proof", [], ["Vercel*"]), true);
+  });
+});
+
+describe("parseGitHubRef", () => {
+  it("trims leading and trailing whitespace before parsing", () => {
+    assert.equal(parseGitHubRef("  123  "), 123);
+    assert.equal(parseGitHubRef("\t#42\n"), 42);
+    assert.equal(parseGitHubRef("  https://github.com/sumrender/sdlc-ai/issues/7  "), 7);
+    assert.equal(parseGitHubRef("\n https://github.com/sumrender/sdlc-ai/pull/8 \t"), 8);
+  });
+
+  it("parses uppercase and mixed-case GitHub issue and pull URLs", () => {
+    assert.equal(parseGitHubRef("https://github.com/owner/repo/issues/123"), 123);
+    assert.equal(parseGitHubRef("https://github.com/owner/repo/pull/456"), 456);
+    assert.equal(parseGitHubRef("HTTPS://GITHUB.COM/Owner/Repo/ISSUES/789"), 789);
+    assert.equal(parseGitHubRef("https://GitHub.com/Owner/Repo/Pull/321"), 321);
+    assert.equal(parseGitHubRef("https://github.com/owner/repo/Issues/11"), 11);
+  });
+
+  it("returns null for invalid references", () => {
+    for (const invalid of [
+      "",
+      "   ",
+      "not-a-ref",
+      "abc123",
+      "123abc",
+      "#abc",
+      "-1",
+      "12.5",
+      "https://github.com/owner/repo",
+      "https://gitlab.com/owner/repo/issues/1",
+      "https://github.com/owner/repo/issues/",
+    ]) {
+      assert.equal(parseGitHubRef(invalid), null, `Expected ${JSON.stringify(invalid)} to be rejected`);
+    }
   });
 });
