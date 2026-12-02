@@ -1,0 +1,139 @@
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Check required AWS secrets
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        run: |
+          missing=()
+          [ -n "${AWS_ACCESS_KEY_ID}" ] || missing+=("AWS_ACCESS_KEY_ID")
+          [ -n "${AWS_SECRET_ACCESS_KEY}" ] || missing+=("AWS_SECRET_ACCESS_KEY")
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "ERROR: Missing required GitHub repository secrets: ${missing[*]}" >&2
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ vars.AWS_REGION || 'ap-south-1' }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push API, Web, and Sandbox Runtime images
+        id: images
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          CLUSTER: ${{ vars.ECS_CLUSTER || 'sdlc-ai-exp' }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_SHA:0:7}-${GITHUB_RUN_NUMBER}"
+          API_IMAGE="${ECR_REGISTRY}/${CLUSTER}/api:${TAG}"
+          WEB_IMAGE="${ECR_REGISTRY}/${CLUSTER}/web:${TAG}"
+          RUNTIME_IMAGE="${ECR_REGISTRY}/${CLUSTER}/runtime:${TAG}"
+
+          echo "api_image=${API_IMAGE}" >> "$GITHUB_OUTPUT"
+          echo "web_image=${WEB_IMAGE}" >> "$GITHUB_OUTPUT"
+          echo "runtime_image=${RUNTIME_IMAGE}" >> "$GITHUB_OUTPUT"
+
+          docker buildx build --platform linux/amd64 --push \
+            -f docker/Dockerfile.api \
+            -t "${API_IMAGE}" .
+
+          docker buildx build --platform linux/amd64 --push \
+            --build-arg VITE_BE_ORIGIN=/api \
+            -f docker/Dockerfile.web \
+            -t "${WEB_IMAGE}" .
+
+          RUNTIME_IMAGE="${RUNTIME_IMAGE}" DOCKER_PLATFORM="linux/amd64" DOCKER_PUSH=true pnpm sandbox:build
+
+      - name: Roll ECS services with updated images
+        env:
+          CLUSTER: ${{ vars.ECS_CLUSTER || 'sdlc-ai-exp' }}
+          API_FAMILY: ${{ vars.ECS_API_FAMILY || 'sdlc-ai-exp-api' }}
+          WEB_FAMILY: ${{ vars.ECS_WEB_FAMILY || 'sdlc-ai-exp-web' }}
+          API_IMAGE: ${{ steps.images.outputs.api_image }}
+          WEB_IMAGE: ${{ steps.images.outputs.web_image }}
+          RUNTIME_IMAGE: ${{ steps.images.outputs.runtime_image }}
+        run: |
+          set -euo pipefail
+
+          aws ecs describe-task-definition --task-definition "${API_FAMILY}" --query 'taskDefinition' --output json \
+            | jq --arg img "${API_IMAGE}" --arg rt "${RUNTIME_IMAGE}" '
+                del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .placementConstraints, .compatibilities, .registeredAt, .registeredBy, .deregisteredAt)
+                | .containerDefinitions |= map(
+                    if .name == "api" then
+                      .image = $img
+                      | .environment = ((.environment // []) | map(select(.name != "RUNTIME_IMAGE")) + [{ name: "RUNTIME_IMAGE", value: $rt }])
+                    else . end
+                  )
+              ' > /tmp/api-task-def.json
+          NEW_API_TD="$(aws ecs register-task-definition --cli-input-json file:///tmp/api-task-def.json --query 'taskDefinition.taskDefinitionArn' --output text)"
+          aws ecs update-service --cluster "${CLUSTER}" --service api --task-definition "${NEW_API_TD}" >/dev/null
+
+          aws ecs describe-task-definition --task-definition "${WEB_FAMILY}" --query 'taskDefinition' --output json \
+            | jq --arg img "${WEB_IMAGE}" '
+                del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .placementConstraints, .compatibilities, .registeredAt, .registeredBy, .deregisteredAt)
+                | .containerDefinitions |= map(if .name == "web" then .image = $img else . end)
+              ' > /tmp/web-task-def.json
+          NEW_WEB_TD="$(aws ecs register-task-definition --cli-input-json file:///tmp/web-task-def.json --query 'taskDefinition.taskDefinitionArn' --output text)"
+          aws ecs update-service --cluster "${CLUSTER}" --service web --task-definition "${NEW_WEB_TD}" >/dev/null
+
+          echo "Waiting for ECS services api and web on ${CLUSTER} to stabilize..."
+          aws ecs wait services-stable --cluster "${CLUSTER}" --services api web
+
+      - name: Smoke checks
+        env:
+          APP_URL: ${{ vars.APP_URL || 'https://sdlc.sumrender.in' }}
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+        run: |
+          set -euo pipefail
+          CF_HEADERS=()
+          if [ -n "${CF_ACCESS_CLIENT_ID}" ] && [ -n "${CF_ACCESS_CLIENT_SECRET}" ]; then
+            CF_HEADERS=(-H "CF-Access-Client-Id: ${CF_ACCESS_CLIENT_ID}" -H "CF-Access-Client-Secret: ${CF_ACCESS_CLIENT_SECRET}")
+          fi
+
+          curl -fsS "${CF_HEADERS[@]}" "${APP_URL}/api/health" >/dev/null
+          curl -fsS "${CF_HEADERS[@]}" "${APP_URL}/healthz" >/dev/null
+          INTERNAL_STATUS="$(curl -s -o /dev/null -w '%{http_code}' "${CF_HEADERS[@]}" "${APP_URL}/internal/runs/probe/spec")"
+          if [ "${INTERNAL_STATUS}" != "403" ]; then
+            echo "ERROR: ${APP_URL}/internal/* returned HTTP ${INTERNAL_STATUS}, expected 403" >&2
+            exit 1
+          fi
+          echo "Smoke checks passed at ${APP_URL}"
