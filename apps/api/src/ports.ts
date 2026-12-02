@@ -31,10 +31,16 @@ export interface LaunchRunRequest {
   resolvedSecrets: Record<string, string>;
   runSpecUrl: string;
   runToken: string;
+  publishPort?: number;
 }
 
 export interface ExecutionHandle {
   executionRef: string;
+}
+
+export interface PreviewEndpoint {
+  host: string;
+  port: number;
 }
 
 export type ExecutionState = "RUNNING" | "EXITED" | "MISSING";
@@ -60,6 +66,7 @@ export interface ExecutionPlane {
   launch(req: LaunchRunRequest): Promise<ExecutionHandle>;
   stop(executionRef: string): Promise<void>;
   inspect(executionRef: string): Promise<ExecutionStatus>;
+  resolvePreviewEndpoint(executionRef: string, containerPort: number): Promise<PreviewEndpoint | null>;
   sweepOrphans(activeExecutionRefs: Set<string>): Promise<void>;
   checkRuntimeHealth(): Promise<SandboxImageStatus>;
   onControlPlaneShutdown(): Promise<void>;

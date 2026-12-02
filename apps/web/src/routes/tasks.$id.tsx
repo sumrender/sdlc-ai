@@ -11,6 +11,7 @@ import { GitHubLinks } from "~/components/GitHubLinks";
 import { LogViewer } from "~/components/LogViewer";
 import { Markdown } from "~/components/Markdown";
 import { PlanViewer } from "~/components/PlanViewer";
+import { PreviewPanel } from "~/components/PreviewPanel";
 import { QuestionDialog } from "~/components/QuestionDialog";
 import { ReviewPanel } from "~/components/ReviewPanel";
 import { RunHistory } from "~/components/RunHistory";
@@ -182,6 +183,12 @@ function TaskDetailView({ task, live }: { task: TaskDetail; live: ReturnType<typ
       <div className="overflow-x-auto rounded-lg border border-border bg-card p-4">
         <StageTimeline entries={buildTimeline(task, projectConfig)} status={task.status} />
       </div>
+
+      {(effectiveConfig?.preview?.enabled || task.preview || task.stageKind === "HUMAN_REVIEW") && (
+        <Section title="Live Preview">
+          <PreviewPanel task={task} previewConfig={effectiveConfig?.preview ?? null} />
+        </Section>
+      )}
 
       <Section
         title="Decision"

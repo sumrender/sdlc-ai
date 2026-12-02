@@ -25,12 +25,21 @@ export function createApp(workflow: WorkflowService, options: CreateAppOptions =
 
   if (deps.executionPlane instanceof FakeExecutionPlane) {
     deps.executionPlane.setCallbacks({
-      getRunSpec: (runId) => workflow.getRunSpec(runId),
-      onLogs: (runId, batch) => workflow.onWorkerLogs(runId, batch),
-      onComplete: (runId, payload) => workflow.onWorkerComplete(runId, payload),
-      getRunControl: (runId) => workflow.getWorkerControl(runId),
+      getRunSpec: async (runId) =>
+        (await workflow.getRunSpec(runId)) ?? (await workflow.preview.getRunSpecForPreview(runId)),
+      onLogs: async (runId, batch) =>
+        (await workflow.preview.isPreviewRun(runId))
+          ? workflow.preview.onPreviewLogs(runId, batch)
+          : workflow.onWorkerLogs(runId, batch),
+      onComplete: async (runId, payload) =>
+        (await workflow.preview.isPreviewRun(runId))
+          ? workflow.preview.onPreviewComplete(runId, payload)
+          : workflow.onWorkerComplete(runId, payload),
+      getRunControl: async (runId) =>
+        (await workflow.getWorkerControl(runId)) ?? (await workflow.preview.getPreviewControl(runId)),
       onRunState: (runId, report) => workflow.handleWorkerState(runId, report),
       onProxyUsage: (runId, delta) => workflow.recordProxyUsage(runId, delta),
+      onPreviewReady: (runId, payload) => workflow.preview.onPreviewReady(runId, payload),
     });
   }
 
@@ -79,14 +88,23 @@ export function createApp(workflow: WorkflowService, options: CreateAppOptions =
   const internalRouter = createInternalRouter({
     runTokenSecret: deps.runTokenSecret,
     artifacts: deps.artifacts,
-    getRunSpec: (runId) => workflow.getRunSpec(runId),
+    getRunSpec: async (runId) =>
+      (await workflow.getRunSpec(runId)) ?? (await workflow.preview.getRunSpecForPreview(runId)),
     getSecretsForRun: (projectId, runId) => workflow.getSecretsForRun(projectId, runId),
-    onLogs: (runId, batch) => workflow.onWorkerLogs(runId, batch),
+    onLogs: async (runId, batch) =>
+      (await workflow.preview.isPreviewRun(runId))
+        ? workflow.preview.onPreviewLogs(runId, batch)
+        : workflow.onWorkerLogs(runId, batch),
     recordArtifact: (input) => workflow.recordArtifact(input),
-    onComplete: (runId, payload) => workflow.onWorkerComplete(runId, payload),
-    getRunControl: (runId) => workflow.getWorkerControl(runId),
+    onComplete: async (runId, payload) =>
+      (await workflow.preview.isPreviewRun(runId))
+        ? workflow.preview.onPreviewComplete(runId, payload)
+        : workflow.onWorkerComplete(runId, payload),
+    getRunControl: async (runId) =>
+      (await workflow.getWorkerControl(runId)) ?? (await workflow.preview.getPreviewControl(runId)),
     onRunState: (runId, report) => workflow.handleWorkerState(runId, report),
     onProxyUsage: (runId, delta) => workflow.recordProxyUsage(runId, delta),
+    onPreviewReady: (runId, payload) => workflow.preview.onPreviewReady(runId, payload),
     getProjectGitTarget: async (projectId) => {
       const runtime = await deps.registry.forProject(projectId).catch(() => null);
       if (!runtime) return null;

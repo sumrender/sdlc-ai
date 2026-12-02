@@ -1,0 +1,510 @@
+import http, { type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
+import net from "node:net";
+import type { Duplex } from "node:stream";
+import type { TaskPreviewRow } from "../db/schema.js";
+import type { RunTokenSecret } from "../execution/run-tokens.js";
+import {
+  buildPreviewOrigin,
+  derivePreviewSigningKey,
+  parsePreviewSlugFromHost,
+  PREVIEW_AUTH_CALLBACK_PATH,
+  PREVIEW_COOKIE_NAME,
+  signPreviewCookie,
+  verifyPreviewCookie,
+  verifyPreviewTicket,
+  type PreviewHostConfig,
+} from "./tokens.js";
+
+export interface PreviewProxyOptions {
+  resolvePreviewBySlug(slug: string): Promise<TaskPreviewRow | null>;
+  runTokenSecret: RunTokenSecret;
+  controlPlaneUrl: string;
+  hostConfig: PreviewHostConfig;
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+function sendHtml(
+  res: ServerResponse,
+  statusCode: number,
+  title: string,
+  message: string,
+  options?: { backUrl?: string; backLabel?: string; refreshSec?: number; headers?: Record<string, string | string[]> },
+): void {
+  const refreshTag = options?.refreshSec
+    ? `<meta http-equiv="refresh" content="${options.refreshSec}">`
+    : "";
+  const linkHtml = options?.backUrl
+    ? `<p style="margin-top:16px"><a href="${escapeHtml(options.backUrl)}" style="color:#2563eb;text-decoration:none;font-weight:500">${escapeHtml(options.backLabel ?? "Back to SDLC-AI →")}</a></p>`
+    : "";
+
+  const html = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  ${refreshTag}
+  <title>${escapeHtml(title)} · SDLC-AI Preview</title>
+</head>
+<body style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#f8fafc;color:#0f172a;margin:0;padding:48px 20px;">
+  <main style="max-width:520px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:12px;padding:28px;box-shadow:0 1px 2px rgba(15,23,42,0.04);">
+    <h1 style="margin:0 0 10px;font-size:20px;font-weight:600;">${escapeHtml(title)}</h1>
+    <p style="margin:0;color:#475569;line-height:1.55;">${escapeHtml(message)}</p>
+    ${linkHtml}
+  </main>
+</body>
+</html>`;
+
+  const headers: Record<string, string | string[]> = {
+    "Content-Type": "text/html; charset=utf-8",
+    "Cache-Control": "no-store",
+    ...(options?.headers ?? {}),
+  };
+  res.writeHead(statusCode, headers);
+  res.end(html);
+}
+
+function parseCookies(cookieHeader: string | string[] | undefined): Map<string, string> {
+  const map = new Map<string, string>();
+  const raw = Array.isArray(cookieHeader) ? cookieHeader.join("; ") : cookieHeader;
+  if (!raw) return map;
+  for (const part of raw.split(";")) {
+    const eqIdx = part.indexOf("=");
+    if (eqIdx <= 0) continue;
+    const key = part.slice(0, eqIdx).trim();
+    const val = part.slice(eqIdx + 1).trim();
+    if (key) map.set(key, val);
+  }
+  return map;
+}
+
+export function stripPreviewCookieHeader(cookieHeader: string | string[] | undefined): string | undefined {
+  const raw = Array.isArray(cookieHeader) ? cookieHeader.join("; ") : cookieHeader;
+  if (!raw) return undefined;
+  const kept: string[] = [];
+  for (const part of raw.split(";")) {
+    const eqIdx = part.indexOf("=");
+    if (eqIdx <= 0) continue;
+    const key = part.slice(0, eqIdx).trim();
+    if (key && key !== PREVIEW_COOKIE_NAME) {
+      kept.push(part.trim());
+    }
+  }
+  return kept.length > 0 ? kept.join("; ") : undefined;
+}
+
+function rewriteLocationHeader(
+  locationValue: string,
+  targetPort: number,
+  publicOrigin: string,
+): string {
+  const localhostRe = new RegExp(`^https?://(?:localhost|127\\.0\\.0\\.1):${targetPort}(?=/|$|\\?|#)`, "i");
+  return locationValue.replace(localhostRe, publicOrigin);
+}
+
+function isRequestHttps(req: IncomingMessage, scheme: "http" | "https" | undefined): boolean {
+  if (scheme === "https") return true;
+  const xfProto = req.headers["x-forwarded-proto"];
+  const proto = Array.isArray(xfProto) ? xfProto[0] : xfProto;
+  return proto?.toLowerCase().split(",")[0]?.trim() === "https";
+}
+
+function buildUpstreamHttpHeaders(
+  req: IncomingMessage,
+  preview: TaskPreviewRow,
+  https: boolean,
+): http.OutgoingHttpHeaders {
+  const out: http.OutgoingHttpHeaders = {};
+  for (const [key, val] of Object.entries(req.headers)) {
+    if (val === undefined) continue;
+    const lower = key.toLowerCase();
+    if (lower === "host" || lower === "cookie") continue;
+    out[key] = val;
+  }
+
+  out.host = preview.rewriteHost
+    ? `localhost:${preview.targetPort}`
+    : (req.headers.host ?? `localhost:${preview.targetPort}`);
+
+  const cleanedCookie = stripPreviewCookieHeader(req.headers.cookie);
+  if (cleanedCookie) {
+    out.cookie = cleanedCookie;
+  }
+
+  if (req.headers.host && !out["x-forwarded-host"]) {
+    out["x-forwarded-host"] = req.headers.host;
+  }
+  if (!out["x-forwarded-proto"]) {
+    out["x-forwarded-proto"] = https ? "https" : "http";
+  }
+
+  const remoteAddr = req.socket.remoteAddress;
+  if (remoteAddr) {
+    const existingXff = out["x-forwarded-for"];
+    out["x-forwarded-for"] = existingXff
+      ? `${Array.isArray(existingXff) ? existingXff.join(", ") : existingXff}, ${remoteAddr}`
+      : remoteAddr;
+  }
+
+  return out;
+}
+
+function headerToString(headers: IncomingHttpHeaders, name: string): string | undefined {
+  const v = headers[name];
+  return Array.isArray(v) ? v.join(", ") : v;
+}
+
+export class PreviewProxy {
+  private readonly resolvePreviewBySlug: (slug: string) => Promise<TaskPreviewRow | null>;
+  private readonly signingKey: Buffer;
+  private readonly controlPlaneUrl: string;
+  private readonly hostConfig: PreviewHostConfig;
+
+  constructor(options: PreviewProxyOptions) {
+    this.resolvePreviewBySlug = options.resolvePreviewBySlug;
+    this.signingKey = derivePreviewSigningKey(options.runTokenSecret);
+    this.controlPlaneUrl = options.controlPlaneUrl.replace(/\/+$/, "");
+    this.hostConfig = options.hostConfig;
+  }
+
+  extractSlug(hostHeader: string | undefined): string | null {
+    return parsePreviewSlugFromHost(hostHeader, this.hostConfig);
+  }
+
+  private taskUrl(taskId: string | undefined): string {
+    return taskId ? `${this.controlPlaneUrl}/tasks/${encodeURIComponent(taskId)}` : this.controlPlaneUrl;
+  }
+
+  async handleHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    req.pause();
+    const slug = this.extractSlug(req.headers.host);
+    if (!slug) {
+      req.resume();
+      sendHtml(res, 404, "Preview Not Found", "Unknown preview host.", { backUrl: this.controlPlaneUrl });
+      return;
+    }
+
+    let reqUrl: URL;
+    try {
+      reqUrl = new URL(req.url || "/", "http://preview.local");
+    } catch {
+      req.resume();
+      sendHtml(res, 400, "Bad Request", "Malformed request URL.", { backUrl: this.controlPlaneUrl });
+      return;
+    }
+
+    const preview = await this.resolvePreviewBySlug(slug).catch(() => null);
+    const https = isRequestHttps(req, this.hostConfig.scheme);
+
+    if (reqUrl.pathname === PREVIEW_AUTH_CALLBACK_PATH) {
+      req.resume();
+      const ticketRaw = reqUrl.searchParams.get("ticket") ?? "";
+      const ticket = verifyPreviewTicket(this.signingKey, ticketRaw);
+      if (!ticket || !preview || preview.id !== ticket.previewId || preview.slug !== ticket.slug) {
+        sendHtml(
+          res,
+          403,
+          "Invalid or Expired Preview Link",
+          "This preview launch link has expired or no longer matches a live preview. Re-open it from SDLC-AI.",
+          { backUrl: this.taskUrl(ticket?.taskId ?? preview?.taskId) },
+        );
+        return;
+      }
+      if (preview.status === "STARTING") {
+        sendHtml(
+          res,
+          503,
+          "Preview Starting",
+          "The preview container is still booting up. This page will refresh automatically.",
+          { backUrl: this.taskUrl(preview.taskId), refreshSec: 3 },
+        );
+        return;
+      }
+      if (preview.status !== "RUNNING") {
+        sendHtml(
+          res,
+          404,
+          "Preview Unavailable",
+          preview.error || "This preview is no longer running.",
+          { backUrl: this.taskUrl(preview.taskId) },
+        );
+        return;
+      }
+
+      const remainingSec = Math.max(60, Math.floor((preview.expiresAt.getTime() - Date.now()) / 1000));
+      const expSec = Math.floor(Date.now() / 1000) + remainingSec;
+      const cookieVal = signPreviewCookie(this.signingKey, {
+        previewId: preview.id,
+        slug: preview.slug,
+        taskId: preview.taskId,
+        expSec,
+      });
+      const cookieParts = [
+        `${PREVIEW_COOKIE_NAME}=${cookieVal}`,
+        "Path=/",
+        "HttpOnly",
+        "SameSite=Lax",
+        `Max-Age=${remainingSec}`,
+      ];
+      if (https) cookieParts.push("Secure");
+
+      res.writeHead(302, {
+        "Set-Cookie": cookieParts.join("; "),
+        Location: preview.exposePath || "/",
+        "Cache-Control": "no-store",
+      });
+      res.end();
+      return;
+    }
+
+    if (!preview || preview.status === "STOPPED" || preview.status === "FAILED" || preview.status === "STOPPING") {
+      req.resume();
+      const msg =
+        preview?.status === "FAILED" && preview.error
+          ? `Preview failed: ${preview.error}`
+          : "This ephemeral feature preview has stopped or expired. You can start a new preview from the task page.";
+      sendHtml(res, 404, "Preview Not Running", msg, { backUrl: this.taskUrl(preview?.taskId) });
+      return;
+    }
+
+    if (preview.status === "STARTING") {
+      req.resume();
+      sendHtml(
+        res,
+        503,
+        "Preview Starting…",
+        "Your preview environment is starting up. This page will refresh automatically once ready.",
+        { backUrl: this.taskUrl(preview.taskId), refreshSec: 3 },
+      );
+      return;
+    }
+
+    if (preview.expiresAt.getTime() <= Date.now()) {
+      req.resume();
+      sendHtml(
+        res,
+        404,
+        "Preview Expired",
+        "This preview has reached its TTL limit. Restart it from the SDLC-AI task page if needed.",
+        { backUrl: this.taskUrl(preview.taskId) },
+      );
+      return;
+    }
+
+    const cookies = parseCookies(req.headers.cookie);
+    const cookieToken = cookies.get(PREVIEW_COOKIE_NAME) ?? "";
+    const session = verifyPreviewCookie(this.signingKey, cookieToken);
+    if (!session || session.previewId !== preview.id || session.slug !== preview.slug) {
+      req.resume();
+      sendHtml(
+        res,
+        401,
+        "Preview Session Required",
+        "Please open this feature preview using the Open Preview button on the SDLC-AI task page.",
+        { backUrl: this.taskUrl(preview.taskId), backLabel: "Open Task in SDLC-AI →" },
+      );
+      return;
+    }
+
+    if (!preview.upstreamHost || !preview.upstreamPort) {
+      req.resume();
+      sendHtml(
+        res,
+        502,
+        "Preview Upstream Unavailable",
+        "The preview container has not published an upstream address yet.",
+        { backUrl: this.taskUrl(preview.taskId) },
+      );
+      return;
+    }
+
+    const upstreamHost = preview.upstreamHost;
+    const upstreamPort = preview.upstreamPort;
+    const publicOrigin = buildPreviewOrigin(preview.slug, {
+      ...this.hostConfig,
+      scheme: https ? "https" : "http",
+    });
+
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (!settled) {
+          settled = true;
+          resolve();
+        }
+      };
+
+      const upstreamReq = http.request(
+        {
+          host: upstreamHost,
+          port: upstreamPort,
+          method: req.method,
+          path: req.url || "/",
+          headers: buildUpstreamHttpHeaders(req, preview, https),
+        },
+        (upstreamRes) => {
+          const responseHeaders: http.OutgoingHttpHeaders = {};
+          for (const [key, val] of Object.entries(upstreamRes.headers)) {
+            if (val === undefined) continue;
+            if (key.toLowerCase() === "location") {
+              if (Array.isArray(val)) {
+                responseHeaders[key] = val.map((v) => rewriteLocationHeader(v, preview.targetPort, publicOrigin));
+              } else {
+                responseHeaders[key] = rewriteLocationHeader(val, preview.targetPort, publicOrigin);
+              }
+            } else {
+              responseHeaders[key] = val;
+            }
+          }
+
+          res.writeHead(upstreamRes.statusCode ?? 502, responseHeaders);
+          upstreamRes.pipe(res);
+          upstreamRes.on("end", done);
+          upstreamRes.on("error", () => {
+            if (!res.writableEnded) res.destroy();
+            done();
+          });
+        },
+      );
+
+      upstreamReq.on("error", (err) => {
+        if (!res.headersSent) {
+          sendHtml(
+            res,
+            502,
+            "Preview Connection Failed",
+            `Could not connect to the preview server (${err.message}). Wait a moment or check the preview logs in SDLC-AI.`,
+            { backUrl: this.taskUrl(preview.taskId) },
+          );
+        } else if (!res.writableEnded) {
+          res.destroy();
+        }
+        done();
+      });
+
+      req.on("aborted", () => {
+        upstreamReq.destroy();
+        done();
+      });
+
+      if (req.readableEnded || req.complete) {
+        upstreamReq.end();
+      } else {
+        req.pipe(upstreamReq);
+        req.resume();
+      }
+    });
+  }
+
+  async handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): Promise<boolean> {
+    const slug = this.extractSlug(req.headers.host);
+    if (!slug) {
+      return false;
+    }
+
+    const rejectSocket = (statusLine: string) => {
+      if (!socket.destroyed) {
+        socket.write(`HTTP/1.1 ${statusLine}\r\nConnection: close\r\n\r\n`);
+        socket.destroy();
+      }
+    };
+
+    const preview = await this.resolvePreviewBySlug(slug).catch(() => null);
+    if (!preview || preview.status !== "RUNNING" || preview.expiresAt.getTime() <= Date.now()) {
+      rejectSocket("404 Not Found");
+      return true;
+    }
+
+    const cookies = parseCookies(req.headers.cookie);
+    const session = verifyPreviewCookie(this.signingKey, cookies.get(PREVIEW_COOKIE_NAME) ?? "");
+    if (!session || session.previewId !== preview.id || session.slug !== preview.slug) {
+      rejectSocket("401 Unauthorized");
+      return true;
+    }
+
+    if (!preview.upstreamHost || !preview.upstreamPort) {
+      rejectSocket("502 Bad Gateway");
+      return true;
+    }
+
+    const https = isRequestHttps(req, this.hostConfig.scheme);
+    const upstream = net.connect({ host: preview.upstreamHost, port: preview.upstreamPort });
+
+    upstream.once("connect", () => {
+      const headerLines: string[] = [];
+      let sawHost = false;
+      let sawXffHost = false;
+      let sawXffProto = false;
+
+      for (let i = 0; i < req.rawHeaders.length; i += 2) {
+        const name = req.rawHeaders[i];
+        const value = req.rawHeaders[i + 1];
+        if (!name || value === undefined) continue;
+        const lower = name.toLowerCase();
+
+        if (lower === "host") {
+          sawHost = true;
+          const rewritten = preview.rewriteHost ? `localhost:${preview.targetPort}` : value;
+          headerLines.push(`${name}: ${rewritten}`);
+          continue;
+        }
+        if (lower === "cookie") {
+          const cleaned = stripPreviewCookieHeader(value);
+          if (cleaned) {
+            headerLines.push(`${name}: ${cleaned}`);
+          }
+          continue;
+        }
+        if (lower === "x-forwarded-host") sawXffHost = true;
+        if (lower === "x-forwarded-proto") sawXffProto = true;
+        headerLines.push(`${name}: ${value}`);
+      }
+
+      if (!sawHost) {
+        headerLines.push(`Host: localhost:${preview.targetPort}`);
+      }
+      const origHost = headerToString(req.headers, "host");
+      if (!sawXffHost && origHost) {
+        headerLines.push(`X-Forwarded-Host: ${origHost}`);
+      }
+      if (!sawXffProto) {
+        headerLines.push(`X-Forwarded-Proto: ${https ? "https" : "http"}`);
+      }
+
+      const rawReq =
+        `${req.method || "GET"} ${req.url || "/"} HTTP/${req.httpVersion || "1.1"}\r\n` +
+        `${headerLines.join("\r\n")}\r\n\r\n`;
+
+      upstream.write(rawReq);
+      if (head.length > 0) {
+        upstream.write(head);
+      }
+
+      upstream.pipe(socket);
+      socket.pipe(upstream);
+    });
+
+    const cleanup = () => {
+      if (!upstream.destroyed) upstream.destroy();
+      if (!socket.destroyed) socket.destroy();
+    };
+    upstream.on("error", () => {
+      rejectSocket("502 Bad Gateway");
+      cleanup();
+    });
+    socket.on("error", cleanup);
+    socket.on("end", cleanup);
+    upstream.on("end", cleanup);
+    upstream.on("close", cleanup);
+    socket.on("close", cleanup);
+
+    return true;
+  }
+}

@@ -288,4 +288,34 @@ describe("EcsExecutor", () => {
     const stopped = client.inputs.filter((entry) => entry.command === "stop").map((entry) => entry.input.task);
     assert.deepEqual(stopped, ["arn:orphan"]);
   });
+
+  it("resolves preview ENI private IPv4 endpoint for RUNNING ECS tasks and null when stopped", async () => {
+    const running = makeExecutor(
+      new FakeEcs({
+        describeTasks: [
+          {
+            taskArn: "arn:task/prev-1",
+            lastStatus: "RUNNING",
+            attachments: [
+              {
+                type: "ElasticNetworkInterface",
+                details: [{ name: "privateIPv4Address", value: "10.42.1.44" }],
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    assert.deepEqual(await running.resolvePreviewEndpoint("arn:task/prev-1", 18080), {
+      host: "10.42.1.44",
+      port: 18080,
+    });
+
+    const stopped = makeExecutor(
+      new FakeEcs({
+        describeTasks: [{ taskArn: "arn:task/prev-1", lastStatus: "STOPPED" }],
+      }),
+    );
+    assert.equal(await stopped.resolvePreviewEndpoint("arn:task/prev-1", 18080), null);
+  });
 });

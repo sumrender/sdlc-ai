@@ -72,6 +72,7 @@ export interface InternalRouterDeps {
   getRunControl?(runId: string): Promise<WorkerControlResponse | null>;
   onRunState?(runId: string, report: WorkerStateReport): Promise<void>;
   onProxyUsage?(runId: string, delta: ProxyUsageDelta): Promise<void>;
+  onPreviewReady?(runId: string, payload: { targetPort: number; bridgePort: number }): Promise<void>;
   getProjectGitTarget(projectId: string): Promise<ProjectGitTarget | null>;
   resolveLlmProvider(projectId: string, provider: string): Promise<ResolvedLlmProvider | null>;
   resolveMcpServer?(
@@ -687,6 +688,37 @@ export function createInternalRouter(deps: InternalRouterDeps): Hono {
     }
 
     await deps.onComplete(runId, parsed.data);
+    return c.json({ ok: true }, 200);
+  });
+
+  // ---- POST /internal/runs/:runId/preview-ready -----------------------------
+  const PreviewReadyBodySchema = z.object({
+    targetPort: z.number().int().min(1).max(65535),
+    bridgePort: z.number().int().min(1).max(65535),
+  });
+
+  router.post("/internal/runs/:runId/preview-ready", async (c) => {
+    const auth = verifyBearer(c);
+    if (auth instanceof Response) return auth;
+
+    const runId = c.req.param("runId");
+    if (auth.claims.runId !== runId || !auth.claims.scopes.includes("preview")) {
+      return c.json({ error: "Forbidden" }, 403);
+    }
+
+    let rawJson: unknown;
+    try {
+      rawJson = await c.req.json();
+    } catch {
+      return c.json({ error: "Request body must be valid JSON" }, 400);
+    }
+
+    const parsed = PreviewReadyBodySchema.safeParse(rawJson);
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.message }, 400);
+    }
+
+    await deps.onPreviewReady?.(runId, parsed.data);
     return c.json({ ok: true }, 200);
   });
 

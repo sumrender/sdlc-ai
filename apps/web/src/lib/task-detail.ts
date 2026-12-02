@@ -587,6 +587,7 @@ export const RUN_KIND_LABEL: Record<RunKind, string> = {
   VERIFY: "Verify",
   COMMAND_GATE: "Command Gate",
   GITHUB_CHECKS: "GitHub Checks",
+  PREVIEW: "Preview",
 };
 
 export function formatDuration(ms: number | null | undefined): string {

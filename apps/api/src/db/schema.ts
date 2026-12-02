@@ -17,6 +17,7 @@ import {
   ARTIFACT_TYPES,
   DEPLOYMENT_STATUSES,
   HUMAN_REVIEW_DECISIONS,
+  PREVIEW_STATUSES,
   QUESTION_STATUSES,
   RUN_STATUSES,
   TASK_STATUSES,
@@ -37,6 +38,7 @@ export const humanReviewDecisionEnum = pgEnum("human_review_decision", HUMAN_REV
 export const approvalStatusEnum = pgEnum("approval_status", APPROVAL_STATUSES);
 export const deploymentStatusEnum = pgEnum("deployment_status", DEPLOYMENT_STATUSES);
 export const artifactTypeEnum = pgEnum("artifact_type", ARTIFACT_TYPES);
+export const previewStatusEnum = pgEnum("preview_status", PREVIEW_STATUSES);
 
 const ts = (name: string) => timestamp(name, { withTimezone: true });
 
@@ -341,6 +343,40 @@ export const ecsTaskDefinitions = pgTable("ecs_task_definitions", {
   createdAt: ts("created_at").notNull().defaultNow(),
 });
 
+export const taskPreviews = pgTable(
+  "task_previews",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    taskId: uuid("task_id")
+      .notNull()
+      .references(() => tasks.id, { onDelete: "cascade" }),
+    projectId: uuid("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    slug: text("slug").notNull().unique(),
+    status: previewStatusEnum("status").notNull().default("STARTING"),
+    branchName: text("branch_name").notNull(),
+    commitSha: text("commit_sha"),
+    executionRef: text("execution_ref"),
+    upstreamHost: text("upstream_host"),
+    upstreamPort: integer("upstream_port"),
+    targetPort: integer("target_port").notNull(),
+    exposePath: text("expose_path").notNull().default("/"),
+    rewriteHost: boolean("rewrite_host").notNull().default(true),
+    ttlMinutes: integer("ttl_minutes").notNull().default(30),
+    expiresAt: ts("expires_at").notNull(),
+    startedAt: ts("started_at"),
+    readyAt: ts("ready_at"),
+    stoppedAt: ts("stopped_at"),
+    error: text("error"),
+    createdAt: ts("created_at").notNull().defaultNow(),
+  },
+  (t) => [
+    index("task_previews_task_created_idx").on(t.taskId, t.createdAt),
+    index("task_previews_status_expires_idx").on(t.status, t.expiresAt),
+  ],
+);
+
 export type ProjectRow = typeof projects.$inferSelect;
 export type ProjectSecretRow = typeof projectSecrets.$inferSelect;
 export type TaskRow = typeof tasks.$inferSelect;
@@ -354,3 +390,4 @@ export type DeploymentRow = typeof deployments.$inferSelect;
 export type ArtifactRow = typeof artifacts.$inferSelect;
 export type EventRow = typeof events.$inferSelect;
 export type EcsTaskDefinitionRow = typeof ecsTaskDefinitions.$inferSelect;
+export type TaskPreviewRow = typeof taskPreviews.$inferSelect;

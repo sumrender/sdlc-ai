@@ -293,3 +293,56 @@ export async function postComplete(
 
   throw lastError ?? new Error("postComplete failed after retries");
 }
+
+export interface PreviewReadyPayload {
+  targetPort: number;
+  bridgePort: number;
+}
+
+export async function postPreviewReady(
+  previewReadyUrl: string,
+  runToken: string,
+  payload: PreviewReadyPayload,
+): Promise<void> {
+  const body = JSON.stringify(payload);
+  let lastError: Error | null = null;
+
+  for (let attempt = 1; attempt <= COMPLETE_MAX_ATTEMPTS; attempt += 1) {
+    try {
+      const response = await fetch(previewReadyUrl, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${runToken}`,
+          "Content-Type": "application/json",
+        },
+        body,
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (response.ok) {
+        return;
+      }
+      const errText = await response.text().catch(() => "");
+      const error = new Error(
+        `postPreviewReady failed (${response.status} ${response.statusText}): ${errText.slice(0, 500)}`,
+      );
+      if (response.status >= 400 && response.status < 500 && response.status !== 429) {
+        throw error;
+      }
+      lastError = error;
+    } catch (err) {
+      lastError = err instanceof Error ? err : new Error(String(err));
+      if (
+        lastError.message.startsWith("postPreviewReady failed (4") &&
+        !lastError.message.startsWith("postPreviewReady failed (429")
+      ) {
+        throw lastError;
+      }
+    }
+
+    if (attempt < COMPLETE_MAX_ATTEMPTS) {
+      await sleep(attempt * 500);
+    }
+  }
+
+  throw lastError ?? new Error("postPreviewReady failed after retries");
+}

@@ -12,6 +12,7 @@ export const RUN_TOKEN_SCOPES = [
   "git:push",
   "llm",
   "mcp",
+  "preview",
 ] as const;
 
 export const RunTokenScopeSchema = z.enum(RUN_TOKEN_SCOPES);
@@ -218,8 +219,20 @@ const DETERMINISTIC_CHECK_SCOPES: readonly RunTokenScope[] = [
   "git:read",
 ];
 
+const PREVIEW_SCOPES: readonly RunTokenScope[] = [
+  "spec",
+  "logs",
+  "complete",
+  "control",
+  "git:read",
+  "preview",
+];
+
 /** Returns the least-privilege scopes permitted for a stage/run kind. */
 export function scopesForStage(stageKind: StageKind, runKind?: RunKind): RunTokenScope[] {
+  if (runKind === "PREVIEW") {
+    return [...PREVIEW_SCOPES];
+  }
   switch (stageKind) {
     case "PLANNING":
     case "AGENT_REVIEW":

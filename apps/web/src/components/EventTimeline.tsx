@@ -44,6 +44,11 @@ const LABEL: Record<EventType, string> = {
   TASK_RETRIED: "Task retried",
   TASK_DELETED: "Task deleted",
   PR_COMMENT_POSTED: "Verify report posted",
+  PREVIEW_STARTED: "Preview started",
+  PREVIEW_READY: "Preview ready",
+  PREVIEW_STOPPED: "Preview stopped",
+  PREVIEW_FAILED: "Preview failed",
+  PREVIEW_EXTENDED: "Preview extended",
 };
 
 const str = (v: unknown) => (typeof v === "string" || typeof v === "number" ? String(v) : null);
@@ -131,6 +136,16 @@ function summarize(event: EventDto): string | null {
       return str(p.answer);
     case "TASK_DELETED":
       return str(p.title);
+    case "PREVIEW_STARTED":
+      return [str(p.branchName), str(p.ttlMinutes) ? `${str(p.ttlMinutes)}m TTL` : null].filter(Boolean).join(" · ");
+    case "PREVIEW_READY":
+      return str(p.url);
+    case "PREVIEW_STOPPED":
+      return str(p.reason);
+    case "PREVIEW_FAILED":
+      return str(p.error);
+    case "PREVIEW_EXTENDED":
+      return str(p.expiresAt) ? `until ${formatTime(str(p.expiresAt)!)}` : null;
     default:
       return null;
   }
@@ -140,9 +155,13 @@ const TONE: Partial<Record<EventType, string>> = {
   TASK_FAILED: "text-red-600",
   STAGE_FAILED: "text-red-600",
   AGENT_RUN_FAILED: "text-red-600",
+  PREVIEW_FAILED: "text-red-600",
   TASK_STAGE_CHANGED: "text-blue-700",
   STAGE_COMPLETED: "text-emerald-700",
   MERGED: "text-emerald-700",
+  PREVIEW_READY: "text-emerald-700",
+  PREVIEW_STARTED: "text-blue-700",
+  PREVIEW_EXTENDED: "text-blue-700",
   APPROVAL_DECIDED: "text-amber-700",
   QUESTION_CREATED: "text-amber-700",
   AGENT_PAUSE_REQUESTED: "text-amber-700",

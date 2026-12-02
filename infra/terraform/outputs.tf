@@ -44,6 +44,17 @@ output "acm_validation_records" {
   description = "DNS records to create in Cloudflare (grey cloud / DNS only) before enabling HTTPS."
 }
 
+output "preview_acm_validation_records" {
+  value = var.preview_base_domain != "" ? [
+    for option in aws_acm_certificate.preview[0].domain_validation_options : {
+      name  = option.resource_record_name
+      type  = option.resource_record_type
+      value = option.resource_record_value
+    }
+  ] : []
+  description = "Wildcard preview DNS validation records to create in Cloudflare (grey cloud / DNS only)."
+}
+
 output "cloudflare_dns_instructions" {
   value = {
     app_cname = {

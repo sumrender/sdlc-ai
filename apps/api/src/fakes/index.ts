@@ -22,6 +22,7 @@ import type {
   ExecutionPlaneCapabilities,
   ExecutionStatus,
   LaunchRunRequest,
+  PreviewEndpoint,
   VcsCheckRun,
   VcsConnectionStatus,
   VcsCreateIssueInput,
@@ -322,6 +323,7 @@ export interface FakeExecutionCallbacks {
   getRunControl?(runId: string): Promise<WorkerControlResponse | null>;
   onRunState?(runId: string, report: WorkerStateReport): Promise<void>;
   onProxyUsage?(runId: string, delta: ProxyUsageDelta): Promise<void>;
+  onPreviewReady?(runId: string, payload: { targetPort: number; bridgePort: number }): Promise<void>;
 }
 
 interface FakeRunEntry {
@@ -341,6 +343,7 @@ export class FakeExecutionPlane implements ExecutionPlane {
   private readonly runs = new Map<string, FakeRunEntry>();
   private readonly vcsByProject = new Map<string, FakeVcsProvider>();
   private readonly manualStageKeys = new Set<string>();
+  private readonly fakePreviewEndpoints = new Map<string, PreviewEndpoint>();
   private callbacks: FakeExecutionCallbacks | null = null;
   private readonly stepDelayMs: number;
   private readonly pauseableStepDelayMs: number;
@@ -348,6 +351,11 @@ export class FakeExecutionPlane implements ExecutionPlane {
   constructor(options?: { stepDelayMs?: number; pauseableStepDelayMs?: number }) {
     this.stepDelayMs = options?.stepDelayMs ?? 60;
     this.pauseableStepDelayMs = options?.pauseableStepDelayMs ?? 150;
+  }
+
+  /** Overrides the upstream endpoint returned for a fake preview executionRef. */
+  setPreviewEndpoint(executionRef: string, endpoint: PreviewEndpoint): void {
+    this.fakePreviewEndpoints.set(executionRef, endpoint);
   }
 
   /** Prevents scripted auto-completion for `(taskId, stageId)` so tests can drive `onWorkerComplete` directly. */
@@ -377,6 +385,9 @@ export class FakeExecutionPlane implements ExecutionPlane {
       cancelled: false,
     };
     this.runs.set(executionRef, entry);
+    if (req.publishPort !== undefined && !this.fakePreviewEndpoints.has(executionRef)) {
+      this.fakePreviewEndpoints.set(executionRef, { host: "127.0.0.1", port: req.publishPort });
+    }
 
     entry.timer = setTimeout(() => {
       void this.runScriptedWorker(req, executionRef, entry);
@@ -392,6 +403,7 @@ export class FakeExecutionPlane implements ExecutionPlane {
     entry.cancelled = true;
     entry.state = "EXITED";
     entry.exitCode = 137;
+    this.fakePreviewEndpoints.delete(executionRef);
     if (entry.timer) {
       clearTimeout(entry.timer);
       entry.timer = null;
@@ -403,6 +415,12 @@ export class FakeExecutionPlane implements ExecutionPlane {
     if (!entry) return { state: "MISSING" };
     if (entry.state === "RUNNING") return { state: "RUNNING", exitCode: null, error: null };
     return { state: "EXITED", exitCode: entry.exitCode, error: null };
+  }
+
+  async resolvePreviewEndpoint(executionRef: string, containerPort: number): Promise<PreviewEndpoint | null> {
+    const entry = this.runs.get(executionRef);
+    if (!entry || entry.state !== "RUNNING") return null;
+    return this.fakePreviewEndpoints.get(executionRef) ?? { host: "127.0.0.1", port: containerPort };
   }
 
   async checkRuntimeHealth(): Promise<SandboxImageStatus> {
@@ -439,6 +457,53 @@ export class FakeExecutionPlane implements ExecutionPlane {
     try {
       const spec = await cb.getRunSpec(req.runId);
       if (!spec || entry.cancelled) return;
+
+      if (spec.runKind === "PREVIEW") {
+        await cb.onLogs(req.runId, {
+          runId: req.runId,
+          entries: [
+            {
+              seq: 0,
+              stream: "system",
+              line: `[fake-worker] Starting PREVIEW on port ${spec.config.preview?.expose.port ?? req.publishPort ?? 18080}`,
+              at: new Date().toISOString(),
+            },
+          ],
+        });
+        if (entry.cancelled) return;
+        const targetPort = spec.config.preview?.expose.port ?? req.publishPort ?? 18080;
+        const bridgePort = req.publishPort ?? 18080;
+        await cb.onPreviewReady?.(req.runId, { targetPort, bridgePort });
+
+        while (!entry.cancelled) {
+          await sleep(50);
+          if (entry.cancelled) return;
+          const ctrl = await cb.getRunControl?.(req.runId).catch(() => null);
+          if (ctrl?.controlState === "CANCEL_REQUESTED") {
+            entry.state = "EXITED";
+            entry.exitCode = 0;
+            this.fakePreviewEndpoints.delete(`fake-${req.runId}`);
+            await cb.onComplete(req.runId, {
+              runId: req.runId,
+              status: "CANCELLED",
+              exitCode: 0,
+              error: null,
+              opencodeSessionId: null,
+              durationMs: this.stepDelayMs,
+              planner: null,
+              review: null,
+              testSummary: null,
+              commandResults: [],
+              commitSha: null,
+              changedFiles: [],
+              artifacts: [],
+              usage: null,
+            });
+            return;
+          }
+        }
+        return;
+      }
 
       const isLlmRun =
         spec.runKind === "PLANNER" ||

@@ -84,6 +84,10 @@ locals {
     { name = "ECS_CPU_ARCHITECTURE", value = var.ecs_cpu_architecture },
     { name = "ECS_WORKER_EPHEMERAL_STORAGE_GIB", value = tostring(var.worker_ephemeral_storage_gib) },
     { name = "MAX_GLOBAL_CONCURRENT_TASKS", value = tostring(var.max_global_concurrent_tasks) },
+    { name = "PREVIEW_BASE_DOMAIN", value = var.preview_base_domain },
+    { name = "PREVIEW_HOST_PREFIX", value = var.preview_host_prefix },
+    { name = "PREVIEW_SCHEME", value = local.preview_enabled ? "https" : "http" },
+    { name = "MAX_CONCURRENT_PREVIEWS", value = tostring(var.max_concurrent_previews) },
     { name = "MODEL_DEVELOPER", value = var.model_developer },
     { name = "MODEL_FAST", value = var.model_fast },
   ]

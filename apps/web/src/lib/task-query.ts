@@ -1,6 +1,16 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
-import type { AgentRunDto, PauseTaskInput, ResumeTaskInput, SseMessage, SteerTaskInput, TaskDetail, TokenUsage } from "@sdlc-ai/shared";
+import type {
+  AgentRunDto,
+  ExtendPreviewInput,
+  PauseTaskInput,
+  ResumeTaskInput,
+  SseMessage,
+  StartPreviewInput,
+  SteerTaskInput,
+  TaskDetail,
+  TokenUsage,
+} from "@sdlc-ai/shared";
 import { useApi } from "./api-context";
 import { connectEventStream, type EventStreamStatus } from "./event-stream";
 import { projectsQueryKey, taskQueryKey, tasksQueryKey } from "./query-keys";
@@ -118,6 +128,56 @@ export function useSteerTaskMutation(taskId: string) {
       setTaskDetail(queryClient, detail);
       void queryClient.invalidateQueries({ queryKey: tasksQueryKey(detail.projectId) });
     },
+  });
+}
+
+export function useStartPreviewMutation(taskId: string) {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: StartPreviewInput = {}) => client.startTaskPreview(taskId, input),
+    onSuccess: (preview) => {
+      queryClient.setQueryData<TaskDetail>(taskQueryKey(taskId), (prev) =>
+        prev ? { ...prev, preview } : prev,
+      );
+      void queryClient.invalidateQueries({ queryKey: taskQueryKey(taskId) });
+    },
+  });
+}
+
+export function useStopPreviewMutation(taskId: string) {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: () => client.stopTaskPreview(taskId),
+    onSuccess: (preview) => {
+      queryClient.setQueryData<TaskDetail>(taskQueryKey(taskId), (prev) =>
+        prev ? { ...prev, preview } : prev,
+      );
+      void queryClient.invalidateQueries({ queryKey: taskQueryKey(taskId) });
+    },
+  });
+}
+
+export function useExtendPreviewMutation(taskId: string) {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: Partial<ExtendPreviewInput> = {}) =>
+      client.extendTaskPreview(taskId, { minutes: input.minutes ?? 30 }),
+    onSuccess: (preview) => {
+      queryClient.setQueryData<TaskDetail>(taskQueryKey(taskId), (prev) =>
+        prev ? { ...prev, preview } : prev,
+      );
+      void queryClient.invalidateQueries({ queryKey: taskQueryKey(taskId) });
+    },
+  });
+}
+
+export function useOpenPreviewMutation(taskId: string) {
+  const { client } = useApi();
+  return useMutation({
+    mutationFn: () => client.createTaskPreviewSession(taskId),
   });
 }
 

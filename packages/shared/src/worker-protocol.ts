@@ -75,6 +75,7 @@ export const RunSpecSchema = z
     completeUrl: workerHttpUrlSchema,
     controlUrl: workerHttpUrlSchema.optional(),
     stateUrl: workerHttpUrlSchema.optional(),
+    previewReadyUrl: workerHttpUrlSchema.optional(),
     agentPrompt: z.string().nullable().default(null),
     /**
      * MUST only contain non-GitHub, non-LLM runtime/app secrets referenced by
@@ -92,6 +93,31 @@ export const RunSpecSchema = z
   .superRefine((spec, ctx) => {
     const hasPrompt = Boolean(spec.agentPrompt && spec.agentPrompt.trim().length > 0);
     const hasBranch = Boolean(spec.repo.branchName && spec.repo.branchName.trim().length > 0);
+
+    if (spec.runKind === "PREVIEW") {
+      if (!hasBranch) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "PREVIEW run requires repo.branchName",
+          path: ["repo", "branchName"],
+        });
+      }
+      if (!spec.config.preview) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "PREVIEW run requires config.preview",
+          path: ["config", "preview"],
+        });
+      }
+      if (!spec.previewReadyUrl) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "PREVIEW run requires previewReadyUrl",
+          path: ["previewReadyUrl"],
+        });
+      }
+      return;
+    }
 
     switch (spec.stageKind) {
       case "PLANNING":

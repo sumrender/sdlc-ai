@@ -74,6 +74,7 @@ import { classifyPricingTier, computeCostUsd, getCachedModelPricing } from "../i
 import type { ProjectRuntime } from "../integrations/project-registry.js";
 import type { RecordArtifactInput } from "../routes/internal.js";
 import type { ProxyUsageDelta } from "../routes/llm-usage-tap.js";
+import { PreviewService } from "../preview/service.js";
 import { TIMEOUTS, type Deps } from "./deps.js";
 import { isTerminalDeployment, pollDeploymentsForStage } from "./deployments.js";
 import {
@@ -125,7 +126,7 @@ function activeTasksCondition() {
   );
 }
 
-const FORBIDDEN_WORKER_SECRET_NAMES = new Set([
+export const FORBIDDEN_WORKER_SECRET_NAMES = new Set([
   "GITHUB_TOKEN",
   "GH_TOKEN",
   "RENDER_API_KEY",
@@ -145,7 +146,7 @@ const FORBIDDEN_WORKER_SECRET_NAMES = new Set([
   "AZURE_OPENAI_API_KEY",
 ]);
 
-function extractProviderSecretNames(config: ProjectConfigV3): Set<string> {
+export function extractProviderSecretNames(config: ProjectConfigV3): Set<string> {
   const out = new Set<string>();
   for (const provider of Object.values(config.agent.providers)) {
     if (!provider.apiKeySecret) continue;
@@ -249,6 +250,43 @@ export function buildWorkerResolvedSecrets(
   return resolved;
 }
 
+/**
+ * Filters decrypted project secrets for ephemeral PREVIEW workers: allows
+ * runtime/sidecar/component/preview secrets while blocking GitHub, LLM, deploy,
+ * and remote-MCP credentials.
+ */
+export function buildPreviewResolvedSecrets(
+  config: ProjectConfigV3,
+  decryptedSecrets: Record<string, string>,
+): Record<string, string> {
+  const refs = new Set<string>();
+  for (const name of extractSecretRefs(config.runtime.env)) refs.add(name);
+  for (const name of extractSecretRefs(config.runtime.globalSetup)) refs.add(name);
+  for (const name of extractSecretRefs(config.runtime.sidecars)) refs.add(name);
+  for (const comp of config.components) {
+    for (const name of extractSecretRefs(comp.setup)) refs.add(name);
+    for (const name of extractSecretRefs(comp.envFiles)) refs.add(name);
+  }
+  if (config.preview) {
+    for (const name of extractSecretRefs(config.preview)) refs.add(name);
+  }
+
+  const forbidden = new Set(FORBIDDEN_WORKER_SECRET_NAMES);
+  for (const name of extractProviderSecretNames(config)) {
+    forbidden.add(name);
+  }
+
+  const resolved: Record<string, string> = {};
+  for (const name of refs) {
+    if (forbidden.has(name)) continue;
+    const val = decryptedSecrets[name];
+    if (val !== undefined && val.length > 0) {
+      resolved[name] = val;
+    }
+  }
+  return resolved;
+}
+
 export function nextRetryBranchName(
   currentBranch: string | null,
   taskId: string,
@@ -275,6 +313,7 @@ export interface WorkflowServiceOptions {
 
 export class WorkflowService {
   readonly deps: Deps;
+  readonly preview: PreviewService;
   private readonly chains = new Map<string, Promise<void>>();
   private readonly activeRunSpecs = new Map<string, RunSpec>();
   private readonly logBuffers = new Map<string, { chunks: string[]; bytes: number }>();
@@ -293,6 +332,10 @@ export class WorkflowService {
       options.reconcileGraceMs ?? deps.executionPlane.capabilities.reconcileGraceMs ?? TIMEOUTS.RECONCILE_GRACE_MS;
     this.maxGlobalConcurrentTasks = options.maxGlobalConcurrentTasks ?? env.MAX_GLOBAL_CONCURRENT_TASKS;
     this.controlPlanePublicUrl = (options.controlPlanePublicUrl ?? env.CONTROL_PLANE_URL).replace(/\/+$/, "");
+    this.preview = new PreviewService(deps, {
+      controlPlanePublicUrl: this.controlPlanePublicUrl,
+      reconcileGraceMs: this.reconcileGraceMs,
+    });
   }
 
   private withTaskChain<T>(taskId: string, fn: () => Promise<T>): Promise<T> {
@@ -2452,6 +2495,11 @@ export class WorkflowService {
 
     if (approval.status === "PENDING") {
       await setStatus(task, "WAITING", { approvalId: approval.id }, this.deps.db, this.deps.bus);
+      if (!existing && config.preview?.enabled && config.preview.autoStartOnHumanReview && task.branchName) {
+        void this.preview.startPreview(task.id).catch((err) => {
+          console.warn(`[preview] auto-start skipped for task ${task.id}:`, err);
+        });
+      }
       return;
     }
 
@@ -3661,6 +3709,7 @@ export class WorkflowService {
     if (!transitioned) {
       throw new HttpError(409, "Task state changed concurrently.");
     }
+    await this.preview.stopPreview(taskId, "Sent back to Development").catch(() => undefined);
     return requireTask(taskId, this.deps.db, this.deps.bus);
   }
 
@@ -4349,6 +4398,7 @@ export class WorkflowService {
     });
 
     await this.cleanupCancelledRuns(taskId, stopped.cancelledAgent, stopped.cancelledTest);
+    await this.preview.stopPreview(taskId, "Task stopped by operator").catch(() => undefined);
 
     await this.deps.bus.emit(
       taskId,
@@ -4493,6 +4543,7 @@ export class WorkflowService {
     }
     await this.cancelActiveRuns(taskId, "Task deleted");
     await this.flushPendingStopsForTask(taskId);
+    await this.preview.stopPreview(taskId, "Task deleted").catch(() => undefined);
 
     let issuesClosed = 0;
     let pullRequestsClosed = 0;
@@ -4788,6 +4839,9 @@ export class WorkflowService {
     }
 
     if (claimed.mode === "planning_rejected" || claimed.mode === "human_rejected") {
+      if (claimed.mode === "human_rejected") {
+        await this.preview.stopPreview(taskId, "Changes requested in Human Review").catch(() => undefined);
+      }
       await emitStageTransitionEvents(
         claimed.prevTask,
         {
@@ -4831,6 +4885,7 @@ export class WorkflowService {
     config: ProjectConfigV3,
     stage: Extract<StageConfig, { kind: "HUMAN_REVIEW" }>,
   ): Promise<void> {
+    await this.preview.stopPreview(task.id, "Approved in Human Review").catch(() => undefined);
     let activeTask = await setStatus(task, "RUNNING", { merging: stage.allowMerge }, this.deps.db, this.deps.bus);
 
     if (stage.allowMerge && !activeTask.mergedCommitSha) {
@@ -5116,6 +5171,7 @@ export class WorkflowService {
       },
       this.deps.bus,
     );
+    await this.preview.stopPreview(taskId, "Review sent back to Development").catch(() => undefined);
 
     await this.withTaskChain(taskId, () =>
       this.dispatchStage(claimed.updatedTask, runtime, claimed.config),
@@ -5223,7 +5279,7 @@ export class WorkflowService {
 
   async taskDetail(taskId: string): Promise<TaskDetail> {
     const task = await requireTask(taskId, this.deps.db, this.deps.bus);
-    const [runs, commands, tests, qs, rvs, aps, deps, arts, evs] = await Promise.all([
+    const [runs, commands, tests, qs, rvs, aps, deps, preview, arts, evs] = await Promise.all([
       this.deps.db.select().from(agentRuns).where(eq(agentRuns.taskId, taskId)).orderBy(asc(agentRuns.createdAt)),
       this.deps.db
         .select()
@@ -5235,6 +5291,7 @@ export class WorkflowService {
       this.deps.db.select().from(reviews).where(eq(reviews.taskId, taskId)).orderBy(asc(reviews.createdAt)),
       this.deps.db.select().from(approvals).where(eq(approvals.taskId, taskId)).orderBy(asc(approvals.createdAt)),
       this.deps.db.select().from(deployments).where(eq(deployments.taskId, taskId)).orderBy(asc(deployments.createdAt)),
+      this.preview.getLatestForTask(taskId),
       this.deps.db.select().from(artifacts).where(eq(artifacts.taskId, taskId)).orderBy(asc(artifacts.createdAt)),
       this.deps.db.select().from(events).where(eq(events.taskId, taskId)).orderBy(asc(events.createdAt)),
     ]);
@@ -5247,6 +5304,7 @@ export class WorkflowService {
       reviews: rvs,
       approvals: aps,
       deployments: deps,
+      preview,
       artifacts: arts,
       events: evs,
     });

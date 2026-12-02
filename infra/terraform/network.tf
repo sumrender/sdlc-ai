@@ -128,7 +128,7 @@ resource "aws_security_group" "api" {
 
 resource "aws_security_group" "worker" {
   name        = "${var.project_name}-${var.environment}-worker"
-  description = "Ephemeral Fargate workers (no ingress)"
+  description = "Ephemeral Fargate workers (preview bridge via standalone SG rule)"
   vpc_id      = aws_vpc.main.id
 
   egress {
@@ -137,6 +137,16 @@ resource "aws_security_group" "worker" {
     protocol    = "-1"
     cidr_blocks = ["0.0.0.0/0"]
   }
+}
+
+resource "aws_security_group_rule" "worker_preview_from_api" {
+  type                     = "ingress"
+  from_port                = 18080
+  to_port                  = 18080
+  protocol                 = "tcp"
+  security_group_id        = aws_security_group.worker.id
+  source_security_group_id = aws_security_group.api.id
+  description              = "Allow SDLC-AI API reverse proxy to reach preview bridge port"
 }
 
 resource "aws_security_group" "rds" {

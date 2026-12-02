@@ -480,4 +480,24 @@ describe("LocalDockerExecutor", () => {
     const handle = await launchPromise;
     assert.equal(handle.executionRef, "sdlc-run-run-infl");
   });
+
+  it("publishes loopback host port for publishPort and resolves it via docker port", async () => {
+    const calls: string[][] = [];
+    const executor = new LocalDockerExecutor({
+      execProcess: async (_bin, args) => {
+        calls.push(args);
+        if (args[0] === "port") {
+          return { exitCode: 0, stdout: "127.0.0.1:49210\n", stderr: "", timedOut: false };
+        }
+        return { exitCode: 0, stdout: "ok\n", stderr: "", timedOut: false };
+      },
+    });
+
+    const handle = await executor.launch(baseLaunchRequest({ runId: "prev-1", publishPort: 18080 }));
+    const workerRun = calls.find((a) => a[0] === "run" && a.includes("sdlc-run-prev-1"));
+    assert.ok(workerRun?.includes("127.0.0.1::18080"));
+
+    const endpoint = await executor.resolvePreviewEndpoint(handle.executionRef, 18080);
+    assert.deepEqual(endpoint, { host: "127.0.0.1", port: 49210 });
+  });
 });

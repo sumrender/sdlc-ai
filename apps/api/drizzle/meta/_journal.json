@@ -15,6 +15,13 @@
       "when": 1795766243790,
       "tag": "0001_bent_shiva",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1796211379988,
+      "tag": "0002_overrated_blackheart",
+      "breakpoints": true
     }
   ]
 }

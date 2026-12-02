@@ -987,4 +987,56 @@ describe("CreateProjectSchema & UpdateProjectSchema", () => {
     });
     assert.equal(probed.error, null);
   });
+
+  it("validates ProjectConfigV3 preview block defaults and component references", () => {
+    const base = minimalConfig();
+    const withPreview = ProjectConfigV3Schema.parse({
+      ...base,
+      preview: {
+        componentId: "app",
+        processes: [{ name: "web", command: "pnpm dev", readyUrl: "http://127.0.0.1:5173" }],
+        expose: { port: 5173 },
+      },
+    });
+    assert.equal(withPreview.preview?.enabled, true);
+    assert.equal(withPreview.preview?.expose.path, "/");
+    assert.equal(withPreview.preview?.expose.rewriteHost, true);
+    assert.equal(withPreview.preview?.ttlMinutes, 30);
+    assert.equal(withPreview.preview?.autoStartOnHumanReview, false);
+
+    assert.equal(
+      ProjectConfigV3Schema.safeParse({
+        ...base,
+        preview: {
+          processes: [{ name: "web", command: "pnpm dev", readyUrl: "http://127.0.0.1:5173" }],
+          expose: { port: 5173, path: "no-leading-slash" },
+        },
+      }).success,
+      false,
+    );
+
+    assert.equal(
+      ProjectConfigV3Schema.safeParse({
+        ...base,
+        preview: {
+          componentId: "missing",
+          processes: [{ name: "web", command: "pnpm dev", readyUrl: "http://127.0.0.1:5173" }],
+          expose: { port: 5173 },
+        },
+      }).success,
+      false,
+    );
+
+    assert.equal(
+      ProjectConfigV3Schema.safeParse({
+        ...base,
+        preview: {
+          setupComponents: ["missing"],
+          processes: [{ name: "web", command: "pnpm dev", readyUrl: "http://127.0.0.1:5173" }],
+          expose: { port: 5173 },
+        },
+      }).success,
+      false,
+    );
+  });
 });

@@ -7,10 +7,12 @@ import {
   CreateTaskSchema,
   DecideReviewSchema,
   DeleteTaskSchema,
+  ExtendPreviewSchema,
   HumanReviewSchema,
   PauseTaskSchema,
   ResumeTaskSchema,
   SendReviewBackSchema,
+  StartPreviewSchema,
   SteerTaskSchema,
   UpdateReviewSchema,
 } from "@sdlc-ai/shared";
@@ -253,6 +255,33 @@ export function taskRoutes(deps: Deps, workflow: WorkflowService) {
       }
     }
     throw new HttpError(404, "Report file not found");
+  });
+
+  r.get("/:id/preview", async (c) => {
+    const task = await requireTask(c.req.param("id"), deps.db, deps.bus);
+    return c.json(await workflow.preview.getLatestForTask(task.id));
+  });
+
+  r.post("/:id/preview/start", async (c) => {
+    const id = c.req.param("id");
+    const input = await parseBody(c.req.raw, StartPreviewSchema);
+    return c.json(await workflow.preview.startPreview(id, input), 201);
+  });
+
+  r.post("/:id/preview/stop", async (c) => {
+    const id = c.req.param("id");
+    return c.json(await workflow.preview.stopPreview(id));
+  });
+
+  r.post("/:id/preview/extend", async (c) => {
+    const id = c.req.param("id");
+    const input = await parseBody(c.req.raw, ExtendPreviewSchema);
+    return c.json(await workflow.preview.extendPreview(id, input.minutes));
+  });
+
+  r.post("/:id/preview/session", async (c) => {
+    const id = c.req.param("id");
+    return c.json(await workflow.preview.createOpenSession(id));
   });
 
   return r;

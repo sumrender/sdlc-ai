@@ -8,6 +8,11 @@ environment  = "exp"
 domain_name = ""
 enable_https = false
 
+# Optional wildcard domain for ephemeral feature previews (<preview_host_prefix>*.<preview_base_domain>).
+preview_base_domain     = ""
+preview_host_prefix     = "preview-"
+max_concurrent_previews = 3
+
 allowed_ingress_cidrs = ["0.0.0.0/0"]
 
 ecs_cpu_architecture           = "X86_64"

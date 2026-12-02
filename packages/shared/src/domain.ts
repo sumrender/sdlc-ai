@@ -30,9 +30,14 @@ export const RUN_KINDS = [
   "VERIFY",
   "COMMAND_GATE",
   "GITHUB_CHECKS",
+  "PREVIEW",
 ] as const;
 export const RunKindSchema = z.enum(RUN_KINDS);
 export type RunKind = z.infer<typeof RunKindSchema>;
+
+export const PREVIEW_STATUSES = ["STARTING", "RUNNING", "STOPPING", "STOPPED", "FAILED"] as const;
+export const PreviewStatusSchema = z.enum(PREVIEW_STATUSES);
+export type PreviewStatus = z.infer<typeof PreviewStatusSchema>;
 
 export const DEPLOY_PROVIDERS = [
   "cloudflare-worker",
@@ -144,6 +149,11 @@ export const EVENT_TYPES = [
   "TASK_RETRIED",
   "TASK_DELETED",
   "PR_COMMENT_POSTED",
+  "PREVIEW_STARTED",
+  "PREVIEW_READY",
+  "PREVIEW_STOPPED",
+  "PREVIEW_FAILED",
+  "PREVIEW_EXTENDED",
 ] as const;
 export const EventTypeSchema = z.enum(EVENT_TYPES);
 export type EventType = z.infer<typeof EventTypeSchema>;
@@ -399,6 +409,28 @@ export const EventDtoSchema = z.object({
 });
 export type EventDto = z.infer<typeof EventDtoSchema>;
 
+export const TaskPreviewDtoSchema = z.object({
+  id: z.string(),
+  taskId: z.string(),
+  projectId: z.string(),
+  slug: z.string(),
+  status: PreviewStatusSchema,
+  branchName: z.string(),
+  commitSha: z.string().nullable(),
+  url: z.string(),
+  targetPort: z.number().int(),
+  exposePath: z.string(),
+  rewriteHost: z.boolean(),
+  ttlMinutes: z.number().int(),
+  expiresAt: iso,
+  startedAt: iso.nullable(),
+  readyAt: iso.nullable(),
+  stoppedAt: iso.nullable(),
+  error: z.string().nullable(),
+  createdAt: iso,
+});
+export type TaskPreviewDto = z.infer<typeof TaskPreviewDtoSchema>;
+
 export const TaskDetailSchema = TaskSummarySchema.extend({
   configSnapshot: ProjectConfigV3Schema.nullable(),
   agentRuns: z.array(AgentRunDtoSchema),
@@ -408,6 +440,7 @@ export const TaskDetailSchema = TaskSummarySchema.extend({
   reviews: z.array(ReviewDtoSchema),
   approvals: z.array(ApprovalDtoSchema),
   deployments: z.array(DeploymentDtoSchema),
+  preview: TaskPreviewDtoSchema.nullable().default(null),
   artifacts: z.array(ArtifactDtoSchema),
   events: z.array(EventDtoSchema),
 });

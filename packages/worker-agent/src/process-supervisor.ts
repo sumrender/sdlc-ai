@@ -3,7 +3,12 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { resolveSecretRefsOrThrow, type Component, type ProcessSpec, type VerifyConfig } from "@sdlc-ai/shared";
+import {
+  resolveSecretRefsOrThrow,
+  type CommandSpec,
+  type Component,
+  type ProcessSpec,
+} from "@sdlc-ai/shared";
 import type { LogFn } from "./client.js";
 import { resolveSafeRepoPath } from "./env-files.js";
 import { runShell, tailText } from "./shell.js";
@@ -182,20 +187,33 @@ async function stopProcessGroup(proc: SpawnedProcess): Promise<void> {
   }
 }
 
+export interface SupervisedProcessTarget {
+  prepare: readonly CommandSpec[];
+  processes: readonly ProcessSpec[];
+}
+
+export interface ProcessExitInfo {
+  name: string;
+  exitCode: number | null;
+  exitSignal: NodeJS.Signals | null;
+  logTail: string;
+}
+
 export interface SuperviseOptions {
   signal?: AbortSignal;
   onProcessLogs?: (logPaths: readonly string[]) => void;
+  onProcessExit?: (info: ProcessExitInfo) => void;
 }
 
 /**
- * Runs `verify.prepare[]` sequentially, starts `verify.processes[]` detached
+ * Runs `target.prepare[]` sequentially, starts `target.processes[]` detached
  * (process-group isolated) without `CI=1`, polls readiness, invokes `fn(processLogPaths)`,
  * and guarantees process-group SIGTERM -> SIGKILL cleanup in `finally`.
  */
 export async function withSupervisedProcesses<T>(
   repoDir: string,
-  _component: Component,
-  verify: VerifyConfig,
+  _component: Component | null,
+  target: SupervisedProcessTarget,
   resolvedSecrets: Record<string, string>,
   globalEnv: Record<string, string>,
   log: LogFn,
@@ -204,7 +222,7 @@ export async function withSupervisedProcesses<T>(
 ): Promise<T> {
   const { resolved: resolvedGlobalEnv } = resolveSecretRefsOrThrow(globalEnv, resolvedSecrets);
 
-  for (const prep of verify.prepare) {
+  for (const prep of target.prepare) {
     const { resolved: prepEnv } = resolveSecretRefsOrThrow(prep.env, resolvedSecrets);
     const mergedEnv: Record<string, string | undefined> = {
       ...resolvedGlobalEnv,
@@ -234,9 +252,10 @@ export async function withSupervisedProcesses<T>(
 
   const spawned: SpawnedProcess[] = [];
   const logPaths: string[] = [];
+  let tearingDown = false;
 
   try {
-    for (const procSpec of verify.processes) {
+    for (const procSpec of target.processes) {
       const { resolved: procResolvedEnv } = resolveSecretRefsOrThrow(procSpec.env, resolvedSecrets);
       const procEnv = buildProcessEnv(resolvedGlobalEnv, procResolvedEnv);
       const cwd = procSpec.cwd ? resolveSafeRepoPath(repoDir, procSpec.cwd) : path.resolve(repoDir);
@@ -269,6 +288,14 @@ export async function withSupervisedProcesses<T>(
         record.exited = true;
         record.exitCode = code;
         record.exitSignal = sig;
+        if (!tearingDown) {
+          options.onProcessExit?.({
+            name: procSpec.name,
+            exitCode: code,
+            exitSignal: sig,
+            logTail: readLogTail(logPath),
+          });
+        }
       });
       child.on("error", () => {
         record.exited = true;
@@ -283,6 +310,7 @@ export async function withSupervisedProcesses<T>(
 
     return await fn(logPaths);
   } finally {
+    tearingDown = true;
     for (let i = spawned.length - 1; i >= 0; i -= 1) {
       const proc = spawned[i];
       if (proc) {

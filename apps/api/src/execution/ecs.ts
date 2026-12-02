@@ -14,6 +14,7 @@ import type {
   ExecutionPlaneCapabilities,
   ExecutionStatus,
   LaunchRunRequest,
+  PreviewEndpoint,
 } from "../ports.js";
 import type { TaskDefCache } from "./ecs-task-def-store.js";
 import {
@@ -61,6 +62,12 @@ interface EcsContainerLike {
   name?: string;
   exitCode?: number;
   reason?: string;
+  networkInterfaces?: Array<{ privateIpv4Address?: string }>;
+}
+
+interface EcsAttachmentLike {
+  type?: string;
+  details?: Array<{ name?: string; value?: string }>;
 }
 
 interface EcsTaskLike {
@@ -71,6 +78,7 @@ interface EcsTaskLike {
   createdAt?: Date | string;
   tags?: EcsTagLike[];
   containers?: EcsContainerLike[];
+  attachments?: EcsAttachmentLike[];
 }
 
 interface RunTaskResultLike {
@@ -226,6 +234,7 @@ export class EcsExecutor implements ExecutionPlane {
       region: this.region,
       executionRoleArn: this.executionRoleArn,
       taskRoleArn: this.taskRoleArn,
+      ...(req.publishPort !== undefined ? { previewPort: req.publishPort } : {}),
     };
     const shapeHash = computeTaskDefShapeHash(shape);
     const family = `${this.taskFamilyPrefix}-${shapeHash.slice(0, 12)}`;
@@ -351,6 +360,37 @@ export class EcsExecutor implements ExecutionPlane {
       exitCode: worker?.exitCode ?? null,
       error: reasons.length > 0 ? [...new Set(reasons)].join(" — ") : null,
     };
+  }
+
+  async resolvePreviewEndpoint(executionRef: string, containerPort: number): Promise<PreviewEndpoint | null> {
+    if (!executionRef) return null;
+    const result = (await this.client.send(
+      new DescribeTasksCommand({ cluster: this.cluster, tasks: [executionRef] }),
+    )) as DescribeTasksResultLike;
+
+    const task = result.tasks?.[0];
+    if (!task) return null;
+    const lastStatus = task.lastStatus ?? "";
+    if (lastStatus === "STOPPED" || lastStatus === "DELETED") {
+      return null;
+    }
+
+    let privateIp: string | undefined;
+    for (const attachment of task.attachments ?? []) {
+      if (attachment.type && attachment.type !== "ElasticNetworkInterface") continue;
+      const found = attachment.details?.find((d) => d.name === "privateIPv4Address")?.value?.trim();
+      if (found) {
+        privateIp = found;
+        break;
+      }
+    }
+
+    if (!privateIp) {
+      const worker = task.containers?.find((c) => c.name === "worker") ?? task.containers?.[0];
+      privateIp = worker?.networkInterfaces?.[0]?.privateIpv4Address?.trim();
+    }
+
+    return privateIp ? { host: privateIp, port: containerPort } : null;
   }
 
   async sweepOrphans(activeExecutionRefs: Set<string>): Promise<void> {

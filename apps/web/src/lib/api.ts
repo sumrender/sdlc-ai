@@ -10,12 +10,14 @@ import {
   GitHubConnectionSchema,
   GitHubWorkflowsResponseSchema,
   McpServerTestResultSchema,
+  PreviewSessionResponseSchema,
   ProjectConfigV3Schema,
   ProjectSettingsSchema,
   ProjectSummaryListSchema,
   SandboxImageStatusSchema,
   SecretMetaSchema,
   TaskDetailSchema,
+  TaskPreviewDtoSchema,
   type AnswerQuestionInput,
   type ArtifactDto,
   type AvailableModelsResponse,
@@ -26,19 +28,23 @@ import {
   type DeleteProjectResult,
   type DeleteTaskInput,
   type DeleteTaskResult,
+  type ExtendPreviewInput,
   type GitHubConnection,
   type GitHubWorkflowsResponse,
   type HumanReviewInput,
   type McpServerTestResult,
   type PauseTaskInput,
+  type PreviewSessionResponse,
   type ProjectSettings,
   type ProjectSummary,
   type ResumeTaskInput,
   type SandboxImageStatus,
   type SecretMeta,
   type SendReviewBackInput,
+  type StartPreviewInput,
   type SteerTaskInput,
   type TaskDetail,
+  type TaskPreviewDto,
   type TestConnectionInput,
   type UpdateProjectInputRaw,
   type UpdateProjectSettingsInput,
@@ -132,6 +138,11 @@ export interface ApiClient {
   testRunReportUrl(taskId: string, testRunId: string, filePath: string): string;
   /** Absolute URL of the SSE endpoint; optionally scoped by `projectId` and/or `taskId`. */
   eventsUrl(scope?: { projectId?: string; taskId?: string }): string;
+  getTaskPreview(taskId: string): Promise<TaskPreviewDto | null>;
+  startTaskPreview(taskId: string, input?: StartPreviewInput): Promise<TaskPreviewDto>;
+  stopTaskPreview(taskId: string): Promise<TaskPreviewDto | null>;
+  extendTaskPreview(taskId: string, input?: ExtendPreviewInput): Promise<TaskPreviewDto>;
+  createTaskPreviewSession(taskId: string): Promise<PreviewSessionResponse>;
 }
 
 export interface ApiClientOptions {
@@ -224,6 +235,13 @@ export function createApiClient({ origin, fetch = globalThis.fetch }: ApiClientO
       const qs = params.toString();
       return `${baseOrigin}${API_PATHS.events}${qs ? `?${qs}` : ""}`;
     },
+    getTaskPreview: (taskId) => request(API_PATHS.taskPreview(taskId), TaskPreviewDtoSchema.nullable()),
+    startTaskPreview: (taskId, input = {}) =>
+      post(API_PATHS.startTaskPreview(taskId), TaskPreviewDtoSchema, input),
+    stopTaskPreview: (taskId) => post(API_PATHS.stopTaskPreview(taskId), TaskPreviewDtoSchema.nullable()),
+    extendTaskPreview: (taskId, input = { minutes: 30 }) =>
+      post(API_PATHS.extendTaskPreview(taskId), TaskPreviewDtoSchema, input),
+    createTaskPreviewSession: (taskId) => post(API_PATHS.taskPreviewSession(taskId), PreviewSessionResponseSchema),
   };
 }
 

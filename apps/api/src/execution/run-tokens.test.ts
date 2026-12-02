@@ -218,4 +218,21 @@ describe("stage scope enforcement", () => {
     assert.equal(claims.allowedBranch, "task/1-fix");
     assert.equal(claims.scopes.includes("git:push"), true);
   });
+
+  it("mints least-privilege PREVIEW scopes without git:push, llm, mcp, or artifacts", () => {
+    const token = mintRunTokenForStage(
+      {
+        runId: "prev-1",
+        taskId: "task-1",
+        projectId: "proj-1",
+        stageId: "preview",
+        stageKind: "HUMAN_REVIEW",
+        runKind: "PREVIEW",
+        allowedBranch: "task/1-fix",
+      },
+      TEST_SECRET,
+    );
+    const claims = verifyRunToken(token, TEST_SECRET);
+    assert.deepEqual(claims.scopes, ["spec", "logs", "complete", "control", "git:read", "preview"]);
+  });
 });

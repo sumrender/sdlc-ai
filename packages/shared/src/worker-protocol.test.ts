@@ -265,4 +265,48 @@ describe("worker-protocol schemas", () => {
     assert.equal(SteerTaskSchema.safeParse({ message: "  Use zod  " }).success, true);
     assert.equal(SteerTaskSchema.safeParse({ message: "   " }).success, false);
   });
+
+  it("validates RunSpecSchema for PREVIEW runs", () => {
+    const configWithPreview = ProjectConfigV3Schema.parse({
+      ...config,
+      preview: {
+        componentId: "web",
+        processes: [{ name: "web", command: "pnpm dev", readyUrl: "http://127.0.0.1:4173" }],
+        expose: { port: 4173 },
+      },
+    });
+
+    const validPreview = RunSpecSchema.parse({
+      runId: "preview-1",
+      runKind: "PREVIEW",
+      taskId: "task-1",
+      projectId: "proj-1",
+      stageId: "preview",
+      stageKind: "HUMAN_REVIEW",
+      stageVisit: 1,
+      attempt: 1,
+      repo: { owner: "org", repo: "app", defaultBranch: "main", branchName: "task/1-feat" },
+      task: { title: "Add feature", description: "Details" },
+      config: configWithPreview,
+      gitProxyUrl: "http://host.docker.internal:4000/internal/runs/preview-1/git",
+      llmProxyUrl: "http://host.docker.internal:4000/internal/runs/preview-1/llm",
+      artifactUploadUrl: "http://host.docker.internal:4000/internal/runs/preview-1/artifacts",
+      logUrl: "http://host.docker.internal:4000/internal/runs/preview-1/logs",
+      completeUrl: "http://host.docker.internal:4000/internal/runs/preview-1/complete",
+      previewReadyUrl: "http://host.docker.internal:4000/internal/runs/preview-1/preview-ready",
+    });
+    assert.equal(validPreview.runKind, "PREVIEW");
+
+    // Missing previewReadyUrl
+    assert.equal(
+      RunSpecSchema.safeParse({ ...validPreview, previewReadyUrl: undefined }).success,
+      false,
+    );
+
+    // Missing config.preview
+    assert.equal(
+      RunSpecSchema.safeParse({ ...validPreview, config }).success,
+      false,
+    );
+  });
 });

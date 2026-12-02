@@ -10,6 +10,7 @@ import type {
   ExecutionPlaneCapabilities,
   ExecutionStatus,
   LaunchRunRequest,
+  PreviewEndpoint,
 } from "../ports.js";
 import { checkRuntimeImage } from "../sandbox/image-stamp.js";
 import { runProcess, type ProcessOptions } from "../sandbox/process.js";
@@ -225,6 +226,7 @@ export class LocalDockerExecutor implements ExecutionPlane {
         `${rtVolName}:/opt/sdlc-runtime:ro`,
         `--cpus=${req.resources.cpu}`,
         `--memory=${req.resources.memoryMb}m`,
+        ...(req.publishPort !== undefined ? ["-p", `127.0.0.1::${req.publishPort}`] : []),
         "--env-file",
         workerEnvFile,
         "--entrypoint",
@@ -479,6 +481,35 @@ export class LocalDockerExecutor implements ExecutionPlane {
       : rawError;
 
     return { state: "EXITED", exitCode, error };
+  }
+
+  async resolvePreviewEndpoint(executionRef: string, containerPort: number): Promise<PreviewEndpoint | null> {
+    if (!executionRef || executionRef.startsWith("-") || /[\s\0]/.test(executionRef)) {
+      return null;
+    }
+
+    const res = await this.execProcess(this.dockerBin, [
+      "port",
+      executionRef,
+      `${containerPort}/tcp`,
+    ]).catch(() => null);
+    if (!res || res.exitCode !== 0) {
+      return null;
+    }
+
+    for (const rawLine of res.stdout.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const match = line.match(/:(\d+)$/);
+      if (match) {
+        const hostPort = Number(match[1]);
+        if (Number.isInteger(hostPort) && hostPort > 0) {
+          return { host: "127.0.0.1", port: hostPort };
+        }
+      }
+    }
+
+    return null;
   }
 
   async checkRuntimeHealth(): Promise<SandboxImageStatus> {

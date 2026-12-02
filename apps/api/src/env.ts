@@ -71,6 +71,11 @@ export const EnvSchema = z.object({
   ),
   MAX_GLOBAL_CONCURRENT_TASKS: z.preprocess(blankToUndefined, z.coerce.number().int().min(1).max(50).default(4)),
   MAX_PAUSED_RUN_MIN: z.preprocess(blankToUndefined, z.coerce.number().int().min(1).max(120).default(30)),
+  // ---- Feature Previews ----------------------------------------------------
+  PREVIEW_BASE_DOMAIN: optional(),
+  PREVIEW_HOST_PREFIX: withDefault("preview-"),
+  PREVIEW_SCHEME: z.preprocess(blankToUndefined, z.enum(["http", "https"]).optional()),
+  MAX_CONCURRENT_PREVIEWS: z.preprocess(blankToUndefined, z.coerce.number().int().min(1).max(20).default(3)),
   // Replaces Docker, GitHub and deploy providers with scripted in-memory fakes.
   SDLC_FAKES: flag(),
   // Set to false to leave seeded Tasks untouched on boot (frontend work against seed data).

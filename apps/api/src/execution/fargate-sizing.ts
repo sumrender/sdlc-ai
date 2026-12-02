@@ -35,6 +35,7 @@ export interface EcsTaskDefShape {
   region: string;
   executionRoleArn: string;
   taskRoleArn: string;
+  previewPort?: number;
 }
 
 export interface FargateSizing {
@@ -107,6 +108,7 @@ export function computeTaskDefShapeHash(shape: EcsTaskDefShape): string {
     region: shape.region,
     executionRoleArn: shape.executionRoleArn,
     taskRoleArn: shape.taskRoleArn,
+    ...(shape.previewPort !== undefined ? { previewPort: shape.previewPort } : {}),
   };
   return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
 }
@@ -158,6 +160,9 @@ export function buildRegisterTaskDefInput(
       linuxParameters: { initProcessEnabled: true },
       entryPoint: ["/bin/sh"],
       command: ["/opt/sdlc-runtime/bin/bootstrap"],
+      ...(shape.previewPort !== undefined
+        ? { portMappings: [{ containerPort: shape.previewPort, protocol: "tcp" as const }] }
+        : {}),
       dependsOn: [{ containerName: "sdlc-runtime-init", condition: "SUCCESS" }],
       mountPoints: [
         { sourceVolume: "sdlc-runtime", containerPath: "/opt/sdlc-runtime", readOnly: true },

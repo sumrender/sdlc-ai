@@ -1,6 +1,9 @@
 import { z } from "zod";
 import {
   DEFAULT_MAX_CONCURRENT_TASKS,
+  MAX_CONCURRENT_TASKS_LIMIT,
+  MAX_PREVIEW_TTL_MINUTES,
+  MIN_PREVIEW_TTL_MINUTES,
   MaxConcurrentTasksSchema,
   ProjectConfigV3Schema,
   ProjectSlugSchema,
@@ -214,7 +217,28 @@ export const UpdateProjectSettingsSchema = z
 export type UpdateProjectSettingsInput = z.infer<typeof UpdateProjectSettingsSchema>;
 
 export const MAX_CONCURRENT_TASKS_ERROR_CODE = "MAX_CONCURRENT_TASKS" as const;
+export const MAX_CONCURRENT_PREVIEWS_ERROR_CODE = "MAX_CONCURRENT_PREVIEWS" as const;
 export const DUPLICATE_TASK_ERROR_CODE = "DUPLICATE_TASK" as const;
+
+export const StartPreviewSchema = z
+  .object({
+    ttlMinutes: z.number().int().min(MIN_PREVIEW_TTL_MINUTES).max(MAX_PREVIEW_TTL_MINUTES).optional(),
+  })
+  .default({});
+export type StartPreviewInput = z.infer<typeof StartPreviewSchema>;
+
+export const ExtendPreviewSchema = z
+  .object({
+    minutes: z.number().int().min(5).max(120).default(30),
+  })
+  .default({});
+export type ExtendPreviewInput = z.infer<typeof ExtendPreviewSchema>;
+
+export const PreviewSessionResponseSchema = z.object({
+  url: z.string().url(),
+  expiresAt: z.string(),
+});
+export type PreviewSessionResponse = z.infer<typeof PreviewSessionResponseSchema>;
 
 /** Accepts "123", "#123", or a full GitHub issue/PR URL; returns the number or null. */
 export function parseGitHubRef(ref: string): number | null {
@@ -294,6 +318,11 @@ export const API_PATHS = {
   artifacts: (taskId: string) => `/tasks/${encodeURIComponent(taskId)}/artifacts`,
   artifactContent: (taskId: string, artifactId: string) =>
     `/tasks/${encodeURIComponent(taskId)}/artifacts/${encodeURIComponent(artifactId)}/content`,
+  taskPreview: (taskId: string) => `/tasks/${encodeURIComponent(taskId)}/preview`,
+  startTaskPreview: (taskId: string) => `/tasks/${encodeURIComponent(taskId)}/preview/start`,
+  stopTaskPreview: (taskId: string) => `/tasks/${encodeURIComponent(taskId)}/preview/stop`,
+  extendTaskPreview: (taskId: string) => `/tasks/${encodeURIComponent(taskId)}/preview/extend`,
+  taskPreviewSession: (taskId: string) => `/tasks/${encodeURIComponent(taskId)}/preview/session`,
   projects: "/projects",
   testProjectConnection: "/projects/test-connection",
   // TODO: Add a built-in Onboarding Agent later to inspect a repo and generate ProjectConfigV3 automatically.

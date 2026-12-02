@@ -18,6 +18,7 @@ import {
   type RunStatus,
   type SecretMeta,
   type TaskDetail,
+  type TaskPreviewDto,
   type TaskStageKind,
   type TaskStatus,
   type TaskSummary,
@@ -734,6 +735,7 @@ export function buildTaskDetailDto(
     reviews: ReviewRow[];
     approvals: ApprovalRow[];
     deployments: DeploymentRow[];
+    preview?: TaskPreviewDto | null;
     artifacts: ArtifactRow[];
     events: EventRow[];
   },
@@ -748,6 +750,7 @@ export function buildTaskDetailDto(
     reviews: relations.reviews.map(toReviewDto),
     approvals: relations.approvals.map(toApprovalDto),
     deployments: relations.deployments.map(toDeploymentDto),
+    preview: relations.preview ?? null,
     artifacts: relations.artifacts.map(toArtifactDto),
     events: relations.events.map(toEventDto),
   };

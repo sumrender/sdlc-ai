@@ -96,6 +96,24 @@ variable "max_global_concurrent_tasks" {
   description = "Maximum concurrently running agent tasks across all projects."
 }
 
+variable "preview_base_domain" {
+  type        = string
+  default     = ""
+  description = "Optional apex/base domain for ephemeral feature previews (e.g. sumrender.in). Empty disables preview ALB routing & wildcard ACM."
+}
+
+variable "preview_host_prefix" {
+  type        = string
+  default     = "preview-"
+  description = "Host prefix for ephemeral preview subdomains (<prefix><slug>.<preview_base_domain>)."
+}
+
+variable "max_concurrent_previews" {
+  type        = number
+  default     = 3
+  description = "Maximum concurrently running ephemeral preview environments across all projects."
+}
+
 variable "model_developer" {
   type        = string
   default     = "opencode/deepseek-v4.1-flash-free"

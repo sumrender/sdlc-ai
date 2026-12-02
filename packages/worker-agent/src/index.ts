@@ -17,6 +17,7 @@ import {
 import { runCommandGateStage } from "./stages/command-gate.js";
 import { runDevelopmentStage } from "./stages/development.js";
 import { runPlanningStage } from "./stages/planning.js";
+import { resolvePreviewComponents, runPreviewStage } from "./stages/preview.js";
 import { runTestWriterStage } from "./stages/test-writer.js";
 import { runVerifyComponentStage } from "./stages/verify-component.js";
 import {
@@ -60,6 +61,9 @@ function printHelp(): void {
 
 async function executeStage(ctx: StageContext): Promise<StageOutcome> {
   const { spec } = ctx;
+  if (spec.runKind === "PREVIEW") {
+    return runPreviewStage(ctx);
+  }
   switch (spec.stageKind) {
     case "PLANNING":
       return runPlanningStage(ctx);
@@ -175,9 +179,8 @@ async function main(): Promise<number> {
     let restoredSetupIds: string[] | null = null;
 
     if (
-      spec.stageKind === "VERIFY_COMPONENT" &&
-      spec.runKind === "VERIFY" &&
-      spec.verifyComponentId &&
+      ((spec.stageKind === "VERIFY_COMPONENT" && spec.runKind === "VERIFY" && spec.verifyComponentId) ||
+        spec.runKind === "PREVIEW") &&
       spec.repo.headSha
     ) {
       const handoff = await tryRestoreWorkspaceHandoff({
@@ -215,9 +218,11 @@ async function main(): Promise<number> {
     let executedSetupComponents: Component[] = [];
     if (stageNeedsRuntimeEnv(spec.stageKind)) {
       const setupComponents =
-        spec.stageKind === "VERIFY_COMPONENT" && spec.verifyComponentId
-          ? resolveVerifyComponents(spec.config, spec.verifyComponentId)
-          : resolveComponentsWithDeps(spec.config, spec.componentIds);
+        spec.runKind === "PREVIEW"
+          ? resolvePreviewComponents(spec.config)
+          : spec.stageKind === "VERIFY_COMPONENT" && spec.verifyComponentId
+            ? resolveVerifyComponents(spec.config, spec.verifyComponentId)
+            : resolveComponentsWithDeps(spec.config, spec.componentIds);
 
       if (restoredSetupIds !== null) {
         const covered = new Set(restoredSetupIds);

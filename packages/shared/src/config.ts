@@ -32,6 +32,11 @@ export const MAX_CONCURRENT_TASKS_LIMIT = 20;
 export const MaxConcurrentTasksSchema = z.number().int().min(1).max(MAX_CONCURRENT_TASKS_LIMIT);
 export type MaxConcurrentTasks = z.infer<typeof MaxConcurrentTasksSchema>;
 
+export const PREVIEW_BRIDGE_PORT = 18080;
+export const DEFAULT_PREVIEW_TTL_MINUTES = 30;
+export const MIN_PREVIEW_TTL_MINUTES = 5;
+export const MAX_PREVIEW_TTL_MINUTES = 240;
+
 export const SecretNameSchema = z
   .string()
   .regex(/^[A-Za-z_][A-Za-z0-9_]{0,63}$/, "Secret name must start with a letter or _ and contain only letters, digits, or _");
@@ -159,6 +164,34 @@ export const VerifyConfigSchema = z.object({
   setupComponents: z.array(SlugSchema).optional(),
 });
 export type VerifyConfig = z.infer<typeof VerifyConfigSchema>;
+
+export const PreviewExposeSchema = z.object({
+  port: z.number().int().min(1).max(65535),
+  path: z
+    .string()
+    .min(1)
+    .default("/")
+    .refine((p) => p.startsWith("/"), 'preview.expose.path must start with "/"'),
+  rewriteHost: z.boolean().default(true),
+});
+export type PreviewExpose = z.infer<typeof PreviewExposeSchema>;
+
+export const PreviewConfigSchema = z.object({
+  enabled: z.boolean().default(true),
+  componentId: SlugSchema.optional(),
+  setupComponents: z.array(SlugSchema).optional(),
+  prepare: z.array(CommandSpecSchema).default([]),
+  processes: z.array(ProcessSpecSchema).min(1),
+  expose: PreviewExposeSchema,
+  ttlMinutes: z
+    .number()
+    .int()
+    .min(MIN_PREVIEW_TTL_MINUTES)
+    .max(MAX_PREVIEW_TTL_MINUTES)
+    .default(DEFAULT_PREVIEW_TTL_MINUTES),
+  autoStartOnHumanReview: z.boolean().default(false),
+});
+export type PreviewConfig = z.infer<typeof PreviewConfigSchema>;
 
 export const EnvFileSpecSchema = z.object({
   path: z.string().min(1),
@@ -530,6 +563,7 @@ export const ProjectConfigV3Schema = z
     reviewers: z.array(ReviewerConfigSchema).default([]),
     pipeline: z.array(StageConfigSchema).min(1),
     deployTargets: z.array(DeployTargetConfigSchema).default([]),
+    preview: PreviewConfigSchema.optional(),
   })
   .superRefine((cfg, ctx) => {
     // 1. Unique sidecar names
@@ -775,6 +809,24 @@ export const ProjectConfigV3Schema = z
               path: ["pipeline", i, "deployTargetIds", j],
             });
           }
+        });
+      }
+    });
+
+    // 8. Preview component references
+    if (cfg.preview?.componentId && !componentById.has(cfg.preview.componentId)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `preview.componentId references unknown component "${cfg.preview.componentId}"`,
+        path: ["preview", "componentId"],
+      });
+    }
+    cfg.preview?.setupComponents?.forEach((compId, j) => {
+      if (!componentById.has(compId)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `preview.setupComponents references unknown component "${compId}"`,
+          path: ["preview", "setupComponents", j],
         });
       }
     });

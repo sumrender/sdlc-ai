@@ -1,5 +1,6 @@
 locals {
   https_enabled   = var.enable_https && var.domain_name != ""
+  preview_enabled = local.https_enabled && var.preview_base_domain != ""
   app_origin      = local.https_enabled ? "https://${var.domain_name}" : "http://${aws_lb.main.dns_name}"
   alb_http_origin = "http://${aws_lb.main.dns_name}"
 }
@@ -68,6 +69,23 @@ resource "aws_acm_certificate_validation" "main" {
   certificate_arn = aws_acm_certificate.main[0].arn
 }
 
+resource "aws_acm_certificate" "preview" {
+  count = var.preview_base_domain != "" ? 1 : 0
+
+  domain_name       = "*.${var.preview_base_domain}"
+  validation_method = "DNS"
+
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
+resource "aws_acm_certificate_validation" "preview" {
+  count = local.preview_enabled ? 1 : 0
+
+  certificate_arn = aws_acm_certificate.preview[0].arn
+}
+
 resource "aws_lb_listener" "http" {
   load_balancer_arn = aws_lb.main.arn
   port              = 80
@@ -106,9 +124,52 @@ resource "aws_lb_listener" "https" {
   ssl_policy        = "ELBSecurityPolicy-TLS13-1-2-2021-06"
   certificate_arn   = aws_acm_certificate_validation.main[0].certificate_arn
 
-  default_action {
+  dynamic "default_action" {
+    for_each = local.preview_enabled ? [1] : []
+
+    content {
+      type = "fixed-response"
+
+      fixed_response {
+        content_type = "application/json"
+        message_body = jsonencode({ error = "Not Found" })
+        status_code  = "404"
+      }
+    }
+  }
+
+  dynamic "default_action" {
+    for_each = local.preview_enabled ? [] : [1]
+
+    content {
+      type             = "forward"
+      target_group_arn = aws_lb_target_group.web.arn
+    }
+  }
+}
+
+resource "aws_lb_listener_certificate" "preview" {
+  count = local.preview_enabled ? 1 : 0
+
+  listener_arn    = aws_lb_listener.https[0].arn
+  certificate_arn = aws_acm_certificate_validation.preview[0].certificate_arn
+}
+
+resource "aws_lb_listener_rule" "preview" {
+  count = local.preview_enabled ? 1 : 0
+
+  listener_arn = aws_lb_listener.https[0].arn
+  priority     = 5
+
+  action {
     type             = "forward"
-    target_group_arn = aws_lb_target_group.web.arn
+    target_group_arn = aws_lb_target_group.api.arn
+  }
+
+  condition {
+    host_header {
+      values = ["${var.preview_host_prefix}*.${var.preview_base_domain}"]
+    }
   }
 }
 
@@ -131,6 +192,16 @@ resource "aws_lb_listener_rule" "block_internal" {
       values = ["/internal", "/internal/*"]
     }
   }
+
+  dynamic "condition" {
+    for_each = local.preview_enabled ? [1] : []
+
+    content {
+      host_header {
+        values = [var.domain_name]
+      }
+    }
+  }
 }
 
 resource "aws_lb_listener_rule" "api" {
@@ -145,6 +216,34 @@ resource "aws_lb_listener_rule" "api" {
   condition {
     path_pattern {
       values = ["/api", "/api/*"]
+    }
+  }
+
+  dynamic "condition" {
+    for_each = local.preview_enabled ? [1] : []
+
+    content {
+      host_header {
+        values = [var.domain_name]
+      }
+    }
+  }
+}
+
+resource "aws_lb_listener_rule" "web" {
+  count = local.preview_enabled ? 1 : 0
+
+  listener_arn = aws_lb_listener.https[0].arn
+  priority     = 30
+
+  action {
+    type             = "forward"
+    target_group_arn = aws_lb_target_group.web.arn
+  }
+
+  condition {
+    host_header {
+      values = [var.domain_name]
     }
   }
 }

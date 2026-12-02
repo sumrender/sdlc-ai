@@ -53,10 +53,16 @@ describe("computeTaskDefShapeHash", () => {
     const base = computeTaskDefShapeHash(makeShape());
     assert.notEqual(base, computeTaskDefShapeHash(makeShape({ workerImage: "node:24" })));
     assert.notEqual(base, computeTaskDefShapeHash(makeShape({ memory: "2048" })));
+    assert.notEqual(base, computeTaskDefShapeHash(makeShape({ previewPort: 18080 })));
   });
 });
 
 describe("buildRegisterTaskDefInput", () => {
+  it("adds worker portMappings when previewPort is set", () => {
+    const input = buildRegisterTaskDefInput("sdlc-worker-preview", makeShape({ previewPort: 18080 }));
+    const worker = (input.containerDefinitions ?? []).find((c) => c.name === "worker");
+    assert.deepEqual(worker?.portMappings, [{ containerPort: 18080, protocol: "tcp" }]);
+  });
   it("builds the init -> worker -> sidecar definition with EFS and awslogs", () => {
     const input = buildRegisterTaskDefInput("sdlc-worker-abc", makeShape());
     assert.equal(input.family, "sdlc-worker-abc");
