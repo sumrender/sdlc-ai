@@ -95,6 +95,7 @@ function TaskDetailView({ task, live }: { task: TaskDetail; live: ReturnType<typ
   const projectSlug = settings.data?.project.slug;
 
   const effectiveConfig = task.configSnapshot ?? projectConfig;
+  const effectivePreviewConfig = effectiveConfig?.preview ?? projectConfig?.preview ?? null;
   const stageName = resolveStageName(task.stageId, task.stageKind, effectiveConfig);
   const currentStageConfig = resolveStageConfig(task, projectConfig);
 
@@ -184,9 +185,9 @@ function TaskDetailView({ task, live }: { task: TaskDetail; live: ReturnType<typ
         <StageTimeline entries={buildTimeline(task, projectConfig)} status={task.status} />
       </div>
 
-      {(effectiveConfig?.preview?.enabled || task.preview || task.stageKind === "HUMAN_REVIEW") && (
+      {(effectivePreviewConfig?.enabled || task.preview || task.stageKind === "HUMAN_REVIEW") && (
         <Section title="Live Preview">
-          <PreviewPanel task={task} previewConfig={effectiveConfig?.preview ?? null} />
+          <PreviewPanel task={task} previewConfig={effectivePreviewConfig} />
         </Section>
       )}
 

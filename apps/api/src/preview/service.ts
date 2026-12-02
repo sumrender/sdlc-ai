@@ -156,11 +156,12 @@ export class PreviewService {
     }
 
     const runtime = await this.deps.registry.forProject(task.projectId);
-    const config = parseSnapshotConfig(task.configSnapshot) ?? runtime.config;
-    const previewCfg = config.preview;
+    const baseConfig = parseSnapshotConfig(task.configSnapshot) ?? runtime.config;
+    const previewCfg = baseConfig.preview ?? runtime.config.preview;
     if (!previewCfg || !previewCfg.enabled) {
       throw new HttpError(400, "Project config does not have an enabled preview configuration.");
     }
+    const config = baseConfig.preview ? baseConfig : { ...baseConfig, preview: previewCfg };
 
     const ttlMinutes = opts.ttlMinutes ?? previewCfg.ttlMinutes;
 
@@ -399,8 +400,10 @@ export class PreviewService {
     if (!task) return null;
 
     const runtime = await this.deps.registry.forProject(task.projectId);
-    const config = parseSnapshotConfig(task.configSnapshot) ?? runtime.config;
-    if (!config.preview) return null;
+    const baseConfig = parseSnapshotConfig(task.configSnapshot) ?? runtime.config;
+    const previewCfg = baseConfig.preview ?? runtime.config.preview;
+    if (!previewCfg) return null;
+    const config = baseConfig.preview ? baseConfig : { ...baseConfig, preview: previewCfg };
 
     const base = this.deps.workerControlPlaneUrl;
     const owner = runtime.project.owner;

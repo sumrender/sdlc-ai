@@ -296,4 +296,60 @@ describe("PreviewService lifecycle", () => {
       return d.stageKind === "DONE" && d.preview?.status === "STOPPED" ? d : null;
     });
   });
+
+  it("inherits runtime.config.preview when task.configSnapshot predates preview config", async () => {
+    const { workflow, app, config } = setupHarness({ autoStart: false });
+    const slug = `prev-fallback-${Date.now().toString(36)}`;
+    const createProjRes = await app.request("/api/projects", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        slug,
+        name: "Preview Fallback",
+        repository: { owner: "org", repo: "app", defaultBranch: "main" },
+        config,
+        secrets: { GITHUB_TOKEN: "ghp_fake_preview_token" },
+      }),
+    });
+    assert.equal(createProjRes.status, 201);
+    const createdProj = (await createProjRes.json()) as { project: { id: string } };
+    createdProjectIds.push(createdProj.project.id);
+
+    const { preview: _omitted, ...legacyConfig } = config;
+    const [legacyTask] = await db
+      .insert(tasks)
+      .values({
+        projectId: createdProj.project.id,
+        title: "Legacy snapshot task",
+        stageId: "human-review",
+        stageKind: "HUMAN_REVIEW",
+        status: "WAITING",
+        branchName: "sdlc/legacy-task",
+        configHash: hashProjectConfig(legacyConfig as typeof config),
+        configSnapshot: JSON.stringify(legacyConfig),
+      })
+      .returning();
+
+    const startRes = await app.request(`/api/tasks/${legacyTask!.id}/preview/start`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    assert.equal(startRes.status, 201);
+
+    const started = (await startRes.json()) as { id: string; status: string };
+    assert.equal(started.status, "STARTING");
+    const spec = await workflow.preview.getRunSpecForPreview(started.id);
+    assert.ok(spec);
+    assert.equal(spec.runKind, "PREVIEW");
+    assert.match(spec.previewReadyUrl ?? "", new RegExp(`/internal/runs/${started.id}/preview-ready$`));
+    assert.equal(spec.config.preview?.processes[0]?.readyUrl, "http://127.0.0.1:5173");
+
+    await waitFor(async () => {
+      const d = await workflow.taskDetail(legacyTask!.id);
+      return d.preview?.status === "RUNNING" ? d : null;
+    });
+
+    await workflow.preview.stopPreview(legacyTask!.id);
+  });
 });
