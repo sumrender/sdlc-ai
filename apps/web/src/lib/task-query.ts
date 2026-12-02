@@ -78,16 +78,18 @@ export function mergeMonotonicTaskDetail(prev: TaskDetail | undefined, next: Tas
   };
 }
 
-export function useTaskQuery(taskId: string) {
+export function useTaskQuery(taskId: string | undefined) {
   const { client } = useApi();
   const queryClient = useQueryClient();
   return useQuery({
-    queryKey: taskQueryKey(taskId),
+    queryKey: taskQueryKey(taskId ?? ""),
     queryFn: async () => {
-      const fresh = await client.getTask(taskId);
-      const cached = queryClient.getQueryData<TaskDetail>(taskQueryKey(taskId));
+      const id = taskId!;
+      const fresh = await client.getTask(id);
+      const cached = queryClient.getQueryData<TaskDetail>(taskQueryKey(id));
       return mergeMonotonicTaskDetail(cached, fresh);
     },
+    enabled: Boolean(taskId),
   });
 }
 

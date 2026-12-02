@@ -1,11 +1,13 @@
 import type { ReactNode } from "react";
-import type { QueryClient } from "@tanstack/react-query";
+import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { createRootRouteWithContext, HeadContent, Link, Outlet, Scripts, useRouterState } from "@tanstack/react-router";
 import { Archive, ChevronRight, FolderGit2, KanbanSquare, Plus, Settings as SettingsIcon } from "lucide-react";
-import type { ProjectSummary } from "@sdlc-ai/shared";
+import type { BoardTask, ProjectSummary } from "@sdlc-ai/shared";
 import type { ApiClient } from "~/lib/api";
 import { AppHeader } from "~/components/AppHeader";
+import { allTasksQueryKey } from "~/lib/query-keys";
 import { useProjectsQuery } from "~/lib/settings-query";
+import { useTaskQuery } from "~/lib/task-query";
 import { cn } from "~/lib/utils";
 import { LAST_PROJECT_STORAGE_KEY } from "./index";
 import "../styles.css";
@@ -35,6 +37,15 @@ function safeDecodeParam(raw: string | undefined): string | null {
   }
 }
 
+function findCachedBoardTaskProjectId(queryClient: QueryClient, taskId: string | null): string | null {
+  if (!taskId) return null;
+  for (const [, tasks] of queryClient.getQueriesData<readonly BoardTask[]>({ queryKey: allTasksQueryKey })) {
+    const match = tasks?.find((t) => t.id === taskId);
+    if (match) return match.projectId;
+  }
+  return null;
+}
+
 function useActiveProject(projects: readonly ProjectSummary[]): { activeProject: ProjectSummary | null; onSettings: boolean; onTask: boolean; onBoard: boolean } {
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const match = pathname.match(/^\/projects\/([^/]+)(\/settings)?\/?$/);
@@ -44,9 +55,16 @@ function useActiveProject(projects: readonly ProjectSummary[]): { activeProject:
   const onTask = pathname.startsWith("/tasks/");
   const onBoard = Boolean(urlSlug && !onSettings);
 
+  const taskMatch = pathname.match(/^\/tasks\/([^/]+)\/?$/);
+  const taskId = safeDecodeParam(taskMatch?.[1]);
+  const taskQuery = useTaskQuery(taskId ?? undefined);
+  const queryClient = useQueryClient();
+  const taskProjectId = taskQuery.data?.projectId ?? findCachedBoardTaskProjectId(queryClient, taskId);
+
   const savedSlug = typeof window !== "undefined" ? window.localStorage.getItem(LAST_PROJECT_STORAGE_KEY) : null;
   const activeProject =
     (urlSlug ? projects.find((p) => p.slug === urlSlug) : undefined) ??
+    (taskProjectId ? projects.find((p) => p.id === taskProjectId) : undefined) ??
     (savedSlug ? projects.find((p) => p.slug === savedSlug && p.archivedAt === null) : undefined) ??
     projects.find((p) => p.archivedAt === null) ??
     null;
