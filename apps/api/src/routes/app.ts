@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { cors } from "hono/cors";
 import type { ZodType, ZodTypeDef } from "zod";
-import { API_PATHS, PRESETS, redactSecrets } from "@sdlc-ai/shared";
+import { API_PATHS, redactSecrets } from "@sdlc-ai/shared";
 import { env } from "../env.js";
 import { HttpError } from "../errors.js";
 import { FakeExecutionPlane } from "../fakes/index.js";
@@ -11,6 +11,7 @@ import type { Deps } from "../pipeline/deps.js";
 import type { WorkflowService } from "../pipeline/workflow.js";
 import { eventRoutes } from "./events.js";
 import { createInternalRouter, resolveConfiguredLlmProvider } from "./internal.js";
+import { resolveConfiguredMcpServer } from "./mcp-proxy.js";
 import { projectsRoutes } from "./projects.js";
 import { taskRoutes } from "./tasks.js";
 
@@ -111,6 +112,11 @@ export function createApp(workflow: WorkflowService, options: CreateAppOptions =
         },
       );
     },
+    resolveMcpServer: async (projectId, serverId, configOverride) => {
+      const runtime = await deps.registry.forProject(projectId).catch(() => null);
+      if (!runtime) return null;
+      return resolveConfiguredMcpServer(serverId, configOverride ?? runtime.config, runtime.secrets);
+    },
   });
 
   // Defense-in-depth: ALB blocks /internal/* at the edge, and this guard rejects
@@ -127,7 +133,6 @@ export function createApp(workflow: WorkflowService, options: CreateAppOptions =
 
   const apiRouter = new Hono();
   apiRouter.get(API_PATHS.health, (c) => c.json({ ok: true, at: new Date().toISOString() }));
-  apiRouter.get(API_PATHS.presets, (c) => c.json(PRESETS));
   apiRouter.get(API_PATHS.models, async (c) => {
     const projectId = c.req.query("projectId")?.trim() || undefined;
     const refreshParam = c.req.query("refresh")?.trim().toLowerCase();

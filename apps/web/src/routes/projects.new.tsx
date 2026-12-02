@@ -31,8 +31,8 @@ function NewProjectPage() {
         </nav>
         <h1 className="mt-1.5 text-xl font-semibold tracking-tight">New Project</h1>
         <p className="mt-1 max-w-2xl text-[13px] text-muted-foreground">
-          Connect a GitHub repository, inspect or pick a starter preset to define its components and pipeline stages, and configure
-          encrypted project secrets.
+          Connect a GitHub repository, paste a generic ProjectConfigV3 JSON (or copy the coding-agent prompt below to generate one),
+          and configure encrypted project secrets.
         </p>
       </header>
 

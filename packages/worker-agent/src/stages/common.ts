@@ -3,11 +3,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  resolveEnvTemplate,
   resolveSecretRefsOrThrow,
   topologicalSortComponents,
   type CommandSpec,
   type Component,
   type EnvFileSpec,
+  type McpStageKind,
   type ProjectConfigV3,
   type RunSpec,
   type WorkerCommandResult,
@@ -21,7 +23,7 @@ import {
 import { uploadArtifact, type LogFn } from "../client.js";
 import type { RunControlMonitor } from "../control.js";
 import { resolveSafeRepoPath } from "../env-files.js";
-import type { AgentHarness } from "../harness/types.js";
+import type { AgentHarness, HarnessMcpServerEntry } from "../harness/types.js";
 import { runCommand, runShell, tailText } from "../shell.js";
 
 export interface StageContext {
@@ -151,6 +153,24 @@ export function resolveComponentsWithDeps(
   return ordered.filter((c) => needed.has(c.id));
 }
 
+export function resolveVerifyComponents(
+  config: ProjectConfigV3,
+  verifyComponentId: string,
+): Component[] {
+  const comp = config.components.find((c) => c.id === verifyComponentId);
+  if (!comp) {
+    return resolveComponentsWithDeps(config, [verifyComponentId]);
+  }
+  if (comp.verify?.setupComponents !== undefined) {
+    const wanted = new Set<string>([comp.id, ...comp.verify.setupComponents]);
+    return topologicalSortComponents(config.components).filter((c) => wanted.has(c.id));
+  }
+  if (comp.verify?.includeDependencySetup === false) {
+    return [comp];
+  }
+  return resolveComponentsWithDeps(config, [comp.id]);
+}
+
 export function collectEnvFiles(components: readonly Component[]): EnvFileSpec[] {
   const out: EnvFileSpec[] = [];
   const seen = new Set<string>();
@@ -173,9 +193,10 @@ export async function runSetupCommands(
   targetComponents: readonly Component[],
   log: LogFn,
   signal: AbortSignal,
+  options?: { skipGlobalSetup?: boolean },
 ): Promise<void> {
   const commands: CommandSpec[] = [
-    ...spec.config.runtime.globalSetup,
+    ...(options?.skipGlobalSetup ? [] : spec.config.runtime.globalSetup),
     ...targetComponents.flatMap((c) => c.setup),
   ];
   if (commands.length === 0) return;
@@ -400,4 +421,49 @@ export async function uploadProcessLogs(
     }
   }
   return uploaded;
+}
+
+export function resolveStageMcpServers(spec: RunSpec, stage: McpStageKind): HarnessMcpServerEntry[] {
+  const out: HarnessMcpServerEntry[] = [];
+  for (const srv of spec.config.agent.mcpServers) {
+    if (!srv.enabled || !srv.stages.includes(stage)) continue;
+    if (srv.type === "remote") {
+      if (!spec.mcpProxyUrl) continue;
+      out.push({
+        type: "remote",
+        id: srv.id,
+        ...(srv.name ? { name: srv.name } : {}),
+        timeoutMs: srv.timeoutMs,
+      });
+    } else {
+      const environment: Record<string, string> = {};
+      for (const [k, rawVal] of Object.entries(srv.env)) {
+        try {
+          environment[k] = resolveEnvTemplate(rawVal, spec.resolvedSecrets, { throwOnMissing: true });
+        } catch (err) {
+          throw new Error(
+            `MCP server "${srv.id}" env "${k}": ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+      out.push({
+        type: "local",
+        id: srv.id,
+        ...(srv.name ? { name: srv.name } : {}),
+        command: srv.command,
+        ...(srv.cwd ? { cwd: srv.cwd } : {}),
+        ...(Object.keys(environment).length > 0 ? { environment } : {}),
+        timeoutMs: srv.timeoutMs,
+      });
+    }
+  }
+  return out;
+}
+
+export function formatMcpToolsPromptHint(servers: readonly HarnessMcpServerEntry[]): string | null {
+  if (servers.length === 0) return null;
+  const list = servers
+    .map((s) => (s.name && s.name !== s.id ? `- \`${s.id}\` (${s.name})` : `- \`${s.id}\``))
+    .join("\n");
+  return `## Connected External MCP Tool Servers\n\nYou have access to external tools via these MCP servers when task context or specs require them:\n${list}`;
 }

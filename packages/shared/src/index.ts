@@ -1,6 +1,6 @@
 export * from "./config";
+export * from "./config-prompt";
 export * from "./scope";
-export * from "./presets";
 export * from "./domain";
 export * from "./worker-protocol";
 export * from "./api";

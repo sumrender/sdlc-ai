@@ -215,14 +215,37 @@ export function topologicalSortComponents<T extends Pick<Component, "id" | "depe
   return result;
 }
 
+export const DEFAULT_TEST_PATH_PATTERNS: readonly string[] = [
+  "**/*.test.*",
+  "**/*.spec.*",
+  "**/*Tests.cs",
+  "**/*Test.cs",
+  "**/test_*.py",
+  "**/*_test.py",
+  "**/*_test.go",
+  "**/__tests__/**",
+  "**/e2e/**",
+  "**/Tests/**",
+  "**/tests/**",
+];
+
+export function isTestFileForComponent(
+  filePath: string,
+  comp: Pick<Component, "testPaths">,
+): boolean {
+  const patterns = comp.testPaths !== undefined ? comp.testPaths : DEFAULT_TEST_PATH_PATTERNS;
+  return patterns.some((pattern) => matchGlob(filePath, pattern));
+}
+
 /**
  * Computes the components affected by a list of changed repository paths:
  * - `changedFiles === null` returns all components in topological order.
  * - `changedFiles.length === 0` returns `[]`.
  * - Paths matching `config.scope.ignorePaths` are filtered out first.
  * - If any remaining path matches `config.scope.globalPaths`, returns all components.
- * - Otherwise matches `component.paths`, propagates transitively to reverse
- *   dependents (`dependsOn`), and returns affected components in topological order.
+ * - Otherwise matches `component.paths`. Test-only edits (matching `component.testPaths`
+ *   or `DEFAULT_TEST_PATH_PATTERNS`) mark their own component affected without fanning out
+ *   to reverse dependents (`dependsOn`), while non-test edits propagate transitively.
  */
 export function affectedComponents(
   config: ProjectConfigV3,
@@ -242,10 +265,14 @@ export function affectedComponents(
   }
 
   const directIds = new Set<string>();
+  const propagatingIds = new Set<string>();
   for (const file of remaining) {
     for (const comp of ordered) {
       if (comp.paths.some((pattern) => matchGlob(file, pattern))) {
         directIds.add(comp.id);
+        if (!isTestFileForComponent(file, comp)) {
+          propagatingIds.add(comp.id);
+        }
       }
     }
   }
@@ -262,7 +289,7 @@ export function affectedComponents(
   }
 
   const affected = new Set<string>(directIds);
-  const queue = [...directIds];
+  const queue = [...propagatingIds];
   while (queue.length > 0) {
     const current = queue.shift();
     if (current === undefined) continue;

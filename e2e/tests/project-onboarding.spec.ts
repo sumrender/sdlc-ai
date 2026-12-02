@@ -1,6 +1,63 @@
 import { expect, test } from "@playwright/test";
 import { attachRuntimeErrorMonitor, cleanupProjectBySlug } from "./helpers";
 
+const MONOREPO_CONFIG = {
+  version: 3,
+  components: [
+    { id: "shared", name: "Shared Package", dir: "packages/shared", paths: ["packages/shared/**"] },
+    { id: "api", name: "API Control Plane", dir: "apps/api", paths: ["apps/api/**"], dependsOn: ["shared"] },
+    {
+      id: "web",
+      name: "Web Dashboard",
+      dir: "apps/web",
+      paths: ["apps/web/**"],
+      dependsOn: ["shared", "api"],
+      verify: {
+        runner: "playwright",
+        processes: [{ name: "web", command: "pnpm dev", readyUrl: "http://127.0.0.1:4173" }],
+        tests: [{ name: "e2e", command: "pnpm test:e2e" }],
+      },
+    },
+  ],
+  reviewers: [
+    { id: "frontend", name: "Frontend Reviewer", preset: "frontend", checklist: ["Check UI"], appliesTo: ["web"] },
+    { id: "backend", name: "Backend Reviewer", preset: "backend", checklist: ["Check API"], appliesTo: ["api", "shared"] },
+    { id: "security", name: "Security Reviewer", preset: "security", checklist: ["Check auth"], appliesTo: "all" },
+  ],
+  pipeline: [
+    { id: "planning", name: "Planning", kind: "PLANNING" },
+    { id: "development", name: "Development", kind: "DEVELOPMENT" },
+    { id: "verify-web", name: "E2E Verification", kind: "VERIFY_COMPONENT", componentId: "web" },
+    { id: "agent-review", name: "Agent Review", kind: "AGENT_REVIEW", reviewerIds: ["frontend", "backend", "security"] },
+    { id: "human-review", name: "Human Review", kind: "HUMAN_REVIEW" },
+  ],
+};
+
+const SPA_CONFIG = {
+  version: 3,
+  components: [
+    {
+      id: "web",
+      name: "Web App",
+      dir: ".",
+      paths: ["src/**"],
+      verify: {
+        runner: "playwright",
+        processes: [{ name: "web", command: "npm run preview", readyUrl: "http://127.0.0.1:4173" }],
+        tests: [{ name: "e2e", command: "npx playwright test" }],
+      },
+    },
+  ],
+  reviewers: [{ id: "frontend", name: "Frontend Reviewer", preset: "frontend", checklist: ["Check UI"], appliesTo: ["web"] }],
+  pipeline: [
+    { id: "planning", name: "Planning", kind: "PLANNING" },
+    { id: "development", name: "Development", kind: "DEVELOPMENT" },
+    { id: "verify-web", name: "Verify SPA", kind: "VERIFY_COMPONENT", componentId: "web" },
+    { id: "agent-review", name: "Agent Review", kind: "AGENT_REVIEW", reviewerIds: ["frontend"] },
+    { id: "human-review", name: "Human Review", kind: "HUMAN_REVIEW" },
+  ],
+};
+
 test.describe("Project onboarding, config validation, secrets, and deletion", () => {
   const createdSlugs: string[] = [];
 
@@ -11,7 +68,7 @@ test.describe("Project onboarding, config validation, secrets, and deletion", ()
     }
   });
 
-  test("creates a project from preset with secret, inspects settings, deletes it, and re-creates same slug cleanly", async ({
+  test("creates a project from pasted generic config with secret, inspects settings, deletes it, and re-creates same slug cleanly", async ({
     page,
   }) => {
     const monitor = attachRuntimeErrorMonitor(page);
@@ -27,18 +84,14 @@ test.describe("Project onboarding, config validation, secrets, and deletion", ()
     await expect(form).toBeVisible();
     await expect(form).toHaveAttribute("data-hydrated", "true");
 
-    // Select starter preset and verify pipeline preview renders
-    await page.getByTestId("project-preset-select").selectOption("node-monorepo");
-    await expect(page.getByTestId("project-preset-select")).toHaveValue("node-monorepo");
-    const preview = page.getByTestId("project-config-preview");
-    await expect(preview).toBeVisible();
-    await expect(preview).toContainText("Pipeline (5 stages)");
-    await expect(preview).toContainText("E2E Verification");
-    await expect(preview).toContainText("Components (3)");
-    await expect(page.getByTestId("project-config-status")).toHaveText("Valid v3 config");
+    // Starts empty with coding-agent prompt helper and Config required status
+    const editor = page.getByTestId("project-config-editor");
+    await expect(editor).toHaveValue("");
+    await expect(page.getByTestId("project-config-status")).toHaveText("Config required");
+    await expect(page.getByTestId("copy-config-agent-prompt-btn")).toBeVisible();
+    await expect(page.getByTestId("project-submit-btn")).toBeDisabled();
 
     // Edit config with invalid JSON -> inline error + disabled submit
-    const editor = page.getByTestId("project-config-editor");
     await editor.fill("{ invalid json");
     await expect(page.getByTestId("project-config-status")).toHaveText("Invalid config");
     await expect(page.getByTestId("project-config-errors")).toBeVisible();
@@ -50,11 +103,15 @@ test.describe("Project onboarding, config validation, secrets, and deletion", ()
     await expect(page.getByTestId("project-config-errors")).toBeVisible();
     await expect(page.getByTestId("project-submit-btn")).toBeDisabled();
 
-    // Restore valid preset JSON
-    await page.getByTestId("project-preset-select").selectOption("node-monorepo");
+    // Paste valid generic monorepo JSON and verify pipeline preview renders
+    await editor.fill(JSON.stringify(MONOREPO_CONFIG, null, 2));
     await expect(page.getByTestId("project-config-status")).toHaveText("Valid v3 config");
     await expect(page.getByTestId("project-config-errors")).toBeHidden();
+    const preview = page.getByTestId("project-config-preview");
+    await expect(preview).toBeVisible();
     await expect(preview).toContainText("Pipeline (5 stages)");
+    await expect(preview).toContainText("E2E Verification");
+    await expect(preview).toContainText("Components (3)");
 
     // Fill identity & repo fields
     await page.getByTestId("project-name-input").fill(name);
@@ -84,7 +141,16 @@ test.describe("Project onboarding, config validation, secrets, and deletion", ()
     await expect(page.getByRole("heading", { level: 1, name: "Settings" })).toBeVisible();
 
     await expect(page.getByText("5 stages")).toBeVisible();
-    await expect(page.getByText("3 configured")).toBeVisible();
+    await expect(
+      page
+        .locator("section", { has: page.getByRole("heading", { level: 2, name: "Components" }) })
+        .getByText("3 configured"),
+    ).toBeVisible();
+    await expect(
+      page
+        .locator("section", { has: page.getByRole("heading", { level: 2, name: "Reviewers" }) })
+        .getByText("3 configured"),
+    ).toBeVisible();
     await expect(page.getByRole("cell", { name: "GITHUB_TOKEN" })).toBeVisible();
     await expect(page.getByRole("cell", { name: "••••9876" })).toBeVisible();
     await expect(page.locator("body")).not.toContainText(secretValue);
@@ -104,7 +170,7 @@ test.describe("Project onboarding, config validation, secrets, and deletion", ()
     await page.locator("aside").getByRole("link", { name: "New", exact: true }).click();
     await expect(page).toHaveURL(/\/projects\/new\/?$/);
     await expect(form).toHaveAttribute("data-hydrated", "true");
-    await page.getByTestId("project-preset-select").selectOption("static-spa");
+    await page.getByTestId("project-config-editor").fill(JSON.stringify(SPA_CONFIG, null, 2));
     await page.getByTestId("project-name-input").fill(recreatedName);
     await page.getByTestId("project-owner-input").fill("e2e-owner");
     await page.getByTestId("project-repo-input").fill(slug);

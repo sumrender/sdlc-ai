@@ -3,7 +3,6 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { eq, inArray } from "drizzle-orm";
 import {
-  PRESETS_BY_ID,
   ProjectConfigV3Schema,
   hashProjectConfig,
   type EventType,
@@ -86,16 +85,16 @@ export function describeDatabaseTarget(databaseUrl: string): string {
 }
 
 export function buildSeedConfigs(): { sdlcConfig: ProjectConfigV3; readPunjabiConfig: ProjectConfigV3 } {
-  const monorepoBase = PRESETS_BY_ID["node-monorepo"]!.config;
   const sdlcConfig = ProjectConfigV3Schema.parse({
-    ...monorepoBase,
+    version: 3,
     vcs: {
       provider: "github",
       createIssueOnTask: false,
       branchTemplate: "task/{{id}}-{{slug}}",
     },
     runtime: {
-      ...monorepoBase.runtime,
+      toolchains: { pnpm: "9" },
+      globalSetup: [{ name: "install", command: "pnpm install --frozen-lockfile" }],
       sidecars: [
         {
           name: "postgres",
@@ -106,10 +105,13 @@ export function buildSeedConfigs(): { sdlcConfig: ProjectConfigV3; readPunjabiCo
             POSTGRES_PASSWORD: "sdlc",
             POSTGRES_DB: "sdlc",
           },
-          readyCmd: "pg_isready -h 127.0.0.1 -p 5432 -U sdlc",
           readyTimeoutSec: 60,
         },
       ],
+    },
+    scope: {
+      globalPaths: ["package.json", "pnpm-lock.yaml"],
+      ignorePaths: ["**/*.md", "docs/**"],
     },
     components: [
       {
@@ -148,22 +150,32 @@ export function buildSeedConfigs(): { sdlcConfig: ProjectConfigV3; readPunjabiCo
         },
       },
     ],
+    reviewers: [
+      { id: "frontend", name: "Frontend Reviewer", preset: "frontend", checklist: ["Check UI components and state"], appliesTo: ["web"] },
+      { id: "backend", name: "Backend Reviewer", preset: "backend", checklist: ["Check API validation and DB queries"], appliesTo: ["api", "shared"] },
+      { id: "security", name: "Security Reviewer", preset: "security", checklist: ["Check auth, secrets, and input validation"], appliesTo: "all" },
+    ],
+    pipeline: [
+      { id: "planning", name: "Planning", kind: "PLANNING", requireApproval: true },
+      { id: "development", name: "Development", kind: "DEVELOPMENT", maxCheckFixLoops: 2 },
+      { id: "verify-web", name: "E2E Verification", kind: "VERIFY_COMPONENT", componentId: "web", onFailure: "reject_to_dev", maxRejectLoops: 1 },
+      { id: "agent-review", name: "Agent Review", kind: "AGENT_REVIEW", reviewerIds: ["frontend", "backend", "security"], onReject: "human_review" },
+      { id: "human-review", name: "Human Review", kind: "HUMAN_REVIEW", allowMerge: true },
+    ],
   });
 
-  const staticSpaBase = PRESETS_BY_ID["static-spa"]!.config;
   const readPunjabiConfig = ProjectConfigV3Schema.parse({
-    ...staticSpaBase,
+    version: 3,
     vcs: {
       provider: "github",
       createIssueOnTask: false,
       branchTemplate: "task/{{id}}-{{slug}}",
     },
     scope: {
-      ...staticSpaBase.scope,
       globalPaths: ["package.json", "package-lock.json", "angular.json", "tsconfig.json"],
+      ignorePaths: ["**/*.md", "docs/**"],
     },
     runtime: {
-      ...staticSpaBase.runtime,
       toolchains: {},
       globalSetup: [{ name: "install", command: "npm ci" }],
     },
@@ -199,6 +211,17 @@ export function buildSeedConfigs(): { sdlcConfig: ProjectConfigV3; readPunjabiCo
           },
         },
       },
+    ],
+    reviewers: [
+      { id: "frontend", name: "Frontend Reviewer", preset: "frontend", checklist: ["Check UI components and accessibility"], appliesTo: ["web"] },
+      { id: "security", name: "Security Reviewer", preset: "security", checklist: ["Check XSS and unsafe DOM handling"], appliesTo: "all" },
+    ],
+    pipeline: [
+      { id: "planning", name: "Planning", kind: "PLANNING", requireApproval: true },
+      { id: "development", name: "Development", kind: "DEVELOPMENT", maxCheckFixLoops: 2 },
+      { id: "verify-web", name: "Verify SPA", kind: "VERIFY_COMPONENT", componentId: "web", onFailure: "reject_to_dev", maxRejectLoops: 1 },
+      { id: "agent-review", name: "Agent Review", kind: "AGENT_REVIEW", reviewerIds: ["frontend", "security"], onReject: "human_review" },
+      { id: "human-review", name: "Human Review", kind: "HUMAN_REVIEW", allowMerge: true },
     ],
   });
 

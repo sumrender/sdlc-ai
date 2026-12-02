@@ -8,6 +8,23 @@ export interface HarnessProviderEntry {
   apiKeySecret?: string;
 }
 
+export type HarnessMcpServerEntry =
+  | {
+      type: "remote";
+      id: string;
+      name?: string;
+      timeoutMs?: number;
+    }
+  | {
+      type: "local";
+      id: string;
+      name?: string;
+      command: readonly string[];
+      cwd?: string;
+      environment?: Record<string, string>;
+      timeoutMs?: number;
+    };
+
 export interface HarnessRunOptions {
   runId: string;
   repoDir: string;
@@ -18,6 +35,8 @@ export interface HarnessRunOptions {
   model: string;
   prompt: string;
   llmProxyUrl: string;
+  mcpProxyUrl?: string;
+  mcpServers?: readonly HarnessMcpServerEntry[];
   runToken: string;
   providers?: Record<string, HarnessProviderEntry>;
   sessionId?: string | null;

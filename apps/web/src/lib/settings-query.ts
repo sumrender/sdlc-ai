@@ -2,7 +2,6 @@ import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tansta
 import type {
   BoardTask,
   CreateProjectInputRaw,
-  InspectRepoInput,
   ProjectSettings,
   ProjectSummary,
   TestConnectionInput,
@@ -92,14 +91,6 @@ export function useTestProjectConnection() {
   const { client } = useApi();
   return useMutation({
     mutationFn: (input: TestConnectionInput) => client.testProjectConnection(input),
-  });
-}
-
-/** POST /projects/inspect-repo: inspect a GitHub repository and suggest a ProjectConfigV3. */
-export function useInspectRepo() {
-  const { client } = useApi();
-  return useMutation({
-    mutationFn: (input: InspectRepoInput) => client.inspectRepo(input),
   });
 }
 

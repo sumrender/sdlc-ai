@@ -16,11 +16,10 @@ import {
 } from "@sdlc-ai/shared";
 import { LocalFsArtifactStore } from "../artifacts/store.js";
 import { closeDb, db, runMigrations } from "../db/index.js";
-import { agentRuns, projects, reviews, tasks, testRuns } from "../db/schema.js";
+import { agentRuns, events, projects, reviews, tasks, testRuns } from "../db/schema.js";
 import { EventBus } from "../events/bus.js";
 import { FakeDeployProvider, FakeExecutionPlane, FakeVcsProvider } from "../fakes/index.js";
 import { ProjectRegistry } from "../integrations/project-registry.js";
-import type { InspectOctokitClient } from "../integrations/repo-inspector.js";
 import { createApp } from "../routes/app.js";
 import { createDeps } from "./deps.js";
 import { renderPrDescription, renderVerificationComment } from "./pr-report.js";
@@ -49,6 +48,8 @@ describe("WorkflowService pure helpers", () => {
         env: {
           APP_SECRET: "${{ secrets.APP_API_SECRET }}",
           LEAK_ATTEMPT: "${{ secrets.GITHUB_TOKEN }}",
+          LEAK_MCP: "${{ secrets.REMOTE_MCP_TOKEN }}",
+          LEAK_CUSTOM_MCP: "${{ secrets.REMOTE_MCP_HDR }}",
         },
         sidecars: [
           {
@@ -63,6 +64,25 @@ describe("WorkflowService pure helpers", () => {
         providers: {
           agnes: { baseUrl: "https://apihub.agnes-ai.com/v1", apiKeySecret: "${{ secrets.AGNES_API_KEY }}" },
         },
+        mcpServers: [
+          {
+            type: "remote",
+            id: "figma",
+            url: "https://mcp.figma.com/mcp",
+            apiKeySecret: "${{ secrets.REMOTE_MCP_TOKEN }}",
+            headers: { "X-Custom": "Prefix ${{ secrets.REMOTE_MCP_HDR }}" },
+          },
+          {
+            type: "local",
+            id: "jira",
+            command: ["npx", "-y", "@sooperset/mcp-atlassian"],
+            stages: ["DEVELOPMENT"],
+            env: {
+              JIRA_API_TOKEN: "${{ secrets.JIRA_API_TOKEN }}",
+              LEAK_GH_IN_MCP: "${{ secrets.GITHUB_TOKEN }}",
+            },
+          },
+        ],
       },
       components: [
         {
@@ -84,7 +104,7 @@ describe("WorkflowService pure helpers", () => {
     });
 
     const stage = config.pipeline[0]!;
-    const resolved = buildWorkerResolvedSecrets(config, stage, {
+    const allSecrets = {
       APP_API_SECRET: "app-sec",
       DB_PASSWORD: "db-pw",
       STRIPE_KEY: "sk-stripe",
@@ -93,9 +113,41 @@ describe("WorkflowService pure helpers", () => {
       RENDER_API_KEY: "rnd_must_not_leak",
       CLOUDFLARE_API_TOKEN: "cf_must_not_leak",
       OPENAI_API_KEY: "sk-openai-must-not-leak",
+      REMOTE_MCP_TOKEN: "remote_mcp_must_not_leak",
+      REMOTE_MCP_HDR: "remote_hdr_must_not_leak",
+      JIRA_API_TOKEN: "jira_tok_for_dev",
+    };
+
+    const devResolved = buildWorkerResolvedSecrets(config, stage, allSecrets, "DEVELOPER");
+    assert.deepEqual(devResolved, {
+      APP_API_SECRET: "app-sec",
+      DB_PASSWORD: "db-pw",
+      STRIPE_KEY: "sk-stripe",
+      JIRA_API_TOKEN: "jira_tok_for_dev",
     });
 
-    assert.deepEqual(resolved, {
+    // Disallowed stage for "jira" (and PLANNING read-only stage) must not receive JIRA_API_TOKEN or sidecar-only DB_PASSWORD.
+    const planStage = ProjectConfigV3Schema.parse({
+      version: 3,
+      components: [{ id: "api", name: "API" }],
+      pipeline: [{ id: "plan", name: "Plan", kind: "PLANNING" }],
+    }).pipeline[0]!;
+    const planResolved = buildWorkerResolvedSecrets(config, planStage, allSecrets, "PLANNER");
+    assert.deepEqual(planResolved, {
+      APP_API_SECRET: "app-sec",
+      STRIPE_KEY: "sk-stripe",
+    });
+
+    // VERIFY stage retains sidecar secrets because sidecars boot during VERIFY_COMPONENT.
+    const verifyStage = ProjectConfigV3Schema.parse({
+      version: 3,
+      components: [
+        { id: "api", name: "API", verify: { tests: [{ name: "t", command: "true" }] } },
+      ],
+      pipeline: [{ id: "verify-api", name: "Verify", kind: "VERIFY_COMPONENT", componentId: "api", onFailure: "fail" }],
+    }).pipeline[0]!;
+    const verifyResolved = buildWorkerResolvedSecrets(config, verifyStage, allSecrets, "VERIFY");
+    assert.deepEqual(verifyResolved, {
       APP_API_SECRET: "app-sec",
       DB_PASSWORD: "db-pw",
       STRIPE_KEY: "sk-stripe",
@@ -223,35 +275,6 @@ describe("WorkflowService & App v3 pipeline engine", () => {
     });
     void registry;
 
-    const inspectOctokit: InspectOctokitClient = {
-      rest: {
-        repos: {
-          async get() {
-            return { data: { default_branch: "main" } };
-          },
-          async getContent({ path: filePath }) {
-            if (filePath === "package.json") {
-              return {
-                data: {
-                  type: "file",
-                  encoding: "base64",
-                  content: Buffer.from(JSON.stringify({ name: "widget", scripts: { build: "vite build" } })).toString("base64"),
-                },
-              };
-            }
-            const err = new Error("Not Found") as Error & { status: number };
-            err.status = 404;
-            throw err;
-          },
-        },
-        git: {
-          async getTree() {
-            return { data: { truncated: false, tree: [{ path: "package.json", type: "blob" }] } };
-          },
-        },
-      },
-    };
-
     const deps = createDeps({
       db,
       executionPlane: fakePlane,
@@ -260,7 +283,6 @@ describe("WorkflowService & App v3 pipeline engine", () => {
       registry: fakeRegistry,
       runTokenSecret: "workflow-test-secret-32-bytes-long",
       workerControlPlaneUrl: "http://127.0.0.1:4000",
-      createInspectClient: () => inspectOctokit,
     });
 
     workflow = new WorkflowService(deps, {
@@ -555,9 +577,36 @@ describe("WorkflowService & App v3 pipeline engine", () => {
     const reconciledTask = await workflow.taskDetail(t3.id);
     assert.equal(reconciledTask.status, "FAILED");
     assert.match(reconciledTask.error ?? "", /disappeared/);
+
+    // A task parked in WAITING (no active container) must not consume a concurrency slot.
+    const waitProject = await createTestProject(
+      {
+        pipeline: [
+          { id: "planning", name: "Planning", kind: "PLANNING", requireApproval: true },
+          { id: "development", name: "Development", kind: "DEVELOPMENT" },
+          { id: "human-review", name: "Human Review", kind: "HUMAN_REVIEW", allowMerge: false },
+        ],
+      },
+      1,
+    );
+    const waitingTask = await workflow.createTask({ projectId: waitProject.id, title: "Waiting Task", description: "waiting" });
+    await db
+      .update(tasks)
+      .set({
+        stageId: "human-review",
+        stageKind: "HUMAN_REVIEW",
+        stageVisit: 1,
+        status: "WAITING",
+        configSnapshot: waitProject.config,
+      })
+      .where(eq(tasks.id, waitingTask.id));
+    assert.deepEqual(await workflow.activeTasks(waitProject.id), []);
+    const nextTask = await workflow.createTask({ projectId: waitProject.id, title: "Next Task", description: "next" });
+    const startedNext = await workflow.start(nextTask.id);
+    assert.equal(startedNext.status, "RUNNING");
   });
 
-  it("restricts CORS to CONTROL_PLANE_URL, removes /demo/*, and exposes /api/projects/inspect", async () => {
+  it("restricts CORS to CONTROL_PLANE_URL, removes /demo/* and /projects/inspect*", async () => {
     // Allowed origin
     const okRes = await app.request("/api/health", { headers: { Origin: "http://localhost:3000" } });
     assert.equal(okRes.status, 200);
@@ -581,20 +630,6 @@ describe("WorkflowService & App v3 pipeline engine", () => {
     // /demo/* removed
     const demoRes = await app.request("/api/projects/some-id/demo/run", { method: "POST" });
     assert.equal(demoRes.status, 404);
-
-    // /api/projects/inspect works cleanly
-    const inspectRes = await app.request("/api/projects/inspect", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ owner: "acme", repo: "widget" }),
-    });
-    assert.equal(inspectRes.status, 200);
-    const inspectJson = (await inspectRes.json()) as {
-      suggestedConfig: unknown;
-      warnings: string[];
-    };
-    ProjectConfigV3Schema.parse(inspectJson.suggestedConfig);
-    assert.ok(Array.isArray(inspectJson.warnings));
   });
 
   it("reconstructs RunSpec from DB fallback, persists LOG artifacts scoped by taskId, and returns 409 on duplicate HTTP actions", async () => {
@@ -1149,6 +1184,157 @@ describe("WorkflowService & App v3 pipeline engine", () => {
       assert.match(failedAfterPauseTimeout.error ?? "", /idle limit/i);
     } finally {
       fakePlane.setManualCompletion(task.id, "agent-review", false);
+    }
+  });
+
+  it("injects DEVELOPMENT checks and VERIFY_COMPONENT / COMMAND_GATE results into AGENT_REVIEW prompts", async () => {
+    const project = await createTestProject();
+    const task = await workflow.createTask({
+      projectId: project.id,
+      title: "Review evidence propagation",
+      description: "Verify review prompt receives check and verify results",
+    });
+
+    fakePlane.setManualCompletion(task.id, "agent-review", true);
+    try {
+      await workflow.start(task.id);
+
+      const waitingApproval = await waitFor(async () => {
+        const detail = await workflow.taskDetail(task.id);
+        return detail.stageKind === "PLANNING" && detail.status === "WAITING" && detail.approvals.length === 1
+          ? detail
+          : null;
+      });
+      await workflow.decideApproval(task.id, waitingApproval.approvals[0]!.id, { decision: "APPROVED" });
+
+      const inAgentReview = await waitFor(async () => {
+        const detail = await workflow.taskDetail(task.id);
+        const revRuns = detail.agentRuns.filter((r) => r.agent === "REVIEWER" && r.status === "RUNNING");
+        return detail.stageKind === "AGENT_REVIEW" && revRuns.length === 2 ? detail : null;
+      }, 8_000);
+
+      const revRun = inAgentReview.agentRuns.find((r) => r.agent === "REVIEWER")!;
+      const revSpec = await workflow.getRunSpec(revRun.id);
+      assert.ok(revSpec);
+      const prompt = revSpec.agentPrompt ?? "";
+      assert.match(prompt, /## Completed Pipeline Verification/);
+      assert.match(prompt, /### Development Checks/);
+      assert.match(prompt, /`pnpm build`/);
+      assert.match(prompt, /### Verification & Command Gate Stages/);
+      assert.match(prompt, /`verify-web`/);
+      assert.match(prompt, /`gate`/);
+    } finally {
+      fakePlane.setManualCompletion(task.id, "agent-review", false);
+    }
+  });
+
+  it("skips sidecars on PLANNING/AGENT_REVIEW while keeping them on DEVELOPMENT/VERIFY_COMPONENT and passes dev commitSha to VERIFY_COMPONENT", async () => {
+    const project = await createTestProject({
+      runtime: {
+        env: { APP_SECRET: "${{ secrets.DB_PASSWORD }}" },
+        sidecars: [
+          {
+            name: "postgres",
+            image: "postgres:16-alpine",
+            ports: [5432],
+            env: { POSTGRES_PASSWORD: "${{ secrets.DB_PASSWORD }}" },
+          },
+        ],
+      },
+    });
+    const task = await workflow.createTask({
+      projectId: project.id,
+      title: "Sidecar gating & handoff sha",
+      description: "Ensure read-only stages omit sidecars and VERIFY gets dev headSha",
+    });
+
+    const launchedSidecars: Array<{ stageKind: string; sidecarNames: string[] }> = [];
+    const origLaunch = fakePlane.launch.bind(fakePlane);
+    fakePlane.launch = async (req) => {
+      if (req.taskId === task.id) {
+        launchedSidecars.push({
+          stageKind: req.stageKind,
+          sidecarNames: req.sidecars.map((s) => s.name),
+        });
+      }
+      return origLaunch(req);
+    };
+
+    fakePlane.setManualCompletion(task.id, "verify-web", true);
+    try {
+      await workflow.start(task.id);
+
+      const waitingApproval = await waitFor(async () => {
+        const detail = await workflow.taskDetail(task.id);
+        return detail.stageKind === "PLANNING" && detail.status === "WAITING" && detail.approvals.length === 1
+          ? detail
+          : null;
+      });
+      await workflow.decideApproval(task.id, waitingApproval.approvals[0]!.id, { decision: "APPROVED" });
+
+      const inVerify = await waitFor(async () => {
+        const detail = await workflow.taskDetail(task.id);
+        const run = detail.testRuns.find((r) => r.stageId === "verify-web" && r.status === "RUNNING");
+        return detail.stageKind === "VERIFY_COMPONENT" && run ? { detail, run } : null;
+      }, 8_000);
+
+      const verifySpec = await workflow.getRunSpec(inVerify.run.id);
+      assert.ok(verifySpec);
+
+      const devEvents = await db
+        .select()
+        .from(events)
+        .where(eq(events.taskId, task.id));
+      const devCompleted = devEvents.find(
+        (e) => e.type === "AGENT_RUN_COMPLETED" && e.payload.agent === "DEVELOPER",
+      );
+      assert.ok(devCompleted);
+      assert.equal(verifySpec.repo.headSha, devCompleted.payload.commitSha);
+
+      // Complete verify-web manually so pipeline advances to AGENT_REVIEW
+      fakePlane.setManualCompletion(task.id, "verify-web", false);
+      await workflow.onWorkerComplete(inVerify.run.id, {
+        runId: inVerify.run.id,
+        status: "COMPLETED",
+        exitCode: 0,
+        error: null,
+        opencodeSessionId: null,
+        durationMs: 25,
+        planner: null,
+        review: null,
+        testSummary: { passed: 1, failed: 0, skipped: 0, summaryMarkdown: "ok", coverageChecked: false, generatedSpecPath: null },
+        commandResults: [],
+        commitSha: null,
+        changedFiles: [],
+        artifacts: [],
+        usage: null,
+      });
+
+      await waitFor(async () => {
+        const detail = await workflow.taskDetail(task.id);
+        return detail.stageKind === "HUMAN_REVIEW" && detail.status === "WAITING" ? detail : null;
+      }, 8_000);
+
+      assert.deepEqual(
+        launchedSidecars.find((l) => l.stageKind === "PLANNING")?.sidecarNames,
+        [],
+      );
+      assert.deepEqual(
+        launchedSidecars.find((l) => l.stageKind === "DEVELOPMENT")?.sidecarNames,
+        ["postgres"],
+      );
+      assert.deepEqual(
+        launchedSidecars.find((l) => l.stageKind === "VERIFY_COMPONENT")?.sidecarNames,
+        ["postgres"],
+      );
+      const reviewLaunches = launchedSidecars.filter((l) => l.stageKind === "AGENT_REVIEW");
+      assert.ok(reviewLaunches.length >= 1);
+      for (const rl of reviewLaunches) {
+        assert.deepEqual(rl.sidecarNames, []);
+      }
+    } finally {
+      fakePlane.launch = origLaunch;
+      fakePlane.setManualCompletion(task.id, "verify-web", false);
     }
   });
 });

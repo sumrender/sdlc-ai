@@ -1,8 +1,8 @@
 import { Hono } from "hono";
-import { z } from "zod";
 import {
   CreateProjectSchema,
   GitHubWorkflowsResponseSchema,
+  McpServerTestResultSchema,
   ProjectConfigV3Schema,
   TaskStageKindSchema,
   TestConnectionSchema,
@@ -15,8 +15,8 @@ import {
   type SandboxImageStatus,
 } from "@sdlc-ai/shared";
 import { env } from "../env.js";
-import { errorMessage } from "../errors.js";
-import { inspectGitHubRepo } from "../integrations/repo-inspector.js";
+import { errorMessage, HttpError } from "../errors.js";
+import { probeMcpServer, resolveConfiguredMcpServer } from "./mcp-proxy.js";
 import type { Deps } from "../pipeline/deps.js";
 import {
   archiveProjectRecord,
@@ -31,16 +31,6 @@ import {
 import { listProjectSecretsMeta, listProjects, requireProject } from "../pipeline/tasks.js";
 import type { WorkflowService } from "../pipeline/workflow.js";
 import { parseBody } from "./app.js";
-
-const InspectRepoRequestSchema = z.object({
-  owner: z.string().trim().min(1),
-  repo: z.string().trim().min(1),
-  branch: z.string().trim().min(1).optional(),
-  defaultBranch: z.string().trim().min(1).optional(),
-  token: z.string().trim().min(1).optional(),
-  githubToken: z.string().trim().min(1).optional(),
-  projectId: z.string().trim().min(1).optional(),
-});
 
 export function projectsRoutes(deps: Deps, workflow: WorkflowService) {
   const r = new Hono();
@@ -69,30 +59,7 @@ export function projectsRoutes(deps: Deps, workflow: WorkflowService) {
     return c.json(summaries);
   });
 
-  const handleInspect = async (rawRequest: Request) => {
-    const input = await parseBody(rawRequest, InspectRepoRequestSchema);
-    let token = input.token ?? input.githubToken;
-    if (!token && input.projectId) {
-      const runtime = await deps.registry.forProject(input.projectId);
-      token = runtime.secrets.GITHUB_TOKEN;
-    }
-    const octokit = deps.createInspectClient
-      ? deps.createInspectClient(token)
-      : (() => {
-          throw new Error("GitHub inspection client is not configured");
-        })();
-
-    return inspectGitHubRepo(
-      octokit,
-      input.owner,
-      input.repo,
-      input.branch ?? input.defaultBranch,
-      { tokenToRedact: token },
-    );
-  };
-
-  r.post("/inspect", async (c) => c.json(await handleInspect(c.req.raw)));
-  r.post("/inspect-repo", async (c) => c.json(await handleInspect(c.req.raw)));
+  // TODO: Add an Onboarding Agent endpoint later to inspect a repo and generate ProjectConfigV3 automatically.
 
   r.post("/test-connection", async (c) => {
     const input = await parseBody(c.req.raw, TestConnectionSchema);
@@ -199,6 +166,60 @@ export function projectsRoutes(deps: Deps, workflow: WorkflowService) {
       return c.json(
         GitHubWorkflowsResponseSchema.parse({
           workflows: [],
+          error: errorMessage(err),
+        }),
+      );
+    }
+  });
+
+  r.post("/:projectId/mcp-servers/:serverId/test", async (c) => {
+    const projectId = c.req.param("projectId");
+    const serverId = c.req.param("serverId");
+    const runtime = await deps.registry.forProject(projectId);
+    const cfgServer = runtime.config.agent.mcpServers.find((s) => s.id === serverId);
+    if (!cfgServer) {
+      throw new HttpError(404, `MCP server "${serverId}" not found in project configuration`);
+    }
+
+    if (cfgServer.type !== "remote") {
+      return c.json(
+        McpServerTestResultSchema.parse({
+          ok: false,
+          error:
+            'Connection test is only supported for "remote" MCP servers; "local" stdio MCP servers run inside worker sandboxes.',
+        }),
+      );
+    }
+
+    if (env.SDLC_FAKES) {
+      return c.json(
+        McpServerTestResultSchema.parse({
+          ok: true,
+          serverName: cfgServer.name ?? cfgServer.id,
+          protocolVersion: "2025-03-26",
+          toolCount: 2,
+          toolNames: ["fake_get_issue", "fake_get_design"],
+          latencyMs: 5,
+          error: null,
+        }),
+      );
+    }
+
+    try {
+      const resolved = resolveConfiguredMcpServer(serverId, runtime.config, runtime.secrets);
+      if (!resolved) {
+        return c.json(
+          McpServerTestResultSchema.parse({
+            ok: false,
+            error: `MCP server "${serverId}" could not be resolved`,
+          }),
+        );
+      }
+      return c.json(McpServerTestResultSchema.parse(await probeMcpServer(resolved)));
+    } catch (err) {
+      return c.json(
+        McpServerTestResultSchema.parse({
+          ok: false,
           error: errorMessage(err),
         }),
       );

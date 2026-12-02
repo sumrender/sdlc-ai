@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { type RunSpec, type WorkerCompletePayload } from "@sdlc-ai/shared";
+import { stageNeedsRuntimeEnv, type Component, type RunSpec, type WorkerCompletePayload } from "@sdlc-ai/shared";
 import { fetchRunSpec, LogBatcher, postComplete } from "./client.js";
 import { RunControlMonitor } from "./control.js";
 import { setupRepo } from "./git.js";
@@ -9,6 +9,7 @@ import { waitForSidecars } from "./sidecars.js";
 import { runAgentReviewStage } from "./stages/agent-review.js";
 import {
   resolveComponentsWithDeps,
+  resolveVerifyComponents,
   runSetupCommands,
   type StageContext,
   type StageOutcome,
@@ -18,6 +19,11 @@ import { runDevelopmentStage } from "./stages/development.js";
 import { runPlanningStage } from "./stages/planning.js";
 import { runTestWriterStage } from "./stages/test-writer.js";
 import { runVerifyComponentStage } from "./stages/verify-component.js";
+import {
+  resolveCacheDir,
+  saveWorkspaceHandoff,
+  tryRestoreWorkspaceHandoff,
+} from "./workspace-handoff.js";
 
 const WORKER_VERSION = "0.0.0";
 
@@ -151,34 +157,83 @@ async function main(): Promise<number> {
       "system",
     );
 
-    await runPreflight(spec.config.runtime, batcher.log, { signal: controller.signal });
+    if (stageNeedsRuntimeEnv(spec.stageKind)) {
+      await runPreflight(spec.config.runtime, batcher.log, { signal: controller.signal });
 
-    await waitForSidecars(spec.config.runtime.sidecars, spec.resolvedSecrets, batcher.log, {
-      signal: controller.signal,
-    });
+      await waitForSidecars(spec.config.runtime.sidecars, spec.resolvedSecrets, batcher.log, {
+        signal: controller.signal,
+      });
+    } else {
+      batcher.push(
+        `Skipping runtime preflight and sidecars for read-only stage ${spec.stageKind}`,
+        "system",
+      );
+    }
 
-    const checkoutMode = spec.stageKind === "PLANNING" ? "default" : "branch";
-    batcher.push(
-      `Setting up repository (${spec.repo.owner}/${spec.repo.repo}, mode=${checkoutMode})`,
-      "system",
-    );
-    await setupRepo({
-      gitProxyUrl: spec.gitProxyUrl,
-      runToken,
-      defaultBranch: spec.repo.defaultBranch,
-      branchName: spec.repo.branchName,
-      checkoutMode,
-      cwd: repoDir,
-      signal: controller.signal,
-    });
+    const cacheDir = resolveCacheDir();
+    const runtimeImage = spec.config.runtime.image;
+    let restoredSetupIds: string[] | null = null;
 
-    if (spec.stageKind !== "PLANNING" && spec.stageKind !== "AGENT_REVIEW") {
-      const setupComponentIds =
+    if (
+      spec.stageKind === "VERIFY_COMPONENT" &&
+      spec.runKind === "VERIFY" &&
+      spec.verifyComponentId &&
+      spec.repo.headSha
+    ) {
+      const handoff = await tryRestoreWorkspaceHandoff({
+        cacheDir,
+        repoDir,
+        taskId: spec.taskId,
+        expectedHeadSha: spec.repo.headSha,
+        runtimeImage,
+        gitProxyUrl: spec.gitProxyUrl,
+        log: batcher.log,
+        signal: controller.signal,
+      });
+      if (handoff.restored) {
+        restoredSetupIds = handoff.setupComponentIds;
+      }
+    }
+
+    if (restoredSetupIds === null) {
+      const checkoutMode = spec.stageKind === "PLANNING" ? "default" : "branch";
+      batcher.push(
+        `Setting up repository (${spec.repo.owner}/${spec.repo.repo}, mode=${checkoutMode})`,
+        "system",
+      );
+      await setupRepo({
+        gitProxyUrl: spec.gitProxyUrl,
+        runToken,
+        defaultBranch: spec.repo.defaultBranch,
+        branchName: spec.repo.branchName,
+        checkoutMode,
+        cwd: repoDir,
+        signal: controller.signal,
+      });
+    }
+
+    let executedSetupComponents: Component[] = [];
+    if (stageNeedsRuntimeEnv(spec.stageKind)) {
+      const setupComponents =
         spec.stageKind === "VERIFY_COMPONENT" && spec.verifyComponentId
-          ? [spec.verifyComponentId]
-          : spec.componentIds;
-      const setupComponents = resolveComponentsWithDeps(spec.config, setupComponentIds);
-      await runSetupCommands(spec, repoDir, setupComponents, batcher.log, controller.signal);
+          ? resolveVerifyComponents(spec.config, spec.verifyComponentId)
+          : resolveComponentsWithDeps(spec.config, spec.componentIds);
+
+      if (restoredSetupIds !== null) {
+        const covered = new Set(restoredSetupIds);
+        const uncovered = setupComponents.filter((c) => !covered.has(c.id));
+        if (uncovered.length > 0) {
+          await runSetupCommands(spec, repoDir, uncovered, batcher.log, controller.signal, {
+            skipGlobalSetup: restoredSetupIds.length > 0,
+          });
+        } else {
+          batcher.push("Setup skipped (workspace handoff covered all verify components)", "system");
+        }
+        executedSetupComponents = setupComponents;
+      } else {
+        await runSetupCommands(spec, repoDir, setupComponents, batcher.log, controller.signal);
+        executedSetupComponents = setupComponents;
+      }
     }
 
     control.start();
@@ -192,6 +247,24 @@ async function main(): Promise<number> {
       signal: controller.signal,
       control,
     });
+
+    if (
+      spec.stageKind === "DEVELOPMENT" &&
+      outcome.status === "COMPLETED" &&
+      outcome.commitSha &&
+      /^[0-9a-f]{40}$/i.test(outcome.commitSha)
+    ) {
+      await saveWorkspaceHandoff({
+        cacheDir,
+        repoDir,
+        taskId: spec.taskId,
+        commitSha: outcome.commitSha,
+        runtimeImage,
+        setupComponentIds: executedSetupComponents.map((c) => c.id),
+        log: batcher.log,
+        signal: controller.signal,
+      });
+    }
 
     if ((signalReceived || control.isCancelled()) && outcome.status !== "COMPLETED") {
       outcome = {

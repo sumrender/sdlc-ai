@@ -9,7 +9,7 @@ import {
   DeleteTaskResultSchema,
   GitHubConnectionSchema,
   GitHubWorkflowsResponseSchema,
-  InspectRepoResultSchema,
+  McpServerTestResultSchema,
   ProjectConfigV3Schema,
   ProjectSettingsSchema,
   ProjectSummaryListSchema,
@@ -29,7 +29,7 @@ import {
   type GitHubConnection,
   type GitHubWorkflowsResponse,
   type HumanReviewInput,
-  type InspectRepoInput,
+  type McpServerTestResult,
   type PauseTaskInput,
   type ProjectSettings,
   type ProjectSummary,
@@ -48,11 +48,6 @@ import {
 import { z, type ZodType, type ZodTypeDef } from "zod";
 
 const DeleteSecretResponseSchema = z.object({ ok: z.literal(true) });
-
-export const InspectRepoResponseSchema = InspectRepoResultSchema.extend({
-  warnings: z.array(z.string()).default([]),
-});
-export type InspectRepoResponse = z.infer<typeof InspectRepoResponseSchema>;
 
 export const ProjectConfigResponseSchema = z.object({
   config: ProjectConfigV3Schema,
@@ -75,11 +70,11 @@ export class ApiRequestError extends Error {
 export interface ApiClient {
   listProjects(): Promise<ProjectSummary[]>;
   testProjectConnection(input: TestConnectionInput): Promise<GitHubConnection>;
-  inspectRepo(input: InspectRepoInput): Promise<InspectRepoResponse>;
   createProject(input: CreateProjectInputRaw): Promise<ProjectSettings>;
   updateProject(projectId: string, input: UpdateProjectInputRaw): Promise<ProjectSettings>;
   getProjectConfig(projectId: string): Promise<ProjectConfigResponse>;
   getProjectGitHubWorkflows(projectId: string): Promise<GitHubWorkflowsResponse>;
+  testProjectMcpServer(projectId: string, serverId: string): Promise<McpServerTestResult>;
   getProjectImageStatus(projectId: string): Promise<SandboxImageStatus>;
   archiveProject(projectId: string): Promise<ProjectSettings>;
   restoreProject(projectId: string): Promise<ProjectSettings>;
@@ -166,13 +161,14 @@ export function createApiClient({ origin, fetch = globalThis.fetch }: ApiClientO
   return {
     listProjects: () => request(API_PATHS.projects, ProjectSummaryListSchema),
     testProjectConnection: (input) => post(API_PATHS.testProjectConnection, GitHubConnectionSchema, input),
-    inspectRepo: (input) => post(API_PATHS.inspectRepo, InspectRepoResponseSchema, input),
     createProject: (input) => post(API_PATHS.projects, ProjectSettingsSchema, input),
     updateProject: (projectId, input) =>
       request(API_PATHS.updateProject(projectId), ProjectSettingsSchema, { method: "PATCH", body: JSON.stringify(input) }),
     getProjectConfig: (projectId) => request(API_PATHS.projectConfig(projectId), ProjectConfigResponseSchema),
     getProjectGitHubWorkflows: (projectId) =>
       request(API_PATHS.projectGitHubWorkflows(projectId), GitHubWorkflowsResponseSchema),
+    testProjectMcpServer: (projectId, serverId) =>
+      post(API_PATHS.testProjectMcpServer(projectId, serverId), McpServerTestResultSchema),
     getProjectImageStatus: (projectId) => request(`${API_PATHS.project(projectId)}/image-status`, SandboxImageStatusSchema),
     archiveProject: (projectId) => post(API_PATHS.archiveProject(projectId), ProjectSettingsSchema),
     restoreProject: (projectId) => post(API_PATHS.restoreProject(projectId), ProjectSettingsSchema),

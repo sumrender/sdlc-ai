@@ -11,6 +11,7 @@ export const RUN_TOKEN_SCOPES = [
   "git:read",
   "git:push",
   "llm",
+  "mcp",
 ] as const;
 
 export const RunTokenScopeSchema = z.enum(RUN_TOKEN_SCOPES);
@@ -194,6 +195,7 @@ const READ_ONLY_AGENT_SCOPES: readonly RunTokenScope[] = [
   "control",
   "git:read",
   "llm",
+  "mcp",
 ];
 
 const READ_WRITE_AGENT_SCOPES: readonly RunTokenScope[] = [
@@ -205,6 +207,7 @@ const READ_WRITE_AGENT_SCOPES: readonly RunTokenScope[] = [
   "git:read",
   "git:push",
   "llm",
+  "mcp",
 ];
 
 const DETERMINISTIC_CHECK_SCOPES: readonly RunTokenScope[] = [

@@ -105,9 +105,12 @@ export function isActiveStage(stageKind: TaskStageKind): boolean {
   return stageKind !== "TODO" && stageKind !== "DONE" && stageKind !== "DEPLOY";
 }
 
-/** A Task status is active unless terminal (FAILED or COMPLETED). PAUSED remains active and holds concurrency. */
+/**
+ * A Task status is active while executing or holding container resources (RUNNING or PAUSED).
+ * WAITING tasks are parked on human input with no live container and do not consume concurrency slots.
+ */
 export function isActiveTaskStatus(status: TaskStatus): boolean {
-  return status !== "FAILED" && status !== "COMPLETED";
+  return status === "RUNNING" || status === "PAUSED";
 }
 
 export function isActiveTask(task: Pick<TaskSummary, "stageKind" | "status">): boolean {

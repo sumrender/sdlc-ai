@@ -86,17 +86,31 @@ describe("isActiveStage & findBlockingTasks", () => {
     assert.equal(findBlockingTask(tasks, "t1"), null);
   });
 
-  it("treats PAUSED tasks as active and blocking concurrency while FAILED/COMPLETED do not block", () => {
+  it("treats RUNNING and PAUSED as blocking concurrency while WAITING, FAILED, and COMPLETED do not block", () => {
+    assert.equal(isActiveTask({ stageKind: "DEVELOPMENT", status: "RUNNING" }), true);
     assert.equal(isActiveTask({ stageKind: "DEVELOPMENT", status: "PAUSED" }), true);
+    assert.equal(isActiveTask({ stageKind: "PLANNING", status: "WAITING" }), false);
+    assert.equal(isActiveTask({ stageKind: "HUMAN_REVIEW", status: "WAITING" }), false);
     assert.equal(isActiveTask({ stageKind: "DEVELOPMENT", status: "FAILED" }), false);
+    assert.equal(isActiveTask({ stageKind: "HUMAN_REVIEW", status: "COMPLETED" }), false);
     const tasks = [
       { id: "t1", stageKind: "DEVELOPMENT" as const, status: "PAUSED" as const },
       { id: "t2", stageKind: "PLANNING" as const, status: "FAILED" as const },
-      { id: "t3", stageKind: "TODO" as const, status: "READY" as const },
+      { id: "t3", stageKind: "HUMAN_REVIEW" as const, status: "WAITING" as const },
+      { id: "t4", stageKind: "PLANNING" as const, status: "WAITING" as const },
+      { id: "t5", stageKind: "TODO" as const, status: "READY" as const },
     ];
     assert.deepEqual(
-      findBlockingTasks(tasks, "t3", 1).map((t) => t.id),
+      findBlockingTasks(tasks, "t5", 1).map((t) => t.id),
       ["t1"],
+    );
+    assert.deepEqual(
+      findBlockingTasks(
+        tasks.filter((t) => t.id !== "t1"),
+        "t5",
+        1,
+      ),
+      [],
     );
   });
 });

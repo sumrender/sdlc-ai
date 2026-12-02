@@ -1,7 +1,14 @@
 import { PlannerOutputSchema, type PlannerOutput } from "@sdlc-ai/shared";
 import { loadContextText } from "../context.js";
 import { extractJsonBlock } from "../harness/opencode.js";
-import { mergeTokenUsage, resolveStageUsage, type StageContext, type StageOutcome } from "./common.js";
+import {
+  formatMcpToolsPromptHint,
+  mergeTokenUsage,
+  resolveStageMcpServers,
+  resolveStageUsage,
+  type StageContext,
+  type StageOutcome,
+} from "./common.js";
 
 const PLANNER_ROLE_PROMPT = `
 You are the Planner in an automated software delivery pipeline. You receive a Task for this repository and produce an implementation Plan that a separate Developer agent will execute.
@@ -33,8 +40,10 @@ function parsePlannerOutput(text: string): PlannerOutput | null {
 export async function runPlanningStage(ctx: StageContext): Promise<StageOutcome> {
   const { spec, runToken, repoDir, harness, log, signal, control } = ctx;
   const contextText = await loadContextText(repoDir, spec.config.contextFiles, spec.config.components);
+  const mcpServers = resolveStageMcpServers(spec, "PLANNING");
+  const mcpHint = formatMcpToolsPromptHint(mcpServers);
   const basePrompt = spec.agentPrompt ?? "";
-  const fullPrompt = contextText ? `${basePrompt}\n\n${contextText}` : basePrompt;
+  const fullPrompt = [basePrompt, contextText, mcpHint].filter((s) => Boolean(s && s.trim().length > 0)).join("\n\n");
 
   const model = spec.model ?? spec.config.agent.models.fast;
   const timeoutMs = (spec.timeoutSec ?? spec.config.agent.timeoutMin.planning * 60) * 1000;
@@ -49,6 +58,8 @@ export async function runPlanningStage(ctx: StageContext): Promise<StageOutcome>
     model,
     prompt: fullPrompt,
     llmProxyUrl: spec.llmProxyUrl,
+    mcpProxyUrl: spec.mcpProxyUrl,
+    mcpServers,
     runToken,
     providers: spec.config.agent.providers,
     timeoutMs,
@@ -101,6 +112,8 @@ export async function runPlanningStage(ctx: StageContext): Promise<StageOutcome>
       model,
       prompt: REASK_PROMPT,
       llmProxyUrl: spec.llmProxyUrl,
+      mcpProxyUrl: spec.mcpProxyUrl,
+      mcpServers,
       runToken,
       providers: spec.config.agent.providers,
       sessionId: result.sessionId,

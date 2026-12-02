@@ -2,7 +2,14 @@ import { affectedComponents, ReviewOutputSchema, type ReviewOutput } from "@sdlc
 import { loadContextText } from "../context.js";
 import { getChangedFiles, getDiff } from "../git.js";
 import { extractJsonBlock } from "../harness/opencode.js";
-import { mergeTokenUsage, resolveStageUsage, type StageContext, type StageOutcome } from "./common.js";
+import {
+  formatMcpToolsPromptHint,
+  mergeTokenUsage,
+  resolveStageMcpServers,
+  resolveStageUsage,
+  type StageContext,
+  type StageOutcome,
+} from "./common.js";
 
 const REASK_PROMPT =
   "Your previous message did not end with a valid fenced JSON block. Reply with ONLY the fenced JSON block of shape " +
@@ -12,7 +19,11 @@ function buildReviewerRolePrompt(reviewerName: string, checklist: readonly strin
   const checklistText = checklist.map((item) => `- ${item}`).join("\n");
   return `
 You are the ${reviewerName} reviewer in an automated software delivery pipeline. You review a branch diff against the default branch.
-You are strictly read-only: never modify files. Use only the read-only commands you are permitted.
+You operate in a strict static-inspection read-only sandbox:
+- NEVER modify files or ask to modify files.
+- You MAY use OpenCode file tools (\`read\`, \`glob\`, \`grep\`) and read-only git/file inspection commands: \`git status\`, \`git log\`, \`git diff\`, \`git show\`, \`git blame\`, \`git ls-files\`, \`git branch --show-current/--list/-a/-r/-v\`, \`git rev-parse\`, \`git merge-base\`, \`git shortlog\`, \`git tag -l/--list\`, \`git describe\`, \`ls\`, \`cat\`, \`head\`, \`tail\`, \`wc\`, \`find\`, \`grep\`, \`rg\`, \`tree\`, \`file\`, \`stat\`, and \`pwd\`.
+- Do NOT attempt to run builds, typecheckers, linters, package managers, or test suites (\`npm\`, \`pnpm\`, \`yarn\`, \`npx\`, \`dotnet\`, \`tsc\`, \`vitest\`, \`playwright\`, \`cargo\`, \`go\`, \`pytest\`, etc. are intentionally blocked in the review sandbox).
+- If a "Completed Pipeline Verification" section is present in the prompt, treat those check and verification results as authoritative evidence of what passed or failed on this branch. Never file findings or caveats complaining that you could not execute builds or tests.
 
 Checklist:
 ${checklistText}
@@ -49,8 +60,11 @@ export async function runAgentReviewStage(ctx: StageContext): Promise<StageOutco
   const affected = affectedComponents(spec.config, changedFiles);
   const contextText = await loadContextText(repoDir, spec.config.contextFiles, affected);
 
+  const mcpServers = resolveStageMcpServers(spec, "AGENT_REVIEW");
+  const mcpHint = formatMcpToolsPromptHint(mcpServers);
   const sections: string[] = [spec.agentPrompt ?? ""];
   if (contextText) sections.push(contextText);
+  if (mcpHint) sections.push(mcpHint);
   sections.push(`## Branch Diff (${spec.repo.defaultBranch}...HEAD)\n\n\`\`\`diff\n${diff || "(empty diff)"}\n\`\`\``);
   const fullPrompt = sections.filter((s) => s.trim().length > 0).join("\n\n");
 
@@ -69,6 +83,8 @@ export async function runAgentReviewStage(ctx: StageContext): Promise<StageOutco
     model,
     prompt: fullPrompt,
     llmProxyUrl: spec.llmProxyUrl,
+    mcpProxyUrl: spec.mcpProxyUrl,
+    mcpServers,
     runToken,
     providers: spec.config.agent.providers,
     timeoutMs,
@@ -124,6 +140,8 @@ export async function runAgentReviewStage(ctx: StageContext): Promise<StageOutco
       model,
       prompt: REASK_PROMPT,
       llmProxyUrl: spec.llmProxyUrl,
+      mcpProxyUrl: spec.mcpProxyUrl,
+      mcpServers,
       runToken,
       providers: spec.config.agent.providers,
       sessionId: result.sessionId,

@@ -88,7 +88,7 @@ export function snapToFargateSizing(cpuVcpu: number, memoryMb: number): FargateS
  */
 export function computeTaskDefShapeHash(shape: EcsTaskDefShape): string {
   const canonical = {
-    schemaVersion: "v1",
+    schemaVersion: "v2",
     runtimeImage: shape.runtimeImage,
     workerImage: shape.workerImage,
     cpu: shape.cpu,
@@ -155,6 +155,7 @@ export function buildRegisterTaskDefInput(
       image: shape.workerImage,
       user: "0",
       essential: true,
+      linuxParameters: { initProcessEnabled: true },
       entryPoint: ["/bin/sh"],
       command: ["/opt/sdlc-runtime/bin/bootstrap"],
       dependsOn: [{ containerName: "sdlc-runtime-init", condition: "SUCCESS" }],

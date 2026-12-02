@@ -1,18 +1,44 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { PRESETS_BY_ID } from "./presets.js";
+import { ProjectConfigV3Schema } from "./config.js";
 import {
   RunSpecSchema,
   WorkerCompletePayloadSchema,
   WorkerControlResponseSchema,
   WorkerLogBatchSchema,
   WorkerStateReportSchema,
+  stageNeedsRuntimeEnv,
 } from "./worker-protocol.js";
 import { SseMessageSchema } from "./domain.js";
 import { PauseTaskSchema, ResumeTaskSchema, SteerTaskSchema } from "./api.js";
 
 describe("worker-protocol schemas", () => {
-  const config = PRESETS_BY_ID["node-monorepo"]!.config;
+  const config = ProjectConfigV3Schema.parse({
+    version: 3,
+    components: [
+      { id: "api", name: "API", dir: "apps/api", paths: ["apps/api/**"] },
+      {
+        id: "web",
+        name: "Web",
+        dir: "apps/web",
+        paths: ["apps/web/**"],
+        dependsOn: ["api"],
+        verify: {
+          runner: "playwright",
+          processes: [{ name: "web", command: "pnpm dev", readyUrl: "http://127.0.0.1:4173" }],
+          tests: [{ name: "e2e", command: "pnpm test:e2e" }],
+        },
+      },
+    ],
+    reviewers: [{ id: "security", name: "Security", preset: "security", checklist: ["Check auth"], appliesTo: "all" }],
+    pipeline: [
+      { id: "planning", name: "Planning", kind: "PLANNING" },
+      { id: "development", name: "Development", kind: "DEVELOPMENT" },
+      { id: "verify-web", name: "E2E", kind: "VERIFY_COMPONENT", componentId: "web" },
+      { id: "review", name: "Review", kind: "AGENT_REVIEW", reviewerIds: ["security"] },
+      { id: "human-review", name: "Human Review", kind: "HUMAN_REVIEW" },
+    ],
+  });
 
   it("parses RunSpecSchema for an LLM run and a deterministic VERIFY run", () => {
     const devSpec = RunSpecSchema.parse({
@@ -61,6 +87,24 @@ describe("worker-protocol schemas", () => {
     });
     assert.equal(verifySpec.agentPrompt, null);
     assert.equal(verifySpec.verifyComponentId, "web");
+    assert.equal(stageNeedsRuntimeEnv("PLANNING"), false);
+    assert.equal(stageNeedsRuntimeEnv("AGENT_REVIEW"), false);
+    assert.equal(stageNeedsRuntimeEnv("DEVELOPMENT"), true);
+    assert.equal(stageNeedsRuntimeEnv("VERIFY_COMPONENT"), true);
+    assert.equal(stageNeedsRuntimeEnv("COMMAND_GATE"), true);
+
+    const verifyWithHeadSha = RunSpecSchema.parse({
+      ...verifySpec,
+      repo: { ...verifySpec.repo, headSha: "a".repeat(40) },
+    });
+    assert.equal(verifyWithHeadSha.repo.headSha, "a".repeat(40));
+    assert.equal(
+      RunSpecSchema.safeParse({
+        ...verifySpec,
+        repo: { ...verifySpec.repo, headSha: "not-a-sha" },
+      }).success,
+      false,
+    );
 
     // PLANNING may omit branchName, while AGENT_REVIEW requires reviewerId + prompt + branch
     const planSpec = RunSpecSchema.parse({

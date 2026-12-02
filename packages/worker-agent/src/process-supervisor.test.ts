@@ -9,10 +9,27 @@ import { withSupervisedProcesses } from "./process-supervisor.js";
 function isPidAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
-    return true;
   } catch {
     return false;
   }
+
+  if (process.platform === "linux") {
+    try {
+      const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+      const closeIdx = stat.lastIndexOf(") ");
+      const state = closeIdx >= 0 ? stat[closeIdx + 2] : undefined;
+      if (state === "Z" || state === "X") {
+        return false;
+      }
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "ENOENT") {
+        return false;
+      }
+    }
+  }
+
+  return true;
 }
 
 describe("withSupervisedProcesses", () => {

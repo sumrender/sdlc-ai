@@ -120,6 +120,7 @@ describe("LocalDockerExecutor", () => {
     // 3. Worker container
     const workerRun = calls.find((c) => c.args[0] === "run" && c.args.includes("sdlc-run-12345678"));
     assert.ok(workerRun, "worker docker run should be invoked");
+    assert.equal(workerRun.args.includes("--init"), true);
     assert.equal(workerRun.args.includes("CI=1"), false);
     assert.equal(workerRun.args.some((a) => a.includes("CI=1")), false);
     assert.equal(workerRun.args.includes("--user"), true);

@@ -137,11 +137,17 @@ describe("stage scope enforcement", () => {
     assert.equal(reviewScopes.includes("git:push"), false);
     assert.equal(planningScopes.includes("llm"), true);
     assert.equal(reviewScopes.includes("llm"), true);
+    assert.equal(planningScopes.includes("mcp"), true);
+    assert.equal(reviewScopes.includes("mcp"), true);
 
     assert.equal(scopesForStage("DEVELOPMENT").includes("git:push"), true);
+    assert.equal(scopesForStage("DEVELOPMENT").includes("mcp"), true);
     assert.equal(scopesForStage("VERIFY_COMPONENT", "TEST_WRITER").includes("git:push"), true);
+    assert.equal(scopesForStage("VERIFY_COMPONENT", "TEST_WRITER").includes("mcp"), true);
     assert.equal(scopesForStage("VERIFY_COMPONENT", "VERIFY").includes("git:push"), false);
+    assert.equal(scopesForStage("VERIFY_COMPONENT", "VERIFY").includes("mcp"), false);
     assert.equal(scopesForStage("COMMAND_GATE").includes("git:push"), false);
+    assert.equal(scopesForStage("COMMAND_GATE").includes("mcp"), false);
   });
 
   it("refuses to mint git:push for PLANNING or AGENT_REVIEW even if explicitly requested", () => {

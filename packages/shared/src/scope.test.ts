@@ -148,4 +148,53 @@ describe("affectedComponents & applicableReviewers", () => {
       ["ui-rev"],
     );
   });
+
+  it("keeps test-only edits leaf-only without fanning out across dependsOn", () => {
+    assert.deepEqual(
+      affectedComponents(config, ["packages/core/src/lib.test.ts"]).map((c) => c.id),
+      ["core"],
+    );
+    assert.deepEqual(
+      affectedComponents(config, ["packages/core/Tests/FooTests.cs"]).map((c) => c.id),
+      ["core"],
+    );
+    assert.deepEqual(
+      affectedComponents(config, ["packages/core/e2e/smoke.spec.ts"]).map((c) => c.id),
+      ["core"],
+    );
+  });
+
+  it("fans out when a dependency has mixed test and production edits", () => {
+    assert.deepEqual(
+      affectedComponents(config, ["packages/core/src/lib.test.ts", "packages/core/src/lib.ts"]).map((c) => c.id),
+      ["core", "cli", "ui"],
+    );
+  });
+
+  it("respects per-component testPaths overrides and explicit opt-out ([])", () => {
+    const customConfig = ProjectConfigV3Schema.parse({
+      ...config,
+      components: [
+        { id: "core", name: "Core", dir: "packages/core", paths: ["packages/core/**"], testPaths: ["packages/core/specs/**"] },
+        { id: "cli", name: "CLI", dir: "packages/cli", paths: ["packages/cli/**"], dependsOn: ["core"], testPaths: [] },
+        { id: "ui", name: "UI", dir: "packages/ui", paths: ["packages/ui/**"], dependsOn: ["cli"] },
+      ],
+    });
+
+    // Matches custom testPaths on core -> leaf-only
+    assert.deepEqual(
+      affectedComponents(customConfig, ["packages/core/specs/check.txt"]).map((c) => c.id),
+      ["core"],
+    );
+    // Does not match custom testPaths on core even with .test.ts -> fans out
+    assert.deepEqual(
+      affectedComponents(customConfig, ["packages/core/src/fixture.test.ts"]).map((c) => c.id),
+      ["core", "cli", "ui"],
+    );
+    // Explicit testPaths: [] opts out of heuristic -> fans out even for .test.ts
+    assert.deepEqual(
+      affectedComponents(customConfig, ["packages/cli/src/cmd.test.ts"]).map((c) => c.id),
+      ["cli", "ui"],
+    );
+  });
 });

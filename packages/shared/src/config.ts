@@ -155,6 +155,8 @@ export const VerifyConfigSchema = z.object({
   tests: z.array(CommandSpecSchema).min(1),
   artifactsDir: relativeDirSchema(false).optional(),
   coverage: VerifyCoverageSchema.optional(),
+  includeDependencySetup: z.boolean().default(true),
+  setupComponents: z.array(SlugSchema).optional(),
 });
 export type VerifyConfig = z.infer<typeof VerifyConfigSchema>;
 
@@ -175,6 +177,7 @@ export const ComponentSchema = z.object({
   name: z.string().min(1),
   dir: relativeDirSchema(true).default("."),
   paths: z.array(z.string().min(1)).default(["**/*"]),
+  testPaths: z.array(z.string().min(1)).optional(),
   dependsOn: z.array(SlugSchema).default([]),
   setup: z.array(CommandSpecSchema).default([]),
   checks: z.array(CommandSpecSchema).default([]),
@@ -353,6 +356,80 @@ const ProviderSecretRefSchema = z
     "apiKeySecret must be a secret name or ${{ secrets.NAME }} template",
   );
 
+export const McpStageKindSchema = z.enum(["PLANNING", "DEVELOPMENT", "AGENT_REVIEW", "TEST_WRITER"]);
+export type McpStageKind = z.infer<typeof McpStageKindSchema>;
+
+const FORBIDDEN_MCP_HEADER_NAMES = new Set([
+  "host",
+  "cookie",
+  "content-length",
+  "transfer-encoding",
+  "connection",
+  "keep-alive",
+  "proxy-authorization",
+  "te",
+  "trailer",
+  "upgrade",
+]);
+
+const McpServerBaseFields = {
+  id: SlugSchema,
+  name: z.string().trim().min(1).max(120).optional(),
+  stages: z.array(McpStageKindSchema).min(1).default(["PLANNING", "DEVELOPMENT", "AGENT_REVIEW"]),
+  timeoutMs: z.number().int().min(1_000).max(300_000).default(30_000),
+  enabled: z.boolean().default(true),
+};
+
+export const RemoteMcpServerConfigSchema = z.object({
+  ...McpServerBaseFields,
+  type: z.literal("remote"),
+  url: httpUrlSchema,
+  apiKeySecret: ProviderSecretRefSchema.optional(),
+  headers: z
+    .record(z.string().min(1), z.string())
+    .default({})
+    .refine(
+      (hdrs) =>
+        Object.entries(hdrs).every(
+          ([k, v]) =>
+            !FORBIDDEN_MCP_HEADER_NAMES.has(k.trim().toLowerCase()) &&
+            !/[\r\n\0]/.test(k) &&
+            !/[\r\n\0]/.test(v),
+        ),
+      "MCP server headers must not set hop-by-hop, Host, Cookie, or control characters",
+    ),
+  allowedTools: z.array(z.string().trim().min(1).max(200)).max(200).optional(),
+});
+export type RemoteMcpServerConfig = z.infer<typeof RemoteMcpServerConfigSchema>;
+
+export const LocalMcpServerConfigSchema = z.object({
+  ...McpServerBaseFields,
+  type: z.literal("local"),
+  command: z
+    .array(
+      z
+        .string()
+        .min(1)
+        .refine((arg) => !arg.includes("\0"), "MCP command arguments must not contain NUL bytes"),
+    )
+    .min(1)
+    .max(64),
+  cwd: z
+    .string()
+    .trim()
+    .min(1)
+    .refine((val) => validateRelativeRepoPath(val, true) === null, "MCP cwd must be a safe repo-relative path")
+    .optional(),
+  env: z.record(z.string().min(1), z.string()).default({}),
+});
+export type LocalMcpServerConfig = z.infer<typeof LocalMcpServerConfigSchema>;
+
+export const McpServerConfigSchema = z.discriminatedUnion("type", [
+  RemoteMcpServerConfigSchema,
+  LocalMcpServerConfigSchema,
+]);
+export type McpServerConfig = z.infer<typeof McpServerConfigSchema>;
+
 export const DEFAULT_RUNTIME_IMAGE = "mcr.microsoft.com/playwright:v1.62.1-noble";
 
 export const ToolchainNameSchema = z
@@ -431,6 +508,7 @@ export const ProjectConfigV3Schema = z
             }),
           )
           .default({}),
+        mcpServers: z.array(McpServerConfigSchema).max(25).default([]),
         timeoutMin: z
           .object({
             planning: z.number().int().positive().default(15),
@@ -508,6 +586,16 @@ export const ProjectConfigV3Schema = z
           });
         }
       });
+
+      c.verify?.setupComponents?.forEach((setupCompId, j) => {
+        if (!componentById.has(setupCompId)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: `Verify setupComponents for "${c.id}" references unknown component "${setupCompId}"`,
+            path: ["components", i, "verify", "setupComponents", j],
+          });
+        }
+      });
     });
 
     const cycle = findComponentCycle(cfg.components);
@@ -565,7 +653,20 @@ export const ProjectConfigV3Schema = z
       }
     });
 
-    // 6. Pipeline stage validations
+    // 6. Unique MCP server IDs
+    const mcpServerIds = new Set<string>();
+    cfg.agent.mcpServers.forEach((srv, i) => {
+      if (mcpServerIds.has(srv.id)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `Duplicate MCP server id "${srv.id}"`,
+          path: ["agent", "mcpServers", i, "id"],
+        });
+      }
+      mcpServerIds.add(srv.id);
+    });
+
+    // 7. Pipeline stage validations
     const stageIds = new Set<string>();
     let firstDevIndex = -1;
     cfg.pipeline.forEach((s, i) => {

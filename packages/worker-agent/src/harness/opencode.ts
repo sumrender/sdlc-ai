@@ -6,7 +6,14 @@ import { redactSecrets, type TokenUsage } from "@sdlc-ai/shared";
 import { emptyTokenUsage } from "../control.js";
 import { runCommand, tailText, type RunCommandOptions, type RunCommandResult } from "../shell.js";
 import { formatOpenCodeEvent, type StepUsage } from "./event-formatter.js";
-import type { AgentHarness, AgentPermissionMode, HarnessProviderEntry, HarnessResult, HarnessRunOptions } from "./types.js";
+import type {
+  AgentHarness,
+  AgentPermissionMode,
+  HarnessMcpServerEntry,
+  HarnessProviderEntry,
+  HarnessResult,
+  HarnessRunOptions,
+} from "./types.js";
 
 const READ_ONLY_PERMISSION = `permission:
   edit: deny
@@ -19,6 +26,17 @@ const READ_ONLY_PERMISSION = `permission:
     "git show*": allow
     "git blame*": allow
     "git ls-files*": allow
+    "git branch --show-current": allow
+    "git branch --list*": allow
+    "git branch -a*": allow
+    "git branch -r*": allow
+    "git branch -v*": allow
+    "git rev-parse*": allow
+    "git merge-base*": allow
+    "git shortlog*": allow
+    "git tag -l*": allow
+    "git tag --list*": allow
+    "git describe*": allow
     "ls*": allow
     "cat *": allow
     "head *": allow
@@ -28,6 +46,8 @@ const READ_ONLY_PERMISSION = `permission:
     "grep *": allow
     "rg *": allow
     "tree*": allow
+    "file *": allow
+    "stat *": allow
     "pwd": allow`;
 
 const FULL_PERMISSION = `permission:
@@ -78,9 +98,38 @@ export interface OpenCodeProviderConfigEntry {
   >;
 }
 
+export interface OpenCodeMcpTimeout {
+  startup?: number;
+  catalog?: number;
+  execution?: number;
+}
+
+export interface OpenCodeMcpRemoteEntry {
+  type: "remote";
+  url: string;
+  headers: Record<string, string>;
+  oauth: false;
+  disabled: boolean;
+  timeout?: OpenCodeMcpTimeout;
+}
+
+export interface OpenCodeMcpLocalEntry {
+  type: "local";
+  command: string[];
+  cwd?: string;
+  environment?: Record<string, string>;
+  disabled: boolean;
+  timeout?: OpenCodeMcpTimeout;
+}
+
+export type OpenCodeMcpServerEntry = OpenCodeMcpRemoteEntry | OpenCodeMcpLocalEntry;
+
 export interface OpenCodeConfig {
   $schema: string;
   provider: Record<string, OpenCodeProviderConfigEntry>;
+  mcp?: {
+    servers: Record<string, OpenCodeMcpServerEntry>;
+  };
 }
 
 // OpenCode v2.0.8 has native SDK adapters for these built-in provider IDs.
@@ -123,6 +172,8 @@ export function buildOpenCodeConfig(
   llmProxyUrl: string,
   runToken: string,
   providers?: Record<string, HarnessProviderEntry>,
+  mcpProxyUrl?: string,
+  mcpServers?: readonly HarnessMcpServerEntry[],
 ): OpenCodeConfig {
   const baseProxy = llmProxyUrl.replace(/\/+$/, "");
   const { provider: activeProvider, modelId } = splitProviderAndModel(normalizedModel);
@@ -161,9 +212,45 @@ export function buildOpenCodeConfig(
     provider[name] = entry;
   }
 
+  const servers: Record<string, OpenCodeMcpServerEntry> = {};
+  const baseMcpProxy = mcpProxyUrl?.replace(/\/+$/, "");
+  for (const srv of mcpServers ?? []) {
+    const timeout: OpenCodeMcpTimeout | undefined =
+      srv.timeoutMs !== undefined
+        ? { startup: srv.timeoutMs, catalog: srv.timeoutMs, execution: srv.timeoutMs }
+        : undefined;
+
+    if (srv.type === "remote") {
+      if (!baseMcpProxy) continue;
+      servers[srv.id] = {
+        type: "remote",
+        url: `${baseMcpProxy}/${encodeURIComponent(srv.id)}`,
+        headers: {
+          Authorization: `Bearer ${runToken}`,
+        },
+        oauth: false,
+        disabled: false,
+        ...(timeout ? { timeout } : {}),
+      };
+    } else {
+      servers[srv.id] = {
+        type: "local",
+        command: [...srv.command],
+        ...(srv.cwd ? { cwd: srv.cwd } : {}),
+        ...(srv.environment && Object.keys(srv.environment).length > 0
+          ? { environment: { ...srv.environment } }
+          : {}),
+        disabled: false,
+        ...(timeout ? { timeout } : {}),
+      };
+    }
+  }
+
+  const hasMcpServers = Object.keys(servers).length > 0;
   return {
     $schema: "https://opencode.ai/config.json",
     provider,
+    ...(hasMcpServers ? { mcp: { servers } } : {}),
   };
 }
 
@@ -435,13 +522,19 @@ export class OpenCodeHarness implements AgentHarness {
       options.llmProxyUrl,
       options.runToken,
       options.providers,
+      options.mcpProxyUrl,
+      options.mcpServers,
     );
     fs.writeFileSync(configPath, JSON.stringify(configJson, null, 2), { encoding: "utf8", mode: 0o600 });
 
+    const mcpSecrets = (options.mcpServers ?? []).flatMap((srv) =>
+      srv.type === "local" && srv.environment ? Object.values(srv.environment).filter((v) => v.length >= 4) : [],
+    );
     const secrets = [
       options.runToken,
       ...(options.secrets ?? []),
       ...Object.values(options.env ?? {}).filter((v) => v.length >= 4),
+      ...mcpSecrets,
     ].filter((s) => s.length > 0);
     const scrub = (s: string): string => (secrets.length > 0 ? redactSecrets(s, secrets) : s);
 

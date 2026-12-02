@@ -6,7 +6,7 @@ import { withEnvFiles } from "../env-files.js";
 import { withSupervisedProcesses } from "../process-supervisor.js";
 import {
   collectEnvFiles,
-  resolveComponentsWithDeps,
+  resolveVerifyComponents,
   uploadProcessLogs,
   type StageContext,
   type StageOutcome,
@@ -25,7 +25,7 @@ export async function runVerifyComponentStage(ctx: StageContext): Promise<StageO
   }
 
   const verify = comp.verify;
-  const targetComponents = resolveComponentsWithDeps(spec.config, [comp.id]);
+  const targetComponents = resolveVerifyComponents(spec.config, comp.id);
   const envFiles = collectEnvFiles(targetComponents);
   const timeoutMs = spec.timeoutSec ? spec.timeoutSec * 1000 : undefined;
 

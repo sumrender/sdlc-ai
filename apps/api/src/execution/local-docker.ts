@@ -206,6 +206,7 @@ export class LocalDockerExecutor implements ExecutionPlane {
       const workerArgs = [
         "run",
         "-d",
+        "--init",
         "--name",
         workerName,
         "--user",

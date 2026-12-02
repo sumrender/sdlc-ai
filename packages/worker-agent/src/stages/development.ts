@@ -4,8 +4,10 @@ import { withEnvFiles } from "../env-files.js";
 import { commitAndPush, getChangedFiles } from "../git.js";
 import {
   collectEnvFiles,
+  formatMcpToolsPromptHint,
   mergeTokenUsage,
   resolveComponentsWithDeps,
+  resolveStageMcpServers,
   resolveStageUsage,
   runCommandList,
   waitIfPausedBetweenSteps,
@@ -42,6 +44,8 @@ export async function runDevelopmentStage(ctx: StageContext): Promise<StageOutco
   const envFiles = collectEnvFiles(targetComponents);
   const model = spec.model ?? spec.config.agent.models.developer;
   const timeoutMs = (spec.timeoutSec ?? spec.config.agent.timeoutMin.development * 60) * 1000;
+  const mcpServers = resolveStageMcpServers(spec, "DEVELOPMENT");
+  const mcpHint = formatMcpToolsPromptHint(mcpServers);
 
   let sessionId: string | null = null;
   let allCommandResults: WorkerCommandResult[] = [];
@@ -56,7 +60,9 @@ export async function runDevelopmentStage(ctx: StageContext): Promise<StageOutco
       createdEnvPaths = envPaths;
       const contextText = await loadContextText(repoDir, spec.config.contextFiles, targetComponents);
       const basePrompt = spec.agentPrompt ?? "";
-      const fullPrompt = contextText ? `${basePrompt}\n\n${contextText}` : basePrompt;
+      const fullPrompt = [basePrompt, contextText, mcpHint]
+        .filter((s) => Boolean(s && s.trim().length > 0))
+        .join("\n\n");
 
       let devResult = await harness.run({
         runId: spec.runId,
@@ -68,6 +74,8 @@ export async function runDevelopmentStage(ctx: StageContext): Promise<StageOutco
         model,
         prompt: fullPrompt,
         llmProxyUrl: spec.llmProxyUrl,
+        mcpProxyUrl: spec.mcpProxyUrl,
+        mcpServers,
         runToken,
         providers: spec.config.agent.providers,
         timeoutMs,
@@ -126,6 +134,8 @@ export async function runDevelopmentStage(ctx: StageContext): Promise<StageOutco
             model,
             prompt: steerPrompt,
             llmProxyUrl: spec.llmProxyUrl,
+            mcpProxyUrl: spec.mcpProxyUrl,
+            mcpServers,
             runToken,
             providers: spec.config.agent.providers,
             sessionId,
@@ -218,6 +228,8 @@ export async function runDevelopmentStage(ctx: StageContext): Promise<StageOutco
             model,
             prompt: `Operator steering instruction(s):\n${midCheckSteers.join("\n")}\n\nApply these instructions and ensure checks pass.`,
             llmProxyUrl: spec.llmProxyUrl,
+            mcpProxyUrl: spec.mcpProxyUrl,
+            mcpServers,
             runToken,
             providers: spec.config.agent.providers,
             sessionId,
@@ -268,6 +280,8 @@ export async function runDevelopmentStage(ctx: StageContext): Promise<StageOutco
             model,
             prompt: `Operator steering instruction(s):\n${postCheckGate.steerMessages.join("\n")}\n\nApply these instructions now.`,
             llmProxyUrl: spec.llmProxyUrl,
+            mcpProxyUrl: spec.mcpProxyUrl,
+            mcpServers,
             runToken,
             providers: spec.config.agent.providers,
             sessionId,
@@ -316,6 +330,8 @@ export async function runDevelopmentStage(ctx: StageContext): Promise<StageOutco
           model,
           prompt: `The following check failed after your changes. Fix the root cause without disabling the check.\n\nCommand: ${failureCommand}\n\nOutput:\n${failureOutput ?? ""}${extraSteer}`,
           llmProxyUrl: spec.llmProxyUrl,
+          mcpProxyUrl: spec.mcpProxyUrl,
+          mcpServers,
           runToken,
           providers: spec.config.agent.providers,
           sessionId,

@@ -31,7 +31,7 @@ test.describe("Smoke navigation and dynamic project boards", () => {
     await expect(sidebar.getByRole("link", { name: /Read Punjabi/i })).toBeVisible();
     await expect(sidebar.getByRole("link", { name: "New", exact: true })).toBeVisible();
 
-    // Navigate explicitly to sdlc-ai board (node-monorepo preset)
+    // Navigate explicitly to sdlc-ai board and confirm seeded pipeline columns
     await sidebar.getByRole("link", { name: /SDLC-AI Platform/i }).click();
     await expect(page).toHaveURL(/\/projects\/sdlc-ai\/?$/);
     await expect(page.getByRole("heading", { level: 1, name: "SDLC-AI Platform" })).toBeVisible();
@@ -82,7 +82,7 @@ test.describe("Smoke navigation and dynamic project boards", () => {
     await expect(modelTrigger).toContainText("Free");
     await expect(modelTrigger).toContainText("deepseek-v4.1-flash-free");
 
-    // Switch to read-punjabi board (static-spa preset) and confirm columns change dynamically
+    // Switch to read-punjabi board and confirm columns change dynamically
     await sidebar.getByRole("link", { name: /Read Punjabi/i }).click();
     await expect(page).toHaveURL(/\/projects\/read-punjabi\/?$/);
     await expect(page.getByRole("heading", { level: 1, name: "Read Punjabi" })).toBeVisible();

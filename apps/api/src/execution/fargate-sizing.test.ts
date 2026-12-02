@@ -85,6 +85,7 @@ describe("buildRegisterTaskDefInput", () => {
 
     const worker = containers[1];
     assert.equal(worker?.essential, true);
+    assert.equal(worker?.linuxParameters?.initProcessEnabled, true);
     assert.deepEqual(worker?.command, ["/opt/sdlc-runtime/bin/bootstrap"]);
     assert.deepEqual(worker?.dependsOn, [{ containerName: "sdlc-runtime-init", condition: "SUCCESS" }]);
     assert.deepEqual(worker?.mountPoints, [

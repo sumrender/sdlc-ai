@@ -4,8 +4,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
+import { ProjectConfigV3Schema, type RunSpec } from "@sdlc-ai/shared";
 import { RunControlMonitor } from "./control.js";
 import { buildOpenCodeConfig, extractJsonBlock, normalizeModel, OpenCodeHarness } from "./harness/opencode.js";
+import { formatMcpToolsPromptHint, resolveStageMcpServers } from "./stages/common.js";
 
 describe("OpenCodeHarness", () => {
   it("normalizes model names, isolates OPENCODE_CONFIG without touching repo opencode.json, cleans sdlc agent file, and falls back when session resume fails", async () => {
@@ -101,6 +103,9 @@ describe("OpenCodeHarness", () => {
 
       // Agent markdown was written with read-only permissions during execution and cleaned up afterwards
       assert.match(invocations[0]!.agentMdDuringRun, /edit: deny/);
+      assert.match(invocations[0]!.agentMdDuringRun, /"git rev-parse\*": allow/);
+      assert.match(invocations[0]!.agentMdDuringRun, /"git branch --show-current": allow/);
+      assert.match(invocations[0]!.agentMdDuringRun, /"stat \*": allow/);
       assert.equal(fs.existsSync(path.join(repo, ".opencode")), false);
 
       // Repo opencode.json untouched & temp config cleaned up
@@ -473,5 +478,110 @@ describe("OpenCodeHarness", () => {
     } finally {
       fs.rmSync(repo, { recursive: true, force: true });
     }
+  });
+
+  it("emits remote and local stdio MCP config under mcp.servers and resolves stage env secrets", () => {
+    const emptyCfg = buildOpenCodeConfig("opencode/deepseek-v4.1-flash-free", "http://127.0.0.1:4000/llm", "tok-1");
+    assert.equal(emptyCfg.mcp, undefined);
+
+    const cfgWithMcp = buildOpenCodeConfig(
+      "opencode/deepseek-v4.1-flash-free",
+      "http://127.0.0.1:4000/llm",
+      "tok-run",
+      undefined,
+      "http://127.0.0.1:4000/internal/proxy/mcp/",
+      [
+        { type: "remote", id: "figma", name: "Figma MCP", timeoutMs: 45_000 },
+        {
+          type: "local",
+          id: "jira",
+          name: "Jira stdio",
+          command: ["npx", "-y", "@sooperset/mcp-atlassian"],
+          cwd: ".",
+          environment: { JIRA_API_TOKEN: "jira-sec-123" },
+          timeoutMs: 20_000,
+        },
+      ],
+    );
+    assert.deepEqual(cfgWithMcp.mcp, {
+      servers: {
+        figma: {
+          type: "remote",
+          url: "http://127.0.0.1:4000/internal/proxy/mcp/figma",
+          headers: { Authorization: "Bearer tok-run" },
+          oauth: false,
+          disabled: false,
+          timeout: { startup: 45_000, catalog: 45_000, execution: 45_000 },
+        },
+        jira: {
+          type: "local",
+          command: ["npx", "-y", "@sooperset/mcp-atlassian"],
+          cwd: ".",
+          environment: { JIRA_API_TOKEN: "jira-sec-123" },
+          disabled: false,
+          timeout: { startup: 20_000, catalog: 20_000, execution: 20_000 },
+        },
+      },
+    });
+
+    const projectConfig = ProjectConfigV3Schema.parse({
+      version: 3,
+      agent: {
+        mcpServers: [
+          {
+            type: "remote",
+            id: "figma-ro",
+            name: "Figma Read",
+            url: "https://mcp.figma.com/mcp",
+            stages: ["PLANNING", "AGENT_REVIEW"],
+          },
+          {
+            type: "local",
+            id: "jira-dev",
+            name: "Jira Dev",
+            command: ["npx", "-y", "@sooperset/mcp-atlassian"],
+            env: { JIRA_API_TOKEN: "${{ secrets.JIRA_API_TOKEN }}" },
+            stages: ["DEVELOPMENT"],
+          },
+          {
+            type: "remote",
+            id: "off-tools",
+            url: "https://mcp.example.com/off",
+            stages: ["PLANNING"],
+            enabled: false,
+          },
+        ],
+      },
+      components: [{ id: "app", name: "App" }],
+      pipeline: [{ id: "dev", name: "Dev", kind: "DEVELOPMENT" }],
+    });
+
+    const spec = {
+      config: projectConfig,
+      mcpProxyUrl: "http://host.docker.internal:3998/internal/proxy/mcp",
+      resolvedSecrets: { JIRA_API_TOKEN: "jira-resolved-tok" },
+    } as unknown as RunSpec;
+
+    const planningMcp = resolveStageMcpServers(spec, "PLANNING");
+    assert.deepEqual(
+      planningMcp.map((s) => s.id),
+      ["figma-ro"],
+    );
+    assert.match(formatMcpToolsPromptHint(planningMcp) ?? "", /`figma-ro` \(Figma Read\)/);
+    assert.equal(formatMcpToolsPromptHint([]), null);
+
+    const devMcp = resolveStageMcpServers(spec, "DEVELOPMENT");
+    assert.equal(devMcp.length, 1);
+    assert.equal(devMcp[0]?.type, "local");
+    if (devMcp[0]?.type === "local") {
+      assert.deepEqual(devMcp[0].environment, { JIRA_API_TOKEN: "jira-resolved-tok" });
+    }
+
+    const missingSecretSpec = {
+      config: projectConfig,
+      mcpProxyUrl: "http://host.docker.internal:3998/internal/proxy/mcp",
+      resolvedSecrets: {},
+    } as unknown as RunSpec;
+    assert.throws(() => resolveStageMcpServers(missingSecretSpec, "DEVELOPMENT"), /JIRA_API_TOKEN/);
   });
 });

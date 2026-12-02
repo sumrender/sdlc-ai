@@ -201,7 +201,13 @@ EOF
 chmod 0644 /etc/profile.d/99-sdlc-runtime.sh
 
 cd /workspace
-if [ "$#" -gt 0 ]; then
+if [ "$$" -eq 1 ] && [ -x "${RT_BIN}/tini" ]; then
+  if [ "$#" -gt 0 ]; then
+    exec "${RT_BIN}/tini" -s -- "$@"
+  else
+    exec "${RT_BIN}/tini" -s -- "${RT_ROOT}/internal/node" "${RT_ROOT}/worker-agent.mjs"
+  fi
+elif [ "$#" -gt 0 ]; then
   exec "$@"
 else
   exec "${RT_ROOT}/internal/node" "${RT_ROOT}/worker-agent.mjs"

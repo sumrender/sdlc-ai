@@ -4,7 +4,15 @@ import { loadContextText } from "../context.js";
 import { withEnvFiles } from "../env-files.js";
 import { commitAndPush, getChangedFiles } from "../git.js";
 import { runCommand } from "../shell.js";
-import { collectEnvFiles, resolveComponentsWithDeps, resolveStageUsage, type StageContext, type StageOutcome } from "./common.js";
+import {
+  collectEnvFiles,
+  formatMcpToolsPromptHint,
+  resolveComponentsWithDeps,
+  resolveStageMcpServers,
+  resolveStageUsage,
+  type StageContext,
+  type StageOutcome,
+} from "./common.js";
 
 const TEST_WRITER_ROLE_PROMPT = `
 You are the E2E test writer in an automated software delivery pipeline. You add exactly one focused end-to-end spec covering the Task's change.
@@ -89,11 +97,13 @@ export async function runTestWriterStage(ctx: StageContext): Promise<StageOutcom
   const timeoutMs = (spec.timeoutSec ?? spec.config.agent.timeoutMin.testWriter * 60) * 1000;
 
   let createdEnvPaths: readonly string[] = [];
+  const mcpServers = resolveStageMcpServers(spec, "TEST_WRITER");
+  const mcpHint = formatMcpToolsPromptHint(mcpServers);
   const runRes = await withEnvFiles(repoDir, envFiles, spec.resolvedSecrets, async (envPaths) => {
     createdEnvPaths = envPaths;
     const contextText = await loadContextText(repoDir, spec.config.contextFiles, targetComponents);
     const basePrompt = spec.agentPrompt ?? "";
-    const fullPrompt = contextText ? `${basePrompt}\n\n${contextText}` : basePrompt;
+    const fullPrompt = [basePrompt, contextText, mcpHint].filter((s) => Boolean(s && s.trim().length > 0)).join("\n\n");
 
     return harness.run({
       runId: spec.runId,
@@ -105,6 +115,8 @@ export async function runTestWriterStage(ctx: StageContext): Promise<StageOutcom
       model,
       prompt: fullPrompt,
       llmProxyUrl: spec.llmProxyUrl,
+      mcpProxyUrl: spec.mcpProxyUrl,
+      mcpServers,
       runToken,
       providers: spec.config.agent.providers,
       timeoutMs,

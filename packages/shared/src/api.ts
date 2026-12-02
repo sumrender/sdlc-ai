@@ -38,22 +38,7 @@ export const UpdateProjectSchema = z.object({
 export type UpdateProjectInput = z.output<typeof UpdateProjectSchema>;
 export type UpdateProjectInputRaw = z.input<typeof UpdateProjectSchema>;
 
-export const InspectRepoSchema = z.object({
-  owner: z.string().trim().min(1),
-  repo: z.string().trim().min(1),
-  branch: z.string().trim().min(1).optional(),
-  token: z.string().trim().min(1).optional(),
-  projectId: z.string().trim().min(1).optional(),
-});
-export type InspectRepoInput = z.infer<typeof InspectRepoSchema>;
-
-export const InspectRepoResultSchema = z.object({
-  detectedPresetId: z.string().nullable(),
-  suggestedConfig: ProjectConfigV3Schema,
-  filesSampled: z.array(z.string()),
-  notes: z.array(z.string()).default([]),
-});
-export type InspectRepoResult = z.infer<typeof InspectRepoResultSchema>;
+// TODO: Re-introduce repo auto-inspection schemas later once manual ProjectConfigV3 onboarding is solid.
 
 export const CreateTaskSchema = z
   .object({
@@ -234,10 +219,22 @@ export const DUPLICATE_TASK_ERROR_CODE = "DUPLICATE_TASK" as const;
 /** Accepts "123", "#123", or a full GitHub issue/PR URL; returns the number or null. */
 export function parseGitHubRef(ref: string): number | null {
   const trimmed = ref.trim();
-  const urlMatch = trimmed.match(/github\.com\/[^/]+\/[^/]+\/(?:issues|pull)\/(\d+)/i);
-  if (urlMatch) return Number(urlMatch[1]);
   const numMatch = trimmed.match(/^#?(\d+)$/);
   if (numMatch) return Number(numMatch[1]);
+
+  let url: URL;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    return null;
+  }
+
+  if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+  const host = url.hostname.toLowerCase();
+  if (host !== "github.com" && host !== "www.github.com") return null;
+
+  const pathMatch = url.pathname.match(/^\/[^/]+\/[^/]+\/(?:issues|pull)\/(\d+)(?:\/.*)?$/i);
+  if (pathMatch) return Number(pathMatch[1]);
   return null;
 }
 
@@ -265,7 +262,6 @@ export type DeleteProjectResult = z.infer<typeof DeleteProjectResultSchema>;
 /** REST and SSE paths, relative to the API origin. Shared so client and server never drift. */
 export const API_PATHS = {
   health: "/health",
-  presets: "/presets",
   models: "/models",
   modelsForProject: (projectId?: string, refresh?: boolean) => {
     const params = new URLSearchParams();
@@ -300,7 +296,7 @@ export const API_PATHS = {
     `/tasks/${encodeURIComponent(taskId)}/artifacts/${encodeURIComponent(artifactId)}/content`,
   projects: "/projects",
   testProjectConnection: "/projects/test-connection",
-  inspectRepo: "/projects/inspect-repo",
+  // TODO: Add a built-in Onboarding Agent later to inspect a repo and generate ProjectConfigV3 automatically.
   project: (projectId: string) => `/projects/${encodeURIComponent(projectId)}`,
   updateProject: (projectId: string) => `/projects/${encodeURIComponent(projectId)}`,
   deleteProject: (projectId: string) => `/projects/${encodeURIComponent(projectId)}`,
@@ -309,6 +305,8 @@ export const API_PATHS = {
   updateProjectSettings: (projectId: string) => `/projects/${encodeURIComponent(projectId)}/settings`,
   projectConfig: (projectId: string) => `/projects/${encodeURIComponent(projectId)}/config`,
   projectGitHubWorkflows: (projectId: string) => `/projects/${encodeURIComponent(projectId)}/github-workflows`,
+  testProjectMcpServer: (projectId: string, serverId: string) =>
+    `/projects/${encodeURIComponent(projectId)}/mcp-servers/${encodeURIComponent(serverId)}/test`,
   upsertProjectSecret: (projectId: string, name: string) =>
     `/projects/${encodeURIComponent(projectId)}/secrets/${encodeURIComponent(name)}`,
   deleteProjectSecret: (projectId: string, name: string) =>
@@ -334,6 +332,17 @@ export const SandboxImageStatusSchema = z.object({
   warning: z.string().nullable(),
 });
 export type SandboxImageStatus = z.infer<typeof SandboxImageStatusSchema>;
+
+export const McpServerTestResultSchema = z.object({
+  ok: z.boolean(),
+  serverName: z.string().nullable().default(null),
+  protocolVersion: z.string().nullable().default(null),
+  toolCount: z.number().int().nonnegative().default(0),
+  toolNames: z.array(z.string()).default([]),
+  latencyMs: z.number().int().nonnegative().default(0),
+  error: z.string().nullable().default(null),
+});
+export type McpServerTestResult = z.infer<typeof McpServerTestResultSchema>;
 
 export const ProjectSettingsSchema = z.object({
   project: ProjectDetailSchema,

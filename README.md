@@ -53,7 +53,7 @@ Worker runs execute in **any stock Linux Docker image** (`runtime.image`, defaul
 
 ## Project config, encrypted secrets & scoped proxies
 
-- Projects (`ProjectConfigV3` — VCS settings, runtime image/toolchains/sidecars, topological `components[]` DAG, `reviewers[]`, ordered `pipeline[]`, `deployTargets[]`) live in PostgreSQL and are managed in `/projects/new` and Project Settings. Each Task snapshots its project's config on Start so config edits never affect in-flight Tasks.
+- Projects (`ProjectConfigV3` — VCS settings, runtime image/toolchains/sidecars, topological `components[]` DAG, `reviewers[]`, ordered `pipeline[]`, `deployTargets[]`) live in PostgreSQL and are entered manually as generic `ProjectConfigV3` JSON in `/projects/new` (using the copyable coding-agent config generator prompt + schema reference) and Project Settings. Each Task snapshots its project's config on Start so config edits never affect in-flight Tasks. *(TODO: Add a built-in Onboarding Agent later to inspect a repository and generate `ProjectConfigV3` automatically.)*
 - Per-project credentials (`GITHUB_TOKEN`, deploy keys, and custom `${{ secrets.NAME }}` secrets) are AES-256-GCM encrypted in `project_secrets` using `SECRETS_ENCRYPTION_KEY`.
 - **No raw GitHub or LLM keys enter containers:** Workers authenticate to `/internal/*` with short-lived HS256 Run JWTs; `/internal/proxy/git` restricts pushes strictly to `refs/heads/<task.branchName>` (never `main` or during read-only stages), and `/internal/proxy/llm` injects upstream provider keys and streams responses.
 

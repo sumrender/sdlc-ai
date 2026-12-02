@@ -13,9 +13,14 @@ import {
   type Finding,
   type PlannerOutput,
   type ReviewOutput,
+  type StageKind,
 } from "./domain";
 
 export { FindingSchema, PlannerOutputSchema, ReviewOutputSchema, type Finding, type PlannerOutput, type ReviewOutput };
+
+export function stageNeedsRuntimeEnv(stageKind: StageKind): boolean {
+  return stageKind !== "PLANNING" && stageKind !== "AGENT_REVIEW";
+}
 
 export const RunSpecRepoSchema = z.object({
   owner: z.string().min(1),
@@ -23,6 +28,7 @@ export const RunSpecRepoSchema = z.object({
   defaultBranch: z.string().min(1),
   branchName: z.string().min(1).nullable().default(null),
   baseSha: z.string().optional(),
+  headSha: z.string().regex(/^[0-9a-f]{40}$/i).optional(),
 });
 export type RunSpecRepo = z.infer<typeof RunSpecRepoSchema>;
 
@@ -63,6 +69,7 @@ export const RunSpecSchema = z
     config: ProjectConfigV3Schema,
     gitProxyUrl: workerHttpUrlSchema,
     llmProxyUrl: workerHttpUrlSchema,
+    mcpProxyUrl: workerHttpUrlSchema.optional(),
     artifactUploadUrl: workerHttpUrlSchema,
     logUrl: workerHttpUrlSchema,
     completeUrl: workerHttpUrlSchema,

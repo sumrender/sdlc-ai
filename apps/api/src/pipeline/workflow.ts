@@ -17,6 +17,7 @@ import {
   retryAvailability,
   retryWithNewBranchAvailability,
   sendBackAvailability,
+  stageNeedsRuntimeEnv,
   steerAvailability,
   stopAvailability,
   type BoardTask,
@@ -26,6 +27,7 @@ import {
   type DeleteTaskResult,
   type Finding,
   type HumanReviewInput,
+  type McpStageKind,
   type PauseTaskInput,
   type ProjectConfigV3,
   type ResumeTaskInput,
@@ -81,7 +83,12 @@ import {
   GITHUB_CHECKS_REF_PREFIX,
   isControlPlaneTestRunRef,
 } from "./github-checks.js";
-import { renderPrDescription, renderVerificationComment } from "./pr-report.js";
+import {
+  formatPipelineVerificationSummary,
+  renderPrDescription,
+  renderVerificationComment,
+  type RecordedCheckSummary,
+} from "./pr-report.js";
 import {
   acquireTaskLock,
   buildTaskDetailDto,
@@ -109,6 +116,14 @@ import {
 
 const GLOBAL_START_LOCK_KEY = 424_242;
 const MAX_BUFFERED_LOG_BYTES = 2 * 1024 * 1024;
+
+/** Active tasks holding execution slots: executing stages (excl. TODO/DONE/DEPLOY) in RUNNING or PAUSED status. */
+function activeTasksCondition() {
+  return and(
+    notInArray(tasks.stageKind, ["TODO", "DONE", "DEPLOY"]),
+    inArray(tasks.status, ["RUNNING", "PAUSED"]),
+  );
+}
 
 const FORBIDDEN_WORKER_SECRET_NAMES = new Set([
   "GITHUB_TOKEN",
@@ -138,6 +153,17 @@ function extractProviderSecretNames(config: ProjectConfigV3): Set<string> {
     const match = trimmed.match(/^\$\{\{\s*secrets\.([A-Za-z_][A-Za-z0-9_]{0,63})\s*\}\}$/);
     out.add(match?.[1] ?? trimmed);
   }
+  for (const mcpServer of config.agent.mcpServers) {
+    if (mcpServer.type !== "remote") continue;
+    if (mcpServer.apiKeySecret) {
+      const trimmed = mcpServer.apiKeySecret.trim();
+      const match = trimmed.match(/^\$\{\{\s*secrets\.([A-Za-z_][A-Za-z0-9_]{0,63})\s*\}\}$/);
+      out.add(match?.[1] ?? trimmed);
+    }
+    for (const name of extractSecretRefs(mcpServer.headers)) {
+      out.add(name);
+    }
+  }
   for (const target of config.deployTargets) {
     for (const val of Object.values(target.config)) {
       if (!val) continue;
@@ -149,19 +175,41 @@ function extractProviderSecretNames(config: ProjectConfigV3): Set<string> {
   return out;
 }
 
+function stageToMcpStage(stageKind: StageConfig["kind"], runKind?: RunKind): McpStageKind | null {
+  switch (stageKind) {
+    case "PLANNING":
+      return "PLANNING";
+    case "DEVELOPMENT":
+      return "DEVELOPMENT";
+    case "AGENT_REVIEW":
+      return "AGENT_REVIEW";
+    case "VERIFY_COMPONENT":
+      return runKind === "TEST_WRITER" ? "TEST_WRITER" : null;
+    case "COMMAND_GATE":
+    case "GITHUB_CHECKS":
+    case "HUMAN_REVIEW":
+    case "DEPLOY":
+      return null;
+  }
+}
+
 /**
  * Filters decrypted project secrets so workers ONLY receive non-GitHub,
- * non-LLM, non-deploy secrets explicitly referenced by runtime/component/commandGate config.
+ * non-LLM, non-deploy, non-remote-MCP secrets explicitly referenced by
+ * runtime/component/commandGate or active-stage local stdio MCP config.
  */
 export function buildWorkerResolvedSecrets(
   config: ProjectConfigV3,
   stage: StageConfig,
   decryptedSecrets: Record<string, string>,
+  runKind?: RunKind,
 ): Record<string, string> {
   const refs = new Set<string>();
   for (const name of extractSecretRefs(config.runtime.env)) refs.add(name);
   for (const name of extractSecretRefs(config.runtime.globalSetup)) refs.add(name);
-  for (const name of extractSecretRefs(config.runtime.sidecars)) refs.add(name);
+  if (stageNeedsRuntimeEnv(stage.kind)) {
+    for (const name of extractSecretRefs(config.runtime.sidecars)) refs.add(name);
+  }
   for (const comp of config.components) {
     for (const name of extractSecretRefs(comp.setup)) refs.add(name);
     for (const name of extractSecretRefs(comp.checks)) refs.add(name);
@@ -173,6 +221,16 @@ export function buildWorkerResolvedSecrets(
   }
   if (stage.kind === "COMMAND_GATE") {
     for (const name of extractSecretRefs(stage.commands)) refs.add(name);
+  }
+  const activeMcpStage = stageToMcpStage(stage.kind, runKind);
+  if (activeMcpStage) {
+    for (const srv of config.agent.mcpServers) {
+      if (srv.type === "local" && srv.enabled && srv.stages.includes(activeMcpStage)) {
+        for (const name of extractSecretRefs(srv.env)) {
+          refs.add(name);
+        }
+      }
+    }
   }
 
   const forbidden = new Set(FORBIDDEN_WORKER_SECRET_NAMES);
@@ -738,7 +796,24 @@ export class WorkflowService {
     await this.deps.bus.emit(
       task.id,
       "AGENT_RUN_COMPLETED",
-      { agentRunId: run.id, agent: runKind, status: payload.status },
+      {
+        agentRunId: run.id,
+        agent: runKind,
+        status: payload.status,
+        ...(runKind === "DEVELOPER"
+          ? {
+              commitSha: payload.commitSha ?? null,
+              commandResults: payload.commandResults.map((c) => ({
+                name: c.name,
+                command: c.command,
+                passed: c.passed,
+                exitCode: c.exitCode,
+                durationMs: c.durationMs,
+                optional: c.optional ?? false,
+              })),
+            }
+          : {}),
+      },
       task.projectId,
     );
 
@@ -2638,6 +2713,7 @@ export class WorkflowService {
     if (!claimed) return;
     const activeTask = claimed.fresh;
     const attempt = claimed.attempt;
+    const headSha = await this.loadLatestDevCommitSha(activeTask.id);
 
     const spec = this.assembleRunSpec({
       runId,
@@ -2652,6 +2728,7 @@ export class WorkflowService {
       reviewerId: null,
       verifyComponentId: stage.componentId,
       model: null,
+      headSha,
     });
     this.activeRunSpecs.set(runId, spec);
 
@@ -2699,7 +2776,7 @@ export class WorkflowService {
         stageKind: stage.kind,
         image: config.runtime.image?.trim() || runtime.sandboxImage || env.SANDBOX_IMAGE,
         resources: config.runtime.resources,
-        sidecars: config.runtime.sidecars,
+        sidecars: stageNeedsRuntimeEnv(stage.kind) ? config.runtime.sidecars : [],
         env: config.runtime.env,
         resolvedSecrets: spec.resolvedSecrets,
         runSpecUrl: `${this.deps.workerControlPlaneUrl}/internal/runs/${runId}/spec`,
@@ -2750,6 +2827,24 @@ export class WorkflowService {
     }
   }
 
+  private async loadLatestDevCommitSha(taskId: string): Promise<string | undefined> {
+    const devEvents = await this.deps.db
+      .select()
+      .from(events)
+      .where(and(eq(events.taskId, taskId), eq(events.type, "AGENT_RUN_COMPLETED")))
+      .orderBy(desc(events.createdAt));
+
+    for (const evt of devEvents) {
+      const payload = evt.payload;
+      if (payload.agent !== "DEVELOPER") continue;
+      if (typeof payload.commitSha === "string" && /^[0-9a-f]{40}$/i.test(payload.commitSha)) {
+        return payload.commitSha;
+      }
+      break;
+    }
+    return undefined;
+  }
+
   private assembleRunSpec(input: {
     runId: string;
     runKind: RunKind;
@@ -2763,6 +2858,7 @@ export class WorkflowService {
     reviewerId: string | null;
     verifyComponentId: string | null;
     model: string | null;
+    headSha?: string;
   }): RunSpec {
     const base = this.deps.workerControlPlaneUrl;
     const { owner, repo, defaultBranch } = input.runtime.project;
@@ -2781,6 +2877,7 @@ export class WorkflowService {
         repo,
         defaultBranch,
         branchName: input.task.branchName,
+        ...(input.headSha ? { headSha: input.headSha } : {}),
       },
       task: {
         title: input.task.title,
@@ -2793,13 +2890,14 @@ export class WorkflowService {
       config: input.config,
       gitProxyUrl: `${base}/internal/proxy/git/${input.task.projectId}/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}.git`,
       llmProxyUrl: `${base}/internal/proxy/llm`,
+      mcpProxyUrl: `${base}/internal/proxy/mcp`,
       artifactUploadUrl: `${base}/internal/runs/${input.runId}/artifacts`,
       logUrl: `${base}/internal/runs/${input.runId}/logs`,
       completeUrl: `${base}/internal/runs/${input.runId}/complete`,
       controlUrl: `${base}/internal/runs/${input.runId}/control`,
       stateUrl: `${base}/internal/runs/${input.runId}/state`,
       agentPrompt: input.agentPrompt,
-      resolvedSecrets: buildWorkerResolvedSecrets(input.config, input.stage, input.runtime.secrets),
+      resolvedSecrets: buildWorkerResolvedSecrets(input.config, input.stage, input.runtime.secrets, input.runKind),
       componentIds: input.config.components.map((c) => c.id),
       commandGateCommands: input.stage.kind === "COMMAND_GATE" ? input.stage.commands : [],
       verifyComponentId: input.verifyComponentId,
@@ -2861,10 +2959,60 @@ export class WorkflowService {
         reviewer ? `Reviewer: ${reviewer.name} (${reviewer.id})` : `Reviewer: ${reviewerId ?? "reviewer"}`,
       ];
       if (task.plan) sections.push(`## Plan\n${task.plan}`);
+      const verificationSummary = await this.loadPipelineVerificationSummary(task.id);
+      if (verificationSummary) sections.push(verificationSummary);
       return sections.join("\n\n");
     }
 
     return null;
+  }
+
+  private async loadPipelineVerificationSummary(taskId: string): Promise<string | null> {
+    const devEvents = await this.deps.db
+      .select()
+      .from(events)
+      .where(and(eq(events.taskId, taskId), eq(events.type, "AGENT_RUN_COMPLETED")))
+      .orderBy(desc(events.createdAt));
+
+    let devChecks: RecordedCheckSummary[] = [];
+    for (const evt of devEvents) {
+      const payload = evt.payload;
+      if (payload.agent !== "DEVELOPER" || !Array.isArray(payload.commandResults)) continue;
+      devChecks = payload.commandResults.flatMap((item): RecordedCheckSummary[] => {
+        if (typeof item !== "object" || item === null) return [];
+        const rec = item as Record<string, unknown>;
+        if (typeof rec.command !== "string" || typeof rec.passed !== "boolean" || typeof rec.exitCode !== "number") {
+          return [];
+        }
+        return [
+          {
+            name: typeof rec.name === "string" ? rec.name : rec.command,
+            command: rec.command,
+            passed: rec.passed,
+            exitCode: rec.exitCode,
+            durationMs: typeof rec.durationMs === "number" ? rec.durationMs : null,
+            optional: typeof rec.optional === "boolean" ? rec.optional : false,
+          },
+        ];
+      });
+      break;
+    }
+
+    const allTestRuns = await this.deps.db
+      .select()
+      .from(testRuns)
+      .where(and(eq(testRuns.taskId, taskId), inArray(testRuns.status, ["COMPLETED", "FAILED"])))
+      .orderBy(desc(testRuns.createdAt));
+
+    const latestByKey = new Map<string, TestRunRow>();
+    for (const run of allTestRuns) {
+      const key = `${run.stageId}:${run.componentId ?? ""}`;
+      if (!latestByKey.has(key)) {
+        latestByKey.set(key, run);
+      }
+    }
+
+    return formatPipelineVerificationSummary(devChecks, [...latestByKey.values()]);
   }
 
   private async resolveChangedFiles(task: TaskRow, runtime: ProjectRuntime): Promise<string[] | null> {
@@ -3112,10 +3260,7 @@ export class WorkflowService {
   }
 
   async activeTasks(projectId?: string): Promise<TaskRow[]> {
-    const baseCond = and(
-      notInArray(tasks.stageKind, ["TODO", "DONE", "DEPLOY"]),
-      notInArray(tasks.status, ["FAILED", "COMPLETED"]),
-    );
+    const baseCond = activeTasksCondition();
     const cond = projectId ? and(eq(tasks.projectId, projectId), baseCond) : baseCond;
     return this.deps.db.select().from(tasks).where(cond).orderBy(asc(tasks.createdAt));
   }
@@ -3147,10 +3292,7 @@ export class WorkflowService {
         throw new HttpError(409, `Project "${project.name}" is archived. Restore it before starting tasks.`);
       }
 
-      const activeFilter = and(
-        notInArray(tasks.stageKind, ["TODO", "DONE", "DEPLOY"]),
-        notInArray(tasks.status, ["FAILED", "COMPLETED"]),
-      );
+      const activeFilter = activeTasksCondition();
 
       const projectActive = await tx
         .select({ id: tasks.id })

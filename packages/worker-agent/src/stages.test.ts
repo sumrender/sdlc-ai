@@ -4,11 +4,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
-import { CommandSpecSchema, PRESETS_BY_ID, ProjectConfigV3Schema, RunSpecSchema } from "@sdlc-ai/shared";
+import { CommandSpecSchema, ProjectConfigV3Schema, RunSpecSchema } from "@sdlc-ai/shared";
 import { RunControlMonitor } from "./control.js";
 import type { AgentHarness } from "./harness/types.js";
 import { runAgentReviewStage } from "./stages/agent-review.js";
-import { resolveComponentsWithDeps, runCommandList } from "./stages/common.js";
+import { resolveComponentsWithDeps, resolveVerifyComponents, runCommandList } from "./stages/common.js";
 import { runDevelopmentStage } from "./stages/development.js";
 
 function initGitRepo(): string {
@@ -43,6 +43,51 @@ describe("stages and dependency ordering", () => {
     assert.deepEqual(
       resolveComponentsWithDeps(config, ["api"]).map((c) => c.id),
       ["shared", "api"],
+    );
+  });
+
+  it("resolves verify setup components according to includeDependencySetup and setupComponents overrides", () => {
+    const config = ProjectConfigV3Schema.parse({
+      version: 3,
+      components: [
+        { id: "shared", name: "Shared" },
+        { id: "backend", name: "Backend", dependsOn: ["shared"] },
+        {
+          id: "fe-default",
+          name: "FE Default",
+          dependsOn: ["backend"],
+          verify: { tests: [{ name: "e2e", command: "true" }] },
+        },
+        {
+          id: "fe-mocked",
+          name: "FE Mocked",
+          dependsOn: ["backend"],
+          verify: { includeDependencySetup: false, tests: [{ name: "e2e", command: "true" }] },
+        },
+        {
+          id: "fe-explicit",
+          name: "FE Explicit",
+          dependsOn: ["backend"],
+          verify: { setupComponents: ["shared"], tests: [{ name: "e2e", command: "true" }] },
+        },
+      ],
+      pipeline: [
+        { id: "plan", kind: "PLANNING", name: "Plan" },
+        { id: "dev", kind: "DEVELOPMENT", name: "Dev" },
+      ],
+    });
+
+    assert.deepEqual(
+      resolveVerifyComponents(config, "fe-default").map((c) => c.id),
+      ["shared", "backend", "fe-default"],
+    );
+    assert.deepEqual(
+      resolveVerifyComponents(config, "fe-mocked").map((c) => c.id),
+      ["fe-mocked"],
+    );
+    assert.deepEqual(
+      resolveVerifyComponents(config, "fe-explicit").map((c) => c.id),
+      ["shared", "fe-explicit"],
     );
   });
 
@@ -84,7 +129,17 @@ describe("stages and dependency ordering", () => {
   it("fails DEVELOPMENT when harness exits non-zero even on an existing PR (REJECT loop) and cancels cleanly on abort", async () => {
     const repo = initGitRepo();
     try {
-      const baseCfg = PRESETS_BY_ID["node-monorepo"]!.config;
+      const baseCfg = ProjectConfigV3Schema.parse({
+        version: 3,
+        components: [{ id: "web", name: "Web", dir: "apps/web", paths: ["apps/web/**"] }],
+        reviewers: [{ id: "security", name: "Security", preset: "security", checklist: ["Check auth"], appliesTo: "all" }],
+        pipeline: [
+          { id: "planning", name: "Planning", kind: "PLANNING" },
+          { id: "development", name: "Development", kind: "DEVELOPMENT" },
+          { id: "agent-review", name: "Agent Review", kind: "AGENT_REVIEW", reviewerIds: ["security"] },
+          { id: "human-review", name: "Human Review", kind: "HUMAN_REVIEW" },
+        ],
+      });
       const spec = RunSpecSchema.parse({
         runId: "run-dev-fail",
         runKind: "DEVELOPER",
@@ -164,6 +219,33 @@ describe("stages and dependency ordering", () => {
       });
       assert.equal(runCalls, 1);
       assert.equal(cancelOutcome.status, "CANCELLED");
+
+      // Reviewer role prompt explicitly documents read-only inspection tools and forbids running builds/tests
+      let capturedRolePrompt = "";
+      let capturedPrompt = "";
+      const inspectHarness: AgentHarness = {
+        async run(opts) {
+          capturedRolePrompt = opts.agentRolePrompt;
+          capturedPrompt = opts.prompt;
+          return { text: '```json\n{"verdict":"PASS","findings":[]}\n```', sessionId: null, exitCode: 0, timedOut: false };
+        },
+      };
+      const passOutcome = await runAgentReviewStage({
+        spec: {
+          ...reviewSpec,
+          agentPrompt: "## Completed Pipeline Verification\n\n- pnpm build passed",
+        },
+        runToken: "tok",
+        repoDir: repo,
+        harness: inspectHarness,
+        log: () => undefined,
+        signal: new AbortController().signal,
+      });
+      assert.equal(passOutcome.status, "COMPLETED");
+      assert.match(capturedRolePrompt, /git rev-parse/);
+      assert.match(capturedRolePrompt, /Do NOT attempt to run builds, typecheckers, linters, package managers, or test suites/);
+      assert.match(capturedRolePrompt, /Completed Pipeline Verification/);
+      assert.match(capturedPrompt, /## Completed Pipeline Verification/);
     } finally {
       fs.rmSync(repo, { recursive: true, force: true });
     }

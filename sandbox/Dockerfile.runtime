@@ -1,7 +1,7 @@
 FROM node:22-alpine AS builder
 
 ARG MISE_VERSION=2026.11.14
-RUN apk add --no-cache bash curl
+RUN apk add --no-cache bash curl tini
 
 RUN set -eu; \
   ARCH="$(uname -m)"; \
@@ -18,6 +18,8 @@ RUN set -eu; \
   chmod 0755 /opt/sdlc-runtime/internal/node; \
   cp -L /bin/bash /opt/sdlc-runtime/bin/bash; \
   chmod 0755 /opt/sdlc-runtime/bin/bash; \
+  cp -L /sbin/tini /opt/sdlc-runtime/bin/tini; \
+  chmod 0755 /opt/sdlc-runtime/bin/tini; \
   cp -L "/lib/ld-musl-${ARCH}.so.1" "/opt/sdlc-runtime/musl/ld-musl-${ARCH}.so.1"; \
   chmod 0755 "/opt/sdlc-runtime/musl/ld-musl-${ARCH}.so.1"; \
   for lib in libstdc++.so.6 libgcc_s.so.1 libreadline.so.8 libncursesw.so.6; do \
@@ -34,7 +36,7 @@ RUN set -eu; \
   chmod 0755 /opt/sdlc-runtime/bin/bootstrap /opt/sdlc-runtime/bin/opencode; \
   head -c 4 /opt/sdlc-runtime/bin/opencode | od -An -c | grep -q 'E   L   F' \
     || { echo "FATAL: /opt/sdlc-runtime/bin/opencode is not an ELF binary; wrapper scripts break 'opencode run'" >&2; exit 1; }; \
-  for bin in /opt/sdlc-runtime/bin/opencode /opt/sdlc-runtime/internal/node /opt/sdlc-runtime/bin/bash; do \
+  for bin in /opt/sdlc-runtime/bin/opencode /opt/sdlc-runtime/internal/node /opt/sdlc-runtime/bin/bash /opt/sdlc-runtime/bin/tini; do \
     for dep in $(ldd "$bin" | awk '/=>/ {print $1}'); do \
       case "$dep" in \
         libc.musl-*.so.1) \
@@ -49,6 +51,7 @@ RUN set -eu; \
   /opt/sdlc-runtime/bin/opencode --version; \
   /opt/sdlc-runtime/bin/mise --version; \
   /opt/sdlc-runtime/bin/bash --version; \
+  /opt/sdlc-runtime/bin/tini --version; \
   /opt/sdlc-runtime/internal/node /opt/sdlc-runtime/worker-agent.mjs --version; \
   chmod -R a+rX /opt/sdlc-runtime
 

@@ -162,7 +162,7 @@ pnpm db:up && E2E_START_SERVER=true pnpm test:e2e
 
 ## 6. Troubleshooting
 
-- **`401 Unauthorized` on GitHub / `Inspect Repo`:** Ensure the `GITHUB_TOKEN` saved in the project's Secrets (or passed when inspecting) is valid and has `repo` scope (`gh auth token` prints your active CLI token if logged in with `gh`).
+- **`401 Unauthorized` on GitHub:** Ensure the `GITHUB_TOKEN` saved in the project's Secrets is valid and has `repo` scope (`gh auth token` prints your active CLI token if logged in with `gh`).
 - **`401 provider.auth` / LLM failure in `PLANNING` or `DEVELOPMENT`:** Confirm your `.env` (or per-project secret) has an active key for the provider matching `agent.models` (`provider/model`).
 - **Docker container cannot reach API:** Confirm API is running on `PORT=3998` (`curl http://127.0.0.1:3998/api/health`) and Docker Desktop allows `host.docker.internal`.
 - **Stale Postgres lock / messy dev state:** Run `./kill-sdlc.sh --wipe-db && ./start-sdlc.sh --seed` for a clean database.

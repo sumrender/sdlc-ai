@@ -4,10 +4,8 @@ import { bus, type EventBus } from "../events/bus.js";
 import { createExecutionContext } from "../execution/factory.js";
 import { resolveRunTokenSecret, type RunTokenSecret } from "../execution/run-tokens.js";
 import { FakeExecutionPlane } from "../fakes/index.js";
-import type { InspectOctokitClient } from "../integrations/repo-inspector.js";
 import { ProjectRegistry } from "../integrations/project-registry.js";
 import type { ArtifactStore, ExecutionPlane } from "../ports.js";
-import { Octokit } from "octokit";
 
 export interface Deps {
   db: Db;
@@ -17,7 +15,6 @@ export interface Deps {
   registry: ProjectRegistry;
   runTokenSecret: RunTokenSecret;
   workerControlPlaneUrl: string;
-  createInspectClient?: (token?: string) => InspectOctokitClient;
 }
 
 export const TIMEOUTS = {
@@ -47,10 +44,6 @@ export function createDeps(overrides: Partial<Deps> = {}): Deps {
   const runTokenSecret =
     overrides.runTokenSecret ?? resolveRunTokenSecret(env.RUN_TOKEN_SECRET, env.SECRETS_ENCRYPTION_KEY);
 
-  const createInspectClient =
-    overrides.createInspectClient ??
-    ((token?: string): InspectOctokitClient => new Octokit(token ? { auth: token } : undefined));
-
   return {
     db: resolvedDb,
     executionPlane: context.executionPlane,
@@ -59,6 +52,5 @@ export function createDeps(overrides: Partial<Deps> = {}): Deps {
     registry,
     runTokenSecret,
     workerControlPlaneUrl: context.workerControlPlaneUrl,
-    createInspectClient,
   };
 }

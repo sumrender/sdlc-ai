@@ -119,6 +119,55 @@ export function renderPrDescription(input: PrDescriptionInput): string {
   return lines.join("\n").trim();
 }
 
+export interface RecordedCheckSummary {
+  name: string;
+  command: string;
+  passed: boolean;
+  exitCode: number;
+  durationMs?: number | null;
+  optional?: boolean;
+}
+
+export function formatPipelineVerificationSummary(
+  devChecks: readonly RecordedCheckSummary[],
+  verifyRuns: readonly TestRunRow[],
+): string | null {
+  if (devChecks.length === 0 && verifyRuns.length === 0) return null;
+
+  const lines: string[] = ["## Completed Pipeline Verification", ""];
+
+  if (devChecks.length > 0) {
+    lines.push("### Development Checks", "");
+    lines.push("| Check | Command | Exit | Duration | Result |");
+    lines.push("| --- | --- | --- | --- | --- |");
+    for (const cmd of devChecks) {
+      const dur = cmd.durationMs != null ? `${(cmd.durationMs / 1000).toFixed(1)}s` : "—";
+      const res = cmd.passed ? "PASS" : cmd.optional ? "WARN (optional)" : "FAIL";
+      lines.push(`| ${escapeCell(cmd.name)} | \`${escapeCell(cmd.command)}\` | ${cmd.exitCode} | ${dur} | ${res} |`);
+    }
+    lines.push("");
+  }
+
+  if (verifyRuns.length > 0) {
+    lines.push("### Verification & Command Gate Stages", "");
+    lines.push("| Stage | Component | Status | Counts | Exit | Duration |");
+    lines.push("| --- | --- | --- | --- | --- | --- |");
+    for (const run of verifyRuns) {
+      const counts: string[] = [];
+      if (run.passed != null) counts.push(`${run.passed} passed`);
+      if (run.failed != null) counts.push(`${run.failed} failed`);
+      if (run.skipped != null) counts.push(`${run.skipped} skipped`);
+      const dur = run.durationMs != null ? `${(run.durationMs / 1000).toFixed(1)}s` : "—";
+      lines.push(
+        `| \`${escapeCell(run.stageId)}\` | ${run.componentId ? `\`${escapeCell(run.componentId)}\`` : "—"} | ${escapeCell(run.status)} | ${counts.length > 0 ? counts.join(", ") : "—"} | ${run.exitCode ?? "—"} | ${dur} |`,
+      );
+    }
+    lines.push("");
+  }
+
+  return lines.join("\n").trim();
+}
+
 function escapeCell(val: string): string {
   return val.replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
 }

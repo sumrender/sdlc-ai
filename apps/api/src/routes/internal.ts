@@ -24,6 +24,14 @@ import {
 } from "../execution/run-tokens.js";
 import type { ArtifactStore } from "../ports.js";
 import { tapLlmUsageStream, type ProxyUsageDelta } from "./llm-usage-tap.js";
+import {
+  filterMcpToolsListPayload,
+  inspectMcpJsonRpcBody,
+  isMcpToolAllowed,
+  isStageAllowedForMcp,
+  joinMcpUpstreamUrl,
+  type ResolvedMcpServer,
+} from "./mcp-proxy.js";
 
 const DEFAULT_MAX_GIT_RECEIVE_PACK_BYTES = 32 * 1024 * 1024; // 32 MiB
 
@@ -66,6 +74,11 @@ export interface InternalRouterDeps {
   onProxyUsage?(runId: string, delta: ProxyUsageDelta): Promise<void>;
   getProjectGitTarget(projectId: string): Promise<ProjectGitTarget | null>;
   resolveLlmProvider(projectId: string, provider: string): Promise<ResolvedLlmProvider | null>;
+  resolveMcpServer?(
+    projectId: string,
+    serverId: string,
+    configOverride?: ProjectConfigV3,
+  ): Promise<ResolvedMcpServer | null>;
   fetch?: typeof fetch;
   maxGitReceivePackBytes?: number;
 }
@@ -1046,6 +1059,193 @@ export function createInternalRouter(deps: InternalRouterDeps): Hono {
 
   router.all("/internal/proxy/llm/:provider", handleLlmProxy);
   router.all("/internal/proxy/llm/:provider/*", handleLlmProxy);
+
+  // ---- ALL /internal/proxy/mcp/:serverId/* ----------------------------------
+  const handleMcpProxy = async (c: Context): Promise<Response> => {
+    const serverId = c.req.param("serverId") ?? "";
+    if (!serverId || /[\s/\\.\0]/.test(serverId)) {
+      return c.json({ error: "Invalid MCP server id" }, 400);
+    }
+
+    const method = c.req.method.toUpperCase();
+    if (method !== "POST" && method !== "GET" && method !== "DELETE") {
+      return c.json({ error: `Unsupported HTTP method "${method}" for MCP proxy` }, 405);
+    }
+
+    const runJwt = extractBearerToken(c.req.header("authorization"));
+    if (!runJwt) {
+      return c.json({ error: "Missing MCP proxy run token" }, 401);
+    }
+
+    let claims: RunTokenClaims;
+    try {
+      claims = verifyRunToken(runJwt, deps.runTokenSecret);
+    } catch (err) {
+      return c.json({ error: err instanceof RunTokenError ? err.message : "Invalid run token" }, 401);
+    }
+
+    if (!claims.scopes.includes("mcp")) {
+      return c.json({ error: "Run token lacks mcp scope" }, 403);
+    }
+
+    const runSpec = await deps.getRunSpec(claims.runId);
+    if (!runSpec || runSpec.projectId !== claims.projectId) {
+      return c.json({ error: "Run is not active" }, 403);
+    }
+
+    const reqUrl = new URL(c.req.url);
+    const prefixMatch = reqUrl.pathname.match(/^\/internal\/proxy\/mcp\/[^/]+(\/.*)?$/);
+    const subPath = prefixMatch?.[1] ?? "";
+    const segments = subPath === "" ? [] : parseSafeSubPathSegments(subPath);
+    if (!segments) {
+      return c.json({ error: "Forbidden MCP proxy path" }, 403);
+    }
+
+    if (!deps.resolveMcpServer) {
+      return c.json({ error: "MCP proxy resolver is not configured" }, 404);
+    }
+
+    let resolved: ResolvedMcpServer | null;
+    try {
+      resolved = await deps.resolveMcpServer(claims.projectId, serverId, runSpec.config);
+    } catch (err) {
+      if (err instanceof HttpError) {
+        return jsonWithStatus({ error: err.message }, err.status);
+      }
+      throw err;
+    }
+
+    if (!resolved) {
+      return c.json({ error: `MCP server "${serverId}" is not configured` }, 404);
+    }
+
+    if (!isStageAllowedForMcp(resolved, runSpec)) {
+      return c.json({ error: `MCP server "${serverId}" is disabled for stage "${runSpec.stageKind}"` }, 403);
+    }
+
+    let upstreamUrl: string;
+    try {
+      upstreamUrl = joinMcpUpstreamUrl(resolved.url, segments, reqUrl.search);
+    } catch (err) {
+      if (err instanceof HttpError) {
+        return jsonWithStatus({ error: err.message }, err.status);
+      }
+      throw err;
+    }
+
+    const upstreamHeaders = new Headers();
+    const passthroughHeaders = [
+      "content-type",
+      "accept",
+      "mcp-session-id",
+      "mcp-protocol-version",
+      "last-event-id",
+      "user-agent",
+    ];
+    for (const name of passthroughHeaders) {
+      const val = c.req.header(name);
+      if (val) upstreamHeaders.set(name, val);
+    }
+    for (const [k, v] of Object.entries(resolved.headers)) {
+      upstreamHeaders.set(k, v);
+    }
+
+    let bodyBytes: Buffer | undefined;
+    let bodyArray: Uint8Array<ArrayBuffer> | undefined;
+    let inspected = {
+      toolCalls: [] as Array<{ id: string | number | null; toolName: string }>,
+      hasToolsList: false,
+      toolsListIds: [] as Array<string | number>,
+    };
+
+    if (method === "POST") {
+      try {
+        bodyBytes = await readBodyWithLimit(c.req.raw, maxReceivePackBytes);
+      } catch (err) {
+        if (err instanceof HttpError) {
+          return jsonWithStatus({ error: err.message }, err.status);
+        }
+        throw err;
+      }
+      inspected = inspectMcpJsonRpcBody(bodyBytes);
+
+      if (resolved.allowedTools && resolved.allowedTools.length > 0) {
+        for (const call of inspected.toolCalls) {
+          if (!isMcpToolAllowed(call.toolName, resolved.allowedTools)) {
+            return c.json(
+              {
+                jsonrpc: "2.0",
+                id: call.id,
+                error: {
+                  code: -32602,
+                  message: `Tool "${call.toolName}" is not allowed by project MCP policy`,
+                },
+              },
+              403,
+            );
+          }
+        }
+      }
+      bodyArray = new Uint8Array(bodyBytes);
+    }
+
+    const allSecrets = [...resolved.secretsToRedact, runJwt];
+    const emitToolAuditLogs = (status: number) => {
+      if (inspected.toolCalls.length === 0) return;
+      const at = new Date().toISOString();
+      const entries = inspected.toolCalls.map((call, idx) => ({
+        seq: idx,
+        stream: "system" as const,
+        line: `[mcp] ${serverId} -> ${call.toolName || "(unknown)"} (${status})`,
+        at,
+      }));
+      void deps.onLogs(claims.runId, { runId: claims.runId, entries }).catch(() => undefined);
+    };
+
+    try {
+      const upstreamRes = await fetchFn(upstreamUrl, {
+        method,
+        headers: upstreamHeaders,
+        body: bodyArray,
+        redirect: "error",
+        signal: c.req.raw.signal,
+      });
+
+      emitToolAuditLogs(upstreamRes.status);
+      const respHeaders = buildSafeResponseHeaders(upstreamRes.headers);
+
+      if (
+        resolved.allowedTools &&
+        resolved.allowedTools.length > 0 &&
+        inspected.hasToolsList &&
+        upstreamRes.ok &&
+        upstreamRes.body
+      ) {
+        const rawText = await upstreamRes.text();
+        const filteredText = filterMcpToolsListPayload(
+          rawText,
+          upstreamRes.headers.get("content-type") ?? "",
+          resolved.allowedTools,
+          inspected.toolsListIds,
+        );
+        return new Response(redactSecrets(filteredText, allSecrets), {
+          status: upstreamRes.status,
+          headers: respHeaders,
+        });
+      }
+
+      return new Response(wrapSafeResponseStream(upstreamRes.body, allSecrets), {
+        status: upstreamRes.status,
+        headers: respHeaders,
+      });
+    } catch (err) {
+      const safeErr = redactSecrets(err instanceof Error ? err.message : String(err), allSecrets);
+      return c.json({ error: `MCP upstream error: ${safeErr}` }, 502);
+    }
+  };
+
+  router.all("/internal/proxy/mcp/:serverId", handleMcpProxy);
+  router.all("/internal/proxy/mcp/:serverId/*", handleMcpProxy);
 
   return router;
 }
