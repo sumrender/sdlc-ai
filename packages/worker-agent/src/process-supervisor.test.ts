@@ -9,10 +9,23 @@ import { withSupervisedProcesses } from "./process-supervisor.js";
 function isPidAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
-    return true;
   } catch {
     return false;
   }
+  // kill(pid, 0) still succeeds for zombie processes (fully exited, awaiting reaping).
+  // Containers whose PID 1 does not reap reparented descendants leave them as zombies,
+  // so inspect /proc on Linux and treat those as dead: they are no longer running.
+  if (process.platform === "linux") {
+    try {
+      const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+      const state = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0];
+      if (state === "Z" || state === "X" || state === "x") return false;
+    } catch {
+      // The process vanished between the signal probe and the /proc read.
+      return false;
+    }
+  }
+  return true;
 }
 
 describe("withSupervisedProcesses", () => {

@@ -84,7 +84,10 @@ test.describe("Project onboarding, config validation, secrets, and deletion", ()
     await expect(page.getByRole("heading", { level: 1, name: "Settings" })).toBeVisible();
 
     await expect(page.getByText("5 stages")).toBeVisible();
-    await expect(page.getByText("3 configured")).toBeVisible();
+    const componentsSection = page
+      .locator("section")
+      .filter({ has: page.getByRole("heading", { name: "Components", exact: true }) });
+    await expect(componentsSection.getByText("3 configured")).toBeVisible();
     await expect(page.getByRole("cell", { name: "GITHUB_TOKEN" })).toBeVisible();
     await expect(page.getByRole("cell", { name: "••••9876" })).toBeVisible();
     await expect(page.locator("body")).not.toContainText(secretValue);
