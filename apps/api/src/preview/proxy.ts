@@ -445,7 +445,7 @@ export class PreviewProxy {
         done();
       });
 
-      if (req.readableEnded || req.complete) {
+      if (req.readableEnded) {
         upstreamReq.end();
       } else {
         req.pipe(upstreamReq);

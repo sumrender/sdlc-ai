@@ -465,4 +465,112 @@ describe("PreviewProxy HTTP and WebSocket forwarding", () => {
     );
     assert.equal(dynAuthRes.status, 302);
   });
+
+  it("forwards buffered PATCH/POST JSON bodies and empty bodies across async resolvePreviewHost", async () => {
+    const received: Array<{ method: string; url: string; contentLength: string | undefined; body: string }> = [];
+    const upstream = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+      req.on("end", () => {
+        const body = Buffer.concat(chunks).toString("utf8");
+        received.push({
+          method: req.method ?? "",
+          url: req.url ?? "",
+          contentLength: req.headers["content-length"],
+          body,
+        });
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, receivedBytes: body.length }));
+      });
+    });
+    const upstreamPort = await listenServer(upstream);
+
+    const row = makePreviewRow({
+      slug: "body1234",
+      status: "RUNNING",
+      upstreamHost: "127.0.0.1",
+      upstreamPort,
+    });
+
+    const proxy = new PreviewProxy({
+      resolvePreviewHost: async (slug): Promise<ResolvedPreviewTarget | null> => {
+        // Wait long enough for the client request body to buffer and req.complete to turn true while paused.
+        await new Promise((r) => setTimeout(r, 25));
+        return slug === row.slug ? { kind: "task", hostSlug: slug, preview: row } : null;
+      },
+      runTokenSecret: SECRET,
+      controlPlaneUrl: "https://sdlc.sumrender.in",
+      hostConfig: { baseDomain: "sumrender.in", hostPrefix: "preview-", scheme: "https" },
+    });
+
+    const proxyServer = http.createServer((req, res) => {
+      void proxy.handleHttp(req, res);
+    });
+    const proxyPort = await listenServer(proxyServer);
+
+    const reqWithBody = (
+      method: string,
+      path: string,
+      bodyText: string | null,
+      extraHeaders: Record<string, string> = {},
+    ) =>
+      new Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }>((resolve, reject) => {
+        const buf = bodyText !== null ? Buffer.from(bodyText, "utf8") : Buffer.alloc(0);
+        const r = http.request(
+          {
+            host: "127.0.0.1",
+            port: proxyPort,
+            path,
+            method,
+            headers: {
+              Host: `preview-${row.slug}.sumrender.in`,
+              Connection: "close",
+              "Content-Length": String(buf.length),
+              ...(bodyText !== null ? { "Content-Type": "application/json" } : {}),
+              ...extraHeaders,
+            },
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on("data", (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+            res.on("end", () => {
+              resolve({
+                status: res.statusCode ?? 0,
+                headers: res.headers,
+                body: Buffer.concat(chunks).toString("utf8"),
+              });
+            });
+          },
+        );
+        r.on("error", reject);
+        r.end(buf);
+      });
+
+    const signingKey = derivePreviewSigningKey(SECRET);
+    const ticket = signPreviewTicket(signingKey, {
+      previewId: row.id,
+      slug: row.slug,
+      taskId: row.taskId,
+    });
+    const authRes = await reqWithBody("GET", `/__sdlc_preview_auth?ticket=${encodeURIComponent(ticket)}`, null);
+    assert.equal(authRes.status, 302);
+    const rawSetCookie = authRes.headers["set-cookie"];
+    const cookiePair = (Array.isArray(rawSetCookie) ? rawSetCookie[0] ?? "" : rawSetCookie ?? "").split(";")[0]!;
+
+    const jsonPayload = JSON.stringify({ userId: "u1", height: 183, goal: "muscle gain" });
+    const patchRes = await reqWithBody("PATCH", "/api/profile/me", jsonPayload, { Cookie: cookiePair });
+    assert.equal(patchRes.status, 200);
+    assert.equal(JSON.parse(patchRes.body).receivedBytes, Buffer.byteLength(jsonPayload));
+
+    const syncRes = await reqWithBody("POST", "/api/users/sync", null, { Cookie: cookiePair });
+    assert.equal(syncRes.status, 200);
+    assert.equal(JSON.parse(syncRes.body).receivedBytes, 0);
+
+    assert.equal(received[0]?.method, "PATCH");
+    assert.equal(received[0]?.url, "/api/profile/me");
+    assert.equal(received[0]?.body, jsonPayload);
+    assert.equal(received[1]?.method, "POST");
+    assert.equal(received[1]?.url, "/api/users/sync");
+    assert.equal(received[1]?.body, "");
+  });
 });
