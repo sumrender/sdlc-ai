@@ -16,6 +16,7 @@ import {
   GitHubWorkflowSummarySchema,
   HumanReviewDecisionSchema,
   ProjectDetailSchema,
+  ProjectMainPreviewSchema,
   TaskStageKindSchema,
   VerdictSchema,
 } from "./domain";
@@ -234,6 +235,13 @@ export const ExtendPreviewSchema = z
   .default({});
 export type ExtendPreviewInput = z.infer<typeof ExtendPreviewSchema>;
 
+export const CreatePreviewSessionSchema = z
+  .object({
+    target: z.enum(["task", "main"]).default("task"),
+  })
+  .default({});
+export type CreatePreviewSessionInput = z.infer<typeof CreatePreviewSessionSchema>;
+
 export const PreviewSessionResponseSchema = z.object({
   url: z.string().url(),
   expiresAt: z.string(),
@@ -323,6 +331,8 @@ export const API_PATHS = {
   stopTaskPreview: (taskId: string) => `/tasks/${encodeURIComponent(taskId)}/preview/stop`,
   extendTaskPreview: (taskId: string) => `/tasks/${encodeURIComponent(taskId)}/preview/extend`,
   taskPreviewSession: (taskId: string) => `/tasks/${encodeURIComponent(taskId)}/preview/session`,
+  promoteTaskPreview: (taskId: string) => `/tasks/${encodeURIComponent(taskId)}/preview/promote`,
+  demoteTaskPreview: (taskId: string) => `/tasks/${encodeURIComponent(taskId)}/preview/demote`,
   projects: "/projects",
   testProjectConnection: "/projects/test-connection",
   // TODO: Add a built-in Onboarding Agent later to inspect a repo and generate ProjectConfigV3 automatically.
@@ -333,6 +343,9 @@ export const API_PATHS = {
   restoreProject: (projectId: string) => `/projects/${encodeURIComponent(projectId)}/restore`,
   updateProjectSettings: (projectId: string) => `/projects/${encodeURIComponent(projectId)}/settings`,
   projectConfig: (projectId: string) => `/projects/${encodeURIComponent(projectId)}/config`,
+  projectMainPreview: (projectId: string) => `/projects/${encodeURIComponent(projectId)}/preview/main`,
+  projectMainPreviewSession: (projectId: string) => `/projects/${encodeURIComponent(projectId)}/preview/main/session`,
+  demoteProjectMainPreview: (projectId: string) => `/projects/${encodeURIComponent(projectId)}/preview/main/demote`,
   projectGitHubWorkflows: (projectId: string) => `/projects/${encodeURIComponent(projectId)}/github-workflows`,
   testProjectMcpServer: (projectId: string, serverId: string) =>
     `/projects/${encodeURIComponent(projectId)}/mcp-servers/${encodeURIComponent(serverId)}/test`,
@@ -386,5 +399,6 @@ export const ProjectSettingsSchema = z.object({
   maxConcurrentTasks: MaxConcurrentTasksSchema.default(DEFAULT_MAX_CONCURRENT_TASKS),
   globalActiveTaskCount: z.number().int().default(0),
   maxGlobalConcurrentTasks: z.number().int().default(4),
+  mainPreview: ProjectMainPreviewSchema.nullable().default(null),
 });
 export type ProjectSettings = z.infer<typeof ProjectSettingsSchema>;

@@ -4,6 +4,7 @@ import { and, asc, eq } from "drizzle-orm";
 import { Hono } from "hono";
 import {
   AnswerQuestionSchema,
+  CreatePreviewSessionSchema,
   CreateTaskSchema,
   DecideReviewSchema,
   DeleteTaskSchema,
@@ -281,7 +282,18 @@ export function taskRoutes(deps: Deps, workflow: WorkflowService) {
 
   r.post("/:id/preview/session", async (c) => {
     const id = c.req.param("id");
-    return c.json(await workflow.preview.createOpenSession(id));
+    const input = await parseBody(c.req.raw, CreatePreviewSessionSchema);
+    return c.json(await workflow.preview.createOpenSession(id, input.target));
+  });
+
+  r.post("/:id/preview/promote", async (c) => {
+    const id = c.req.param("id");
+    return c.json(await workflow.preview.promotePreview(id));
+  });
+
+  r.post("/:id/preview/demote", async (c) => {
+    const id = c.req.param("id");
+    return c.json(await workflow.preview.demotePreview(id));
   });
 
   return r;

@@ -4,7 +4,7 @@ import http from "node:http";
 import net from "node:net";
 import { afterEach, describe, it } from "node:test";
 import type { TaskPreviewRow } from "../db/schema.js";
-import { PreviewProxy, stripPreviewCookieHeader } from "./proxy.js";
+import { PreviewProxy, stripPreviewCookieHeader, type ResolvedPreviewTarget } from "./proxy.js";
 import { derivePreviewSigningKey, PREVIEW_COOKIE_NAME, signPreviewTicket } from "./tokens.js";
 
 const SECRET = "test-preview-proxy-secret";
@@ -39,6 +39,8 @@ function makePreviewRow(overrides: Partial<TaskPreviewRow> = {}): TaskPreviewRow
     projectId: "33333333-3333-3333-3333-333333333333",
     slug: "abcd1234",
     status: "RUNNING",
+    isMain: false,
+    promotedAt: null,
     branchName: "task/1-demo",
     commitSha: "a".repeat(40),
     executionRef: "fake-prev",
@@ -117,7 +119,8 @@ describe("PreviewProxy HTTP and WebSocket forwarding", () => {
     });
 
     const proxy = new PreviewProxy({
-      resolvePreviewBySlug: async (slug) => (currentRow && currentRow.slug === slug ? currentRow : null),
+      resolvePreviewHost: async (slug): Promise<ResolvedPreviewTarget | null> =>
+        currentRow && currentRow.slug === slug ? { kind: "task", hostSlug: slug, preview: currentRow } : null,
       runTokenSecret: SECRET,
       controlPlaneUrl: "https://sdlc.sumrender.in",
       hostConfig: { baseDomain: "sumrender.in", hostPrefix: "preview-", scheme: "https" },
@@ -264,5 +267,202 @@ describe("PreviewProxy HTTP and WebSocket forwarding", () => {
     currentRow = makePreviewRow({ status: "STOPPED" });
     const stoppedRes = await reqProxy("/app", { Cookie: cookiePair });
     assert.equal(stoppedRes.status, 404);
+  });
+
+  it("serves project Main Preview (unpinned 404, Location rewrite to main host, WS upgrade, and stale-cookie 401 on swap)", async () => {
+    const upstream = http.createServer((req, res) => {
+      if (req.url === "/redirect") {
+        res.writeHead(302, { Location: "http://localhost:5173/oauth/callback" });
+        res.end();
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, path: req.url, host: req.headers.host }));
+    });
+    upstream.on("upgrade", (req, socket, head) => {
+      cleanups.push(async () => {
+        if (!socket.destroyed) socket.destroy();
+      });
+      socket.on("end", () => {
+        if (!socket.destroyed) socket.destroy();
+      });
+      const key = req.headers["sec-websocket-key"] ?? "";
+      const accept = createHash("sha1")
+        .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+        .digest("base64");
+      socket.write(
+        "HTTP/1.1 101 Switching Protocols\r\n" +
+          "Upgrade: websocket\r\n" +
+          "Connection: Upgrade\r\n" +
+          `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+      );
+      if (head.length > 0) socket.write(head);
+      socket.on("data", (buf) => {
+        socket.write(buf);
+      });
+    });
+    const upstreamPort = await listenServer(upstream);
+
+    const taskARow = makePreviewRow({
+      id: "aaaa1111-1111-1111-1111-111111111111",
+      taskId: "aaaa2222-2222-2222-2222-222222222222",
+      slug: "taskaaaa",
+      isMain: true,
+      promotedAt: new Date(),
+      status: "RUNNING",
+      upstreamHost: "127.0.0.1",
+      upstreamPort,
+    });
+    const taskBRow = makePreviewRow({
+      id: "bbbb1111-1111-1111-1111-111111111111",
+      taskId: "bbbb2222-2222-2222-2222-222222222222",
+      slug: "taskbbbb",
+      isMain: true,
+      promotedAt: new Date(),
+      status: "RUNNING",
+      upstreamHost: "127.0.0.1",
+      upstreamPort,
+    });
+
+    let pinnedRow: TaskPreviewRow | null = null;
+    const proxy = new PreviewProxy({
+      resolvePreviewHost: async (slug): Promise<ResolvedPreviewTarget | null> => {
+        if (slug === "meme") {
+          return {
+            kind: "project_main",
+            hostSlug: "meme",
+            project: { id: "33333333-3333-3333-3333-333333333333", slug: "meme", name: "Meme" },
+            preview: pinnedRow,
+          };
+        }
+        if (slug === taskARow.slug) {
+          return { kind: "task", hostSlug: taskARow.slug, preview: taskARow };
+        }
+        return null;
+      },
+      runTokenSecret: SECRET,
+      controlPlaneUrl: "https://sdlc.sumrender.in",
+      hostConfig: { baseDomain: "sumrender.in", hostPrefix: "preview-", scheme: "https" },
+    });
+
+    const proxyServer = http.createServer((req, res) => {
+      void proxy.handleHttp(req, res);
+    });
+    proxyServer.on("upgrade", (req, socket, head) => {
+      void proxy.handleUpgrade(req, socket, head);
+    });
+    const proxyPort = await listenServer(proxyServer);
+
+    const reqHost = (host: string, path: string, extraHeaders: Record<string, string> = {}) =>
+      new Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }>((resolve, reject) => {
+        const r = http.request(
+          {
+            host: "127.0.0.1",
+            port: proxyPort,
+            path,
+            method: "GET",
+            headers: {
+              Host: host,
+              Connection: "close",
+              ...extraHeaders,
+            },
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on("data", (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+            res.on("end", () => {
+              resolve({
+                status: res.statusCode ?? 0,
+                headers: res.headers,
+                body: Buffer.concat(chunks).toString("utf8"),
+              });
+            });
+          },
+        );
+        r.on("error", reject);
+        r.end();
+      });
+
+    // 1. Unpinned project_main -> 404 "No Main Preview Pinned" linking to project board
+    const unpinnedRes = await reqHost("preview-meme.sumrender.in", "/");
+    assert.equal(unpinnedRes.status, 404);
+    assert.match(unpinnedRes.body, /No Main Preview Pinned/);
+    assert.match(unpinnedRes.body, /https:\/\/sdlc\.sumrender\.in\/projects\/meme/);
+
+    // 2. Pin Task A -> ticket exchange for slug "meme", forward HTTP + headers + Location rewrite to preview-meme.sumrender.in
+    pinnedRow = taskARow;
+    const signingKey = derivePreviewSigningKey(SECRET);
+    const ticketA = signPreviewTicket(signingKey, {
+      previewId: taskARow.id,
+      slug: "meme",
+      taskId: taskARow.taskId,
+    });
+    const authARes = await reqHost("preview-meme.sumrender.in", `/__sdlc_preview_auth?ticket=${encodeURIComponent(ticketA)}`, {
+      "X-Forwarded-Proto": "https",
+    });
+    assert.equal(authARes.status, 302);
+    const rawSetCookieA = authARes.headers["set-cookie"];
+    const cookiePairA = (Array.isArray(rawSetCookieA) ? rawSetCookieA[0] ?? "" : rawSetCookieA ?? "").split(";")[0]!;
+
+    const okRes = await reqHost("preview-meme.sumrender.in", "/hello", { Cookie: cookiePairA });
+    assert.equal(okRes.status, 200);
+    assert.equal(okRes.headers["x-sdlc-preview-task"], taskARow.taskId);
+    assert.equal(okRes.headers["x-sdlc-preview-mode"], "project_main");
+
+    const redirectRes = await reqHost("preview-meme.sumrender.in", "/redirect", {
+      Cookie: cookiePairA,
+      "X-Forwarded-Proto": "https",
+    });
+    assert.equal(redirectRes.status, 302);
+    assert.equal(redirectRes.headers.location, "https://preview-meme.sumrender.in/oauth/callback");
+
+    // 3. WebSocket upgrade works on project_main host
+    const wsEcho = await new Promise<string>((resolve, reject) => {
+      const sock = net.connect(proxyPort, "127.0.0.1", () => {
+        sock.write(
+          "GET /ws HTTP/1.1\r\n" +
+            "Host: preview-meme.sumrender.in\r\n" +
+            `Cookie: ${cookiePairA}\r\n` +
+            "Upgrade: websocket\r\n" +
+            "Connection: Upgrade\r\n" +
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+            "Sec-WebSocket-Version: 13\r\n\r\n",
+        );
+      });
+      let handshakeDone = false;
+      sock.on("data", (chunk) => {
+        const text = chunk.toString("utf8");
+        if (!handshakeDone && text.includes("101 Switching Protocols")) {
+          handshakeDone = true;
+          sock.write("MAIN_WS_OK");
+          return;
+        }
+        if (handshakeDone && text.includes("MAIN_WS_OK")) {
+          resolve(text);
+          sock.destroy();
+        }
+      });
+      sock.on("error", reject);
+    });
+    assert.equal(wsEcho, "MAIN_WS_OK");
+
+    // 4. Swap Main Preview to Task B -> Task A cookie on preview-meme gets 401 "Main Preview Updated"
+    pinnedRow = taskBRow;
+    const staleRes = await reqHost("preview-meme.sumrender.in", "/hello", { Cookie: cookiePairA });
+    assert.equal(staleRes.status, 401);
+    assert.match(staleRes.body, /Main Preview Updated/);
+    assert.match(staleRes.body, new RegExp(taskBRow.taskId));
+
+    // Task A's dynamic URL still works with its own ticket
+    const ticketDynA = signPreviewTicket(signingKey, {
+      previewId: taskARow.id,
+      slug: taskARow.slug,
+      taskId: taskARow.taskId,
+    });
+    const dynAuthRes = await reqHost(
+      `preview-${taskARow.slug}.sumrender.in`,
+      `/__sdlc_preview_auth?ticket=${encodeURIComponent(ticketDynA)}`,
+    );
+    assert.equal(dynAuthRes.status, 302);
   });
 });

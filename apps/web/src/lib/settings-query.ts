@@ -242,3 +242,24 @@ export function useUpdateMaxConcurrentTasks(projectId: string) {
     },
   });
 }
+
+/** POST /projects/:projectId/preview/main/session */
+export function useOpenProjectMainPreviewMutation(projectId: string) {
+  const { client } = useApi();
+  return useMutation({
+    mutationFn: () => client.createProjectMainPreviewSession(projectId),
+  });
+}
+
+/** POST /projects/:projectId/preview/main/demote */
+export function useDemoteProjectMainPreviewMutation(projectId: string) {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: () => client.demoteProjectMainPreview(projectId),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["project-settings"] });
+      void queryClient.invalidateQueries({ queryKey: ["task"] });
+    },
+  });
+}

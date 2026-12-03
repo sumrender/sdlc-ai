@@ -352,4 +352,136 @@ describe("PreviewService lifecycle", () => {
 
     await workflow.preview.stopPreview(legacyTask!.id);
   });
+
+  it("supports promoting, atomically swapping, demoting, and auto-unpinning a project's Main Preview", async () => {
+    const { workflow, app, config } = setupHarness({ autoStart: false });
+    const slug = `prev-main-${Date.now().toString(36)}`;
+    const createProjRes = await app.request("/api/projects", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        slug,
+        name: "Preview Main",
+        repository: { owner: "org", repo: "app", defaultBranch: "main" },
+        config,
+        secrets: { GITHUB_TOKEN: "ghp_fake_preview_token" },
+      }),
+    });
+    assert.equal(createProjRes.status, 201);
+    const createdProj = (await createProjRes.json()) as {
+      project: { id: string };
+      mainPreview: { mainUrl: string | null; preview: TaskDetail["preview"] } | null;
+    };
+    createdProjectIds.push(createdProj.project.id);
+    assert.ok(createdProj.mainPreview?.mainUrl?.includes(`preview-${slug}.`));
+    assert.equal(createdProj.mainPreview?.preview, null);
+
+    const [taskA, taskB] = await db
+      .insert(tasks)
+      .values([
+        {
+          projectId: createdProj.project.id,
+          title: "Task A",
+          stageId: "human-review",
+          stageKind: "HUMAN_REVIEW",
+          status: "WAITING",
+          branchName: "task/1-a",
+          configHash: hashProjectConfig(config),
+          configSnapshot: config,
+        },
+        {
+          projectId: createdProj.project.id,
+          title: "Task B",
+          stageId: "human-review",
+          stageKind: "HUMAN_REVIEW",
+          status: "WAITING",
+          branchName: "task/2-b",
+          configHash: hashProjectConfig(config),
+          configSnapshot: config,
+        },
+      ])
+      .returning();
+
+    assert.equal((await app.request(`/api/tasks/${taskA!.id}/preview/start`, { method: "POST" })).status, 201);
+    assert.equal((await app.request(`/api/tasks/${taskB!.id}/preview/start`, { method: "POST" })).status, 201);
+
+    await waitFor(async () => {
+      const [a, b] = await Promise.all([workflow.taskDetail(taskA!.id), workflow.taskDetail(taskB!.id)]);
+      return a.preview?.status === "RUNNING" && b.preview?.status === "RUNNING" ? true : null;
+    });
+
+    // Promote Task A -> isMain=true, mainUrl set, PREVIEW_PROMOTED emitted
+    const promoteARes = await app.request(`/api/tasks/${taskA!.id}/preview/promote`, { method: "POST" });
+    assert.equal(promoteARes.status, 200);
+    const promotedA = (await promoteARes.json()) as NonNullable<TaskDetail["preview"]>;
+    assert.equal(promotedA.isMain, true);
+    assert.ok(promotedA.promotedAt);
+    assert.ok(promotedA.mainUrl?.includes(`preview-${slug}.`));
+
+    const mainAfterARes = await app.request(`/api/projects/${createdProj.project.id}/preview/main`);
+    assert.equal(mainAfterARes.status, 200);
+    const mainAfterA = (await mainAfterARes.json()) as {
+      taskTitle: string | null;
+      preview: { id: string; taskId: string; isMain: boolean } | null;
+    };
+    assert.equal(mainAfterA.taskTitle, "Task A");
+    assert.equal(mainAfterA.preview?.taskId, taskA!.id);
+    assert.equal(mainAfterA.preview?.isMain, true);
+
+    // Task session with target="main" and project main session both return preview-<slug> ticket URL
+    const taskMainSessionRes = await app.request(`/api/tasks/${taskA!.id}/preview/session`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ target: "main" }),
+    });
+    assert.equal(taskMainSessionRes.status, 200);
+    const taskMainSession = (await taskMainSessionRes.json()) as { url: string };
+    assert.match(taskMainSession.url, new RegExp(`preview-${slug}\\.`));
+
+    const projMainSessionRes = await app.request(`/api/projects/${createdProj.project.id}/preview/main/session`, {
+      method: "POST",
+    });
+    assert.equal(projMainSessionRes.status, 200);
+
+    // Promote Task B -> atomically demotes Task A (still RUNNING) and promotes Task B
+    const promoteBRes = await app.request(`/api/tasks/${taskB!.id}/preview/promote`, { method: "POST" });
+    assert.equal(promoteBRes.status, 200);
+    const promotedB = (await promoteBRes.json()) as NonNullable<TaskDetail["preview"]>;
+    assert.equal(promotedB.isMain, true);
+
+    // Idempotent re-promote
+    const repromoteBRes = await app.request(`/api/tasks/${taskB!.id}/preview/promote`, { method: "POST" });
+    assert.equal(repromoteBRes.status, 200);
+
+    const detailA = await workflow.taskDetail(taskA!.id);
+    const detailB = await workflow.taskDetail(taskB!.id);
+    assert.equal(detailA.preview?.status, "RUNNING");
+    assert.equal(detailA.preview?.isMain, false);
+    assert.ok(detailA.events.some((e) => e.type === "PREVIEW_PROMOTED"));
+    assert.ok(detailA.events.some((e) => e.type === "PREVIEW_DEMOTED"));
+    assert.equal(detailB.preview?.isMain, true);
+    assert.ok(detailB.events.some((e) => e.type === "PREVIEW_PROMOTED"));
+
+    const resolvedHost = await workflow.preview.resolvePreviewHost(slug);
+    assert.equal(resolvedHost?.kind, "project_main");
+    assert.equal(resolvedHost?.preview?.taskId, taskB!.id);
+
+    // Demote via project endpoint -> keeps container RUNNING, unpins main
+    const demoteProjRes = await app.request(`/api/projects/${createdProj.project.id}/preview/main/demote`, {
+      method: "POST",
+    });
+    assert.equal(demoteProjRes.status, 200);
+    const demotedProj = (await demoteProjRes.json()) as { preview: unknown };
+    assert.equal(demotedProj.preview, null);
+    assert.equal((await workflow.taskDetail(taskB!.id)).preview?.status, "RUNNING");
+    assert.equal((await workflow.taskDetail(taskB!.id)).preview?.isMain, false);
+
+    // Promote Task B again, then stop it -> auto-unpins main
+    assert.equal((await app.request(`/api/tasks/${taskB!.id}/preview/promote`, { method: "POST" })).status, 200);
+    await workflow.preview.stopPreview(taskB!.id);
+    const mainAfterStop = await workflow.preview.getProjectMainPreview(createdProj.project.id);
+    assert.equal(mainAfterStop.preview, null);
+
+    await workflow.preview.stopPreview(taskA!.id);
+  });
 });

@@ -136,6 +136,18 @@ export function projectsRoutes(deps: Deps, workflow: WorkflowService) {
     });
   });
 
+  r.get("/:projectId/preview/main", async (c) => {
+    return c.json(await workflow.preview.getProjectMainPreview(c.req.param("projectId")));
+  });
+
+  r.post("/:projectId/preview/main/session", async (c) => {
+    return c.json(await workflow.preview.createProjectMainOpenSession(c.req.param("projectId")));
+  });
+
+  r.post("/:projectId/preview/main/demote", async (c) => {
+    return c.json(await workflow.preview.demoteProjectMainPreview(c.req.param("projectId")));
+  });
+
   r.get("/:projectId/image-status", async (c) => {
     await deps.registry.forProject(c.req.param("projectId"));
     return c.json(await readSandboxImageStatus(deps));
@@ -236,7 +248,7 @@ async function readSettings(
 ): Promise<ProjectSettings> {
   const runtime = await deps.registry.forProject(projectIdOrSlug);
   const { project, config } = runtime;
-  const [github, secretsMeta, projectActive, globalActive, sandboxImageStatus] = await Promise.all([
+  const [github, secretsMeta, projectActive, globalActive, sandboxImageStatus, mainPreview] = await Promise.all([
     runtime.vcs.testConnection(
       { owner: project.owner, repo: project.repo },
       runtime.secrets.GITHUB_TOKEN ?? (env.SDLC_FAKES ? "fake-token" : ""),
@@ -245,6 +257,7 @@ async function readSettings(
     workflow.activeTasks(project.id),
     workflow.activeTasks(),
     readSandboxImageStatus(deps),
+    workflow.preview.getProjectMainPreview(project.id),
   ]);
 
   const activeTasks = projectActive.map((t) => ({
@@ -280,6 +293,7 @@ async function readSettings(
     maxConcurrentTasks: project.maxConcurrentTasks,
     globalActiveTaskCount: globalActive.length,
     maxGlobalConcurrentTasks: env.MAX_GLOBAL_CONCURRENT_TASKS,
+    mainPreview,
   };
 }
 

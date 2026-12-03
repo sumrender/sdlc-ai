@@ -3,7 +3,9 @@ import { createFileRoute, Link } from "@tanstack/react-router";
 import {
   AlertTriangle,
   Archive,
+  Check,
   CheckCircle2,
+  Copy,
   ExternalLink,
   KeyRound,
   Pencil,
@@ -220,12 +222,33 @@ function SettingsView({
   archiveError: string | null;
   onOpenDelete: () => void;
 }) {
-  const { project, github, secrets } = settings;
+  const { project, github, secrets, mainPreview } = settings;
   const config = project.config;
   const repoUrl = `https://github.com/${project.owner}/${project.repo}`;
   const savedSecretNames = new Set(secrets.map((s) => s.name));
   const missingSecrets = extractSecretRefs(config).filter((name) => !savedSecretNames.has(name));
   const workflowsQuery = useProjectGitHubWorkflows(project.id, github.ok);
+  const [copiedMainOrigin, setCopiedMainOrigin] = useState(false);
+
+  const mainPreviewOrigin = (() => {
+    if (!mainPreview?.mainUrl) return null;
+    try {
+      return new URL(mainPreview.mainUrl).origin;
+    } catch {
+      return mainPreview.mainUrl;
+    }
+  })();
+
+  const handleCopyMainOrigin = async () => {
+    if (!mainPreviewOrigin) return;
+    try {
+      await navigator.clipboard.writeText(mainPreviewOrigin);
+      setCopiedMainOrigin(true);
+      setTimeout(() => setCopiedMainOrigin(false), 2000);
+    } catch {
+      // Ignore clipboard failures in restricted environments.
+    }
+  };
 
   return (
     <div className="grid gap-3 lg:grid-cols-2">
@@ -249,6 +272,28 @@ function SettingsView({
             </span>
           </Row>
           <Row label="Registered">{formatDateTime(project.createdAt)}</Row>
+          {config.preview?.enabled && mainPreviewOrigin && (
+            <Row label="Main Preview">
+              <div className="flex flex-col gap-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-mono text-xs">{mainPreviewOrigin}</span>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-6 px-2 text-xs"
+                    onClick={() => void handleCopyMainOrigin()}
+                  >
+                    {copiedMainOrigin ? <Check className="h-3 w-3" aria-hidden /> : <Copy className="h-3 w-3" aria-hidden />}
+                    {copiedMainOrigin ? "Copied" : "Copy"}
+                  </Button>
+                </div>
+                <span className="text-xs text-muted-foreground">
+                  Register this fixed origin once in Google Cloud OAuth, then promote any task preview to test sign-in flows here.
+                </span>
+              </div>
+            </Row>
+          )}
         </dl>
       </Section>
 

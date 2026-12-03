@@ -187,7 +187,11 @@ function TaskDetailView({ task, live }: { task: TaskDetail; live: ReturnType<typ
 
       {(effectivePreviewConfig?.enabled || task.preview || task.stageKind === "HUMAN_REVIEW") && (
         <Section title="Live Preview">
-          <PreviewPanel task={task} previewConfig={effectivePreviewConfig} />
+          <PreviewPanel
+            task={task}
+            previewConfig={effectivePreviewConfig}
+            mainPreview={settings.data?.mainPreview ?? null}
+          />
         </Section>
       )}
 

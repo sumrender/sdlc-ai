@@ -12,6 +12,7 @@ import {
   McpServerTestResultSchema,
   PreviewSessionResponseSchema,
   ProjectConfigV3Schema,
+  ProjectMainPreviewSchema,
   ProjectSettingsSchema,
   ProjectSummaryListSchema,
   SandboxImageStatusSchema,
@@ -22,6 +23,7 @@ import {
   type ArtifactDto,
   type AvailableModelsResponse,
   type BoardTask,
+  type CreatePreviewSessionInput,
   type CreateProjectInputRaw,
   type CreateTaskInput,
   type DecideReviewInput,
@@ -35,6 +37,7 @@ import {
   type McpServerTestResult,
   type PauseTaskInput,
   type PreviewSessionResponse,
+  type ProjectMainPreview,
   type ProjectSettings,
   type ProjectSummary,
   type ResumeTaskInput,
@@ -142,7 +145,12 @@ export interface ApiClient {
   startTaskPreview(taskId: string, input?: StartPreviewInput): Promise<TaskPreviewDto>;
   stopTaskPreview(taskId: string): Promise<TaskPreviewDto | null>;
   extendTaskPreview(taskId: string, input?: ExtendPreviewInput): Promise<TaskPreviewDto>;
-  createTaskPreviewSession(taskId: string): Promise<PreviewSessionResponse>;
+  createTaskPreviewSession(taskId: string, input?: CreatePreviewSessionInput): Promise<PreviewSessionResponse>;
+  promoteTaskPreview(taskId: string): Promise<TaskPreviewDto>;
+  demoteTaskPreview(taskId: string): Promise<TaskPreviewDto | null>;
+  getProjectMainPreview(projectId: string): Promise<ProjectMainPreview>;
+  createProjectMainPreviewSession(projectId: string): Promise<PreviewSessionResponse>;
+  demoteProjectMainPreview(projectId: string): Promise<ProjectMainPreview>;
 }
 
 export interface ApiClientOptions {
@@ -241,7 +249,15 @@ export function createApiClient({ origin, fetch = globalThis.fetch }: ApiClientO
     stopTaskPreview: (taskId) => post(API_PATHS.stopTaskPreview(taskId), TaskPreviewDtoSchema.nullable()),
     extendTaskPreview: (taskId, input = { minutes: 30 }) =>
       post(API_PATHS.extendTaskPreview(taskId), TaskPreviewDtoSchema, input),
-    createTaskPreviewSession: (taskId) => post(API_PATHS.taskPreviewSession(taskId), PreviewSessionResponseSchema),
+    createTaskPreviewSession: (taskId, input = { target: "task" }) =>
+      post(API_PATHS.taskPreviewSession(taskId), PreviewSessionResponseSchema, input),
+    promoteTaskPreview: (taskId) => post(API_PATHS.promoteTaskPreview(taskId), TaskPreviewDtoSchema),
+    demoteTaskPreview: (taskId) => post(API_PATHS.demoteTaskPreview(taskId), TaskPreviewDtoSchema.nullable()),
+    getProjectMainPreview: (projectId) => request(API_PATHS.projectMainPreview(projectId), ProjectMainPreviewSchema),
+    createProjectMainPreviewSession: (projectId) =>
+      post(API_PATHS.projectMainPreviewSession(projectId), PreviewSessionResponseSchema),
+    demoteProjectMainPreview: (projectId) =>
+      post(API_PATHS.demoteProjectMainPreview(projectId), ProjectMainPreviewSchema),
   };
 }
 

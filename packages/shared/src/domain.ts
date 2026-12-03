@@ -154,6 +154,8 @@ export const EVENT_TYPES = [
   "PREVIEW_STOPPED",
   "PREVIEW_FAILED",
   "PREVIEW_EXTENDED",
+  "PREVIEW_PROMOTED",
+  "PREVIEW_DEMOTED",
 ] as const;
 export const EventTypeSchema = z.enum(EVENT_TYPES);
 export type EventType = z.infer<typeof EventTypeSchema>;
@@ -418,6 +420,9 @@ export const TaskPreviewDtoSchema = z.object({
   branchName: z.string(),
   commitSha: z.string().nullable(),
   url: z.string(),
+  isMain: z.boolean().default(false),
+  promotedAt: iso.nullable().default(null),
+  mainUrl: z.string().nullable().default(null),
   targetPort: z.number().int(),
   exposePath: z.string(),
   rewriteHost: z.boolean(),
@@ -430,6 +435,15 @@ export const TaskPreviewDtoSchema = z.object({
   createdAt: iso,
 });
 export type TaskPreviewDto = z.infer<typeof TaskPreviewDtoSchema>;
+
+export const ProjectMainPreviewSchema = z.object({
+  projectId: z.string(),
+  projectSlug: z.string(),
+  mainUrl: z.string().nullable(),
+  preview: TaskPreviewDtoSchema.nullable(),
+  taskTitle: z.string().nullable(),
+});
+export type ProjectMainPreview = z.infer<typeof ProjectMainPreviewSchema>;
 
 export const TaskDetailSchema = TaskSummarySchema.extend({
   configSnapshot: ProjectConfigV3Schema.nullable(),

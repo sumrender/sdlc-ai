@@ -49,6 +49,8 @@ const LABEL: Record<EventType, string> = {
   PREVIEW_STOPPED: "Preview stopped",
   PREVIEW_FAILED: "Preview failed",
   PREVIEW_EXTENDED: "Preview extended",
+  PREVIEW_PROMOTED: "Promoted to Main Preview",
+  PREVIEW_DEMOTED: "Unpinned from Main Preview",
 };
 
 const str = (v: unknown) => (typeof v === "string" || typeof v === "number" ? String(v) : null);
@@ -146,6 +148,10 @@ function summarize(event: EventDto): string | null {
       return str(p.error);
     case "PREVIEW_EXTENDED":
       return str(p.expiresAt) ? `until ${formatTime(str(p.expiresAt)!)}` : null;
+    case "PREVIEW_PROMOTED":
+      return str(p.mainUrl);
+    case "PREVIEW_DEMOTED":
+      return str(p.reason);
     default:
       return null;
   }
@@ -160,8 +166,10 @@ const TONE: Partial<Record<EventType, string>> = {
   STAGE_COMPLETED: "text-emerald-700",
   MERGED: "text-emerald-700",
   PREVIEW_READY: "text-emerald-700",
+  PREVIEW_PROMOTED: "text-emerald-700",
   PREVIEW_STARTED: "text-blue-700",
   PREVIEW_EXTENDED: "text-blue-700",
+  PREVIEW_DEMOTED: "text-muted-foreground",
   APPROVAL_DECIDED: "text-amber-700",
   QUESTION_CREATED: "text-amber-700",
   AGENT_PAUSE_REQUESTED: "text-amber-700",

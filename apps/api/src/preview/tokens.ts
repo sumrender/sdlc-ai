@@ -4,7 +4,10 @@ import type { RunTokenSecret } from "../execution/run-tokens.js";
 
 export const PREVIEW_COOKIE_NAME = "__sdlc_preview";
 export const PREVIEW_AUTH_CALLBACK_PATH = "/__sdlc_preview_auth";
-export const PREVIEW_SLUG_RE = /^[a-z0-9]{6,16}$/;
+export const MAX_DNS_LABEL_LENGTH = 63;
+export const PREVIEW_TASK_SLUG_RE = /^[a-z0-9]{6,16}$/;
+export const PREVIEW_HOST_SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+export const PREVIEW_SLUG_RE = PREVIEW_HOST_SLUG_RE;
 
 const DEFAULT_TICKET_TTL_SEC = 60;
 
@@ -15,10 +18,17 @@ export interface PreviewHostConfig {
   port?: number;
 }
 
+export function isValidPreviewHostSlug(slug: string, hostPrefix: string): boolean {
+  const cleanSlug = slug.trim().toLowerCase();
+  const cleanPrefix = hostPrefix.trim().toLowerCase();
+  if (!PREVIEW_HOST_SLUG_RE.test(cleanSlug)) return false;
+  return cleanPrefix.length + cleanSlug.length <= MAX_DNS_LABEL_LENGTH;
+}
+
 const PreviewTokenClaimsSchema = z.object({
   kind: z.enum(["ticket", "session"]),
   previewId: z.string().min(1),
-  slug: z.string().regex(PREVIEW_SLUG_RE),
+  slug: z.string().min(1).max(MAX_DNS_LABEL_LENGTH).regex(PREVIEW_HOST_SLUG_RE),
   taskId: z.string().min(1),
   exp: z.number().int().positive(),
 });
@@ -175,7 +185,7 @@ export function parsePreviewSlugFromHost(
     return null;
   }
   const slug = host.slice(prefix.length, host.length - suffix.length);
-  if (!PREVIEW_SLUG_RE.test(slug)) {
+  if (!isValidPreviewHostSlug(slug, prefix)) {
     return null;
   }
   return slug;

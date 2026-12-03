@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import type {
   AgentRunDto,
+  CreatePreviewSessionInput,
   ExtendPreviewInput,
   PauseTaskInput,
   ResumeTaskInput,
@@ -179,7 +180,38 @@ export function useExtendPreviewMutation(taskId: string) {
 export function useOpenPreviewMutation(taskId: string) {
   const { client } = useApi();
   return useMutation({
-    mutationFn: () => client.createTaskPreviewSession(taskId),
+    mutationFn: (input: CreatePreviewSessionInput = { target: "task" }) =>
+      client.createTaskPreviewSession(taskId, input),
+  });
+}
+
+export function usePromotePreviewMutation(taskId: string) {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: () => client.promoteTaskPreview(taskId),
+    onSuccess: (preview) => {
+      queryClient.setQueryData<TaskDetail>(taskQueryKey(taskId), (prev) =>
+        prev ? { ...prev, preview } : prev,
+      );
+      void queryClient.invalidateQueries({ queryKey: taskQueryKey(taskId) });
+      void queryClient.invalidateQueries({ queryKey: ["project-settings"] });
+    },
+  });
+}
+
+export function useDemotePreviewMutation(taskId: string) {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: () => client.demoteTaskPreview(taskId),
+    onSuccess: (preview) => {
+      queryClient.setQueryData<TaskDetail>(taskQueryKey(taskId), (prev) =>
+        prev ? { ...prev, preview } : prev,
+      );
+      void queryClient.invalidateQueries({ queryKey: taskQueryKey(taskId) });
+      void queryClient.invalidateQueries({ queryKey: ["project-settings"] });
+    },
   });
 }
 
@@ -247,6 +279,15 @@ export function useTaskLive(taskId: string): TaskLive {
       ) {
         void queryClient.invalidateQueries({ queryKey: tasksQueryKey(message.projectId) });
         void queryClient.invalidateQueries({ queryKey: projectsQueryKey });
+        void queryClient.invalidateQueries({ queryKey: ["project-settings"] });
+      } else if (
+        message.event.type === "PREVIEW_PROMOTED" ||
+        message.event.type === "PREVIEW_DEMOTED" ||
+        message.event.type === "PREVIEW_READY" ||
+        message.event.type === "PREVIEW_STOPPED" ||
+        message.event.type === "PREVIEW_FAILED" ||
+        message.event.type === "PREVIEW_EXTENDED"
+      ) {
         void queryClient.invalidateQueries({ queryKey: ["project-settings"] });
       }
       const current = queryClient.getQueryData<TaskDetail>(key);

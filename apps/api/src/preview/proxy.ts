@@ -15,8 +15,17 @@ import {
   type PreviewHostConfig,
 } from "./tokens.js";
 
+export type ResolvedPreviewTarget =
+  | { kind: "task"; hostSlug: string; preview: TaskPreviewRow }
+  | {
+      kind: "project_main";
+      hostSlug: string;
+      project: { id: string; slug: string; name: string };
+      preview: TaskPreviewRow | null;
+    };
+
 export interface PreviewProxyOptions {
-  resolvePreviewBySlug(slug: string): Promise<TaskPreviewRow | null>;
+  resolvePreviewHost(hostSlug: string): Promise<ResolvedPreviewTarget | null>;
   runTokenSecret: RunTokenSecret;
   controlPlaneUrl: string;
   hostConfig: PreviewHostConfig;
@@ -162,13 +171,13 @@ function headerToString(headers: IncomingHttpHeaders, name: string): string | un
 }
 
 export class PreviewProxy {
-  private readonly resolvePreviewBySlug: (slug: string) => Promise<TaskPreviewRow | null>;
+  private readonly resolvePreviewHost: (hostSlug: string) => Promise<ResolvedPreviewTarget | null>;
   private readonly signingKey: Buffer;
   private readonly controlPlaneUrl: string;
   private readonly hostConfig: PreviewHostConfig;
 
   constructor(options: PreviewProxyOptions) {
-    this.resolvePreviewBySlug = options.resolvePreviewBySlug;
+    this.resolvePreviewHost = options.resolvePreviewHost;
     this.signingKey = derivePreviewSigningKey(options.runTokenSecret);
     this.controlPlaneUrl = options.controlPlaneUrl.replace(/\/+$/, "");
     this.hostConfig = options.hostConfig;
@@ -180,6 +189,10 @@ export class PreviewProxy {
 
   private taskUrl(taskId: string | undefined): string {
     return taskId ? `${this.controlPlaneUrl}/tasks/${encodeURIComponent(taskId)}` : this.controlPlaneUrl;
+  }
+
+  private projectUrl(projectSlug: string): string {
+    return `${this.controlPlaneUrl}/projects/${encodeURIComponent(projectSlug)}`;
   }
 
   async handleHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -200,14 +213,15 @@ export class PreviewProxy {
       return;
     }
 
-    const preview = await this.resolvePreviewBySlug(slug).catch(() => null);
+    const target = await this.resolvePreviewHost(slug).catch(() => null);
+    const preview = target?.preview ?? null;
     const https = isRequestHttps(req, this.hostConfig.scheme);
 
     if (reqUrl.pathname === PREVIEW_AUTH_CALLBACK_PATH) {
       req.resume();
       const ticketRaw = reqUrl.searchParams.get("ticket") ?? "";
       const ticket = verifyPreviewTicket(this.signingKey, ticketRaw);
-      if (!ticket || !preview || preview.id !== ticket.previewId || preview.slug !== ticket.slug) {
+      if (!ticket || !target || !preview || preview.id !== ticket.previewId || target.hostSlug !== ticket.slug) {
         sendHtml(
           res,
           403,
@@ -242,7 +256,7 @@ export class PreviewProxy {
       const expSec = Math.floor(Date.now() / 1000) + remainingSec;
       const cookieVal = signPreviewCookie(this.signingKey, {
         previewId: preview.id,
-        slug: preview.slug,
+        slug: target.hostSlug,
         taskId: preview.taskId,
         expSec,
       });
@@ -261,6 +275,31 @@ export class PreviewProxy {
         "Cache-Control": "no-store",
       });
       res.end();
+      return;
+    }
+
+    if (!target) {
+      req.resume();
+      sendHtml(
+        res,
+        404,
+        "Preview Not Running",
+        "This ephemeral feature preview has stopped or expired. You can start a new preview from the task page.",
+        { backUrl: this.controlPlaneUrl },
+      );
+      return;
+    }
+
+    if (target.kind === "project_main" && !preview) {
+      req.resume();
+      const hostDisplay = req.headers.host ?? slug;
+      sendHtml(
+        res,
+        404,
+        "No Main Preview Pinned",
+        `No task preview is currently promoted to ${hostDisplay}. Start a task preview and promote it to Main Preview from SDLC-AI.`,
+        { backUrl: this.projectUrl(target.project.slug), backLabel: "Open Project Board →" },
+      );
       return;
     }
 
@@ -301,8 +340,18 @@ export class PreviewProxy {
     const cookies = parseCookies(req.headers.cookie);
     const cookieToken = cookies.get(PREVIEW_COOKIE_NAME) ?? "";
     const session = verifyPreviewCookie(this.signingKey, cookieToken);
-    if (!session || session.previewId !== preview.id || session.slug !== preview.slug) {
+    if (!session || session.previewId !== preview.id || session.slug !== target.hostSlug) {
       req.resume();
+      if (target.kind === "project_main" && session && session.slug === target.hostSlug && session.previewId !== preview.id) {
+        sendHtml(
+          res,
+          401,
+          "Main Preview Updated",
+          "This Main Preview URL now points to a different task. Open the Main Preview from SDLC-AI to switch sessions.",
+          { backUrl: this.taskUrl(preview.taskId), backLabel: "Open Current Main Task →" },
+        );
+        return;
+      }
       sendHtml(
         res,
         401,
@@ -327,7 +376,7 @@ export class PreviewProxy {
 
     const upstreamHost = preview.upstreamHost;
     const upstreamPort = preview.upstreamPort;
-    const publicOrigin = buildPreviewOrigin(preview.slug, {
+    const publicOrigin = buildPreviewOrigin(target.hostSlug, {
       ...this.hostConfig,
       scheme: https ? "https" : "http",
     });
@@ -363,6 +412,8 @@ export class PreviewProxy {
               responseHeaders[key] = val;
             }
           }
+          responseHeaders["x-sdlc-preview-task"] = preview.taskId;
+          responseHeaders["x-sdlc-preview-mode"] = target.kind;
 
           res.writeHead(upstreamRes.statusCode ?? 502, responseHeaders);
           upstreamRes.pipe(res);
@@ -416,15 +467,16 @@ export class PreviewProxy {
       }
     };
 
-    const preview = await this.resolvePreviewBySlug(slug).catch(() => null);
-    if (!preview || preview.status !== "RUNNING" || preview.expiresAt.getTime() <= Date.now()) {
+    const target = await this.resolvePreviewHost(slug).catch(() => null);
+    const preview = target?.preview ?? null;
+    if (!target || !preview || preview.status !== "RUNNING" || preview.expiresAt.getTime() <= Date.now()) {
       rejectSocket("404 Not Found");
       return true;
     }
 
     const cookies = parseCookies(req.headers.cookie);
     const session = verifyPreviewCookie(this.signingKey, cookies.get(PREVIEW_COOKIE_NAME) ?? "");
-    if (!session || session.previewId !== preview.id || session.slug !== preview.slug) {
+    if (!session || session.previewId !== preview.id || session.slug !== target.hostSlug) {
       rejectSocket("401 Unauthorized");
       return true;
     }

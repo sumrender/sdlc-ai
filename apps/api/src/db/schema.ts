@@ -355,6 +355,8 @@ export const taskPreviews = pgTable(
       .references(() => projects.id, { onDelete: "cascade" }),
     slug: text("slug").notNull().unique(),
     status: previewStatusEnum("status").notNull().default("STARTING"),
+    isMain: boolean("is_main").notNull().default(false),
+    promotedAt: ts("promoted_at"),
     branchName: text("branch_name").notNull(),
     commitSha: text("commit_sha"),
     executionRef: text("execution_ref"),
@@ -374,6 +376,9 @@ export const taskPreviews = pgTable(
   (t) => [
     index("task_previews_task_created_idx").on(t.taskId, t.createdAt),
     index("task_previews_status_expires_idx").on(t.status, t.expiresAt),
+    uniqueIndex("task_previews_project_main_key")
+      .on(t.projectId)
+      .where(sql`${t.isMain} = true`),
   ],
 );
 

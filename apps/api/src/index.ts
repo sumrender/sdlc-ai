@@ -85,7 +85,7 @@ async function main(): Promise<void> {
   }, RECONCILE_INTERVAL_MS);
 
   const previewProxy = new PreviewProxy({
-    resolvePreviewBySlug: (slug) => workflow.preview.findBySlug(slug),
+    resolvePreviewHost: (slug) => workflow.preview.resolvePreviewHost(slug),
     runTokenSecret: deps.runTokenSecret,
     controlPlaneUrl: env.CONTROL_PLANE_URL,
     hostConfig: workflow.preview.hostConfig,

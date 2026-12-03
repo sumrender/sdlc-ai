@@ -1,8 +1,23 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
+import { Check, Copy, ExternalLink, Loader2, Pin, PinOff } from "lucide-react";
 import { KanbanBoard } from "~/components/KanbanBoard";
-import { useProjectSettings } from "~/lib/settings-query";
+import { Badge } from "~/components/ui/badge";
+import { Button } from "~/components/ui/button";
+import {
+  useDemoteProjectMainPreviewMutation,
+  useOpenProjectMainPreviewMutation,
+  useProjectSettings,
+} from "~/lib/settings-query";
 import { LAST_PROJECT_STORAGE_KEY } from "./index";
+
+function formatHost(url: string): string {
+  try {
+    return new URL(url).host;
+  } catch {
+    return url;
+  }
+}
 
 export const Route = createFileRoute("/projects/$slug/")({
   component: ProjectBoardPage,
@@ -12,6 +27,10 @@ function ProjectBoardPage() {
   const { slug } = Route.useParams();
   const navigate = useNavigate();
   const settings = useProjectSettings(slug);
+  const projectId = settings.data?.project.id ?? "";
+  const openMainMutation = useOpenProjectMainPreviewMutation(projectId);
+  const demoteMainMutation = useDemoteProjectMainPreviewMutation(projectId);
+  const [copiedOrigin, setCopiedOrigin] = useState(false);
 
   useEffect(() => {
     if (typeof window !== "undefined") {
@@ -34,8 +53,39 @@ function ProjectBoardPage() {
     );
   }
 
-  const { project, activeTaskCount, maxConcurrentTasks, globalActiveTaskCount, maxGlobalConcurrentTasks } = settings.data;
+  const { project, activeTaskCount, maxConcurrentTasks, globalActiveTaskCount, maxGlobalConcurrentTasks, mainPreview } =
+    settings.data;
   const subtitle = `${project.owner}/${project.repo} (${project.defaultBranch}) · ${activeTaskCount} of ${maxConcurrentTasks} project slots · ${globalActiveTaskCount} of ${maxGlobalConcurrentTasks} host slots · ${project.config.pipeline.length} pipeline stages · live over SSE.`;
+
+  const mainUrl = mainPreview?.mainUrl ?? null;
+  const pinnedPreview = mainPreview?.preview ?? null;
+
+  const handleOpenMain = async () => {
+    const win = window.open("about:blank", "_blank");
+    try {
+      const session = await openMainMutation.mutateAsync();
+      if (win) {
+        win.opener = null;
+        win.location.href = session.url;
+      } else {
+        window.open(session.url, "_blank", "noopener,noreferrer");
+      }
+    } catch {
+      win?.close();
+    }
+  };
+
+  const handleCopyOrigin = async () => {
+    if (!mainUrl) return;
+    try {
+      const origin = new URL(mainUrl).origin;
+      await navigator.clipboard.writeText(origin);
+      setCopiedOrigin(true);
+      setTimeout(() => setCopiedOrigin(false), 2000);
+    } catch {
+      // Ignore clipboard failures in restricted environments.
+    }
+  };
 
   return (
     <div className="flex flex-col gap-3 p-4 lg:p-6">
@@ -65,6 +115,73 @@ function ProjectBoardPage() {
           <Link to="/projects/$slug/settings" params={{ slug }} className="font-medium underline">
             Open Settings to restore
           </Link>
+        </div>
+      )}
+      {project.config.preview?.enabled && mainUrl && (
+        <div
+          data-testid="project-main-preview-bar"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-card px-4 py-2.5 text-sm"
+        >
+          <div className="flex flex-wrap items-center gap-2.5">
+            <Badge variant={pinnedPreview ? "info" : "secondary"} className="gap-1">
+              <Pin className="h-3 w-3" aria-hidden />
+              Main Preview
+            </Badge>
+            <span className="font-mono text-xs text-foreground" title={mainUrl}>
+              {formatHost(mainUrl)}
+            </span>
+            {pinnedPreview ? (
+              <span className="text-xs text-muted-foreground">
+                pinned to{" "}
+                <Link
+                  to="/tasks/$id"
+                  params={{ id: pinnedPreview.taskId }}
+                  className="font-medium text-foreground underline-offset-2 hover:underline"
+                >
+                  {mainPreview?.taskTitle ?? pinnedPreview.branchName}
+                </Link>
+                {pinnedPreview.status === "STARTING" ? " (starting…)" : ""}
+              </span>
+            ) : (
+              <span className="text-xs text-muted-foreground">
+                Not pinned — promote any active task preview to serve it here
+              </span>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {pinnedPreview ? (
+              <>
+                {pinnedPreview.status === "RUNNING" && (
+                  <Button
+                    size="sm"
+                    onClick={() => void handleOpenMain()}
+                    disabled={openMainMutation.isPending || demoteMainMutation.isPending}
+                  >
+                    {openMainMutation.isPending ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
+                    ) : (
+                      <ExternalLink className="h-3.5 w-3.5" aria-hidden />
+                    )}
+                    Open Main Preview
+                  </Button>
+                )}
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => demoteMainMutation.mutate()}
+                  disabled={openMainMutation.isPending || demoteMainMutation.isPending}
+                >
+                  <PinOff className="h-3.5 w-3.5" aria-hidden />
+                  Unpin
+                </Button>
+              </>
+            ) : (
+              <Button size="sm" variant="outline" onClick={() => void handleCopyOrigin()}>
+                {copiedOrigin ? <Check className="h-3.5 w-3.5" aria-hidden /> : <Copy className="h-3.5 w-3.5" aria-hidden />}
+                {copiedOrigin ? "Copied Origin" : "Copy Origin"}
+              </Button>
+            )}
+          </div>
         </div>
       )}
       <div className="overflow-x-auto rounded-lg border border-border bg-card">
