@@ -15,6 +15,7 @@
     "db:prepare-e2e": "tsx src/db/prepare-e2e.ts"
   },
   "dependencies": {
+    "@aws-sdk/client-cloudwatch-logs": "^3.1184.0",
     "@aws-sdk/client-ecs": "^3.750.0",
     "@aws-sdk/client-s3": "^3.750.0",
     "@hono/node-server": "^1.13.0",

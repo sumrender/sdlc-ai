@@ -281,4 +281,101 @@ describe("preview stage", () => {
       fs.rmSync(repoDir, { recursive: true, force: true });
     }
   });
+
+  it("streams live stdout and stderr lines tagged with process source while preview is running", async () => {
+    const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), "sdlc-preview-logs-"));
+    try {
+      const serverScript = path.join(repoDir, "app.mjs");
+      fs.writeFileSync(
+        serverScript,
+        [
+          'import http from "node:http";',
+          'const port = Number(process.env.PREVIEW_PORT);',
+          'console.log("booting-preview");',
+          'const server = http.createServer((_req, res) => {',
+          '  console.log("req-stdout");',
+          '  console.error("req-stderr");',
+          '  res.writeHead(200);',
+          '  res.end("ok");',
+          '});',
+          'server.listen(port, "127.0.0.1");',
+        ].join("\n"),
+        "utf8",
+      );
+
+      const portProbe = await startTempHttpServer((_req, res) => res.end());
+      const targetPort = portProbe.port;
+      await portProbe.close();
+
+      const config = ProjectConfigV3Schema.parse({
+        version: 3,
+        components: [{ id: "web", name: "Web" }],
+        pipeline: [
+          { id: "plan", kind: "PLANNING", name: "Plan" },
+          { id: "dev", kind: "DEVELOPMENT", name: "Dev" },
+          { id: "human", kind: "HUMAN_REVIEW", name: "Human" },
+        ],
+        preview: {
+          processes: [
+            {
+              name: "frontend",
+              command: `PREVIEW_PORT=${targetPort} node ${serverScript}`,
+              readyUrl: `http://127.0.0.1:${targetPort}/`,
+              readyTimeoutSec: 15,
+            },
+          ],
+          expose: { port: targetPort },
+        },
+      });
+
+      const spec = RunSpecSchema.parse({
+        runId: "preview-run-logs",
+        runKind: "PREVIEW",
+        taskId: "task-1",
+        projectId: "proj-1",
+        stageId: "preview",
+        stageKind: "HUMAN_REVIEW",
+        stageVisit: 1,
+        attempt: 1,
+        repo: { owner: "org", repo: "app", defaultBranch: "main", branchName: "task/1-feat" },
+        task: { title: "Log preview", description: "" },
+        config,
+        gitProxyUrl: "http://127.0.0.1:4000/internal/runs/preview-run-logs/git",
+        llmProxyUrl: "http://127.0.0.1:4000/internal/runs/preview-run-logs/llm",
+        artifactUploadUrl: "http://127.0.0.1:4000/internal/runs/preview-run-logs/artifacts",
+        logUrl: "http://127.0.0.1:4000/internal/runs/preview-run-logs/logs",
+        completeUrl: "http://127.0.0.1:4000/internal/runs/preview-run-logs/complete",
+        previewReadyUrl: "http://127.0.0.1:4000/internal/runs/preview-run-logs/preview-ready",
+      });
+
+      const controller = new AbortController();
+      const captured: Array<{ line: string; stream?: string; source?: string }> = [];
+
+      const outcome = await runPreviewStage(
+        {
+          spec,
+          runToken: "tok",
+          repoDir,
+          harness: unusedHarness,
+          log: (line, stream, source) => captured.push({ line, stream, source }),
+          signal: controller.signal,
+        },
+        {
+          bridgePort: 0,
+          notifyReady: async (_url, _token, payload) => {
+            await fetch(`http://127.0.0.1:${payload.bridgePort}/`);
+            await new Promise((r) => setTimeout(r, 80));
+            controller.abort(new Error("stop requested"));
+          },
+        },
+      );
+
+      assert.equal(outcome.status, "CANCELLED");
+      assert.ok(captured.some((e) => e.source === "frontend" && e.stream === "stdout" && e.line === "booting-preview"));
+      assert.ok(captured.some((e) => e.source === "frontend" && e.stream === "stdout" && e.line === "req-stdout"));
+      assert.ok(captured.some((e) => e.source === "frontend" && e.stream === "stderr" && e.line === "req-stderr"));
+    } finally {
+      fs.rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
 });

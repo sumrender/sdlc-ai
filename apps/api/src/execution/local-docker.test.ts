@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
+import type { ChildProcess } from "node:child_process";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import { afterEach, describe, it } from "node:test";
 import { DEFAULT_RUNTIME_IMAGE } from "@sdlc-ai/shared";
-import type { LaunchRunRequest } from "../ports.js";
+import type { LaunchRunRequest, SidecarLogLine } from "../ports.js";
 import type { ExecResult } from "../sandbox/process.js";
 import { LocalDockerExecutor, type ProcessRunner } from "./local-docker.js";
 
@@ -499,5 +502,76 @@ describe("LocalDockerExecutor", () => {
 
     const endpoint = await executor.resolvePreviewEndpoint(handle.executionRef, 18080);
     assert.deepEqual(endpoint, { host: "127.0.0.1", port: 49210 });
+  });
+
+  it("streams sidecar logs via docker logs -f, parses timestamps, and kills child on abort", async () => {
+    class FakeChild extends EventEmitter {
+      readonly stdout = new PassThrough();
+      readonly stderr = new PassThrough();
+      exitCode: number | null = null;
+      killed = false;
+      kill(): boolean {
+        this.killed = true;
+        this.exitCode = 0;
+        this.stdout.end();
+        this.stderr.end();
+        this.emit("close", 0);
+        return true;
+      }
+    }
+
+    const fakeChild = new FakeChild();
+    const spawnCalls: string[][] = [];
+    const psCalls: string[][] = [];
+
+    const executor = new LocalDockerExecutor({
+      execProcess: async (_bin, args) => {
+        psCalls.push(args);
+        if (args[0] === "ps") {
+          return { exitCode: 0, stdout: "sc-run-1-pg\tpg\n", stderr: "", timedOut: false };
+        }
+        return { exitCode: 0, stdout: "", stderr: "", timedOut: false };
+      },
+      spawnProcess: (_bin, args) => {
+        spawnCalls.push([...args]);
+        return fakeChild as unknown as ChildProcess;
+      },
+    });
+
+    const lines: SidecarLogLine[] = [];
+    const ac = new AbortController();
+    const promise = executor.streamSidecarLogs({
+      runId: "run-1",
+      executionRef: "sdlc-run-run-1",
+      sidecars: ["pg"],
+      signal: ac.signal,
+      onLine: (entry) => lines.push(entry),
+    });
+
+    await new Promise((r) => setTimeout(r, 20));
+    fakeChild.stdout.write("2026-12-03T10:00:00.123Z postgres ready\n");
+    fakeChild.stderr.write("2026-12-03T10:00:01Z connection notice\n");
+    await new Promise((r) => setTimeout(r, 20));
+
+    ac.abort();
+    await promise;
+
+    assert.equal(psCalls.length, 1);
+    assert.deepEqual(spawnCalls, [["logs", "-f", "--tail", "200", "--timestamps", "sc-run-1-pg"]]);
+    assert.equal(fakeChild.killed, true);
+    assert.deepEqual(lines, [
+      {
+        service: "pg",
+        stream: "stdout",
+        at: "2026-12-03T10:00:00.123Z",
+        line: "postgres ready",
+      },
+      {
+        service: "pg",
+        stream: "stderr",
+        at: "2026-12-03T10:00:01Z",
+        line: "connection notice",
+      },
+    ]);
   });
 });

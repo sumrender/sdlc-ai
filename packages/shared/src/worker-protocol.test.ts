@@ -9,7 +9,7 @@ import {
   WorkerStateReportSchema,
   stageNeedsRuntimeEnv,
 } from "./worker-protocol.js";
-import { SseMessageSchema } from "./domain.js";
+import { PreviewLogLineSchema, SseMessageSchema } from "./domain.js";
 import { PauseTaskSchema, ResumeTaskSchema, SteerTaskSchema } from "./api.js";
 
 describe("worker-protocol schemas", () => {
@@ -155,9 +155,23 @@ describe("worker-protocol schemas", () => {
   it("validates WorkerLogBatchSchema and rejects empty batches", () => {
     const batch = WorkerLogBatchSchema.parse({
       runId: "run-1",
-      entries: [{ seq: 0, stream: "stdout", line: "hello", at: "2026-01-01T00:00:00Z" }],
+      entries: [
+        { seq: 0, stream: "stdout", line: "hello", at: "2026-01-01T00:00:00Z" },
+        { seq: 1, stream: "stderr", source: "api", line: "warn", at: "2026-01-01T00:00:01Z" },
+      ],
     });
-    assert.equal(batch.entries.length, 1);
+    assert.equal(batch.entries.length, 2);
+    assert.equal(batch.entries[0]?.source, undefined);
+    assert.equal(batch.entries[1]?.source, "api");
+
+    const previewLine = PreviewLogLineSchema.parse({
+      service: "web",
+      stream: "stdout",
+      line: "listening on 3000",
+      at: "2026-01-01T00:00:00Z",
+    });
+    assert.equal(previewLine.service, "web");
+    assert.equal(previewLine.stream, "stdout");
 
     assert.equal(
       WorkerLogBatchSchema.safeParse({ runId: "run-1", entries: [] }).success,

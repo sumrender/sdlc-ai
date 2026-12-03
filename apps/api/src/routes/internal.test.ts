@@ -265,6 +265,7 @@ describe("internal run lifecycle routes", () => {
           {
             seq: 0,
             stream: "stdout",
+            source: "api",
             line: `Connected with super-secret-db-password and token ${token}`,
             at: "2026-01-01T00:00:00.000Z",
           },
@@ -274,7 +275,9 @@ describe("internal run lifecycle routes", () => {
 
     assert.equal(res.status, 200);
     assert.equal(state.logs.length, 1);
-    const line = state.logs[0]!.batch.entries[0]!.line;
+    const entry = state.logs[0]!.batch.entries[0]!;
+    const line = entry.line;
+    assert.equal(entry.source, "api");
     assert.equal(line.includes("super-secret-db-password"), false);
     assert.equal(line.includes(token), false);
     assert.match(line, /<REDACTED>/);

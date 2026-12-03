@@ -19,10 +19,12 @@ export interface ArtifactUploadInput {
   data: Buffer;
 }
 
-export type LogFn = (line: string, stream?: WorkerLogStream) => void;
+export type LogFn = (line: string, stream?: WorkerLogStream, source?: string) => void;
 
-const DEFAULT_FLUSH_INTERVAL_MS = 500;
+const DEFAULT_FLUSH_INTERVAL_MS = 250;
 const DEFAULT_MAX_BATCH_SIZE = 50;
+const MAX_POST_BATCH_SIZE = 200;
+const MAX_QUEUE_ENTRIES = 2000;
 const COMPLETE_MAX_ATTEMPTS = 3;
 
 function sleep(ms: number): Promise<void> {
@@ -89,6 +91,7 @@ export interface LogBatcherOptions {
 interface BufferedLog {
   ts: string;
   stream: WorkerLogStream;
+  source?: string;
   text: string;
 }
 
@@ -140,21 +143,26 @@ export class LogBatcher {
     return redactSecrets(text, [...this.secrets]);
   }
 
-  push(text: string, stream: WorkerLogStream = "stdout"): void {
+  push(text: string, stream: WorkerLogStream = "stdout", source?: string): void {
     const clean = this.redact(text);
+    const cleanSource = source ? this.redact(source) : undefined;
     if (this.mirrorToConsole) {
       const target = stream === "stderr" ? process.stderr : process.stdout;
-      target.write(`${clean}\n`);
+      const formatted = cleanSource ? `[${cleanSource}] ${clean}` : clean;
+      target.write(`${formatted}\n`);
     }
     if (this.closed) return;
-    this.buffer.push({ ts: new Date().toISOString(), stream, text: clean });
+    if (this.buffer.length >= MAX_QUEUE_ENTRIES) {
+      this.buffer.shift();
+    }
+    this.buffer.push({ ts: new Date().toISOString(), stream, ...(cleanSource ? { source: cleanSource } : {}), text: clean });
     if (this.buffer.length >= this.maxBatchSize) {
       void this.flush();
     }
   }
 
-  readonly log: LogFn = (line, stream = "stdout") => {
-    this.push(line, stream);
+  readonly log: LogFn = (line, stream = "stdout", source?: string) => {
+    this.push(line, stream, source);
   };
 
   async flush(): Promise<void> {
@@ -164,36 +172,41 @@ export class LogBatcher {
     }
     if (this.buffer.length === 0) return;
 
-    const batchItems = this.buffer.splice(0, this.buffer.length);
-    const entries: WorkerLogEntry[] = batchItems.map((item) => ({
-      seq: this.nextSeq++,
-      stream: item.stream,
-      line: item.text,
-      at: item.ts,
-    }));
-
-    const payload = WorkerLogBatchSchema.parse({
-      runId: this.runId,
-      entries,
-    });
+    const chunkLimit = Math.max(this.maxBatchSize, MAX_POST_BATCH_SIZE);
 
     const run = async (): Promise<void> => {
-      try {
-        const res = await fetch(this.logUrl, {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${this.runToken}`,
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify(payload),
-          signal: AbortSignal.timeout(10_000),
+      while (this.buffer.length > 0) {
+        const batchItems = this.buffer.splice(0, chunkLimit);
+        const entries: WorkerLogEntry[] = batchItems.map((item) => ({
+          seq: this.nextSeq++,
+          stream: item.stream,
+          ...(item.source ? { source: item.source } : {}),
+          line: item.text,
+          at: item.ts,
+        }));
+
+        const payload = WorkerLogBatchSchema.parse({
+          runId: this.runId,
+          entries,
         });
-        if (!res.ok) {
-          process.stderr.write(`[worker-agent] log flush failed (${res.status})\n`);
+
+        try {
+          const res = await fetch(this.logUrl, {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${this.runToken}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify(payload),
+            signal: AbortSignal.timeout(10_000),
+          });
+          if (!res.ok) {
+            process.stderr.write(`[worker-agent] log flush failed (${res.status})\n`);
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          process.stderr.write(`[worker-agent] log flush error: ${this.redact(msg)}\n`);
         }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        process.stderr.write(`[worker-agent] log flush error: ${this.redact(msg)}\n`);
       }
     };
 

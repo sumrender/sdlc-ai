@@ -124,6 +124,20 @@ resource "aws_iam_role_policy" "api_pass_role" {
   })
 }
 
+resource "aws_iam_role_policy" "api_cloudwatch_logs" {
+  name = "read-worker-sidecar-logs"
+  role = aws_iam_role.api_task_role.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = ["logs:GetLogEvents"]
+      Resource = ["${aws_cloudwatch_log_group.workers.arn}:*"]
+    }]
+  })
+}
+
 # ---- Worker roles ------------------------------------------------------------
 
 resource "aws_iam_role" "worker_execution_role" {

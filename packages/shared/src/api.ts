@@ -327,6 +327,7 @@ export const API_PATHS = {
   artifactContent: (taskId: string, artifactId: string) =>
     `/tasks/${encodeURIComponent(taskId)}/artifacts/${encodeURIComponent(artifactId)}/content`,
   taskPreview: (taskId: string) => `/tasks/${encodeURIComponent(taskId)}/preview`,
+  taskPreviewLogs: (taskId: string) => `/tasks/${encodeURIComponent(taskId)}/preview/logs`,
   startTaskPreview: (taskId: string) => `/tasks/${encodeURIComponent(taskId)}/preview/start`,
   stopTaskPreview: (taskId: string) => `/tasks/${encodeURIComponent(taskId)}/preview/stop`,
   extendTaskPreview: (taskId: string) => `/tasks/${encodeURIComponent(taskId)}/preview/extend`,

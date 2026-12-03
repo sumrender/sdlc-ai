@@ -445,6 +445,14 @@ export const ProjectMainPreviewSchema = z.object({
 });
 export type ProjectMainPreview = z.infer<typeof ProjectMainPreviewSchema>;
 
+export const PreviewLogLineSchema = z.object({
+  service: z.string(),
+  stream: z.enum(["stdout", "stderr"]),
+  line: z.string(),
+  at: iso,
+});
+export type PreviewLogLine = z.infer<typeof PreviewLogLineSchema>;
+
 export const TaskDetailSchema = TaskSummarySchema.extend({
   configSnapshot: ProjectConfigV3Schema.nullable(),
   agentRuns: z.array(AgentRunDtoSchema),

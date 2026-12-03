@@ -484,4 +484,184 @@ describe("PreviewService lifecycle", () => {
 
     await workflow.preview.stopPreview(taskA!.id);
   });
+
+  it("streams buffered, live, and sidecar preview service logs over SSE with secret redaction and without polluting EventBus", async () => {
+    const { bus, executionPlane, deps, workflow, app } = setupHarness();
+    const configWithSidecar = ProjectConfigV3Schema.parse({
+      version: 3,
+      components: [{ id: "web", name: "Web" }],
+      pipeline: [
+        { id: "planning", name: "Planning", kind: "PLANNING", requireApproval: false },
+        { id: "development", name: "Development", kind: "DEVELOPMENT" },
+        { id: "human-review", name: "Human Review", kind: "HUMAN_REVIEW", allowMerge: true },
+      ],
+      runtime: {
+        sidecars: [{ name: "postgres", image: "postgres:16", ports: [5432], env: {}, readyTimeoutSec: 30 }],
+      },
+      preview: {
+        componentId: "web",
+        processes: [{ name: "web", command: "pnpm dev", readyUrl: "http://127.0.0.1:5173" }],
+        expose: { port: 5173, path: "/" },
+        ttlMinutes: 30,
+        autoStartOnHumanReview: false,
+      },
+    });
+
+    const origForProject = deps.registry.forProject.bind(deps.registry);
+    deps.registry.forProject = async (projectIdOrSlug) => {
+      const rt = await origForProject(projectIdOrSlug);
+      if (!rt) return null;
+      return { ...rt, secrets: { ...rt.secrets, DB_SECRET: "super-secret-value-123" } };
+    };
+
+    const busKinds: string[] = [];
+    const unsubscribeBus = bus.subscribe((msg) => {
+      busKinds.push(msg.kind);
+    });
+
+    let sidecarAborted = false;
+    executionPlane.streamSidecarLogs = async ({ sidecars, onLine, signal }) => {
+      assert.deepEqual(sidecars, ["postgres"]);
+      onLine({
+        service: "postgres",
+        stream: "stdout",
+        line: "pg ready with super-secret-value-123",
+        at: new Date().toISOString(),
+      });
+      await new Promise<void>((resolve) => {
+        if (signal.aborted) {
+          sidecarAborted = true;
+          resolve();
+          return;
+        }
+        signal.addEventListener(
+          "abort",
+          () => {
+            sidecarAborted = true;
+            resolve();
+          },
+          { once: true },
+        );
+      });
+    };
+
+    try {
+      const slug = `prev-logs-${Date.now().toString(36)}`;
+      const [proj] = await db
+        .insert(projects)
+        .values({
+          slug,
+          name: "Preview Logs Test",
+          owner: "org",
+          repo: "app",
+          config: configWithSidecar,
+          configHash: hashProjectConfig(configWithSidecar),
+        })
+        .returning();
+      createdProjectIds.push(proj!.id);
+
+      const [task] = await db
+        .insert(tasks)
+        .values({
+          projectId: proj!.id,
+          title: "Preview Logs Task",
+          stageId: "human-review",
+          stageKind: "HUMAN_REVIEW",
+          status: "WAITING",
+          branchName: "task/1-preview-logs",
+          configHash: proj!.configHash,
+          configSnapshot: configWithSidecar,
+        })
+        .returning();
+
+      const startRes = await app.request(`/api/tasks/${task!.id}/preview/start`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      assert.equal(startRes.status, 201);
+
+      const running = await waitFor(async () => {
+        const detail = await workflow.taskDetail(task!.id);
+        return detail.preview?.status === "RUNNING" ? detail.preview : null;
+      });
+
+      // Buffer one non-service system line (must be ignored) and one service line with a secret (must be redacted)
+      await workflow.preview.onPreviewLogs(running.id, {
+        runId: running.id,
+        entries: [
+          {
+            seq: 10,
+            stream: "system",
+            line: "worker-agent internal git setup message",
+            at: new Date().toISOString(),
+          },
+          {
+            seq: 11,
+            stream: "stdout",
+            source: "web",
+            line: "server booted with super-secret-value-123",
+            at: new Date().toISOString(),
+          },
+        ],
+      });
+
+      const sseRes = await app.request(`/api/tasks/${task!.id}/preview/logs`);
+      assert.equal(sseRes.status, 200);
+      assert.equal(sseRes.headers.get("x-accel-buffering"), "no");
+      assert.match(sseRes.headers.get("content-type") ?? "", /text\/event-stream/);
+
+      const reader = sseRes.body!.getReader();
+      const decoder = new TextDecoder();
+      let sseText = "";
+      const readUntil = async (needle: string) => {
+        const deadline = Date.now() + 5_000;
+        while (!sseText.includes(needle)) {
+          if (Date.now() > deadline) {
+            throw new Error(`Timed out waiting for ${needle} in SSE output:\n${sseText}`);
+          }
+          const chunk = await Promise.race([
+            reader.read(),
+            new Promise<never>((_res, rej) => setTimeout(() => rej(new Error("SSE read timeout")), 2_000)),
+          ]);
+          if (chunk.done) break;
+          sseText += decoder.decode(chunk.value, { stream: true });
+        }
+      };
+
+      await readUntil("server booted with <REDACTED>");
+      await readUntil("pg ready with <REDACTED>");
+
+      assert.equal(sseText.includes("worker-agent internal git setup message"), false);
+      assert.equal(sseText.includes("[fake-worker] Starting PREVIEW"), false);
+      assert.equal(sseText.includes("super-secret-value-123"), false);
+
+      // Push a live stderr line while stream is connected
+      await workflow.preview.onPreviewLogs(running.id, {
+        runId: running.id,
+        entries: [
+          {
+            seq: 12,
+            stream: "stderr",
+            source: "web",
+            line: "runtime warning super-secret-value-123",
+            at: new Date().toISOString(),
+          },
+        ],
+      });
+      await readUntil("runtime warning <REDACTED>");
+      assert.equal(sseText.includes("super-secret-value-123"), false);
+
+      // Stop preview and verify terminal end event + sidecar abort
+      const stopRes = await app.request(`/api/tasks/${task!.id}/preview/stop`, { method: "POST" });
+      assert.equal(stopRes.status, 200);
+      await readUntil("event: end");
+      await reader.cancel().catch(() => undefined);
+
+      assert.equal(sidecarAborted, true);
+      assert.equal(busKinds.includes("agent_output"), false);
+    } finally {
+      unsubscribeBus();
+    }
+  });
 });

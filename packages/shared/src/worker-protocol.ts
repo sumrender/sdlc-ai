@@ -282,6 +282,7 @@ export type WorkerLogStream = z.infer<typeof WorkerLogStreamSchema>;
 export const WorkerLogEntrySchema = z.object({
   seq: z.number().int().nonnegative(),
   stream: WorkerLogStreamSchema.default("stdout"),
+  source: z.string().min(1).optional(),
   line: z.string(),
   at: z.string(),
 });

@@ -202,4 +202,75 @@ http.createServer((_req, res) => { res.writeHead(200); res.end("ok"); }).listen(
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("streams stdout and stderr lines live via onProcessLine and redacts secrets from both stream and log file", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sdlc-proc-stream-"));
+    const port = 43131;
+
+    const serverScript = `
+const http = require("node:http");
+console.log("server-boot secret=" + process.env.API_SECRET);
+console.error("warn-stderr secret=" + process.env.API_SECRET);
+http.createServer((_req, res) => {
+  console.log("hit-stdout");
+  console.error("hit-stderr");
+  res.writeHead(200);
+  res.end("ok");
+}).listen(${port}, "127.0.0.1");
+`;
+    const scriptPath = path.join(dir, "stream.cjs");
+    fs.writeFileSync(scriptPath, serverScript, "utf8");
+
+    const comp = ComponentSchema.parse({ id: "web", name: "Web" });
+    const verify = VerifyConfigSchema.parse({
+      runner: "generic",
+      processes: [
+        {
+          name: "backend",
+          command: `node ${JSON.stringify(scriptPath)}`,
+          env: { API_SECRET: "${{ secrets.MY_SECRET }}" },
+          readyUrl: `http://127.0.0.1:${port}`,
+          readyTimeoutSec: 10,
+        },
+      ],
+      tests: [{ name: "noop", command: "true" }],
+    });
+
+    const streamed: Array<{ name: string; stream: "stdout" | "stderr"; line: string }> = [];
+    let processLogPaths: readonly string[] = [];
+
+    try {
+      await withSupervisedProcesses(
+        dir,
+        comp,
+        verify,
+        { MY_SECRET: "super-secret-value-123" },
+        {},
+        () => undefined,
+        async (logPaths) => {
+          processLogPaths = logPaths;
+          await fetch(`http://127.0.0.1:${port}`);
+          await new Promise((r) => setTimeout(r, 80));
+        },
+        {
+          onProcessLine: (info) => streamed.push(info),
+        },
+      );
+
+      assert.ok(streamed.some((e) => e.name === "backend" && e.stream === "stdout" && e.line.includes("server-boot secret=<REDACTED>")));
+      assert.ok(streamed.some((e) => e.name === "backend" && e.stream === "stderr" && e.line.includes("warn-stderr secret=<REDACTED>")));
+      assert.ok(streamed.some((e) => e.name === "backend" && e.stream === "stdout" && e.line === "hit-stdout"));
+      assert.ok(streamed.some((e) => e.name === "backend" && e.stream === "stderr" && e.line === "hit-stderr"));
+      assert.equal(streamed.some((e) => e.line.includes("super-secret-value-123")), false);
+
+      const diskLog = fs.readFileSync(processLogPaths[0]!, "utf8");
+      assert.equal(diskLog.includes("super-secret-value-123"), false);
+      assert.match(diskLog, /server-boot secret=<REDACTED>/);
+    } finally {
+      for (const lp of processLogPaths) {
+        fs.rmSync(lp, { force: true });
+      }
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

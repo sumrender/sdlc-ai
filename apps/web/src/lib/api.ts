@@ -141,6 +141,8 @@ export interface ApiClient {
   testRunReportUrl(taskId: string, testRunId: string, filePath: string): string;
   /** Absolute URL of the SSE endpoint; optionally scoped by `projectId` and/or `taskId`. */
   eventsUrl(scope?: { projectId?: string; taskId?: string }): string;
+  /** Absolute URL of the live preview service logs SSE endpoint for one task. */
+  previewLogsUrl(taskId: string): string;
   getTaskPreview(taskId: string): Promise<TaskPreviewDto | null>;
   startTaskPreview(taskId: string, input?: StartPreviewInput): Promise<TaskPreviewDto>;
   stopTaskPreview(taskId: string): Promise<TaskPreviewDto | null>;
@@ -243,6 +245,7 @@ export function createApiClient({ origin, fetch = globalThis.fetch }: ApiClientO
       const qs = params.toString();
       return `${baseOrigin}${API_PATHS.events}${qs ? `?${qs}` : ""}`;
     },
+    previewLogsUrl: (taskId) => `${baseOrigin}${API_PATHS.taskPreviewLogs(taskId)}`,
     getTaskPreview: (taskId) => request(API_PATHS.taskPreview(taskId), TaskPreviewDtoSchema.nullable()),
     startTaskPreview: (taskId, input = {}) =>
       post(API_PATHS.startTaskPreview(taskId), TaskPreviewDtoSchema, input),

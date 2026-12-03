@@ -538,6 +538,7 @@ export function createInternalRouter(deps: InternalRouterDeps): Hono {
       runId: parsed.data.runId,
       entries: parsed.data.entries.map((entry) => ({
         ...entry,
+        ...(entry.source ? { source: redactSecrets(entry.source, redactList) } : {}),
         line: redactSecrets(entry.line, redactList),
       })),
     };

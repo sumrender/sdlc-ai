@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { GetLogEventsCommand } from "@aws-sdk/client-cloudwatch-logs";
 import {
   DescribeTasksCommand,
   ListTasksCommand,
@@ -8,9 +9,9 @@ import {
   StopTaskCommand,
 } from "@aws-sdk/client-ecs";
 import { SandboxError } from "../errors.js";
-import type { LaunchRunRequest } from "../ports.js";
+import type { LaunchRunRequest, SidecarLogLine } from "../ports.js";
 import type { TaskDefCache, TaskDefCacheRow } from "./ecs-task-def-store.js";
-import { EcsExecutor, type EcsClientLike } from "./ecs.js";
+import { EcsExecutor, type CloudWatchLogsClientLike, type EcsClientLike } from "./ecs.js";
 
 class InMemoryTaskDefCache implements TaskDefCache {
   readonly rows = new Map<string, TaskDefCacheRow>();
@@ -96,9 +97,15 @@ class FakeEcs implements EcsClientLike {
   }
 }
 
-function makeExecutor(client: EcsClientLike, cache = new InMemoryTaskDefCache()) {
+function makeExecutor(
+  client: EcsClientLike,
+  cache = new InMemoryTaskDefCache(),
+  extras?: { logsClient?: CloudWatchLogsClientLike; sidecarLogPollMs?: number },
+) {
   return new EcsExecutor({
     client,
+    logsClient: extras?.logsClient,
+    sidecarLogPollMs: extras?.sidecarLogPollMs,
     taskDefCache: cache,
     cluster: "sdlc-cluster",
     subnets: ["subnet-1", "subnet-2"],
@@ -317,5 +324,98 @@ describe("EcsExecutor", () => {
       }),
     );
     assert.equal(await stopped.resolvePreviewEndpoint("arn:task/prev-1", 18080), null);
+  });
+
+  it("polls CloudWatch GetLogEvents for sc-<name> sidecars, tolerates missing streams, tracks nextForwardToken, and stops on abort", async () => {
+    const requests: Array<{
+      logGroupName?: string;
+      logStreamName?: string;
+      nextToken?: string;
+      startFromHead?: boolean;
+    }> = [];
+    let callCount = 0;
+
+    const logsClient: CloudWatchLogsClientLike = {
+      async send(command: object) {
+        assert.ok(command instanceof GetLogEventsCommand);
+        const input = command.input;
+        requests.push({
+          logGroupName: input.logGroupName,
+          logStreamName: input.logStreamName,
+          nextToken: input.nextToken,
+          startFromHead: input.startFromHead,
+        });
+        callCount += 1;
+        if (callCount === 1) {
+          throw Object.assign(new Error("Log stream not created yet"), { name: "ResourceNotFoundException" });
+        }
+        if (callCount === 2) {
+          return {
+            events: [{ timestamp: 1_733_220_000_000, message: "postgres starting" }],
+            nextForwardToken: "tok-2",
+          };
+        }
+        if (callCount === 3) {
+          return {
+            events: [{ timestamp: 1_733_220_001_000, message: "database system is ready" }],
+            nextForwardToken: "tok-3",
+          };
+        }
+        return { events: [], nextForwardToken: "tok-3" };
+      },
+    };
+
+    const executor = makeExecutor(new FakeEcs(), undefined, { logsClient, sidecarLogPollMs: 5 });
+    const lines: SidecarLogLine[] = [];
+    const ac = new AbortController();
+
+    const done = executor.streamSidecarLogs({
+      runId: "run-1",
+      executionRef: "arn:aws:ecs:ap-south-1:123456789:task/sdlc-cluster/task-xyz-99",
+      sidecars: ["postgres"],
+      signal: ac.signal,
+      onLine: (entry) => {
+        lines.push(entry);
+        if (lines.length === 2) {
+          ac.abort();
+        }
+      },
+    });
+
+    await done;
+
+    assert.ok(requests.length >= 3);
+    assert.deepEqual(requests[0], {
+      logGroupName: "/ecs/workers",
+      logStreamName: "sc-postgres/sc-postgres/task-xyz-99",
+      nextToken: undefined,
+      startFromHead: false,
+    });
+    assert.deepEqual(requests[1], {
+      logGroupName: "/ecs/workers",
+      logStreamName: "sc-postgres/sc-postgres/task-xyz-99",
+      nextToken: undefined,
+      startFromHead: false,
+    });
+    assert.deepEqual(requests[2], {
+      logGroupName: "/ecs/workers",
+      logStreamName: "sc-postgres/sc-postgres/task-xyz-99",
+      nextToken: "tok-2",
+      startFromHead: true,
+    });
+    assert.deepEqual(lines, [
+      {
+        service: "postgres",
+        stream: "stdout",
+        line: "postgres starting",
+        at: new Date(1_733_220_000_000).toISOString(),
+      },
+      {
+        service: "postgres",
+        stream: "stdout",
+        line: "database system is ready",
+        at: new Date(1_733_220_001_000).toISOString(),
+      },
+    ]);
   });
 });

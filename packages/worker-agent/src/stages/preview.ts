@@ -228,6 +228,9 @@ export async function runPreviewStage(
           onProcessLogs: (paths) => {
             capturedProcessLogs = paths;
           },
+          onProcessLine: ({ name, stream, line }) => {
+            log(line, stream, name);
+          },
           onProcessExit: (info) => {
             if (handleCrash) {
               handleCrash(info);

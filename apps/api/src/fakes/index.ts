@@ -459,19 +459,28 @@ export class FakeExecutionPlane implements ExecutionPlane {
       if (!spec || entry.cancelled) return;
 
       if (spec.runKind === "PREVIEW") {
+        const nowIso = new Date().toISOString();
+        const targetPort = spec.config.preview?.expose.port ?? req.publishPort ?? 18080;
+        const previewEntries = [
+          {
+            seq: 0,
+            stream: "system" as const,
+            line: `[fake-worker] Starting PREVIEW on port ${targetPort}`,
+            at: nowIso,
+          },
+          ...(spec.config.preview?.processes ?? []).map((proc, index) => ({
+            seq: index + 1,
+            stream: "stdout" as const,
+            source: proc.name,
+            line: `[fake-service:${proc.name}] listening on port ${targetPort}`,
+            at: nowIso,
+          })),
+        ];
         await cb.onLogs(req.runId, {
           runId: req.runId,
-          entries: [
-            {
-              seq: 0,
-              stream: "system",
-              line: `[fake-worker] Starting PREVIEW on port ${spec.config.preview?.expose.port ?? req.publishPort ?? 18080}`,
-              at: new Date().toISOString(),
-            },
-          ],
+          entries: previewEntries,
         });
         if (entry.cancelled) return;
-        const targetPort = spec.config.preview?.expose.port ?? req.publishPort ?? 18080;
         const bridgePort = req.publishPort ?? 18080;
         await cb.onPreviewReady?.(req.runId, { targetPort, bridgePort });
 

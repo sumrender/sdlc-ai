@@ -1,3 +1,4 @@
+import { CloudWatchLogsClient } from "@aws-sdk/client-cloudwatch-logs";
 import { ECSClient } from "@aws-sdk/client-ecs";
 import { z } from "zod";
 import { createArtifactStore, type S3ClientLike } from "../artifacts/store.js";
@@ -6,7 +7,7 @@ import { isDockerExecutionPlane, type Env } from "../env.js";
 import { FakeExecutionPlane } from "../fakes/index.js";
 import type { ArtifactStore, ExecutionPlane } from "../ports.js";
 import { DrizzleTaskDefCache } from "./ecs-task-def-store.js";
-import { EcsExecutor, type EcsClientLike } from "./ecs.js";
+import { EcsExecutor, type CloudWatchLogsClientLike, type EcsClientLike } from "./ecs.js";
 import { LocalDockerExecutor } from "./local-docker.js";
 
 /**
@@ -70,6 +71,7 @@ function createExecutionPlane(env: Env, db: Db): ExecutionPlane {
     const config = parsed.data;
     return new EcsExecutor({
       client: new ECSClient({ region: config.AWS_REGION }) as unknown as EcsClientLike,
+      logsClient: new CloudWatchLogsClient({ region: config.AWS_REGION }) as unknown as CloudWatchLogsClientLike,
       taskDefCache: new DrizzleTaskDefCache(db),
       cluster: config.ECS_CLUSTER,
       subnets: splitCsv(config.ECS_SUBNETS),

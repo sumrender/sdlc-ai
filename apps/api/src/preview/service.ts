@@ -1,10 +1,13 @@
 import { randomBytes } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import {
   MAX_CONCURRENT_PREVIEWS_ERROR_CODE,
   MAX_PREVIEW_TTL_MINUTES,
   PREVIEW_BRIDGE_PORT,
+  redactSecrets,
   RunSpecSchema,
+  type PreviewLogLine,
   type PreviewSessionResponse,
   type ProjectMainPreview,
   type RunSpec,
@@ -43,6 +46,8 @@ import {
 const SLUG_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789";
 const SLUG_CACHE_TTL_MS = 2_000;
 const STARTUP_TIMEOUT_MS = 10 * 60_000;
+const MAX_PREVIEW_LOG_LINES = 1_000;
+const MAX_PREVIEW_LOG_BUFFERS = 20;
 
 function generatePreviewSlug(): string {
   const bytes = randomBytes(8);
@@ -105,9 +110,12 @@ export class PreviewService {
   private readonly activeRunSpecs = new Map<string, RunSpec>();
   private readonly metaCache = new Map<string, { taskId: string; projectId: string; projectSlug?: string }>();
   private readonly hostCache = new Map<string, { target: ResolvedPreviewTarget | null; expiresAtMs: number }>();
+  private readonly serviceLogs = new Map<string, { taskId: string; lines: PreviewLogLine[] }>();
+  private readonly logEmitter = new EventEmitter();
 
   constructor(deps: Deps, options: PreviewServiceOptions = {}) {
     this.deps = deps;
+    this.logEmitter.setMaxListeners(0);
     this.hostConfig = options.hostConfig ?? resolvePreviewHostConfig(env);
     this.controlPlanePublicUrl = (options.controlPlanePublicUrl ?? env.CONTROL_PLANE_URL).replace(/\/+$/, "");
     this.maxConcurrentPreviews = options.maxConcurrentPreviews ?? env.MAX_CONCURRENT_PREVIEWS;
@@ -655,6 +663,12 @@ export class PreviewService {
   }
 
   async onPreviewLogs(previewId: string, batch: WorkerLogBatch): Promise<void> {
+    const serviceEntries = batch.entries.filter(
+      (entry): entry is typeof entry & { source: string } =>
+        typeof entry.source === "string" && entry.source.length > 0,
+    );
+    if (serviceEntries.length === 0) return;
+
     let meta = this.metaCache.get(previewId);
     if (!meta) {
       if (!isUuid(previewId)) return;
@@ -668,9 +682,103 @@ export class PreviewService {
       this.metaCache.set(previewId, meta);
     }
 
-    for (const entry of batch.entries) {
-      this.deps.bus.output(meta.taskId, {}, `[preview] ${entry.line}`, meta.projectId);
+    const runtime = await this.deps.registry.forProject(meta.projectId).catch(() => null);
+    const activeSpec = this.activeRunSpecs.get(previewId);
+    const secretValues = [
+      ...(runtime ? Object.values(runtime.secrets) : []),
+      ...(activeSpec ? Object.values(activeSpec.resolvedSecrets) : []),
+    ];
+
+    let buf = this.serviceLogs.get(previewId);
+    if (!buf) {
+      if (this.serviceLogs.size >= MAX_PREVIEW_LOG_BUFFERS) {
+        let evictKey: string | undefined;
+        for (const key of this.serviceLogs.keys()) {
+          if (!this.activeRunSpecs.has(key)) {
+            evictKey = key;
+            break;
+          }
+        }
+        evictKey ??= this.serviceLogs.keys().next().value;
+        if (evictKey !== undefined) {
+          this.serviceLogs.delete(evictKey);
+        }
+      }
+      buf = { taskId: meta.taskId, lines: [] };
+      this.serviceLogs.set(previewId, buf);
     }
+
+    for (const entry of serviceEntries) {
+      const safeLine = redactSecrets(entry.line, secretValues);
+      const safeService = redactSecrets(entry.source, secretValues);
+      const logLine: PreviewLogLine = {
+        service: safeService,
+        stream: entry.stream === "stderr" ? "stderr" : "stdout",
+        line: safeLine,
+        at: entry.at,
+      };
+      buf.lines.push(logLine);
+      if (buf.lines.length > MAX_PREVIEW_LOG_LINES) {
+        buf.lines.splice(0, buf.lines.length - MAX_PREVIEW_LOG_LINES);
+      }
+      this.logEmitter.emit(`log:${previewId}`, logLine);
+    }
+  }
+
+  getBufferedServiceLogs(previewId: string): PreviewLogLine[] {
+    return [...(this.serviceLogs.get(previewId)?.lines ?? [])];
+  }
+
+  subscribeServiceLogs(
+    previewId: string,
+    onLine: (line: PreviewLogLine) => void,
+    onEnd: () => void,
+  ): () => void {
+    const logEvent = `log:${previewId}`;
+    const endEvent = `end:${previewId}`;
+    this.logEmitter.on(logEvent, onLine);
+    this.logEmitter.on(endEvent, onEnd);
+    return () => {
+      this.logEmitter.off(logEvent, onLine);
+      this.logEmitter.off(endEvent, onEnd);
+    };
+  }
+
+  dropLogsForTask(taskId: string): void {
+    for (const [previewId, entry] of this.serviceLogs.entries()) {
+      if (entry.taskId === taskId) {
+        this.serviceLogs.delete(previewId);
+      }
+    }
+  }
+
+  async getPreviewLogsContext(taskId: string): Promise<{
+    preview: TaskPreviewRow | null;
+    sidecars: string[];
+    secretValues: string[];
+  }> {
+    const task = await requireTask(taskId, this.deps.db, this.deps.bus);
+    const [row] = await this.deps.db
+      .select()
+      .from(taskPreviews)
+      .where(eq(taskPreviews.taskId, task.id))
+      .orderBy(desc(taskPreviews.createdAt))
+      .limit(1);
+
+    const runtime = await this.deps.registry.forProject(task.projectId).catch(() => null);
+    const config = parseSnapshotConfig(task.configSnapshot) ?? runtime?.config ?? null;
+    const sidecars = config?.runtime.sidecars.map((s) => s.name) ?? [];
+    const activeSpec = row ? this.activeRunSpecs.get(row.id) : undefined;
+    const secretValues = [
+      ...(runtime ? Object.values(runtime.secrets) : []),
+      ...(activeSpec ? Object.values(activeSpec.resolvedSecrets) : []),
+    ];
+
+    return {
+      preview: row ?? null,
+      sidecars,
+      secretValues,
+    };
   }
 
   async onPreviewComplete(previewId: string, payload: WorkerCompletePayload): Promise<void> {
@@ -704,6 +812,7 @@ export class PreviewService {
     this.activeRunSpecs.delete(previewId);
     await this.invalidatePreviewAndProject(row);
     this.metaCache.delete(previewId);
+    this.logEmitter.emit(`end:${previewId}`);
 
     if (!updated) return;
     await this.deps.bus.emit(
@@ -751,6 +860,7 @@ export class PreviewService {
     this.activeRunSpecs.delete(row.id);
     await this.invalidatePreviewAndProject(row);
     this.metaCache.delete(row.id);
+    this.logEmitter.emit(`end:${row.id}`);
 
     if (row.executionRef) {
       await this.deps.executionPlane.stop(row.executionRef).catch(() => undefined);
@@ -1162,6 +1272,7 @@ export class PreviewService {
       this.activeRunSpecs.delete(row.id);
       await this.invalidatePreviewAndProject(row).catch(() => undefined);
       this.metaCache.delete(row.id);
+      this.logEmitter.emit(`end:${row.id}`);
 
       await this.deps.bus
         .emit(

@@ -1,3 +1,4 @@
+import { GetLogEventsCommand } from "@aws-sdk/client-cloudwatch-logs";
 import {
   DescribeTasksCommand,
   ListTasksCommand,
@@ -15,6 +16,7 @@ import type {
   ExecutionStatus,
   LaunchRunRequest,
   PreviewEndpoint,
+  StreamSidecarLogsInput,
 } from "../ports.js";
 import type { TaskDefCache } from "./ecs-task-def-store.js";
 import {
@@ -34,8 +36,14 @@ export interface EcsClientLike {
   send(command: object): Promise<unknown>;
 }
 
+export interface CloudWatchLogsClientLike {
+  send(command: object): Promise<unknown>;
+}
+
 export interface EcsExecutorOptions {
   client: EcsClientLike;
+  logsClient?: CloudWatchLogsClientLike;
+  sidecarLogPollMs?: number;
   taskDefCache: TaskDefCache;
   cluster: string;
   subnets: readonly string[];
@@ -100,6 +108,29 @@ interface RegisterTaskDefResultLike {
   taskDefinition?: { taskDefinitionArn?: string; family?: string };
 }
 
+interface GetLogEventsResultLike {
+  events?: Array<{ timestamp?: number; message?: string }>;
+  nextForwardToken?: string;
+}
+
+const DEFAULT_SIDECAR_LOG_POLL_MS = 2_000;
+
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    timer.unref?.();
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 const ORPHAN_GRACE_MS = 60_000;
 const DESCRIBE_BATCH_SIZE = 100;
 
@@ -142,6 +173,8 @@ export class EcsExecutor implements ExecutionPlane {
   };
 
   private readonly client: EcsClientLike;
+  private readonly logsClient?: CloudWatchLogsClientLike;
+  private readonly sidecarLogPollMs: number;
   private readonly taskDefCache: TaskDefCache;
   private readonly cluster: string;
   private readonly subnets: readonly string[];
@@ -161,6 +194,8 @@ export class EcsExecutor implements ExecutionPlane {
 
   constructor(options: EcsExecutorOptions) {
     this.client = options.client;
+    this.logsClient = options.logsClient;
+    this.sidecarLogPollMs = options.sidecarLogPollMs ?? DEFAULT_SIDECAR_LOG_POLL_MS;
     this.taskDefCache = options.taskDefCache;
     this.cluster = options.cluster;
     this.subnets = options.subnets;
@@ -391,6 +426,52 @@ export class EcsExecutor implements ExecutionPlane {
     }
 
     return privateIp ? { host: privateIp, port: containerPort } : null;
+  }
+
+  async streamSidecarLogs({ executionRef, sidecars, onLine, signal }: StreamSidecarLogsInput): Promise<void> {
+    const taskId = executionRef.split("/").pop()?.trim();
+    if (!taskId || sidecars.length === 0 || !this.logsClient || signal.aborted) {
+      return;
+    }
+
+    const nextTokens = new Map<string, string>();
+    while (!signal.aborted) {
+      for (const sidecarName of sidecars) {
+        if (signal.aborted) break;
+        const logStreamName = `sc-${sidecarName}/sc-${sidecarName}/${taskId}`;
+        const token = nextTokens.get(sidecarName);
+        try {
+          const res = (await this.logsClient.send(
+            new GetLogEventsCommand({
+              logGroupName: this.logGroup,
+              logStreamName,
+              ...(token ? { nextToken: token, startFromHead: true } : { limit: 200, startFromHead: false }),
+            }),
+          )) as GetLogEventsResultLike;
+
+          if (signal.aborted) break;
+          for (const evt of res.events ?? []) {
+            if (signal.aborted) break;
+            onLine({
+              service: sidecarName,
+              stream: "stdout",
+              line: evt.message ?? "",
+              at: evt.timestamp !== undefined ? new Date(evt.timestamp).toISOString() : new Date().toISOString(),
+            });
+          }
+          if (typeof res.nextForwardToken === "string" && res.nextForwardToken.length > 0) {
+            nextTokens.set(sidecarName, res.nextForwardToken);
+          }
+        } catch (err) {
+          if (!isNotFoundError(err) && !signal.aborted) {
+            // Transient CloudWatch read error; retry on the next poll tick.
+          }
+        }
+      }
+      if (!signal.aborted) {
+        await sleepAbortable(this.sidecarLogPollMs, signal);
+      }
+    }
   }
 
   async sweepOrphans(activeExecutionRefs: Set<string>): Promise<void> {

@@ -3,7 +3,10 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import type { Readable } from "node:stream";
+import { StringDecoder } from "node:string_decoder";
 import {
+  redactSecrets,
   resolveSecretRefsOrThrow,
   type CommandSpec,
   type Component,
@@ -46,10 +49,147 @@ function readLogTail(logPath: string, maxChars = 4000): string {
   }
 }
 
+const MAX_LINE_CHARS = 16_384;
+const IDLE_FLUSH_MS = 250;
+
+interface ProcessPipeHandle {
+  waitForDrain: () => Promise<void>;
+  close: () => void;
+}
+
+function attachProcessLogPipes(
+  child: ChildProcess,
+  logFd: number,
+  processName: string,
+  secrets: readonly string[],
+  onProcessLine?: (info: ProcessLineInfo) => void,
+): ProcessPipeHandle {
+  let fdClosed = false;
+  const closeLogFd = (): void => {
+    if (fdClosed) return;
+    fdClosed = true;
+    try {
+      fs.closeSync(logFd);
+    } catch {
+      // Ignore already-closed file descriptor.
+    }
+  };
+
+  const streams: Array<{ kind: "stdout" | "stderr"; readable: Readable }> = [];
+  if (child.stdout) streams.push({ kind: "stdout", readable: child.stdout });
+  if (child.stderr) streams.push({ kind: "stderr", readable: child.stderr });
+
+  if (streams.length === 0) {
+    closeLogFd();
+    return {
+      waitForDrain: async () => undefined,
+      close: closeLogFd,
+    };
+  }
+
+  let openCount = streams.length;
+  let resolveStreamsClosed: (() => void) | null = null;
+  const streamsClosedPromise = new Promise<void>((resolve) => {
+    resolveStreamsClosed = resolve;
+  });
+
+  const idleTimers = new Set<ReturnType<typeof setTimeout>>();
+
+  for (const { kind, readable } of streams) {
+    const decoder = new StringDecoder("utf8");
+    let pending = "";
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
+    let finished = false;
+
+    const clearIdle = (): void => {
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimers.delete(idleTimer);
+        idleTimer = null;
+      }
+    };
+
+    const emitLine = (rawLine: string): void => {
+      const clean = redactSecrets(rawLine, secrets);
+      if (!fdClosed) {
+        try {
+          fs.writeSync(logFd, `${clean}\n`);
+        } catch {
+          // Ignore write errors if fd was closed during teardown.
+        }
+      }
+      onProcessLine?.({ name: processName, stream: kind, line: clean });
+    };
+
+    const flushPending = (): void => {
+      clearIdle();
+      if (pending.length > 0) {
+        const line = pending.replace(/\r$/, "");
+        pending = "";
+        emitLine(line);
+      }
+    };
+
+    readable.on("data", (chunk: Buffer) => {
+      clearIdle();
+      pending += decoder.write(chunk);
+
+      let idx: number;
+      while ((idx = pending.indexOf("\n")) >= 0) {
+        const line = pending.slice(0, idx).replace(/\r$/, "");
+        pending = pending.slice(idx + 1);
+        emitLine(line);
+      }
+      while (pending.length >= MAX_LINE_CHARS) {
+        const chunkLine = pending.slice(0, MAX_LINE_CHARS);
+        pending = pending.slice(MAX_LINE_CHARS);
+        emitLine(chunkLine);
+      }
+      if (pending.length > 0) {
+        idleTimer = setTimeout(() => {
+          if (idleTimer) idleTimers.delete(idleTimer);
+          idleTimer = null;
+          flushPending();
+        }, IDLE_FLUSH_MS);
+        idleTimers.add(idleTimer);
+        idleTimer.unref?.();
+      }
+    });
+
+    const finishStream = (): void => {
+      if (finished) return;
+      finished = true;
+      pending += decoder.end();
+      flushPending();
+      openCount -= 1;
+      if (openCount <= 0) {
+        closeLogFd();
+        resolveStreamsClosed?.();
+      }
+    };
+
+    readable.on("end", finishStream);
+    readable.on("close", finishStream);
+  }
+
+  return {
+    waitForDrain: async () => {
+      await Promise.race([streamsClosedPromise, sleep(50)]);
+    },
+    close: () => {
+      for (const t of idleTimers) clearTimeout(t);
+      idleTimers.clear();
+      closeLogFd();
+      resolveStreamsClosed?.();
+    },
+  };
+}
+
 interface SpawnedProcess {
   spec: ProcessSpec;
   child: ChildProcess;
   logPath: string;
+  pipes: ProcessPipeHandle;
   exited: boolean;
   exitCode: number | null;
   exitSignal: NodeJS.Signals | null;
@@ -70,6 +210,7 @@ async function waitForProcessReady(
       throw new Error(`Aborted while waiting for process "${proc.spec.name}"`);
     }
     if (proc.exited) {
+      await proc.pipes.waitForDrain();
       const tail = readLogTail(proc.logPath);
       throw new Error(
         `Process "${proc.spec.name}" exited prematurely (code=${proc.exitCode ?? "null"}, signal=${proc.exitSignal ?? "null"}):\n${tail}`,
@@ -199,9 +340,16 @@ export interface ProcessExitInfo {
   logTail: string;
 }
 
+export interface ProcessLineInfo {
+  name: string;
+  stream: "stdout" | "stderr";
+  line: string;
+}
+
 export interface SuperviseOptions {
   signal?: AbortSignal;
   onProcessLogs?: (logPaths: readonly string[]) => void;
+  onProcessLine?: (info: ProcessLineInfo) => void;
   onProcessExit?: (info: ProcessExitInfo) => void;
 }
 
@@ -252,6 +400,7 @@ export async function withSupervisedProcesses<T>(
 
   const spawned: SpawnedProcess[] = [];
   const logPaths: string[] = [];
+  const secretValues = Object.values(resolvedSecrets);
   let tearingDown = false;
 
   try {
@@ -269,17 +418,25 @@ export async function withSupervisedProcesses<T>(
           cwd,
           env: procEnv,
           detached: true,
-          stdio: ["ignore", logFd, logFd],
+          stdio: ["ignore", "pipe", "pipe"],
           windowsHide: true,
         });
-      } finally {
-        fs.closeSync(logFd);
+      } catch (err) {
+        try {
+          fs.closeSync(logFd);
+        } catch {
+          // Ignore close error.
+        }
+        throw err;
       }
+
+      const pipes = attachProcessLogPipes(child, logFd, procSpec.name, secretValues, options.onProcessLine);
 
       const record: SpawnedProcess = {
         spec: procSpec,
         child,
         logPath,
+        pipes,
         exited: false,
         exitCode: null,
         exitSignal: null,
@@ -288,14 +445,16 @@ export async function withSupervisedProcesses<T>(
         record.exited = true;
         record.exitCode = code;
         record.exitSignal = sig;
-        if (!tearingDown) {
-          options.onProcessExit?.({
-            name: procSpec.name,
-            exitCode: code,
-            exitSignal: sig,
-            logTail: readLogTail(logPath),
-          });
-        }
+        void pipes.waitForDrain().then(() => {
+          if (!tearingDown) {
+            options.onProcessExit?.({
+              name: procSpec.name,
+              exitCode: code,
+              exitSignal: sig,
+              logTail: readLogTail(logPath),
+            });
+          }
+        });
       });
       child.on("error", () => {
         record.exited = true;
@@ -315,6 +474,7 @@ export async function withSupervisedProcesses<T>(
       const proc = spawned[i];
       if (proc) {
         await stopProcessGroup(proc);
+        proc.pipes.close();
       }
     }
   }

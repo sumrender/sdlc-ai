@@ -1,8 +1,29 @@
-import { useEffect, useState } from "react";
-import { Clock, ExternalLink, Loader2, Pin, PinOff, Play, RotateCcw, Square } from "lucide-react";
-import type { PreviewConfig, PreviewStatus, ProjectMainPreview, TaskDetail } from "@sdlc-ai/shared";
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  ArrowDown,
+  ChevronRight,
+  Clock,
+  ExternalLink,
+  Loader2,
+  Pin,
+  PinOff,
+  Play,
+  RotateCcw,
+  Square,
+} from "lucide-react";
+import {
+  PreviewLogLineSchema,
+  type PreviewConfig,
+  type PreviewLogLine,
+  type PreviewStatus,
+  type ProjectMainPreview,
+  type TaskDetail,
+} from "@sdlc-ai/shared";
 import { Badge, type BadgeProps } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
+import { useApi } from "~/lib/api-context";
+import type { EventSourceLike } from "~/lib/event-stream";
+import { cn } from "~/lib/utils";
 import {
   useDemotePreviewMutation,
   useExtendPreviewMutation,
@@ -49,6 +70,13 @@ function formatPreviewHost(url: string): string {
   }
 }
 
+const MAX_UI_PREVIEW_LOG_LINES = 1_000;
+
+function formatLogTime(iso: string): string {
+  const date = new Date(iso);
+  return Number.isNaN(date.getTime()) ? iso : date.toLocaleTimeString(undefined, { hour12: false });
+}
+
 export interface PreviewPanelProps {
   task: TaskDetail;
   previewConfig?: PreviewConfig | null;
@@ -57,6 +85,7 @@ export interface PreviewPanelProps {
 
 export function PreviewPanel({ task, previewConfig, mainPreview }: PreviewPanelProps) {
   const preview = task.preview;
+  const { client, createEventSource } = useApi();
   const startMutation = useStartPreviewMutation(task.id);
   const stopMutation = useStopPreviewMutation(task.id);
   const extendMutation = useExtendPreviewMutation(task.id);
@@ -64,6 +93,88 @@ export function PreviewPanel({ task, previewConfig, mainPreview }: PreviewPanelP
   const promoteMutation = usePromotePreviewMutation(task.id);
   const demoteMutation = useDemotePreviewMutation(task.id);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [logsOpen, setLogsOpen] = useState(false);
+  const [logLines, setLogLines] = useState<PreviewLogLine[]>([]);
+  const [streamState, setStreamState] = useState<"idle" | "connecting" | "live" | "ended" | "error">("idle");
+  const [pinnedToBottom, setPinnedToBottom] = useState(true);
+  const paneRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    setLogLines([]);
+  }, [preview?.id]);
+
+  useEffect(() => {
+    if (!logsOpen || !preview?.id) {
+      setStreamState("idle");
+      return;
+    }
+
+    setLogLines([]);
+    setStreamState("connecting");
+    setPinnedToBottom(true);
+
+    const url = client.previewLogsUrl(task.id);
+    const source: EventSourceLike = (createEventSource ?? ((u) => new EventSource(u)))(url);
+    let closedByEnd = false;
+    let hadError = false;
+
+    source.onopen = () => {
+      if (hadError) {
+        setLogLines([]);
+        hadError = false;
+      }
+      setStreamState("live");
+    };
+    source.onerror = () => {
+      if (closedByEnd) return;
+      hadError = true;
+      setStreamState((prev) => (prev === "ended" ? "ended" : "error"));
+    };
+    source.addEventListener("log", (evt) => {
+      if (typeof evt.data !== "string") return;
+      let parsedJson: unknown;
+      try {
+        parsedJson = JSON.parse(evt.data);
+      } catch {
+        return;
+      }
+      const parsed = PreviewLogLineSchema.safeParse(parsedJson);
+      if (!parsed.success) return;
+      const nextLine = parsed.data;
+      setLogLines((prev) => {
+        const next = [...prev, nextLine];
+        return next.length > MAX_UI_PREVIEW_LOG_LINES ? next.slice(next.length - MAX_UI_PREVIEW_LOG_LINES) : next;
+      });
+      setStreamState("live");
+    });
+    source.addEventListener("end", () => {
+      closedByEnd = true;
+      setStreamState("ended");
+      source.close();
+    });
+
+    return () => {
+      source.close();
+    };
+  }, [logsOpen, preview?.id, task.id, client, createEventSource]);
+
+  useEffect(() => {
+    if (!logsOpen || !pinnedToBottom) return;
+    const el = paneRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [logLines, pinnedToBottom, logsOpen]);
+
+  const handleScroll = useCallback(() => {
+    const el = paneRef.current;
+    if (!el) return;
+    setPinnedToBottom(el.scrollHeight - el.scrollTop - el.clientHeight < 24);
+  }, []);
+
+  const jumpToLatest = useCallback(() => {
+    const el = paneRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+    setPinnedToBottom(true);
+  }, []);
 
   const isActive = preview?.status === "STARTING" || preview?.status === "RUNNING";
   useEffect(() => {
@@ -332,6 +443,87 @@ export function PreviewPanel({ task, previewConfig, mainPreview }: PreviewPanelP
       {preview?.status === "STOPPED" && preview.error && (
         <p className="text-xs text-muted-foreground">{preview.error}</p>
       )}
+      {preview && (
+        <div className="rounded-lg border border-border bg-card">
+          <button
+            type="button"
+            onClick={() => setLogsOpen((v) => !v)}
+            aria-expanded={logsOpen}
+            className="flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-xs font-medium text-foreground hover:bg-secondary/60"
+          >
+            <span className="flex items-center gap-2">
+              <ChevronRight
+                className={cn(
+                  "h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform",
+                  logsOpen && "rotate-90",
+                )}
+                aria-hidden
+              />
+              <span>See logs of preview</span>
+            </span>
+            {logsOpen && (
+              <span className="text-[11px] font-normal text-muted-foreground">
+                {streamState === "connecting"
+                  ? "Connecting…"
+                  : streamState === "live"
+                    ? "Live"
+                    : streamState === "ended"
+                      ? "Ended"
+                      : streamState === "error"
+                        ? "Reconnecting…"
+                        : null}
+              </span>
+            )}
+          </button>
+
+          {logsOpen && (
+            <div className="relative">
+              <div
+                ref={paneRef}
+                onScroll={handleScroll}
+                role="log"
+                aria-live="polite"
+                aria-label="Preview service logs"
+                className="h-64 overflow-auto border-t border-border bg-secondary/40 px-3 py-2.5 font-mono text-[12px] leading-5"
+              >
+                {logLines.length === 0 ? (
+                  <p className="text-muted-foreground">
+                    {streamState === "ended"
+                      ? "No service log lines recorded for this preview."
+                      : "Waiting for service logs…"}
+                  </p>
+                ) : (
+                  logLines.map((entry, idx) => (
+                    <div
+                      key={`${entry.at}-${entry.service}-${idx}`}
+                      className={cn(
+                        "flex gap-2 whitespace-pre-wrap break-words",
+                        entry.stream === "stderr" ? "text-red-700" : "text-foreground",
+                      )}
+                    >
+                      <span className="shrink-0 select-none text-muted-foreground">{formatLogTime(entry.at)}</span>
+                      <span className="shrink-0 font-medium text-blue-700">[{entry.service}]</span>
+                      <span className="min-w-0 flex-1">{entry.line}</span>
+                    </div>
+                  ))
+                )}
+              </div>
+              {!pinnedToBottom && logLines.length > 0 && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="secondary"
+                  onClick={jumpToLatest}
+                  className="absolute bottom-3 right-4 h-7 gap-1 px-2 text-xs shadow-sm"
+                >
+                  <ArrowDown className="h-3 w-3" aria-hidden /> Jump to latest
+                </Button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
       {activeMutationError && (
         <p role="alert" className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
           {activeMutationError.message}

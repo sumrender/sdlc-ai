@@ -43,6 +43,21 @@ export interface PreviewEndpoint {
   port: number;
 }
 
+export interface SidecarLogLine {
+  service: string;
+  stream: "stdout" | "stderr";
+  line: string;
+  at: string;
+}
+
+export interface StreamSidecarLogsInput {
+  runId: string;
+  executionRef: string;
+  sidecars: readonly string[];
+  onLine: (entry: SidecarLogLine) => void;
+  signal: AbortSignal;
+}
+
 export type ExecutionState = "RUNNING" | "EXITED" | "MISSING";
 
 export interface ExecutionStatus {
@@ -67,6 +82,7 @@ export interface ExecutionPlane {
   stop(executionRef: string): Promise<void>;
   inspect(executionRef: string): Promise<ExecutionStatus>;
   resolvePreviewEndpoint(executionRef: string, containerPort: number): Promise<PreviewEndpoint | null>;
+  streamSidecarLogs?(input: StreamSidecarLogsInput): Promise<void>;
   sweepOrphans(activeExecutionRefs: Set<string>): Promise<void>;
   checkRuntimeHealth(): Promise<SandboxImageStatus>;
   onControlPlaneShutdown(): Promise<void>;

@@ -1,7 +1,9 @@
+import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import type { SandboxImageStatus } from "@sdlc-ai/shared";
 import { SandboxError } from "../errors.js";
 import type {
@@ -11,6 +13,7 @@ import type {
   ExecutionStatus,
   LaunchRunRequest,
   PreviewEndpoint,
+  StreamSidecarLogsInput,
 } from "../ports.js";
 import { checkRuntimeImage } from "../sandbox/image-stamp.js";
 import { runProcess, type ProcessOptions } from "../sandbox/process.js";
@@ -18,11 +21,17 @@ import type { ExecResult } from "../sandbox/process.js";
 import { assertValidIdentifier, assertValidImage, prepareLaunchSpec } from "./launch-spec.js";
 
 export type ProcessRunner = (bin: string, args: string[], options?: ProcessOptions) => Promise<ExecResult>;
+export type SpawnProcessFn = (
+  bin: string,
+  args: readonly string[],
+  options: { stdio: ["ignore", "pipe", "pipe"]; windowsHide: boolean },
+) => ChildProcess;
 
 export interface LocalDockerExecutorOptions {
   dockerBin?: string;
   runtimeImage?: string;
   execProcess?: ProcessRunner;
+  spawnProcess?: SpawnProcessFn;
   tempDir?: string;
 }
 
@@ -71,6 +80,7 @@ export class LocalDockerExecutor implements ExecutionPlane {
   private readonly dockerBin: string;
   private readonly runtimeImage: string;
   private readonly execProcess: ProcessRunner;
+  private readonly spawnProcess: SpawnProcessFn;
   private readonly tempDir: string;
   private readonly pendingEnvFiles = new Map<string, Set<string>>();
   private readonly launchingRunIds = new Set<string>();
@@ -81,6 +91,7 @@ export class LocalDockerExecutor implements ExecutionPlane {
     this.runtimeImage = options.runtimeImage ?? "sdlc-ai-runtime:local";
     assertValidImage(this.runtimeImage, "runtime image");
     this.execProcess = options.execProcess ?? runProcess;
+    this.spawnProcess = options.spawnProcess ?? ((bin, args, opts) => spawn(bin, [...args], opts));
     this.tempDir = options.tempDir ?? os.tmpdir();
   }
 
@@ -510,6 +521,135 @@ export class LocalDockerExecutor implements ExecutionPlane {
     }
 
     return null;
+  }
+
+  async streamSidecarLogs({ runId, sidecars, onLine, signal }: StreamSidecarLogsInput): Promise<void> {
+    if (signal.aborted) return;
+
+    const ps = await this.execProcess(this.dockerBin, [
+      "ps",
+      "-a",
+      "--filter",
+      `label=sdlc.run-id=${runId}`,
+      "--filter",
+      "label=sdlc.sidecar",
+      "--format",
+      '{{.Names}}\t{{.Label "sdlc.sidecar"}}',
+    ]).catch(() => null);
+
+    if (!ps || ps.exitCode !== 0 || signal.aborted) return;
+
+    const allowedSidecars = sidecars.length > 0 ? new Set(sidecars) : null;
+    const targets: Array<{ containerName: string; serviceName: string }> = [];
+    for (const raw of ps.stdout.split(/\r?\n/)) {
+      const trimmed = raw.trim();
+      if (!trimmed) continue;
+      const [containerName = "", serviceName = ""] = trimmed.split("\t");
+      const cleanContainer = containerName.trim();
+      const cleanService = serviceName.trim();
+      if (!cleanContainer || !cleanService) continue;
+      if (allowedSidecars && !allowedSidecars.has(cleanService)) continue;
+      targets.push({ containerName: cleanContainer, serviceName: cleanService });
+    }
+
+    if (targets.length === 0) return;
+
+    const DOCKER_TS_RE = /^(\d{4}-\d{2}-\d{2}T\S+)\s?(.*)$/;
+    const children: ChildProcess[] = [];
+
+    const parseAndEmit = (serviceName: string, stream: "stdout" | "stderr", rawLine: string) => {
+      if (signal.aborted) return;
+      const match = rawLine.match(DOCKER_TS_RE);
+      if (match && match[1]) {
+        onLine({
+          service: serviceName,
+          stream,
+          at: match[1],
+          line: match[2] ?? "",
+        });
+      } else {
+        onLine({
+          service: serviceName,
+          stream,
+          at: new Date().toISOString(),
+          line: rawLine,
+        });
+      }
+    };
+
+    const promises = targets.map(({ containerName, serviceName }) => {
+      return new Promise<void>((resolve) => {
+        const child = this.spawnProcess(
+          this.dockerBin,
+          ["logs", "-f", "--tail", "200", "--timestamps", containerName],
+          { stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
+        );
+        children.push(child);
+
+        for (const streamKind of ["stdout", "stderr"] as const) {
+          const readable = child[streamKind];
+          if (!readable) continue;
+          const decoder = new StringDecoder("utf8");
+          let pending = "";
+          readable.on("data", (chunk: Buffer) => {
+            pending += decoder.write(chunk);
+            let idx: number;
+            while ((idx = pending.indexOf("\n")) >= 0) {
+              const line = pending.slice(0, idx).replace(/\r$/, "");
+              pending = pending.slice(idx + 1);
+              parseAndEmit(serviceName, streamKind, line);
+            }
+          });
+          readable.on("end", () => {
+            pending += decoder.end();
+            if (pending.length > 0) {
+              parseAndEmit(serviceName, streamKind, pending.replace(/\r$/, ""));
+              pending = "";
+            }
+          });
+        }
+
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          resolve();
+        };
+        child.once("close", finish);
+        child.once("error", finish);
+      });
+    });
+
+    const killAll = () => {
+      for (const child of children) {
+        if (typeof child.exitCode === "number" || child.killed) continue;
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          // Already exited.
+        }
+      }
+      const killTimer = setTimeout(() => {
+        for (const child of children) {
+          if (typeof child.exitCode === "number") continue;
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // Already exited.
+          }
+        }
+      }, 1000);
+      killTimer.unref?.();
+    };
+
+    signal.addEventListener("abort", killAll, { once: true });
+    if (signal.aborted) killAll();
+    try {
+      await Promise.all(promises);
+    } finally {
+      signal.removeEventListener("abort", killAll);
+      killAll();
+    }
   }
 
   async checkRuntimeHealth(): Promise<SandboxImageStatus> {

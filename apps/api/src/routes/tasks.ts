@@ -2,6 +2,7 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import { and, asc, eq } from "drizzle-orm";
 import { Hono } from "hono";
+import { streamSSE } from "hono/streaming";
 import {
   AnswerQuestionSchema,
   CreatePreviewSessionSchema,
@@ -11,6 +12,8 @@ import {
   ExtendPreviewSchema,
   HumanReviewSchema,
   PauseTaskSchema,
+  type PreviewLogLine,
+  redactSecrets,
   ResumeTaskSchema,
   SendReviewBackSchema,
   StartPreviewSchema,
@@ -294,6 +297,126 @@ export function taskRoutes(deps: Deps, workflow: WorkflowService) {
   r.post("/:id/preview/demote", async (c) => {
     const id = c.req.param("id");
     return c.json(await workflow.preview.demotePreview(id));
+  });
+
+  r.get("/:id/preview/logs", async (c) => {
+    const { preview, sidecars, secretValues } = await workflow.preview.getPreviewLogsContext(c.req.param("id"));
+    if (!preview) {
+      throw new HttpError(404, "No preview found for this task");
+    }
+
+    c.header("X-Accel-Buffering", "no");
+    return streamSSE(c, async (stream) => {
+      let open = true;
+      let flushingBuffered = true;
+      let endRequested = false;
+      const abortController = new AbortController();
+      const pendingLive: PreviewLogLine[] = [];
+      let resolveClosed: (() => void) | null = null;
+      const closedPromise = new Promise<void>((resolve) => {
+        resolveClosed = resolve;
+      });
+
+      const writeLog = async (line: PreviewLogLine) => {
+        if (!open) return;
+        await stream.writeSSE({ event: "log", data: JSON.stringify(line) }).catch(() => undefined);
+      };
+
+      const finishStream = async () => {
+        if (!open) return;
+        open = false;
+        abortController.abort();
+        unsubscribe();
+        await stream
+          .writeSSE({
+            event: "end",
+            data: JSON.stringify({ previewId: preview.id, status: preview.status }),
+          })
+          .catch(() => undefined);
+        resolveClosed?.();
+      };
+
+      const buffered = workflow.preview.getBufferedServiceLogs(preview.id);
+      const unsubscribe = workflow.preview.subscribeServiceLogs(
+        preview.id,
+        (line) => {
+          if (!open) return;
+          if (flushingBuffered) {
+            pendingLive.push(line);
+            return;
+          }
+          void writeLog(line);
+        },
+        () => {
+          if (flushingBuffered) {
+            endRequested = true;
+            return;
+          }
+          void finishStream();
+        },
+      );
+
+      stream.onAbort(() => {
+        open = false;
+        abortController.abort();
+        unsubscribe();
+        resolveClosed?.();
+      });
+
+      for (const line of buffered) {
+        if (!open) return;
+        await writeLog(line);
+      }
+      while (pendingLive.length > 0) {
+        const batch = pendingLive.splice(0, pendingLive.length);
+        for (const line of batch) {
+          if (!open) return;
+          await writeLog(line);
+        }
+      }
+      flushingBuffered = false;
+
+      const isTerminal = preview.status === "STOPPED" || preview.status === "FAILED";
+      if (!isTerminal && preview.executionRef && sidecars.length > 0 && deps.executionPlane.streamSidecarLogs) {
+        void deps.executionPlane
+          .streamSidecarLogs({
+            runId: preview.id,
+            executionRef: preview.executionRef,
+            sidecars,
+            signal: abortController.signal,
+            onLine: (entry) => {
+              void writeLog({
+                service: redactSecrets(entry.service, secretValues),
+                stream: entry.stream,
+                line: redactSecrets(entry.line, secretValues),
+                at: entry.at,
+              });
+            },
+          })
+          .catch(() => undefined);
+      }
+
+      if (isTerminal || endRequested) {
+        await finishStream();
+        return;
+      }
+
+      const KEEPALIVE_MS = 15_000;
+      while (open) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          closedPromise,
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, KEEPALIVE_MS);
+            timer.unref?.();
+          }),
+        ]);
+        if (timer) clearTimeout(timer);
+        if (open) {
+          await stream.writeSSE({ event: "ping", data: "" }).catch(() => undefined);
+        }
+      }
+    });
   });
 
   return r;

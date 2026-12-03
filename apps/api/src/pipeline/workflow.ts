@@ -355,6 +355,7 @@ export class WorkflowService {
 
   dropTaskState(taskId: string): void {
     this.chains.delete(taskId);
+    this.preview.dropLogsForTask(taskId);
     for (const [runId, spec] of this.activeRunSpecs.entries()) {
       if (spec.taskId === taskId) {
         this.activeRunSpecs.delete(runId);
