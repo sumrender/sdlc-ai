@@ -367,3 +367,76 @@ export const WorkerStateReportSchema = z.object({
   note: z.string().max(1000).nullable().optional(),
 });
 export type WorkerStateReport = z.infer<typeof WorkerStateReportSchema>;
+
+// ---- Task-scoped persistent sandbox protocol --------------------------------
+
+export const SandboxBootstrapSpecSchema = z.object({
+  sandboxId: z.string().min(1),
+  taskId: z.string().min(1),
+  projectId: z.string().min(1),
+  repo: RunSpecRepoSchema,
+  config: ProjectConfigV3Schema,
+  sidecarSecrets: z.record(z.string()).default({}),
+  gitProxyUrl: workerHttpUrlSchema,
+  llmProxyUrl: workerHttpUrlSchema,
+  mcpProxyUrl: workerHttpUrlSchema.optional(),
+  streamUrl: workerHttpUrlSchema,
+  readyUrl: workerHttpUrlSchema,
+  heartbeatUrl: workerHttpUrlSchema,
+  tokenRefreshUrl: workerHttpUrlSchema,
+  runTokenRefreshUrlTemplate: z.string().min(1),
+  idleTimeoutSec: z.number().int().positive(),
+});
+export type SandboxBootstrapSpec = z.infer<typeof SandboxBootstrapSpecSchema>;
+
+export const SandboxReadyPayloadSchema = z.object({
+  sandboxId: z.string().min(1),
+  workspaceHeadSha: z.string().nullable().optional(),
+  setupComponentIds: z.array(z.string()).default([]),
+});
+export type SandboxReadyPayload = z.infer<typeof SandboxReadyPayloadSchema>;
+
+export const SandboxHeartbeatPayloadSchema = z.object({
+  sandboxId: z.string().min(1),
+  activeRunIds: z.array(z.string().min(1)).default([]),
+  workspaceHeadSha: z.string().nullable().optional(),
+  setupComponentIds: z.array(z.string()).default([]),
+});
+export type SandboxHeartbeatPayload = z.infer<typeof SandboxHeartbeatPayloadSchema>;
+
+export const SandboxRunControlKindSchema = z.enum([
+  "PAUSE",
+  "RESUME",
+  "STEER",
+  "PAUSE_AND_STEER",
+  "CANCEL",
+]);
+export type SandboxRunControlKind = z.infer<typeof SandboxRunControlKindSchema>;
+
+export const SandboxCommandSchema = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("START_RUN"),
+    runId: z.string().min(1),
+    runSpecUrl: workerHttpUrlSchema,
+    runToken: z.string().min(1),
+  }),
+  z.object({
+    type: z.literal("RUN_CONTROL"),
+    runId: z.string().min(1),
+    commandId: z.string().min(1).optional(),
+    kind: SandboxRunControlKindSchema,
+    message: z.string().nullable().optional(),
+  }),
+  z.object({
+    type: z.literal("SHUTDOWN"),
+    reason: z.string().min(1),
+    saveHandoff: z.boolean().default(true),
+  }),
+]);
+export type SandboxCommand = z.infer<typeof SandboxCommandSchema>;
+
+export const SandboxTokenRefreshResponseSchema = z.object({
+  token: z.string().min(1),
+  expiresAt: z.string().min(1),
+});
+export type SandboxTokenRefreshResponse = z.infer<typeof SandboxTokenRefreshResponseSchema>;

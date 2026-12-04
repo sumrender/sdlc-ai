@@ -6,7 +6,9 @@ import {
   RunTokenError,
   scopesForStage,
   signRunToken,
+  signSandboxToken,
   verifyRunToken,
+  verifySandboxToken,
 } from "./run-tokens.js";
 
 const TEST_SECRET = "test-run-token-signing-secret-32bytes";
@@ -234,5 +236,51 @@ describe("stage scope enforcement", () => {
     );
     const claims = verifyRunToken(token, TEST_SECRET);
     assert.deepEqual(claims.scopes, ["spec", "logs", "complete", "control", "git:read", "preview"]);
+  });
+});
+
+describe("signSandboxToken & verifySandboxToken", () => {
+  it("mints and verifies sandbox tokens separately from run tokens", () => {
+    const nowSec = 1_700_000_000;
+    const sandboxToken = signSandboxToken(
+      {
+        sandboxId: "sb-1",
+        taskId: "task-1",
+        projectId: "proj-1",
+        iat: nowSec,
+        exp: nowSec + 3600,
+      },
+      TEST_SECRET,
+    );
+
+    const claims = verifySandboxToken(sandboxToken, TEST_SECRET, { nowMs: (nowSec + 10) * 1000 });
+    assert.equal(claims.kind, "sandbox");
+    assert.equal(claims.sandboxId, "sb-1");
+    assert.equal(claims.taskId, "task-1");
+    assert.equal(claims.projectId, "proj-1");
+    assert.equal(claims.scopes.includes("sandbox:stream"), true);
+
+    assert.throws(
+      () => verifyRunToken(sandboxToken, TEST_SECRET, { nowMs: (nowSec + 10) * 1000 }),
+      (err: unknown) => err instanceof RunTokenError && err.code === "INVALID_CLAIMS",
+    );
+
+    const runToken = signRunToken(
+      {
+        runId: "run-1",
+        taskId: "task-1",
+        projectId: "proj-1",
+        stageId: "dev",
+        allowedBranch: "task/1",
+        scopes: ["spec"],
+        iat: nowSec,
+        exp: nowSec + 3600,
+      },
+      TEST_SECRET,
+    );
+    assert.throws(
+      () => verifySandboxToken(runToken, TEST_SECRET, { nowMs: (nowSec + 10) * 1000 }),
+      (err: unknown) => err instanceof RunTokenError && err.code === "INVALID_CLAIMS",
+    );
   });
 });

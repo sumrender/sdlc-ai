@@ -1,7 +1,7 @@
 # 0004: Two-shot `opencode run` instead of OpenCode server mode
 
 Date: 2026-09-19
-Status: Accepted
+Status: Superseded by ADR-0007
 
 ## Context
 

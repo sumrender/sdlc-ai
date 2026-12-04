@@ -2,7 +2,7 @@ import http from "node:http";
 import { getRequestListener } from "@hono/node-server";
 import { inArray, isNull } from "drizzle-orm";
 import { closeDb, db, runMigrations } from "./db/index.js";
-import { agentRuns, projects, taskPreviews, testRuns } from "./db/schema.js";
+import { agentRuns, projects, taskPreviews, taskSandboxes, testRuns } from "./db/schema.js";
 import { env } from "./env.js";
 import { bus } from "./events/bus.js";
 import { createDeps } from "./pipeline/deps.js";
@@ -15,7 +15,7 @@ const DEPLOY_POLL_MS = 5_000;
 const RECONCILE_INTERVAL_MS = 10_000;
 
 async function collectActiveExecutionRefs(): Promise<Set<string>> {
-  const [liveAgents, liveTests, livePreviews] = await Promise.all([
+  const [liveAgents, liveTests, livePreviews, liveSandboxes] = await Promise.all([
     db
       .select({ executionRef: agentRuns.executionRef })
       .from(agentRuns)
@@ -28,10 +28,14 @@ async function collectActiveExecutionRefs(): Promise<Set<string>> {
       .select({ executionRef: taskPreviews.executionRef })
       .from(taskPreviews)
       .where(inArray(taskPreviews.status, ["STARTING", "RUNNING"])),
+    db
+      .select({ executionRef: taskSandboxes.executionRef })
+      .from(taskSandboxes)
+      .where(inArray(taskSandboxes.status, ["STARTING", "ACTIVE", "IDLE"])),
   ]);
 
   const refs = new Set<string>();
-  for (const row of [...liveAgents, ...liveTests, ...livePreviews]) {
+  for (const row of [...liveAgents, ...liveTests, ...livePreviews, ...liveSandboxes]) {
     if (row.executionRef && !isControlPlaneTestRunRef(row.executionRef)) {
       refs.add(row.executionRef);
     }
@@ -82,6 +86,7 @@ async function main(): Promise<void> {
   const reconcileTicker = setInterval(() => {
     void workflow.reconcileActiveRuns().catch((e) => console.error("[api] reconciler failed", e));
     void workflow.preview.reconcilePreviews().catch((e) => console.error("[api] preview reconcile failed", e));
+    void workflow.reconcileSandboxes().catch((e) => console.error("[api] sandbox reconcile failed", e));
   }, RECONCILE_INTERVAL_MS);
 
   const previewProxy = new PreviewProxy({
@@ -158,6 +163,7 @@ async function main(): Promise<void> {
     void (async () => {
       try {
         await workflow.flushAllPendingStops();
+        await workflow.sandboxManager.shutdown();
         await deps.executionPlane.onControlPlaneShutdown();
       } catch {
         // Ignore best-effort shutdown sweep errors.

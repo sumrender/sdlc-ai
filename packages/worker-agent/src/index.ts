@@ -2,24 +2,19 @@ import { z } from "zod";
 import { stageNeedsRuntimeEnv, type Component, type RunSpec, type WorkerCompletePayload } from "@sdlc-ai/shared";
 import { fetchRunSpec, LogBatcher, postComplete } from "./client.js";
 import { RunControlMonitor } from "./control.js";
+import { runSandboxDaemon } from "./daemon.js";
 import { setupRepo } from "./git.js";
 import { cleanupSdlcOpenCodeFiles, OpenCodeHarness } from "./harness/opencode.js";
 import { runPreflight } from "./preflight.js";
 import { waitForSidecars } from "./sidecars.js";
-import { runAgentReviewStage } from "./stages/agent-review.js";
 import {
   resolveComponentsWithDeps,
   resolveVerifyComponents,
   runSetupCommands,
-  type StageContext,
   type StageOutcome,
 } from "./stages/common.js";
-import { runCommandGateStage } from "./stages/command-gate.js";
-import { runDevelopmentStage } from "./stages/development.js";
-import { runPlanningStage } from "./stages/planning.js";
-import { resolvePreviewComponents, runPreviewStage } from "./stages/preview.js";
-import { runTestWriterStage } from "./stages/test-writer.js";
-import { runVerifyComponentStage } from "./stages/verify-component.js";
+import { executeStage } from "./stages/execute.js";
+import { resolvePreviewComponents } from "./stages/preview.js";
 import {
   resolveCacheDir,
   saveWorkspaceHandoff,
@@ -59,36 +54,6 @@ function printHelp(): void {
   );
 }
 
-async function executeStage(ctx: StageContext): Promise<StageOutcome> {
-  const { spec } = ctx;
-  if (spec.runKind === "PREVIEW") {
-    return runPreviewStage(ctx);
-  }
-  switch (spec.stageKind) {
-    case "PLANNING":
-      return runPlanningStage(ctx);
-    case "DEVELOPMENT":
-      return runDevelopmentStage(ctx);
-    case "VERIFY_COMPONENT":
-      if (spec.runKind === "TEST_WRITER") {
-        return runTestWriterStage(ctx);
-      }
-      return runVerifyComponentStage(ctx);
-    case "COMMAND_GATE":
-      return runCommandGateStage(ctx);
-    case "AGENT_REVIEW":
-      return runAgentReviewStage(ctx);
-    case "GITHUB_CHECKS":
-    case "HUMAN_REVIEW":
-    case "DEPLOY":
-      return {
-        status: "FAILED",
-        exitCode: 1,
-        error: `Stage kind "${spec.stageKind}" does not execute in worker-agent`,
-      };
-  }
-}
-
 async function main(): Promise<number> {
   const args = process.argv.slice(2);
   if (args.includes("--version") || args.includes("-v")) {
@@ -98,6 +63,10 @@ async function main(): Promise<number> {
   if (args.includes("--help") || args.includes("-h")) {
     printHelp();
     return 0;
+  }
+
+  if (process.env.SDLC_SANDBOX_ID?.trim()) {
+    return runSandboxDaemon(process.env);
   }
 
   const parsedEnv = WorkerEnvSchema.safeParse({

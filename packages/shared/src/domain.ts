@@ -56,6 +56,10 @@ export const RUN_STATUSES = ["QUEUED", "RUNNING", "PAUSED", "COMPLETED", "FAILED
 export const RunStatusSchema = z.enum(RUN_STATUSES);
 export type RunStatus = z.infer<typeof RunStatusSchema>;
 
+export const SANDBOX_STATUSES = ["STARTING", "ACTIVE", "IDLE", "STOPPING", "STOPPED", "FAILED"] as const;
+export const SandboxStatusSchema = z.enum(SANDBOX_STATUSES);
+export type SandboxStatus = z.infer<typeof SandboxStatusSchema>;
+
 export const PricingTierSchema = z.enum(["free", "go", "paid"]);
 export type PricingTier = z.infer<typeof PricingTierSchema>;
 
@@ -156,6 +160,10 @@ export const EVENT_TYPES = [
   "PREVIEW_EXTENDED",
   "PREVIEW_PROMOTED",
   "PREVIEW_DEMOTED",
+  "SANDBOX_STARTED",
+  "SANDBOX_IDLE",
+  "SANDBOX_STOPPED",
+  "SANDBOX_FAILED",
 ] as const;
 export const EventTypeSchema = z.enum(EVENT_TYPES);
 export type EventType = z.infer<typeof EventTypeSchema>;

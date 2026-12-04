@@ -1,15 +1,22 @@
 import zlib from "node:zlib";
 import { Hono, type Context } from "hono";
+import { streamSSE } from "hono/streaming";
 import { z } from "zod";
 import {
   ArtifactTypeSchema,
   redactSecrets,
+  SandboxHeartbeatPayloadSchema,
+  SandboxReadyPayloadSchema,
   WorkerCompletePayloadSchema,
   WorkerLogBatchSchema,
   WorkerStateReportSchema,
   type ArtifactType,
   type ProjectConfigV3,
   type RunSpec,
+  type SandboxBootstrapSpec,
+  type SandboxCommand,
+  type SandboxHeartbeatPayload,
+  type SandboxReadyPayload,
   type WorkerCompletePayload,
   type WorkerControlResponse,
   type WorkerLogBatch,
@@ -19,8 +26,10 @@ import { HttpError } from "../errors.js";
 import {
   RunTokenError,
   verifyRunToken,
+  verifySandboxToken,
   type RunTokenClaims,
   type RunTokenSecret,
+  type SandboxTokenClaims,
 } from "../execution/run-tokens.js";
 import type { ArtifactStore } from "../ports.js";
 import { tapLlmUsageStream, type ProxyUsageDelta } from "./llm-usage-tap.js";
@@ -61,9 +70,27 @@ export interface RecordArtifactInput {
   sizeBytes: number;
 }
 
+export interface InternalSandboxDeps {
+  getBootstrapSpec(sandboxId: string): Promise<SandboxBootstrapSpec | null>;
+  isSandboxActive(sandboxId: string): Promise<boolean>;
+  resolveSandboxMcpContext(
+    sandboxId: string,
+  ): Promise<{ projectId: string; config: ProjectConfigV3; activeRunSpecs: RunSpec[] } | null>;
+  onSandboxReady(sandboxId: string, payload: SandboxReadyPayload): Promise<boolean>;
+  onSandboxHeartbeat(sandboxId: string, payload: SandboxHeartbeatPayload): Promise<boolean>;
+  attachStream(
+    sandboxId: string,
+    sink: { send: (cmd: SandboxCommand) => Promise<void>; close: () => void },
+  ): () => void;
+  refreshSandboxToken(sandboxId: string): Promise<{ token: string; expiresAt: string } | null>;
+  refreshRunToken(sandboxId: string, runId: string): Promise<{ token: string; expiresAt: string } | null>;
+}
+
 export interface InternalRouterDeps {
   runTokenSecret: RunTokenSecret;
   artifacts: ArtifactStore;
+  sandbox?: InternalSandboxDeps;
+  streamKeepaliveMs?: number;
   getRunSpec(runId: string): Promise<RunSpec | null>;
   getSecretsForRun?(projectId: string, runId: string): Promise<readonly string[]>;
   onLogs(runId: string, batch: WorkerLogBatch): Promise<void>;
@@ -490,6 +517,30 @@ export function createInternalRouter(deps: InternalRouterDeps): Hono {
     }
   };
 
+  const verifySandboxBearer = (c: Context): { token: string; claims: SandboxTokenClaims } | Response => {
+    const token = extractBearerToken(c.req.header("authorization"));
+    if (!token) {
+      return c.json({ error: "Missing Bearer sandbox token" }, 401);
+    }
+    try {
+      const claims = verifySandboxToken(token, deps.runTokenSecret);
+      return { token, claims };
+    } catch (err) {
+      const msg = err instanceof RunTokenError ? err.message : "Invalid sandbox token";
+      return c.json({ error: msg }, 401);
+    }
+  };
+
+  const verifyRunOrSandbox = (
+    jwt: string,
+  ): { kind: "run"; claims: RunTokenClaims } | { kind: "sandbox"; claims: SandboxTokenClaims } => {
+    try {
+      return { kind: "run", claims: verifyRunToken(jwt, deps.runTokenSecret) };
+    } catch {
+      return { kind: "sandbox", claims: verifySandboxToken(jwt, deps.runTokenSecret) };
+    }
+  };
+
   // ---- GET /internal/runs/:runId/spec ---------------------------------------
   router.get("/internal/runs/:runId/spec", async (c) => {
     const auth = verifyBearer(c);
@@ -783,16 +834,22 @@ export function createInternalRouter(deps: InternalRouterDeps): Hono {
       return c.json({ error: "Authentication required" }, 401);
     }
 
-    let claims: RunTokenClaims;
+    let authResult: { kind: "run"; claims: RunTokenClaims } | { kind: "sandbox"; claims: SandboxTokenClaims };
     try {
-      claims = verifyRunToken(runJwt, deps.runTokenSecret);
+      authResult = verifyRunOrSandbox(runJwt);
     } catch (err) {
       c.header("WWW-Authenticate", 'Basic realm="sdlc-git"');
       return c.json({ error: err instanceof RunTokenError ? err.message : "Invalid run token" }, 401);
     }
 
-    if (claims.projectId !== projectId) {
+    if (authResult.claims.projectId !== projectId) {
       return c.json({ error: "Token projectId mismatch" }, 403);
+    }
+    if (authResult.kind === "sandbox") {
+      const active = (await deps.sandbox?.isSandboxActive(authResult.claims.sandboxId)) ?? false;
+      if (!active) {
+        return c.json({ error: "Sandbox is not active" }, 403);
+      }
     }
 
     const target = await deps.getProjectGitTarget(projectId);
@@ -851,14 +908,17 @@ export function createInternalRouter(deps: InternalRouterDeps): Hono {
     }
 
     if (isReceivePack) {
-      if (!claims.scopes.includes("git:push")) {
+      if (authResult.kind === "sandbox") {
+        return c.json({ error: "Sandbox token lacks git:push scope" }, 403);
+      }
+      if (!authResult.claims.scopes.includes("git:push")) {
         return c.json({ error: "Run token lacks git:push scope" }, 403);
       }
-      if (!claims.allowedBranch || /[\s\0]/.test(claims.allowedBranch)) {
+      if (!authResult.claims.allowedBranch || /[\s\0]/.test(authResult.claims.allowedBranch)) {
         return c.json({ error: "Run token has no valid allowedBranch for push" }, 403);
       }
-    } else if (!claims.scopes.includes("git:read")) {
-      return c.json({ error: "Run token lacks git:read scope" }, 403);
+    } else if (!authResult.claims.scopes.includes("git:read")) {
+      return c.json({ error: "Token lacks git:read scope" }, 403);
     }
 
     let forwardBody: Buffer | undefined;
@@ -906,7 +966,10 @@ export function createInternalRouter(deps: InternalRouterDeps): Hono {
           return c.json({ error: "Empty git-receive-pack ref-update list" }, 400);
         }
 
-        const allowedRef = `refs/heads/${claims.allowedBranch}`;
+        if (authResult.kind !== "run" || !authResult.claims.allowedBranch) {
+          return c.json({ error: "Forbidden git receive-pack" }, 403);
+        }
+        const allowedRef = `refs/heads/${authResult.claims.allowedBranch}`;
         for (const update of updates) {
           if (update.refName !== allowedRef) {
             return c.json(
@@ -978,15 +1041,21 @@ export function createInternalRouter(deps: InternalRouterDeps): Hono {
       return c.json({ error: "Missing LLM proxy run token" }, 401);
     }
 
-    let claims: RunTokenClaims;
+    let authResult: { kind: "run"; claims: RunTokenClaims } | { kind: "sandbox"; claims: SandboxTokenClaims };
     try {
-      claims = verifyRunToken(runJwt, deps.runTokenSecret);
+      authResult = verifyRunOrSandbox(runJwt);
     } catch (err) {
       return c.json({ error: err instanceof RunTokenError ? err.message : "Invalid run token" }, 401);
     }
 
-    if (!claims.scopes.includes("llm")) {
-      return c.json({ error: "Run token lacks llm scope" }, 403);
+    if (!authResult.claims.scopes.includes("llm")) {
+      return c.json({ error: "Token lacks llm scope" }, 403);
+    }
+    if (authResult.kind === "sandbox") {
+      const active = (await deps.sandbox?.isSandboxActive(authResult.claims.sandboxId)) ?? false;
+      if (!active) {
+        return c.json({ error: "Sandbox is not active" }, 403);
+      }
     }
 
     const prefixMatch = reqUrl.pathname.match(/^\/internal\/proxy\/llm\/[^/]+(\/.*)?$/);
@@ -996,7 +1065,7 @@ export function createInternalRouter(deps: InternalRouterDeps): Hono {
       return c.json({ error: "Forbidden LLM proxy path" }, 403);
     }
 
-    const resolved = await deps.resolveLlmProvider(claims.projectId, provider);
+    const resolved = await deps.resolveLlmProvider(authResult.claims.projectId, provider);
     if (!resolved) {
       return c.json({ error: `LLM provider "${provider}" is not configured` }, 404);
     }
@@ -1073,11 +1142,11 @@ export function createInternalRouter(deps: InternalRouterDeps): Hono {
       const respHeaders = buildSafeResponseHeaders(upstreamRes.headers);
       const safeStream = wrapSafeResponseStream(upstreamRes.body, llmSecrets);
       const tappedStream =
-        deps.onProxyUsage && upstreamRes.ok
+        authResult.kind === "run" && deps.onProxyUsage && upstreamRes.ok
           ? tapLlmUsageStream(
               safeStream,
               upstreamRes.headers.get("content-type"),
-              (delta) => deps.onProxyUsage!(claims.runId, delta),
+              (delta) => deps.onProxyUsage!(authResult.claims.runId, delta),
             )
           : safeStream;
       return new Response(tappedStream, {
@@ -1110,20 +1179,42 @@ export function createInternalRouter(deps: InternalRouterDeps): Hono {
       return c.json({ error: "Missing MCP proxy run token" }, 401);
     }
 
-    let claims: RunTokenClaims;
+    let authResult: { kind: "run"; claims: RunTokenClaims } | { kind: "sandbox"; claims: SandboxTokenClaims };
     try {
-      claims = verifyRunToken(runJwt, deps.runTokenSecret);
+      authResult = verifyRunOrSandbox(runJwt);
     } catch (err) {
       return c.json({ error: err instanceof RunTokenError ? err.message : "Invalid run token" }, 401);
     }
 
-    if (!claims.scopes.includes("mcp")) {
-      return c.json({ error: "Run token lacks mcp scope" }, 403);
+    if (!authResult.claims.scopes.includes("mcp")) {
+      return c.json({ error: "Token lacks mcp scope" }, 403);
     }
 
-    const runSpec = await deps.getRunSpec(claims.runId);
-    if (!runSpec || runSpec.projectId !== claims.projectId) {
-      return c.json({ error: "Run is not active" }, 403);
+    let mcpProjectId = authResult.claims.projectId;
+    let mcpConfigOverride: ProjectConfigV3;
+    let allowedSpecs: RunSpec[];
+    let auditRunId: string | null = null;
+
+    if (authResult.kind === "run") {
+      const runSpec = await deps.getRunSpec(authResult.claims.runId);
+      if (!runSpec || runSpec.projectId !== authResult.claims.projectId) {
+        return c.json({ error: "Run is not active" }, 403);
+      }
+      mcpProjectId = runSpec.projectId;
+      mcpConfigOverride = runSpec.config;
+      allowedSpecs = [runSpec];
+      auditRunId = authResult.claims.runId;
+    } else {
+      const sbxCtx = await deps.sandbox?.resolveSandboxMcpContext(authResult.claims.sandboxId);
+      if (!sbxCtx || sbxCtx.projectId !== authResult.claims.projectId || sbxCtx.activeRunSpecs.length === 0) {
+        return c.json({ error: "No active runs on sandbox for MCP access" }, 403);
+      }
+      mcpProjectId = sbxCtx.projectId;
+      mcpConfigOverride = sbxCtx.config;
+      allowedSpecs = sbxCtx.activeRunSpecs;
+      if (allowedSpecs.length === 1) {
+        auditRunId = allowedSpecs[0]!.runId;
+      }
     }
 
     const reqUrl = new URL(c.req.url);
@@ -1140,7 +1231,7 @@ export function createInternalRouter(deps: InternalRouterDeps): Hono {
 
     let resolved: ResolvedMcpServer | null;
     try {
-      resolved = await deps.resolveMcpServer(claims.projectId, serverId, runSpec.config);
+      resolved = await deps.resolveMcpServer(mcpProjectId, serverId, mcpConfigOverride);
     } catch (err) {
       if (err instanceof HttpError) {
         return jsonWithStatus({ error: err.message }, err.status);
@@ -1152,8 +1243,9 @@ export function createInternalRouter(deps: InternalRouterDeps): Hono {
       return c.json({ error: `MCP server "${serverId}" is not configured` }, 404);
     }
 
-    if (!isStageAllowedForMcp(resolved, runSpec)) {
-      return c.json({ error: `MCP server "${serverId}" is disabled for stage "${runSpec.stageKind}"` }, 403);
+    if (!allowedSpecs.some((spec) => isStageAllowedForMcp(resolved, spec))) {
+      const stagesLabel = allowedSpecs.map((s) => s.stageKind).join(", ");
+      return c.json({ error: `MCP server "${serverId}" is disabled for stage "${stagesLabel}"` }, 403);
     }
 
     let upstreamUrl: string;
@@ -1224,7 +1316,7 @@ export function createInternalRouter(deps: InternalRouterDeps): Hono {
 
     const allSecrets = [...resolved.secretsToRedact, runJwt];
     const emitToolAuditLogs = (status: number) => {
-      if (inspected.toolCalls.length === 0) return;
+      if (!auditRunId || inspected.toolCalls.length === 0) return;
       const at = new Date().toISOString();
       const entries = inspected.toolCalls.map((call, idx) => ({
         seq: idx,
@@ -1232,7 +1324,7 @@ export function createInternalRouter(deps: InternalRouterDeps): Hono {
         line: `[mcp] ${serverId} -> ${call.toolName || "(unknown)"} (${status})`,
         at,
       }));
-      void deps.onLogs(claims.runId, { runId: claims.runId, entries }).catch(() => undefined);
+      void deps.onLogs(auditRunId, { runId: auditRunId, entries }).catch(() => undefined);
     };
 
     try {
@@ -1279,6 +1371,183 @@ export function createInternalRouter(deps: InternalRouterDeps): Hono {
 
   router.all("/internal/proxy/mcp/:serverId", handleMcpProxy);
   router.all("/internal/proxy/mcp/:serverId/*", handleMcpProxy);
+
+  // ---- Sandbox control-plane routes -----------------------------------------
+  const keepaliveMs = deps.streamKeepaliveMs ?? 20_000;
+
+  router.get("/internal/sandboxes/:sandboxId/spec", async (c) => {
+    const auth = verifySandboxBearer(c);
+    if (auth instanceof Response) return auth;
+    const sandboxId = c.req.param("sandboxId");
+    if (auth.claims.sandboxId !== sandboxId || !auth.claims.scopes.includes("sandbox:bootstrap")) {
+      return c.json({ error: "Forbidden" }, 403);
+    }
+    if (!deps.sandbox) {
+      return c.json({ error: "Sandbox control-plane not enabled" }, 404);
+    }
+    const spec = await deps.sandbox.getBootstrapSpec(sandboxId);
+    if (!spec) {
+      return c.json({ error: "SandboxBootstrapSpec not found" }, 404);
+    }
+    return c.json(spec, 200);
+  });
+
+  router.post("/internal/sandboxes/:sandboxId/ready", async (c) => {
+    const auth = verifySandboxBearer(c);
+    if (auth instanceof Response) return auth;
+    const sandboxId = c.req.param("sandboxId");
+    if (auth.claims.sandboxId !== sandboxId || !auth.claims.scopes.includes("sandbox:heartbeat")) {
+      return c.json({ error: "Forbidden" }, 403);
+    }
+    if (!deps.sandbox) {
+      return c.json({ error: "Sandbox control-plane not enabled" }, 404);
+    }
+    let rawJson: unknown;
+    try {
+      rawJson = await c.req.json();
+    } catch {
+      return c.json({ error: "Request body must be valid JSON" }, 400);
+    }
+    const parsed = SandboxReadyPayloadSchema.safeParse(rawJson);
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.message }, 400);
+    }
+    if (parsed.data.sandboxId !== sandboxId) {
+      return c.json({ error: "Sandbox ready sandboxId mismatch" }, 400);
+    }
+    const accepted = await deps.sandbox.onSandboxReady(sandboxId, parsed.data);
+    if (!accepted) {
+      return c.json({ error: "Sandbox not found or stopped" }, 404);
+    }
+    return c.json({ ok: true }, 200);
+  });
+
+  router.post("/internal/sandboxes/:sandboxId/heartbeat", async (c) => {
+    const auth = verifySandboxBearer(c);
+    if (auth instanceof Response) return auth;
+    const sandboxId = c.req.param("sandboxId");
+    if (auth.claims.sandboxId !== sandboxId || !auth.claims.scopes.includes("sandbox:heartbeat")) {
+      return c.json({ error: "Forbidden" }, 403);
+    }
+    if (!deps.sandbox) {
+      return c.json({ error: "Sandbox control-plane not enabled" }, 404);
+    }
+    let rawJson: unknown;
+    try {
+      rawJson = await c.req.json();
+    } catch {
+      return c.json({ error: "Request body must be valid JSON" }, 400);
+    }
+    const parsed = SandboxHeartbeatPayloadSchema.safeParse(rawJson);
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.message }, 400);
+    }
+    if (parsed.data.sandboxId !== sandboxId) {
+      return c.json({ error: "Sandbox heartbeat sandboxId mismatch" }, 400);
+    }
+    const accepted = await deps.sandbox.onSandboxHeartbeat(sandboxId, parsed.data);
+    if (!accepted) {
+      return c.json({ error: "Sandbox not found or stopped" }, 404);
+    }
+    return c.json({ ok: true }, 200);
+  });
+
+  router.get("/internal/sandboxes/:sandboxId/stream", async (c) => {
+    const auth = verifySandboxBearer(c);
+    if (auth instanceof Response) return auth;
+    const sandboxId = c.req.param("sandboxId");
+    if (auth.claims.sandboxId !== sandboxId || !auth.claims.scopes.includes("sandbox:stream")) {
+      return c.json({ error: "Forbidden" }, 403);
+    }
+    if (!deps.sandbox) {
+      return c.json({ error: "Sandbox control-plane not enabled" }, 404);
+    }
+    const active = await deps.sandbox.isSandboxActive(sandboxId);
+    if (!active) {
+      return c.json({ error: "Sandbox is not active" }, 404);
+    }
+
+    const sandboxDeps = deps.sandbox;
+    c.header("X-Accel-Buffering", "no");
+    return streamSSE(c, async (stream) => {
+      let open = true;
+      let finishResolver: (() => void) | null = null;
+      const donePromise = new Promise<void>((resolve) => {
+        finishResolver = resolve;
+      });
+      const finish = () => {
+        if (!open) return;
+        open = false;
+        finishResolver?.();
+      };
+
+      const detach = sandboxDeps.attachStream(sandboxId, {
+        send: async (cmd) => {
+          if (!open) throw new Error("Stream closed");
+          await stream.writeSSE({ event: "command", data: JSON.stringify(cmd) });
+        },
+        close: () => {
+          finish();
+        },
+      });
+
+      stream.onAbort(() => {
+        detach();
+        finish();
+      });
+
+      await stream.write(": connected\n\n").catch(() => finish());
+
+      const keepaliveTimer = setInterval(() => {
+        if (!open) return;
+        void stream.write(": keepalive\n\n").catch(() => finish());
+      }, keepaliveMs);
+      keepaliveTimer.unref?.();
+
+      try {
+        await donePromise;
+      } finally {
+        clearInterval(keepaliveTimer);
+        detach();
+        await stream.close().catch(() => undefined);
+      }
+    });
+  });
+
+  router.post("/internal/sandboxes/:sandboxId/token/refresh", async (c) => {
+    const auth = verifySandboxBearer(c);
+    if (auth instanceof Response) return auth;
+    const sandboxId = c.req.param("sandboxId");
+    if (auth.claims.sandboxId !== sandboxId || !auth.claims.scopes.includes("sandbox:refresh")) {
+      return c.json({ error: "Forbidden" }, 403);
+    }
+    if (!deps.sandbox) {
+      return c.json({ error: "Sandbox control-plane not enabled" }, 404);
+    }
+    const refreshed = await deps.sandbox.refreshSandboxToken(sandboxId);
+    if (!refreshed) {
+      return c.json({ error: "Sandbox is not active" }, 403);
+    }
+    return c.json(refreshed, 200);
+  });
+
+  router.post("/internal/sandboxes/:sandboxId/runs/:runId/token/refresh", async (c) => {
+    const auth = verifySandboxBearer(c);
+    if (auth instanceof Response) return auth;
+    const sandboxId = c.req.param("sandboxId");
+    const runId = c.req.param("runId");
+    if (auth.claims.sandboxId !== sandboxId || !auth.claims.scopes.includes("sandbox:refresh")) {
+      return c.json({ error: "Forbidden" }, 403);
+    }
+    if (!deps.sandbox) {
+      return c.json({ error: "Sandbox control-plane not enabled" }, 404);
+    }
+    const refreshed = await deps.sandbox.refreshRunToken(sandboxId, runId);
+    if (!refreshed) {
+      return c.json({ error: "Run or sandbox is not active" }, 403);
+    }
+    return c.json(refreshed, 200);
+  });
 
   return router;
 }

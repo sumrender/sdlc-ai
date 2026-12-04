@@ -71,6 +71,15 @@ export const EnvSchema = z.object({
   ),
   MAX_GLOBAL_CONCURRENT_TASKS: z.preprocess(blankToUndefined, z.coerce.number().int().min(1).max(50).default(4)),
   MAX_PAUSED_RUN_MIN: z.preprocess(blankToUndefined, z.coerce.number().int().min(1).max(120).default(30)),
+  // ---- Task-scoped persistent sandbox --------------------------------------
+  TASK_SANDBOX_MODE: z.preprocess(
+    blankToUndefined,
+    z.enum(["persistent", "oneshot"]).default("persistent"),
+  ),
+  TASK_SANDBOX_IDLE_TIMEOUT_SEC: z.preprocess(
+    blankToUndefined,
+    z.coerce.number().int().min(60).max(7200).default(1200),
+  ),
   // ---- Feature Previews ----------------------------------------------------
   PREVIEW_BASE_DOMAIN: optional(),
   PREVIEW_HOST_PREFIX: withDefault("preview-"),

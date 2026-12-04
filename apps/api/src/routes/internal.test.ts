@@ -6,13 +6,16 @@ import { afterEach, describe, it } from "node:test";
 import zlib from "node:zlib";
 import {
   ProjectConfigV3Schema,
+  SandboxBootstrapSpecSchema,
   WorkerUploadedArtifactSchema,
   type RunSpec,
+  type SandboxBootstrapSpec,
+  type SandboxCommand,
   type WorkerCompletePayload,
   type WorkerLogBatch,
 } from "@sdlc-ai/shared";
 import { LocalFsArtifactStore } from "../artifacts/store.js";
-import { mintRunTokenForStage, signRunToken } from "../execution/run-tokens.js";
+import { mintRunTokenForStage, signRunToken, signSandboxToken } from "../execution/run-tokens.js";
 import {
   createInternalRouter,
   resolveConfiguredLlmProvider,
@@ -1123,5 +1126,235 @@ describe("scoped LLM egress proxy", () => {
     assert.equal(llmRes.status, 200);
     await llmRes.text();
     assert.deepEqual(proxyDeltas, [{ runId: "run-1", inputTokens: 400, outputTokens: 75 }]);
+  });
+});
+
+describe("task sandbox internal routes and proxy auth", () => {
+  it("serves sandbox spec/ready/heartbeat/token-refresh and streams commands over SSE", async () => {
+    const config = ProjectConfigV3Schema.parse({
+      ...buildSampleConfig(),
+      agent: {
+        ...buildSampleConfig().agent,
+        mcpServers: [
+          {
+            id: "docs-dev",
+            name: "Dev Docs",
+            type: "remote",
+            enabled: true,
+            url: "https://mcp.example.com/dev",
+            stages: ["DEVELOPMENT"],
+          },
+          {
+            id: "sec-review",
+            name: "Sec Review",
+            type: "remote",
+            enabled: true,
+            url: "https://mcp.example.com/rev",
+            stages: ["AGENT_REVIEW"],
+          },
+        ],
+      },
+    });
+    const devSpec: RunSpec = { ...buildSampleSpec("run-dev"), stageKind: "DEVELOPMENT", config };
+
+    const bootstrap: SandboxBootstrapSpec = SandboxBootstrapSpecSchema.parse({
+      sandboxId: "sbx-1",
+      taskId: "task-1",
+      projectId: "proj-1",
+      repo: { owner: "acme", repo: "app", defaultBranch: "main", branchName: "task/1" },
+      config,
+      sidecarSecrets: {},
+      gitProxyUrl: "http://127.0.0.1:4100/internal/proxy/git/proj-1/acme/app.git",
+      llmProxyUrl: "http://127.0.0.1:4100/internal/proxy/llm",
+      mcpProxyUrl: "http://127.0.0.1:4100/internal/proxy/mcp",
+      streamUrl: "http://127.0.0.1:4100/internal/sandboxes/sbx-1/stream",
+      readyUrl: "http://127.0.0.1:4100/internal/sandboxes/sbx-1/ready",
+      heartbeatUrl: "http://127.0.0.1:4100/internal/sandboxes/sbx-1/heartbeat",
+      tokenRefreshUrl: "http://127.0.0.1:4100/internal/sandboxes/sbx-1/token/refresh",
+      runTokenRefreshUrlTemplate: "http://127.0.0.1:4100/internal/sandboxes/sbx-1/runs/{runId}/token/refresh",
+      idleTimeoutSec: 1200,
+    });
+
+    const readyCalls: string[] = [];
+    const heartbeatCalls: string[][] = [];
+    const usageDeltas: unknown[] = [];
+    let sandboxActive = true;
+    let activeMcpSpecs: RunSpec[] = [devSpec];
+
+    const router = createInternalRouter({
+      runTokenSecret: SECRET,
+      artifacts: makeTempStore(),
+      streamKeepaliveMs: 60_000,
+      getRunSpec: async () => devSpec,
+      onLogs: async () => undefined,
+      recordArtifact: async () => undefined,
+      onComplete: async () => undefined,
+      onProxyUsage: async (_runId, delta) => {
+        usageDeltas.push(delta);
+      },
+      getProjectGitTarget: async () => ({ owner: "acme", repo: "app", githubToken: "ghs_secret" }),
+      resolveLlmProvider: async () => ({ baseUrl: "https://api.openai.com/v1", apiKey: "sk-live", authScheme: "bearer" }),
+      resolveMcpServer: async (_projectId, serverId, cfg) => {
+        const entry = (cfg ?? config).agent.mcpServers.find((s) => s.id === serverId && s.type === "remote");
+        if (!entry || entry.type !== "remote") return null;
+        return {
+          id: entry.id,
+          enabled: entry.enabled,
+          url: entry.url,
+          headers: {},
+          stages: entry.stages,
+          allowedTools: null,
+          secretsToRedact: [],
+        };
+      },
+      sandbox: {
+        getBootstrapSpec: async (id) => (id === "sbx-1" ? bootstrap : null),
+        isSandboxActive: async (id) => id === "sbx-1" && sandboxActive,
+        resolveSandboxMcpContext: async (id) =>
+          id === "sbx-1" && sandboxActive ? { projectId: "proj-1", config, activeRunSpecs: activeMcpSpecs } : null,
+        onSandboxReady: async (id, payload) => {
+          readyCalls.push(`${id}:${payload.workspaceHeadSha ?? ""}`);
+          return id === "sbx-1";
+        },
+        onSandboxHeartbeat: async (_id, payload) => {
+          heartbeatCalls.push(payload.activeRunIds);
+          return true;
+        },
+        attachStream: (_id, sink) => {
+          const cmd: SandboxCommand = {
+            type: "START_RUN",
+            runId: "run-dev",
+            runSpecUrl: "http://127.0.0.1:4100/internal/runs/run-dev/spec",
+            runToken: "tok-dev",
+          };
+          void sink.send(cmd).then(() => sink.close());
+          return () => undefined;
+        },
+        refreshSandboxToken: async (id) =>
+          id === "sbx-1" && sandboxActive
+            ? { token: "refreshed-sbx", expiresAt: "2030-01-01T00:00:00.000Z" }
+            : null,
+        refreshRunToken: async (id, runId) =>
+          id === "sbx-1" && runId === "run-dev" && sandboxActive
+            ? { token: "refreshed-run", expiresAt: "2030-01-01T00:00:00.000Z" }
+            : null,
+      },
+      fetch: async () =>
+        new Response(
+          JSON.stringify({
+            id: "resp-1",
+            usage: { prompt_tokens: 100, completion_tokens: 25 },
+            jsonrpc: "2.0",
+            result: {},
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    });
+
+    const sbxToken = signSandboxToken({ sandboxId: "sbx-1", taskId: "task-1", projectId: "proj-1" }, SECRET);
+
+    assert.equal(
+      (await router.request("/internal/sandboxes/other/spec", { headers: { Authorization: `Bearer ${sbxToken}` } })).status,
+      403,
+    );
+    const specRes = await router.request("/internal/sandboxes/sbx-1/spec", {
+      headers: { Authorization: `Bearer ${sbxToken}` },
+    });
+    assert.equal(specRes.status, 200);
+    const specJson = (await specRes.json()) as SandboxBootstrapSpec;
+    assert.equal(specJson.sandboxId, "sbx-1");
+
+    const readyRes = await router.request("/internal/sandboxes/sbx-1/ready", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${sbxToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ sandboxId: "sbx-1", workspaceHeadSha: "deadbeef", setupComponentIds: ["app"] }),
+    });
+    assert.equal(readyRes.status, 200);
+    assert.deepEqual(readyCalls, ["sbx-1:deadbeef"]);
+
+    const hbRes = await router.request("/internal/sandboxes/sbx-1/heartbeat", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${sbxToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ sandboxId: "sbx-1", activeRunIds: ["run-dev"], setupComponentIds: [] }),
+    });
+    assert.equal(hbRes.status, 200);
+    assert.deepEqual(heartbeatCalls, [["run-dev"]]);
+
+    const streamRes = await router.request("/internal/sandboxes/sbx-1/stream", {
+      headers: { Authorization: `Bearer ${sbxToken}` },
+    });
+    assert.equal(streamRes.status, 200);
+    const sseText = await streamRes.text();
+    assert.match(sseText, /event:\s*command/);
+    assert.match(sseText, /"type":"START_RUN"/);
+    assert.match(sseText, /"runId":"run-dev"/);
+
+    // Git proxy: read allowed, receive-pack ALWAYS 403 for sandbox tokens
+    const basicSbx = `Basic ${Buffer.from(`x-sdlc:${sbxToken}`, "utf8").toString("base64")}`;
+    const gitRead = await router.request("/internal/proxy/git/proj-1/acme/app.git/info/refs?service=git-upload-pack", {
+      headers: { Authorization: basicSbx },
+    });
+    assert.equal(gitRead.status, 200);
+
+    const gitPushProbe = await router.request(
+      "/internal/proxy/git/proj-1/acme/app.git/info/refs?service=git-receive-pack",
+      { headers: { Authorization: basicSbx } },
+    );
+    assert.equal(gitPushProbe.status, 403);
+
+    // LLM proxy: allowed with sandboxToken and must NOT attribute usage to a single run
+    const llmSbx = await router.request("/internal/proxy/llm/openai/chat/completions", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${sbxToken}`, "Content-Type": "application/json" },
+      body: "{}",
+    });
+    assert.equal(llmSbx.status, 200);
+    await llmSbx.text();
+    assert.equal(usageDeltas.length, 0);
+
+    // MCP proxy: enforces active run's stage allowlist on sandboxToken
+    const mcpAllowed = await router.request("/internal/proxy/mcp/docs-dev", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${sbxToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    assert.equal(mcpAllowed.status, 200);
+
+    const mcpDeniedStage = await router.request("/internal/proxy/mcp/sec-review", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${sbxToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    assert.equal(mcpDeniedStage.status, 403);
+
+    activeMcpSpecs = [];
+    const mcpNoActiveRuns = await router.request("/internal/proxy/mcp/docs-dev", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${sbxToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    assert.equal(mcpNoActiveRuns.status, 403);
+
+    // Token refresh succeeds when active, 403 when stopped
+    const refreshRunRes = await router.request("/internal/sandboxes/sbx-1/runs/run-dev/token/refresh", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${sbxToken}` },
+    });
+    assert.equal(refreshRunRes.status, 200);
+    assert.deepEqual(await refreshRunRes.json(), {
+      token: "refreshed-run",
+      expiresAt: "2030-01-01T00:00:00.000Z",
+    });
+
+    sandboxActive = false;
+    assert.equal(
+      (
+        await router.request("/internal/sandboxes/sbx-1/token/refresh", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${sbxToken}` },
+        })
+      ).status,
+      403,
+    );
   });
 });

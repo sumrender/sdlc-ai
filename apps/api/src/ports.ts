@@ -18,6 +18,12 @@ export interface ResourceLimits {
   memoryMb: number;
 }
 
+export interface SandboxLaunchParams {
+  sandboxId: string;
+  sandboxSpecUrl: string;
+  sandboxToken: string;
+}
+
 export interface LaunchRunRequest {
   runId: string;
   taskId: string;
@@ -33,6 +39,7 @@ export interface LaunchRunRequest {
   runSpecUrl: string;
   runToken: string;
   publishPort?: number;
+  sandbox?: SandboxLaunchParams;
 }
 
 export interface ExecutionHandle {

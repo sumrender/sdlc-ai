@@ -102,7 +102,7 @@ interface BufferedLog {
 export class LogBatcher {
   private readonly runId: string;
   private readonly logUrl: string;
-  private readonly runToken: string;
+  private runToken: string;
   private readonly secrets = new Set<string>();
   private readonly flushIntervalMs: number;
   private readonly maxBatchSize: number;
@@ -136,6 +136,11 @@ export class LogBatcher {
         this.secrets.add(value);
       }
     }
+  }
+
+  updateRunToken(runToken: string): void {
+    this.runToken = runToken;
+    this.addSecrets([runToken]);
   }
 
   redact(text: string): string {

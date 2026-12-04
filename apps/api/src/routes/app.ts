@@ -112,6 +112,7 @@ export function createApp(workflow: WorkflowService, options: CreateAppOptions =
   const internalRouter = createInternalRouter({
     runTokenSecret: deps.runTokenSecret,
     artifacts: deps.artifacts,
+    sandbox: workflow.sandboxManager,
     getRunSpec: async (runId) =>
       (await workflow.getRunSpec(runId)) ?? (await workflow.preview.getRunSpecForPreview(runId)),
     getSecretsForRun: (projectId, runId) => workflow.getSecretsForRun(projectId, runId),

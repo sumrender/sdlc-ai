@@ -471,3 +471,184 @@ export async function commitAndPush(options: CommitAndPushOptions): Promise<Comm
   const headSha = rev.exitCode === 0 ? rev.stdout.trim() || null : null;
   return { headSha, pushed: !noChanges, noChanges };
 }
+
+export async function getHeadSha(cwd: string, signal?: AbortSignal): Promise<string | null> {
+  if (!fs.existsSync(path.join(cwd, ".git"))) return null;
+  const rev = await runGit(["rev-parse", "HEAD"], cwd, undefined, signal);
+  if (rev.exitCode !== 0) return null;
+  const sha = rev.stdout.trim();
+  return /^[0-9a-f]{40}$/i.test(sha) ? sha : null;
+}
+
+export interface SyncWorkspaceBranchOptions {
+  gitProxyUrl: string;
+  runToken: string;
+  defaultBranch: string;
+  branchName: string;
+  expectedHeadSha?: string | null;
+  cwd: string;
+  signal?: AbortSignal;
+}
+
+/**
+ * Ensures `/workspace` is checked out on `branchName` (at `expectedHeadSha` if
+ * provided) without wiping gitignored dependencies (`node_modules`, build caches).
+ */
+export async function syncWorkspaceBranch(options: SyncWorkspaceBranchOptions): Promise<string | null> {
+  const { gitProxyUrl, runToken, defaultBranch, branchName, expectedHeadSha, cwd, signal } = options;
+  if (!fs.existsSync(path.join(cwd, ".git"))) {
+    await setupRepo({
+      gitProxyUrl,
+      runToken,
+      defaultBranch,
+      branchName,
+      checkoutMode: "branch",
+      cwd,
+      signal,
+    });
+    return getHeadSha(cwd, signal);
+  }
+
+  const currentBranchRes = await runGit(["rev-parse", "--abbrev-ref", "HEAD"], cwd, undefined, signal);
+  const currentBranch = currentBranchRes.exitCode === 0 ? currentBranchRes.stdout.trim() : "";
+  const currentSha = await getHeadSha(cwd, signal);
+
+  if (
+    expectedHeadSha &&
+    currentSha &&
+    currentSha.toLowerCase() === expectedHeadSha.toLowerCase() &&
+    currentBranch === branchName
+  ) {
+    // Already at exact expected commit on target branch; reset only tracked modifications.
+    await runGit(["reset", "--hard", "-q", "HEAD"], cwd, undefined, signal);
+    return currentSha;
+  }
+
+  await withGitAskpass(runToken, async (gitEnv) => {
+    await runGit(["remote", "set-url", "origin", gitProxyUrl], cwd, undefined, signal);
+    await runGit(["config", "--unset-all", "http.extraheader"], cwd, undefined, signal).catch(() => undefined);
+    await runGit(["fetch", "--quiet", "--prune", "origin"], cwd, gitEnv, signal);
+    await runGit(
+      ["fetch", "--quiet", "origin", `+refs/heads/${branchName}:refs/remotes/origin/${branchName}`],
+      cwd,
+      gitEnv,
+      signal,
+    ).catch(() => undefined);
+  });
+
+  await runGit(["reset", "--hard", "-q"], cwd, undefined, signal).catch(() => undefined);
+
+  if (expectedHeadSha && (await gitRefExists(cwd, expectedHeadSha))) {
+    const checkout = await runGit(["checkout", "-q", "-B", branchName, expectedHeadSha], cwd, undefined, signal);
+    if (checkout.exitCode !== 0) {
+      throw new Error(`git checkout ${branchName} (${expectedHeadSha}) failed: ${checkout.stderr.trim()}`);
+    }
+    return getHeadSha(cwd, signal);
+  }
+
+  const remoteBranch = `origin/${branchName}`;
+  if (await gitRefExists(cwd, `refs/remotes/${remoteBranch}`)) {
+    const checkout = await runGit(["checkout", "-q", "-B", branchName, remoteBranch], cwd, undefined, signal);
+    if (checkout.exitCode !== 0) {
+      throw new Error(`git checkout ${branchName} failed: ${checkout.stderr.trim()}`);
+    }
+    return getHeadSha(cwd, signal);
+  }
+
+  const remoteDefault = `origin/${defaultBranch}`;
+  const baseRef = (await gitRefExists(cwd, `refs/remotes/${remoteDefault}`))
+    ? remoteDefault
+    : (await gitRefExists(cwd, `refs/heads/${defaultBranch}`))
+      ? defaultBranch
+      : "HEAD";
+  const checkout = await runGit(["checkout", "-q", "-B", branchName, baseRef], cwd, undefined, signal);
+  if (checkout.exitCode !== 0) {
+    throw new Error(`git checkout -B ${branchName} failed: ${checkout.stderr.trim()}`);
+  }
+  return getHeadSha(cwd, signal);
+}
+
+export interface EnsureDetachedWorktreeOptions {
+  repoDir: string;
+  worktreePath: string;
+  targetSha?: string | null;
+  branchName?: string | null;
+  defaultBranch: string;
+  gitProxyUrl: string;
+  runToken: string;
+  signal?: AbortSignal;
+}
+
+/**
+ * Creates or reuses an isolated clean detached git worktree for read-only stages
+ * (`PLANNING`, `AGENT_REVIEW`) so untracked/build files in `/workspace` never leak.
+ */
+export async function ensureDetachedWorktree(options: EnsureDetachedWorktreeOptions): Promise<string> {
+  const { repoDir, worktreePath, targetSha, branchName, defaultBranch, gitProxyUrl, runToken, signal } = options;
+
+  const needFetch =
+    !targetSha ||
+    !(await gitRefExists(repoDir, targetSha)) ||
+    !(await gitRefExists(repoDir, `refs/remotes/origin/${defaultBranch}`));
+
+  if (needFetch) {
+    await withGitAskpass(runToken, async (gitEnv) => {
+      await runGit(["remote", "set-url", "origin", gitProxyUrl], repoDir, undefined, signal);
+      await runGit(["fetch", "--quiet", "--prune", "origin"], repoDir, gitEnv, signal);
+      if (branchName) {
+        await runGit(
+          ["fetch", "--quiet", "origin", `+refs/heads/${branchName}:refs/remotes/origin/${branchName}`],
+          repoDir,
+          gitEnv,
+          signal,
+        ).catch(() => undefined);
+      }
+    });
+  }
+
+  let resolvedRef = targetSha && (await gitRefExists(repoDir, targetSha)) ? targetSha : null;
+  if (!resolvedRef && branchName && (await gitRefExists(repoDir, `refs/remotes/origin/${branchName}`))) {
+    resolvedRef = `origin/${branchName}`;
+  }
+  if (!resolvedRef && (await gitRefExists(repoDir, `refs/remotes/origin/${defaultBranch}`))) {
+    resolvedRef = `origin/${defaultBranch}`;
+  }
+  if (!resolvedRef) {
+    resolvedRef = "HEAD";
+  }
+
+  const shaRes = await runGit(["rev-parse", resolvedRef], repoDir, undefined, signal);
+  if (shaRes.exitCode !== 0) {
+    throw new Error(`Failed to resolve ref "${resolvedRef}" for detached worktree`);
+  }
+  const resolvedSha = shaRes.stdout.trim();
+
+  if (fs.existsSync(worktreePath)) {
+    const existingSha = await getHeadSha(worktreePath, signal).catch(() => null);
+    if (existingSha && existingSha.toLowerCase() === resolvedSha.toLowerCase()) {
+      return resolvedSha;
+    }
+    await removeWorktree(repoDir, worktreePath);
+  }
+
+  await runGit(["worktree", "prune"], repoDir, undefined, signal).catch(() => undefined);
+  fs.mkdirSync(path.dirname(worktreePath), { recursive: true });
+  const addRes = await runGit(
+    ["worktree", "add", "--detach", "--force", worktreePath, resolvedSha],
+    repoDir,
+    undefined,
+    signal,
+  );
+  if (addRes.exitCode !== 0) {
+    throw new Error(`git worktree add failed: ${addRes.stderr.trim()}`);
+  }
+  return resolvedSha;
+}
+
+export async function removeWorktree(repoDir: string, worktreePath: string): Promise<void> {
+  if (fs.existsSync(path.join(repoDir, ".git"))) {
+    await runGit(["worktree", "remove", "--force", worktreePath], repoDir).catch(() => undefined);
+    await runGit(["worktree", "prune"], repoDir).catch(() => undefined);
+  }
+  fs.rmSync(worktreePath, { recursive: true, force: true });
+}

@@ -15,6 +15,8 @@ describe("EnvSchema EXECUTION_PLANE & image defaults", () => {
     assert.equal(defaulted.SANDBOX_IMAGE, DEFAULT_RUNTIME_IMAGE);
     assert.equal(defaulted.MODEL_DEVELOPER, "opencode/deepseek-v4.1-flash-free");
     assert.equal(defaulted.MODEL_FAST, "opencode/deepseek-v4.1-flash-free");
+    assert.equal(defaulted.TASK_SANDBOX_MODE, "persistent");
+    assert.equal(defaulted.TASK_SANDBOX_IDLE_TIMEOUT_SEC, 1200);
     assert.equal(isDockerExecutionPlane(defaulted.EXECUTION_PLANE), true);
 
     const localDocker = EnvSchema.parse({ ...base, EXECUTION_PLANE: "local-docker" });

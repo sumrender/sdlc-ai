@@ -155,16 +155,20 @@ const BUILTIN_OPENCODE_PROVIDERS = new Set([
   "ollama",
 ]);
 
-function splitProviderAndModel(normalizedModel: string): { provider: string; modelId: string } {
+export function splitProviderAndModel(normalizedModel: string): { provider: string; modelId: string; variant?: string } {
   const slashIdx = normalizedModel.indexOf("/");
   if (slashIdx <= 0) {
-    const modelId = normalizedModel.split("#")[0]?.trim() || normalizedModel;
-    return { provider: "opencode", modelId };
+    const hashIdx = normalizedModel.indexOf("#");
+    const modelId = (hashIdx >= 0 ? normalizedModel.slice(0, hashIdx) : normalizedModel).trim() || normalizedModel;
+    const variant = hashIdx >= 0 ? normalizedModel.slice(hashIdx + 1).trim() || undefined : undefined;
+    return { provider: "opencode", modelId, ...(variant ? { variant } : {}) };
   }
   const provider = normalizedModel.slice(0, slashIdx).trim();
   const rest = normalizedModel.slice(slashIdx + 1).trim();
-  const modelId = rest.split("#")[0]?.trim() || rest;
-  return { provider, modelId };
+  const hashIdx = rest.indexOf("#");
+  const modelId = (hashIdx >= 0 ? rest.slice(0, hashIdx) : rest).trim() || rest;
+  const variant = hashIdx >= 0 ? rest.slice(hashIdx + 1).trim() || undefined : undefined;
+  return { provider, modelId, ...(variant ? { variant } : {}) };
 }
 
 export function buildOpenCodeConfig(
@@ -174,14 +178,30 @@ export function buildOpenCodeConfig(
   providers?: Record<string, HarnessProviderEntry>,
   mcpProxyUrl?: string,
   mcpServers?: readonly HarnessMcpServerEntry[],
+  extraModels: readonly string[] = [],
 ): OpenCodeConfig {
   const baseProxy = llmProxyUrl.replace(/\/+$/, "");
-  const { provider: activeProvider, modelId } = splitProviderAndModel(normalizedModel);
-  const providerNames = new Set<string>(["opencode", activeProvider]);
+  const modelRefs = [normalizedModel, ...extraModels]
+    .map((m) => m.trim())
+    .filter((m) => m.length > 0)
+    .map((m) => splitProviderAndModel(normalizeModel(m)));
+
+  const providerNames = new Set<string>(["opencode", ...modelRefs.map((m) => m.provider)]);
   for (const name of Object.keys(providers ?? {})) {
     if (name.trim().length > 0) {
       providerNames.add(name.trim());
     }
+  }
+
+  const modelsByProvider = new Map<string, Set<string>>();
+  for (const ref of modelRefs) {
+    if (ref.modelId.length === 0) continue;
+    let set = modelsByProvider.get(ref.provider);
+    if (!set) {
+      set = new Set<string>();
+      modelsByProvider.set(ref.provider, set);
+    }
+    set.add(ref.modelId);
   }
 
   const provider: OpenCodeConfig["provider"] = {};
@@ -196,18 +216,20 @@ export function buildOpenCodeConfig(
     if (!BUILTIN_OPENCODE_PROVIDERS.has(name)) {
       entry.npm = "@ai-sdk/openai-compatible";
     }
-    if (name === activeProvider && modelId.length > 0) {
+    const providerModels = modelsByProvider.get(name);
+    if (providerModels && providerModels.size > 0) {
       // OpenCode v2.0.8 requires explicit model entries for unlisted models and
       // model-level options.baseURL to override built-in catalog endpoints (e.g. opencode/big-pickle).
-      entry.models = {
-        [modelId]: {
+      entry.models = {};
+      for (const modelId of providerModels) {
+        entry.models[modelId] = {
           name: modelId,
           options: {
             baseURL: proxyBaseUrl,
             apiKey: runToken,
           },
-        },
-      };
+        };
+      }
     }
     provider[name] = entry;
   }
@@ -254,7 +276,7 @@ export function buildOpenCodeConfig(
   };
 }
 
-async function getTrackedOpencodeAgentFiles(repoDir: string): Promise<Set<string>> {
+export async function getTrackedOpencodeAgentFiles(repoDir: string): Promise<Set<string>> {
   const tracked = new Set<string>();
   if (!fs.existsSync(path.join(repoDir, ".git"))) {
     return tracked;
@@ -378,7 +400,7 @@ function extractText(event: JsonObject): string | null {
   return null;
 }
 
-function formatSteerContinuationPrompt(steers: readonly string[]): string {
+export function formatSteerContinuationPrompt(steers: readonly string[]): string {
   const lines = steers.map((msg, i) => (steers.length > 1 ? `${i + 1}. ${msg}` : msg)).join("\n");
   return `Operator steering instruction(s) received while running:\n${lines}\n\nAcknowledge and follow these instructions as you continue and complete the task.`;
 }
@@ -405,7 +427,7 @@ function extractReasoningText(event: JsonObject): string | null {
   return null;
 }
 
-function formatSteerLogSummary(steers: readonly string[]): string {
+export function formatSteerLogSummary(steers: readonly string[]): string {
   const joined = steers.map((s) => s.replace(/\s+/g, " ").trim()).filter(Boolean).join(" | ");
   const truncated = joined.length <= 160 ? joined : `${joined.slice(0, 159)}…`;
   return `[control] ⚡ Steer: ${truncated}`;
@@ -435,7 +457,7 @@ async function readGitWorkspaceSummary(
   return { status, diffStat };
 }
 
-async function buildFallbackContextPrompt(
+export async function buildFallbackContextPrompt(
   execCommand: CommandRunner,
   basePrompt: string,
   repoDir: string,

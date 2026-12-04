@@ -51,6 +51,10 @@ const LABEL: Record<EventType, string> = {
   PREVIEW_EXTENDED: "Preview extended",
   PREVIEW_PROMOTED: "Promoted to Main Preview",
   PREVIEW_DEMOTED: "Unpinned from Main Preview",
+  SANDBOX_STARTED: "Sandbox started",
+  SANDBOX_IDLE: "Sandbox idle",
+  SANDBOX_STOPPED: "Sandbox stopped",
+  SANDBOX_FAILED: "Sandbox failed",
 };
 
 const str = (v: unknown) => (typeof v === "string" || typeof v === "number" ? String(v) : null);
@@ -152,6 +156,12 @@ function summarize(event: EventDto): string | null {
       return str(p.mainUrl);
     case "PREVIEW_DEMOTED":
       return str(p.reason);
+    case "SANDBOX_STARTED":
+      return str(p.image);
+    case "SANDBOX_STOPPED":
+      return str(p.reason);
+    case "SANDBOX_FAILED":
+      return str(p.error);
     default:
       return null;
   }
@@ -162,7 +172,11 @@ const TONE: Partial<Record<EventType, string>> = {
   STAGE_FAILED: "text-red-600",
   AGENT_RUN_FAILED: "text-red-600",
   PREVIEW_FAILED: "text-red-600",
+  SANDBOX_FAILED: "text-red-600",
   TASK_STAGE_CHANGED: "text-blue-700",
+  SANDBOX_STARTED: "text-blue-700",
+  SANDBOX_IDLE: "text-muted-foreground",
+  SANDBOX_STOPPED: "text-muted-foreground",
   STAGE_COMPLETED: "text-emerald-700",
   MERGED: "text-emerald-700",
   PREVIEW_READY: "text-emerald-700",

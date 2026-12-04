@@ -21,6 +21,7 @@ import {
   PREVIEW_STATUSES,
   QUESTION_STATUSES,
   RUN_STATUSES,
+  SANDBOX_STATUSES,
   TASK_STATUSES,
   VERDICTS,
   type Finding,
@@ -40,6 +41,7 @@ export const approvalStatusEnum = pgEnum("approval_status", APPROVAL_STATUSES);
 export const deploymentStatusEnum = pgEnum("deployment_status", DEPLOYMENT_STATUSES);
 export const artifactTypeEnum = pgEnum("artifact_type", ARTIFACT_TYPES);
 export const previewStatusEnum = pgEnum("preview_status", PREVIEW_STATUSES);
+export const sandboxStatusEnum = pgEnum("sandbox_status", SANDBOX_STATUSES);
 export const mcpTokenRoleEnum = pgEnum("mcp_token_role", MCP_TOKEN_ROLES);
 
 const ts = (name: string) => timestamp(name, { withTimezone: true });
@@ -140,6 +142,7 @@ export const agentRuns = pgTable(
     opencodeSessionId: text("opencode_session_id"),
     model: text("model").notNull(),
     executionRef: text("execution_ref"),
+    sandboxId: uuid("sandbox_id").references(() => taskSandboxes.id, { onDelete: "set null" }),
     inputTokens: integer("input_tokens").notNull().default(0),
     outputTokens: integer("output_tokens").notNull().default(0),
     reasoningTokens: integer("reasoning_tokens").notNull().default(0),
@@ -199,6 +202,7 @@ export const testRuns = pgTable(
     status: runStatusEnum("status").notNull().default("QUEUED"),
     attempt: integer("attempt").notNull().default(1),
     executionRef: text("execution_ref"),
+    sandboxId: uuid("sandbox_id").references(() => taskSandboxes.id, { onDelete: "set null" }),
     exitCode: integer("exit_code"),
     passed: integer("passed"),
     failed: integer("failed"),
@@ -345,6 +349,37 @@ export const ecsTaskDefinitions = pgTable("ecs_task_definitions", {
   createdAt: ts("created_at").notNull().defaultNow(),
 });
 
+export const taskSandboxes = pgTable(
+  "task_sandboxes",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    taskId: uuid("task_id")
+      .notNull()
+      .references(() => tasks.id, { onDelete: "cascade" }),
+    projectId: uuid("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    status: sandboxStatusEnum("status").notNull().default("STARTING"),
+    executionRef: text("execution_ref"),
+    configHash: text("config_hash").notNull(),
+    workspaceHeadSha: text("workspace_head_sha"),
+    setupComponentIds: jsonb("setup_component_ids").$type<string[]>().notNull().default([]),
+    idleTimeoutSec: integer("idle_timeout_sec").notNull().default(1200),
+    lastActivityAt: ts("last_activity_at").notNull().defaultNow(),
+    startedAt: ts("started_at").notNull().defaultNow(),
+    stoppedAt: ts("stopped_at"),
+    error: text("error"),
+    createdAt: ts("created_at").notNull().defaultNow(),
+  },
+  (t) => [
+    index("task_sandboxes_task_idx").on(t.taskId),
+    index("task_sandboxes_status_idx").on(t.status),
+    uniqueIndex("task_sandboxes_active_task_key")
+      .on(t.taskId)
+      .where(sql`${t.status} in ('STARTING', 'ACTIVE', 'IDLE')`),
+  ],
+);
+
 export const taskPreviews = pgTable(
   "task_previews",
   {
@@ -362,6 +397,7 @@ export const taskPreviews = pgTable(
     branchName: text("branch_name").notNull(),
     commitSha: text("commit_sha"),
     executionRef: text("execution_ref"),
+    sandboxId: uuid("sandbox_id").references(() => taskSandboxes.id, { onDelete: "set null" }),
     upstreamHost: text("upstream_host"),
     upstreamPort: integer("upstream_port"),
     targetPort: integer("target_port").notNull(),
@@ -414,5 +450,7 @@ export type DeploymentRow = typeof deployments.$inferSelect;
 export type ArtifactRow = typeof artifacts.$inferSelect;
 export type EventRow = typeof events.$inferSelect;
 export type EcsTaskDefinitionRow = typeof ecsTaskDefinitions.$inferSelect;
+export type TaskSandboxRow = typeof taskSandboxes.$inferSelect;
+export type NewTaskSandboxRow = typeof taskSandboxes.$inferInsert;
 export type TaskPreviewRow = typeof taskPreviews.$inferSelect;
 export type McpTokenRow = typeof mcpTokens.$inferSelect;

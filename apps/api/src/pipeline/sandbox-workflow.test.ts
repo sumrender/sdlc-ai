@@ -1,0 +1,315 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import os from "node:os";
+import path from "node:path";
+import { after, before, describe, it } from "node:test";
+import { and, eq } from "drizzle-orm";
+import {
+  PREVIEW_BRIDGE_PORT,
+  ProjectConfigV3Schema,
+  hashProjectConfig,
+  type PreviewLogLine,
+  type SandboxCommand,
+  type SandboxImageStatus,
+} from "@sdlc-ai/shared";
+import { LocalFsArtifactStore } from "../artifacts/store.js";
+import { closeDb, db, runMigrations } from "../db/index.js";
+import { agentRuns, projects, taskPreviews, taskSandboxes } from "../db/schema.js";
+import { EventBus } from "../events/bus.js";
+import { FakeVcsProvider } from "../fakes/index.js";
+import { ProjectRegistry } from "../integrations/project-registry.js";
+import type {
+  ExecutionHandle,
+  ExecutionPlane,
+  ExecutionStatus,
+  LaunchRunRequest,
+  PreviewEndpoint,
+} from "../ports.js";
+import { createDeps } from "./deps.js";
+import { WorkflowService } from "./workflow.js";
+
+class PersistentStubPlane implements ExecutionPlane {
+  readonly kind = "local-docker" as const;
+  readonly capabilities = { survivesApiRestart: false, reconcileGraceMs: 500 };
+  readonly launches: LaunchRunRequest[] = [];
+  readonly stops: string[] = [];
+  readonly states = new Map<string, ExecutionStatus>();
+
+  async launch(req: LaunchRunRequest): Promise<ExecutionHandle> {
+    this.launches.push(req);
+    const executionRef = `sbx-exec-${this.launches.length}-${req.runId.slice(0, 8)}`;
+    this.states.set(executionRef, { state: "RUNNING" });
+    return { executionRef };
+  }
+
+  async stop(executionRef: string): Promise<void> {
+    this.stops.push(executionRef);
+    this.states.set(executionRef, { state: "EXITED", exitCode: 0 });
+  }
+
+  async inspect(executionRef: string): Promise<ExecutionStatus> {
+    return this.states.get(executionRef) ?? { state: "MISSING" };
+  }
+
+  async resolvePreviewEndpoint(): Promise<PreviewEndpoint | null> {
+    return { host: "127.0.0.1", port: 49123 };
+  }
+
+  async sweepOrphans(): Promise<void> {}
+
+  async checkRuntimeHealth(): Promise<SandboxImageStatus> {
+    return {
+      ok: true,
+      mode: "local-docker",
+      image: "sdlc-ai-sandbox:local",
+      message: "ok",
+      runtimeStamps: [],
+      checkedAt: new Date().toISOString(),
+    };
+  }
+
+  async readPreviewLogsSnapshot(): Promise<PreviewLogLine[]> {
+    return [];
+  }
+
+  async onControlPlaneShutdown(): Promise<void> {}
+}
+
+describe("WorkflowService persistent 1-container-per-task lifecycle", () => {
+  const createdProjectIds: string[] = [];
+
+  before(async () => {
+    await runMigrations();
+  });
+
+  after(async () => {
+    for (const id of createdProjectIds) {
+      await db.delete(projects).where(eq(projects.id, id)).catch(() => undefined);
+    }
+    await closeDb();
+  });
+
+  it("reuses one sandbox container across PLANNING, DEVELOPMENT, parallel AGENT_REVIEW, and PREVIEW", async (t) => {
+    const projectId = randomUUID();
+    const slug = `pwf-${projectId.slice(0, 8)}`;
+    const config = ProjectConfigV3Schema.parse({
+      version: 3,
+      runtime: { image: "sdlc-ai-sandbox:local" },
+      components: [{ id: "api", name: "API" }],
+      pipeline: [
+        { id: "planning", name: "Planning", kind: "PLANNING", requireApproval: false },
+        { id: "development", name: "Development", kind: "DEVELOPMENT" },
+        {
+          id: "review",
+          name: "Agent Review",
+          kind: "AGENT_REVIEW",
+          reviewerIds: ["sec", "perf"],
+          onReject: "human_review",
+        },
+        { id: "human", name: "Human Review", kind: "HUMAN_REVIEW", allowMerge: true },
+      ],
+      reviewers: [
+        { id: "sec", name: "Security", checklist: ["Check auth"] },
+        { id: "perf", name: "Performance", checklist: ["Check latency"] },
+      ],
+      preview: {
+        enabled: true,
+        componentId: "api",
+        processes: [{ name: "api", command: "pnpm dev", readyUrl: "http://127.0.0.1:3000" }],
+        expose: { port: 3000, path: "/" },
+        ttlMinutes: 30,
+        autoStartOnHumanReview: false,
+      },
+    });
+
+    await db.insert(projects).values({
+      id: projectId,
+      slug,
+      name: "Persistent Workflow Test",
+      owner: "acme",
+      repo: "widget",
+      defaultBranch: "main",
+      config,
+      configHash: hashProjectConfig(config),
+    });
+    createdProjectIds.push(projectId);
+    t.after(async () => {
+      await db.delete(projects).where(eq(projects.id, projectId)).catch(() => undefined);
+    });
+
+    const plane = new PersistentStubPlane();
+    const bus = new EventBus();
+    const artifacts = new LocalFsArtifactStore(path.join(os.tmpdir(), `sdlc-pwf-${Date.now()}`));
+    const vcs = new FakeVcsProvider();
+    const registry = new ProjectRegistry({
+      fakes: true,
+      vcsProvider: vcs,
+      loadSecrets: async () => ({ GITHUB_TOKEN: "ghp_fake" }),
+    });
+    const deps = createDeps({
+      db,
+      bus,
+      executionPlane: plane,
+      artifacts,
+      registry,
+      runTokenSecret: "persistent-workflow-test-secret",
+    });
+
+    const workflow = new WorkflowService(deps, {
+      controlPlanePublicUrl: "http://127.0.0.1:4100",
+      sandboxManagerEnabled: true,
+      sandboxIdleTimeoutSec: 1200,
+    });
+
+    const task = await workflow.createTask({
+      projectId,
+      title: "Build widget",
+      description: "Implement persistent sandbox widget",
+    });
+    await workflow.start(task.id);
+
+    const streamCommands: SandboxCommand[] = [];
+    const sandbox = await workflow.sandboxManager.getActiveSandboxForTask(task.id);
+    assert.ok(sandbox, "sandbox row must exist after PLANNING launch");
+    assert.equal(plane.launches.length, 1);
+    assert.equal(plane.launches[0]!.publishPort, PREVIEW_BRIDGE_PORT);
+
+    const detach = workflow.sandboxManager.attachStream(sandbox.id, {
+      send: async (cmd) => {
+        streamCommands.push(cmd);
+      },
+      close: () => undefined,
+    });
+    t.after(detach);
+
+    await workflow.sandboxManager.onSandboxReady(sandbox.id, {
+      sandboxId: sandbox.id,
+      workspaceHeadSha: "1".repeat(40),
+      setupComponentIds: ["api"],
+    });
+
+    const [plannerRun] = await db
+      .select()
+      .from(agentRuns)
+      .where(and(eq(agentRuns.taskId, task.id), eq(agentRuns.stageId, "planning")));
+    assert.ok(plannerRun);
+    assert.equal(plannerRun.sandboxId, sandbox.id);
+    assert.equal(plannerRun.executionRef, sandbox.executionRef);
+
+    await workflow.onWorkerComplete(plannerRun.id, {
+      runId: plannerRun.id,
+      status: "COMPLETED",
+      exitCode: 0,
+      error: null,
+      opencodeSessionId: "sess-plan",
+      durationMs: 120,
+      planner: { plan: "1. Implement widget", question: null },
+      review: null,
+      testSummary: null,
+      commandResults: [],
+      commitSha: null,
+      changedFiles: [],
+      artifacts: [],
+      usage: null,
+    });
+
+    // No stop called when transitioning PLANNING -> DEVELOPMENT
+    assert.equal(plane.stops.length, 0);
+    assert.equal(plane.launches.length, 1);
+
+    const [devRun] = await db
+      .select()
+      .from(agentRuns)
+      .where(and(eq(agentRuns.taskId, task.id), eq(agentRuns.stageId, "development")));
+    assert.ok(devRun);
+    assert.equal(devRun.sandboxId, sandbox.id);
+    assert.equal(devRun.executionRef, sandbox.executionRef);
+
+    const headSha = "2".repeat(40);
+    await workflow.onWorkerComplete(devRun.id, {
+      runId: devRun.id,
+      status: "COMPLETED",
+      exitCode: 0,
+      error: null,
+      opencodeSessionId: "sess-dev",
+      durationMs: 250,
+      planner: null,
+      review: null,
+      testSummary: null,
+      commandResults: [],
+      commitSha: headSha,
+      changedFiles: ["src/index.ts"],
+      artifacts: [],
+      usage: null,
+    });
+
+    // Parallel AGENT_REVIEW: 2 reviewers, still 1 sandbox launch and 0 stops
+    assert.equal(plane.launches.length, 1);
+    assert.equal(plane.stops.length, 0);
+
+    const reviewerRuns = await db
+      .select()
+      .from(agentRuns)
+      .where(and(eq(agentRuns.taskId, task.id), eq(agentRuns.stageId, "review")));
+    assert.equal(reviewerRuns.length, 2);
+    for (const r of reviewerRuns) {
+      assert.equal(r.sandboxId, sandbox.id);
+      assert.equal(r.executionRef, sandbox.executionRef);
+    }
+
+    for (const r of reviewerRuns) {
+      await workflow.onWorkerComplete(r.id, {
+        runId: r.id,
+        status: "COMPLETED",
+        exitCode: 0,
+        error: null,
+        opencodeSessionId: `sess-${r.reviewerId}`,
+        durationMs: 90,
+        planner: null,
+        review: { verdict: "PASS", findings: [] },
+        testSummary: null,
+        commandResults: [],
+        commitSha: null,
+        changedFiles: [],
+        artifacts: [],
+        usage: null,
+      });
+    }
+
+    // Reached HUMAN_REVIEW with 0 active runs -> sandbox transitions IDLE, container stays warm
+    await new Promise((r) => setTimeout(r, 30));
+    const idleSandbox = await workflow.sandboxManager.getSandbox(sandbox.id);
+    assert.equal(idleSandbox?.status, "IDLE");
+    assert.equal(plane.stops.length, 0);
+
+    // Start Preview inside the same sandbox
+    const previewDto = await workflow.preview.startPreview(task.id);
+    assert.equal(plane.launches.length, 1);
+    const [previewRow] = await db.select().from(taskPreviews).where(eq(taskPreviews.id, previewDto.id));
+    assert.equal(previewRow?.sandboxId, sandbox.id);
+    assert.equal(previewRow?.executionRef, sandbox.executionRef);
+
+    await workflow.preview.onPreviewReady(previewDto.id, { targetPort: 3000, bridgePort: PREVIEW_BRIDGE_PORT });
+    const activeAfterPreview = await workflow.sandboxManager.getSandbox(sandbox.id);
+    assert.equal(activeAfterPreview?.status, "ACTIVE");
+
+    // Stop Preview -> sends RUN_CONTROL CANCEL & returns sandbox to IDLE without stopping container
+    await workflow.preview.stopPreview(task.id, "Done inspecting");
+    assert.equal(plane.stops.length, 0);
+    const idleAfterPreview = await workflow.sandboxManager.getSandbox(sandbox.id);
+    assert.equal(idleAfterPreview?.status, "IDLE");
+
+    // Verify all 6 START_RUN commands (PLANNER, DEVELOPER, 2x REVIEWER, PREVIEW = 5) + 1 RUN_CONTROL CANCEL arrived on stream
+    await new Promise((r) => setTimeout(r, 30));
+    const startRuns = streamCommands.filter((c) => c.type === "START_RUN");
+    const cancels = streamCommands.filter((c) => c.type === "RUN_CONTROL" && c.kind === "CANCEL");
+    assert.equal(startRuns.length, 5);
+    assert.equal(cancels.length, 1);
+
+    // Stop/delete task -> finally stops the single sandbox container
+    await workflow.deleteTask(task.id, { closeIssue: false, closePullRequest: false });
+    assert.equal(plane.stops.length, 1);
+    const deletedSandboxes = await db.select().from(taskSandboxes).where(eq(taskSandboxes.id, sandbox.id));
+    assert.equal(deletedSandboxes.length, 0); // cascaded with task delete
+  });
+});

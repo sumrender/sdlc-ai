@@ -74,4 +74,36 @@ describe("prepareLaunchSpec", () => {
       /Missing required secrets: DB_PASSWORD/,
     );
   });
+
+  it("populates SDLC_SANDBOX_* env when launching a task sandbox", () => {
+    const prepared = prepareLaunchSpec(
+      makeRequest({
+        runId: "sb-1",
+        sandbox: {
+          sandboxId: "sb-1",
+          sandboxSpecUrl: "http://api/internal/sandboxes/sb-1/spec",
+          sandboxToken: "sb-token",
+        },
+      }),
+    );
+
+    assert.deepEqual(prepared.workerEnv, {
+      SDLC_SANDBOX_ID: "sb-1",
+      SDLC_SANDBOX_SPEC_URL: "http://api/internal/sandboxes/sb-1/spec",
+      SDLC_SANDBOX_TOKEN: "sb-token",
+    });
+    assert.throws(
+      () =>
+        prepareLaunchSpec(
+          makeRequest({
+            sandbox: {
+              sandboxId: "-bad",
+              sandboxSpecUrl: "http://api/spec",
+              sandboxToken: "tok",
+            },
+          }),
+        ),
+      SandboxError,
+    );
+  });
 });

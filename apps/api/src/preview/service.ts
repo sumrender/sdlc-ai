@@ -26,6 +26,7 @@ import {
 import { env } from "../env.js";
 import { HttpError } from "../errors.js";
 import { mintRunTokenForStage } from "../execution/run-tokens.js";
+import type { TaskSandboxManager } from "../execution/sandbox-manager.js";
 import type { Deps } from "../pipeline/deps.js";
 import { acquireTaskLock, isUuid, parseSnapshotConfig, requireProject, requireTask } from "../pipeline/tasks.js";
 import { buildPreviewResolvedSecrets } from "../pipeline/workflow.js";
@@ -63,6 +64,7 @@ export interface PreviewServiceOptions {
   hostConfig?: PreviewHostConfig;
   controlPlanePublicUrl?: string;
   reconcileGraceMs?: number;
+  sandboxManager?: TaskSandboxManager;
 }
 
 export function toTaskPreviewDto(
@@ -106,6 +108,7 @@ export class PreviewService {
   readonly controlPlanePublicUrl: string;
   private readonly maxConcurrentPreviews: number;
   private readonly reconcileGraceMs: number;
+  private readonly sandboxManager?: TaskSandboxManager;
   private readonly signingKey: Buffer;
   private readonly activeRunSpecs = new Map<string, RunSpec>();
   private readonly metaCache = new Map<string, { taskId: string; projectId: string; projectSlug?: string }>();
@@ -121,6 +124,7 @@ export class PreviewService {
     this.maxConcurrentPreviews = options.maxConcurrentPreviews ?? env.MAX_CONCURRENT_PREVIEWS;
     this.reconcileGraceMs =
       options.reconcileGraceMs ?? deps.executionPlane.capabilities.reconcileGraceMs ?? 15_000;
+    this.sandboxManager = options.sandboxManager;
     this.signingKey = derivePreviewSigningKey(deps.runTokenSecret);
   }
 
@@ -427,30 +431,47 @@ export class PreviewService {
     );
 
     try {
-      const handle = await this.deps.executionPlane.launch({
-        runId: created.id,
-        taskId: task.id,
-        projectId: task.projectId,
-        projectSlug: runtime.project.slug,
-        stageId: "preview",
-        stageKind: "HUMAN_REVIEW",
-        image: config.runtime.image,
-        resources: config.runtime.resources,
-        sidecars: config.runtime.sidecars,
-        env: config.runtime.env,
-        resolvedSecrets,
-        runSpecUrl: `${base}/internal/runs/${created.id}/spec`,
-        runToken,
-        publishPort: PREVIEW_BRIDGE_PORT,
-      });
+      const runSpecUrl = `${base}/internal/runs/${created.id}/spec`;
+      let finalRow: TaskPreviewRow;
+      if (this.sandboxManager?.isEnabled()) {
+        const sandbox = await this.sandboxManager.ensureSandbox(task, runtime, config, created.commitSha ?? null);
+        const [updated] = await this.deps.db
+          .update(taskPreviews)
+          .set({ executionRef: sandbox.executionRef, sandboxId: sandbox.id })
+          .where(eq(taskPreviews.id, created.id))
+          .returning();
+        await this.sandboxManager.dispatchRun(sandbox, {
+          runId: created.id,
+          runSpecUrl,
+          runToken,
+        });
+        finalRow = updated ?? { ...created, executionRef: sandbox.executionRef, sandboxId: sandbox.id };
+      } else {
+        const handle = await this.deps.executionPlane.launch({
+          runId: created.id,
+          taskId: task.id,
+          projectId: task.projectId,
+          projectSlug: runtime.project.slug,
+          stageId: "preview",
+          stageKind: "HUMAN_REVIEW",
+          image: config.runtime.image,
+          resources: config.runtime.resources,
+          sidecars: config.runtime.sidecars,
+          env: config.runtime.env,
+          resolvedSecrets,
+          runSpecUrl,
+          runToken,
+          publishPort: PREVIEW_BRIDGE_PORT,
+        });
 
-      const [updated] = await this.deps.db
-        .update(taskPreviews)
-        .set({ executionRef: handle.executionRef })
-        .where(eq(taskPreviews.id, created.id))
-        .returning();
+        const [updated] = await this.deps.db
+          .update(taskPreviews)
+          .set({ executionRef: handle.executionRef })
+          .where(eq(taskPreviews.id, created.id))
+          .returning();
 
-      const finalRow = updated ?? created;
+        finalRow = updated ?? created;
+      }
       await this.invalidatePreviewAndProject(finalRow, runtime.project.slug);
 
       await this.deps.bus.emit(
@@ -622,7 +643,17 @@ export class PreviewService {
         .returning();
       await this.invalidatePreviewAndProject(row);
       this.activeRunSpecs.delete(previewId);
-      if (row.executionRef) {
+      if (row.sandboxId && this.sandboxManager) {
+        await this.sandboxManager
+          .sendRunControl(row.sandboxId, {
+            type: "RUN_CONTROL",
+            runId: previewId,
+            kind: "CANCEL",
+            message: errorMsg,
+          })
+          .catch(() => undefined);
+        await this.sandboxManager.onRunCompleted(row.sandboxId, previewId).catch(() => undefined);
+      } else if (row.executionRef) {
         await this.deps.executionPlane.stop(row.executionRef).catch(() => undefined);
       }
       if (failed) {
@@ -818,6 +849,10 @@ export class PreviewService {
     this.metaCache.delete(previewId);
     this.logEmitter.emit(`end:${previewId}`);
 
+    if (row.sandboxId && this.sandboxManager) {
+      await this.sandboxManager.onRunCompleted(row.sandboxId, previewId).catch(() => undefined);
+    }
+
     if (!updated) return;
     await this.deps.bus.emit(
       updated.taskId,
@@ -866,7 +901,27 @@ export class PreviewService {
     this.metaCache.delete(row.id);
     this.logEmitter.emit(`end:${row.id}`);
 
-    if (row.executionRef) {
+    if (row.sandboxId && this.sandboxManager) {
+      await this.sandboxManager
+        .sendRunControl(row.sandboxId, {
+          type: "RUN_CONTROL",
+          runId: row.id,
+          kind: "CANCEL",
+          message: reason,
+        })
+        .catch(() => undefined);
+      await this.sandboxManager.onRunCompleted(row.sandboxId, row.id).catch(() => undefined);
+      const [taskRow] = await this.deps.db
+        .select({ stageKind: tasks.stageKind })
+        .from(tasks)
+        .where(eq(tasks.id, row.taskId))
+        .limit(1);
+      if (taskRow?.stageKind === "DONE") {
+        await this.sandboxManager
+          .stopSandboxForTask(row.taskId, reason, { saveHandoff: false })
+          .catch(() => undefined);
+      }
+    } else if (row.executionRef) {
       await this.deps.executionPlane.stop(row.executionRef).catch(() => undefined);
     }
 
@@ -1228,7 +1283,17 @@ export class PreviewService {
         this.activeRunSpecs.delete(row.id);
         await this.invalidatePreviewAndProject(row).catch(() => undefined);
         this.metaCache.delete(row.id);
-        if (row.executionRef) {
+        if (row.sandboxId && this.sandboxManager) {
+          await this.sandboxManager
+            .sendRunControl(row.sandboxId, {
+              type: "RUN_CONTROL",
+              runId: row.id,
+              kind: "CANCEL",
+              message: msg,
+            })
+            .catch(() => undefined);
+          await this.sandboxManager.onRunCompleted(row.sandboxId, row.id).catch(() => undefined);
+        } else if (row.executionRef) {
           await this.deps.executionPlane.stop(row.executionRef).catch(() => undefined);
         }
         await this.deps.bus

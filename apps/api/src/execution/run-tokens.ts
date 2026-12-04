@@ -18,6 +18,19 @@ export const RUN_TOKEN_SCOPES = [
 export const RunTokenScopeSchema = z.enum(RUN_TOKEN_SCOPES);
 export type RunTokenScope = z.infer<typeof RunTokenScopeSchema>;
 
+export const SANDBOX_TOKEN_SCOPES = [
+  "sandbox:bootstrap",
+  "sandbox:stream",
+  "sandbox:heartbeat",
+  "sandbox:refresh",
+  "git:read",
+  "llm",
+  "mcp",
+] as const;
+
+export const SandboxTokenScopeSchema = z.enum(SANDBOX_TOKEN_SCOPES);
+export type SandboxTokenScope = z.infer<typeof SandboxTokenScopeSchema>;
+
 export const RunTokenClaimsSchema = z.object({
   runId: z.string().min(1),
   taskId: z.string().min(1),
@@ -33,6 +46,17 @@ export const RunTokenClaimsSchema = z.object({
   exp: z.number().int().positive(),
 });
 export type RunTokenClaims = z.infer<typeof RunTokenClaimsSchema>;
+
+export const SandboxTokenClaimsSchema = z.object({
+  kind: z.literal("sandbox"),
+  sandboxId: z.string().min(1),
+  taskId: z.string().min(1),
+  projectId: z.string().min(1),
+  scopes: z.array(SandboxTokenScopeSchema).min(1),
+  iat: z.number().int().nonnegative(),
+  exp: z.number().int().positive(),
+});
+export type SandboxTokenClaims = z.infer<typeof SandboxTokenClaimsSchema>;
 
 export type RunTokenErrorCode = "INVALID_FORMAT" | "INVALID_SIGNATURE" | "INVALID_CLAIMS" | "EXPIRED" | "FORBIDDEN_SCOPE";
 
@@ -296,4 +320,81 @@ export function mintRunTokenForStage(input: MintStageRunTokenInput, secret: RunT
     },
     secret,
   );
+}
+
+export interface SignSandboxTokenInput {
+  sandboxId: string;
+  taskId: string;
+  projectId: string;
+  scopes?: readonly SandboxTokenScope[];
+  iat?: number;
+  exp?: number;
+  ttlSec?: number;
+}
+
+export function signSandboxToken(input: SignSandboxTokenInput, secret: RunTokenSecret): string {
+  const key = assertNonEmptySecret(secret);
+  const nowSec = Math.floor(Date.now() / 1000);
+  const iat = input.iat ?? nowSec;
+  const ttl = input.ttlSec ?? DEFAULT_RUN_TOKEN_TTL_SEC;
+  const exp = input.exp ?? iat + ttl;
+  const scopes = input.scopes ? [...new Set(input.scopes)] : [...SANDBOX_TOKEN_SCOPES];
+
+  const claims = SandboxTokenClaimsSchema.parse({
+    kind: "sandbox",
+    sandboxId: input.sandboxId,
+    taskId: input.taskId,
+    projectId: input.projectId,
+    scopes,
+    iat,
+    exp,
+  });
+
+  const headerB64 = encodeJsonB64Url({ alg: "HS256", typ: "JWT" });
+  const payloadB64 = encodeJsonB64Url(claims);
+  const signingInput = `${headerB64}.${payloadB64}`;
+  const sigB64 = createHmac("sha256", key).update(signingInput).digest("base64url");
+
+  return `${signingInput}.${sigB64}`;
+}
+
+export function verifySandboxToken(
+  token: string,
+  secret: RunTokenSecret,
+  options?: { nowMs?: number },
+): SandboxTokenClaims {
+  const key = assertNonEmptySecret(secret);
+  const parts = token.split(".");
+  if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) {
+    throw new RunTokenError("Malformed JWT token", "INVALID_FORMAT");
+  }
+
+  const [headerB64, payloadB64, sigB64] = parts;
+  if (!/^[A-Za-z0-9_-]+$/.test(sigB64)) {
+    throw new RunTokenError("Malformed JWT signature", "INVALID_FORMAT");
+  }
+
+  const headerParsed = JwtHeaderSchema.safeParse(decodeB64UrlJson(headerB64));
+  if (!headerParsed.success) {
+    throw new RunTokenError("Unsupported JWT header or algorithm", "INVALID_FORMAT");
+  }
+
+  const expectedSig = createHmac("sha256", key).update(`${headerB64}.${payloadB64}`).digest();
+  const actualSig = Buffer.from(sigB64, "base64url");
+  if (expectedSig.length !== actualSig.length || !timingSafeEqual(expectedSig, actualSig)) {
+    throw new RunTokenError("Invalid sandbox token signature", "INVALID_SIGNATURE");
+  }
+
+  const rawClaims = decodeB64UrlJson(payloadB64);
+  const parsedClaims = SandboxTokenClaimsSchema.safeParse(rawClaims);
+  if (!parsedClaims.success) {
+    throw new RunTokenError(`Invalid sandbox token claims: ${parsedClaims.error.message}`, "INVALID_CLAIMS");
+  }
+
+  const nowSec = Math.floor((options?.nowMs ?? Date.now()) / 1000);
+  if (parsedClaims.data.exp <= nowSec) {
+    throw new RunTokenError("Sandbox token expired", "EXPIRED");
+  }
+
+  return parsedClaims.data;
 }

@@ -80,6 +80,20 @@ export function prepareLaunchSpec(
     };
   });
 
+  const sandboxEnv: Record<string, string> = req.sandbox
+    ? (() => {
+        assertValidIdentifier(req.sandbox.sandboxId, "sandboxId");
+        return {
+          SDLC_SANDBOX_ID: req.sandbox.sandboxId,
+          SDLC_SANDBOX_SPEC_URL: req.sandbox.sandboxSpecUrl,
+          SDLC_SANDBOX_TOKEN: req.sandbox.sandboxToken,
+        };
+      })()
+    : {
+        SDLC_RUN_SPEC_URL: req.runSpecUrl,
+        SDLC_RUN_TOKEN: req.runToken,
+      };
+
   return {
     runId: req.runId,
     taskId: req.taskId,
@@ -88,8 +102,7 @@ export function prepareLaunchSpec(
     resources: { ...req.resources },
     sidecars,
     workerEnv: {
-      SDLC_RUN_SPEC_URL: req.runSpecUrl,
-      SDLC_RUN_TOKEN: req.runToken,
+      ...sandboxEnv,
       ...extraWorkerEnv,
     },
   };

@@ -58,6 +58,7 @@ import {
   projects,
   questions,
   reviews,
+  taskPreviews,
   tasks,
   testRuns,
   type AgentRunCommandRow,
@@ -69,6 +70,11 @@ import {
 import { env } from "../env.js";
 import { HttpError, errorMessage } from "../errors.js";
 import { mintRunTokenForStage } from "../execution/run-tokens.js";
+import {
+  FORBIDDEN_WORKER_SECRET_NAMES,
+  TaskSandboxManager,
+  extractProviderSecretNames,
+} from "../execution/sandbox-manager.js";
 import { renderBranchName } from "../integrations/github.js";
 import { classifyPricingTier, computeCostUsd, getCachedModelPricing } from "../integrations/opencode-models.js";
 import type { ProjectRuntime } from "../integrations/project-registry.js";
@@ -126,55 +132,7 @@ function activeTasksCondition() {
   );
 }
 
-export const FORBIDDEN_WORKER_SECRET_NAMES = new Set([
-  "GITHUB_TOKEN",
-  "GH_TOKEN",
-  "RENDER_API_KEY",
-  "CLOUDFLARE_API_TOKEN",
-  "CF_API_TOKEN",
-  "OPENCODE_API_KEY",
-  "ANTHROPIC_API_KEY",
-  "OPENAI_API_KEY",
-  "GEMINI_API_KEY",
-  "AGNES_API_KEY",
-  "OPENROUTER_API_KEY",
-  "GROQ_API_KEY",
-  "DEEPSEEK_API_KEY",
-  "MISTRAL_API_KEY",
-  "XAI_API_KEY",
-  "COHERE_API_KEY",
-  "AZURE_OPENAI_API_KEY",
-]);
-
-export function extractProviderSecretNames(config: ProjectConfigV3): Set<string> {
-  const out = new Set<string>();
-  for (const provider of Object.values(config.agent.providers)) {
-    if (!provider.apiKeySecret) continue;
-    const trimmed = provider.apiKeySecret.trim();
-    const match = trimmed.match(/^\$\{\{\s*secrets\.([A-Za-z_][A-Za-z0-9_]{0,63})\s*\}\}$/);
-    out.add(match?.[1] ?? trimmed);
-  }
-  for (const mcpServer of config.agent.mcpServers) {
-    if (mcpServer.type !== "remote") continue;
-    if (mcpServer.apiKeySecret) {
-      const trimmed = mcpServer.apiKeySecret.trim();
-      const match = trimmed.match(/^\$\{\{\s*secrets\.([A-Za-z_][A-Za-z0-9_]{0,63})\s*\}\}$/);
-      out.add(match?.[1] ?? trimmed);
-    }
-    for (const name of extractSecretRefs(mcpServer.headers)) {
-      out.add(name);
-    }
-  }
-  for (const target of config.deployTargets) {
-    for (const val of Object.values(target.config)) {
-      if (!val) continue;
-      for (const name of extractSecretRefs(val)) {
-        out.add(name);
-      }
-    }
-  }
-  return out;
-}
+export { FORBIDDEN_WORKER_SECRET_NAMES, extractProviderSecretNames };
 
 function stageToMcpStage(stageKind: StageConfig["kind"], runKind?: RunKind): McpStageKind | null {
   switch (stageKind) {
@@ -309,10 +267,14 @@ export interface WorkflowServiceOptions {
   reconcileGraceMs?: number;
   maxGlobalConcurrentTasks?: number;
   controlPlanePublicUrl?: string;
+  sandboxManagerEnabled?: boolean;
+  sandboxManagerMode?: "persistent" | "oneshot";
+  sandboxIdleTimeoutSec?: number;
 }
 
 export class WorkflowService {
   readonly deps: Deps;
+  readonly sandboxManager: TaskSandboxManager;
   readonly preview: PreviewService;
   private readonly chains = new Map<string, Promise<void>>();
   private readonly activeRunSpecs = new Map<string, RunSpec>();
@@ -332,9 +294,28 @@ export class WorkflowService {
       options.reconcileGraceMs ?? deps.executionPlane.capabilities.reconcileGraceMs ?? TIMEOUTS.RECONCILE_GRACE_MS;
     this.maxGlobalConcurrentTasks = options.maxGlobalConcurrentTasks ?? env.MAX_GLOBAL_CONCURRENT_TASKS;
     this.controlPlanePublicUrl = (options.controlPlanePublicUrl ?? env.CONTROL_PLANE_URL).replace(/\/+$/, "");
+    this.sandboxManager = new TaskSandboxManager(
+      {
+        db: deps.db,
+        executionPlane: deps.executionPlane,
+        bus: deps.bus,
+        registry: deps.registry,
+        runTokenSecret: deps.runTokenSecret,
+        workerControlPlaneUrl: deps.workerControlPlaneUrl,
+        getRunSpec: async (runId) =>
+          (await this.getRunSpec(runId)) ?? (await this.preview.getRunSpecForPreview(runId)),
+      },
+      {
+        enabled: options.sandboxManagerEnabled,
+        mode: options.sandboxManagerMode,
+        idleTimeoutSec: options.sandboxIdleTimeoutSec,
+        reconcileGraceMs: this.reconcileGraceMs,
+      },
+    );
     this.preview = new PreviewService(deps, {
       controlPlanePublicUrl: this.controlPlanePublicUrl,
       reconcileGraceMs: this.reconcileGraceMs,
+      sandboxManager: this.sandboxManager,
     });
   }
 
@@ -668,7 +649,9 @@ export class WorkflowService {
 
     const taskId = claimed.row.taskId;
     const execRef = claimed.row.executionRef;
-    if (execRef) {
+    if (claimed.row.sandboxId) {
+      await this.sandboxManager.onRunCompleted(claimed.row.sandboxId, runId).catch(() => undefined);
+    } else if (execRef) {
       const existingStop = this.pendingStopTimers.get(execRef);
       if (existingStop) {
         clearTimeout(existingStop.timer);
@@ -1601,6 +1584,21 @@ export class WorkflowService {
         { status: "COMPLETED", from: claimed.prev.status, to: "COMPLETED", stageId: "DONE", stageKind: "DONE" },
         task.projectId,
       );
+      const hasMainPreview = await this.deps.db
+        .select({ id: taskPreviews.id })
+        .from(taskPreviews)
+        .where(
+          and(
+            eq(taskPreviews.taskId, task.id),
+            eq(taskPreviews.isMain, true),
+            inArray(taskPreviews.status, ["STARTING", "RUNNING"]),
+          ),
+        )
+        .limit(1)
+        .then((rows) => rows.length > 0);
+      if (!hasMainPreview) {
+        await this.sandboxManager.stopSandboxForTask(task.id, "Task completed", { saveHandoff: false }).catch(() => undefined);
+      }
       return;
     }
 
@@ -2816,6 +2814,31 @@ export class WorkflowService {
   ): Promise<void> {
     this.inFlightLaunches.add(runId);
     try {
+      const runSpecUrl = `${this.deps.workerControlPlaneUrl}/internal/runs/${runId}/spec`;
+      if (this.sandboxManager.isEnabled()) {
+        const sandbox = await this.sandboxManager.ensureSandbox(task, runtime, config, spec.repo.headSha ?? null);
+        const updatedRows =
+          kind === "agent"
+            ? await this.deps.db
+                .update(agentRuns)
+                .set({ executionRef: sandbox.executionRef, sandboxId: sandbox.id })
+                .where(and(eq(agentRuns.id, runId), inArray(agentRuns.status, ["QUEUED", "RUNNING"])))
+                .returning({ id: agentRuns.id })
+            : await this.deps.db
+                .update(testRuns)
+                .set({ executionRef: sandbox.executionRef, sandboxId: sandbox.id })
+                .where(and(eq(testRuns.id, runId), inArray(testRuns.status, ["QUEUED", "RUNNING"])))
+                .returning({ id: testRuns.id });
+
+        if (updatedRows.length === 0) {
+          await this.sandboxManager.onRunCompleted(sandbox.id, runId).catch(() => undefined);
+          return;
+        }
+
+        await this.sandboxManager.dispatchRun(sandbox, { runId, runSpecUrl, runToken });
+        return;
+      }
+
       const handle = await this.deps.executionPlane.launch({
         runId,
         taskId: task.id,
@@ -2828,7 +2851,7 @@ export class WorkflowService {
         sidecars: stageNeedsRuntimeEnv(stage.kind) ? config.runtime.sidecars : [],
         env: config.runtime.env,
         resolvedSecrets: spec.resolvedSecrets,
-        runSpecUrl: `${this.deps.workerControlPlaneUrl}/internal/runs/${runId}/spec`,
+        runSpecUrl,
         runToken,
       });
 
@@ -3771,7 +3794,7 @@ export class WorkflowService {
         throw new HttpError(409, "No active Agent Run matched pause request.");
       }
 
-      const createdCommands: Array<{ runId: string; commandId: string }> = [];
+      const createdCommands: Array<{ runId: string; commandId: string; sandboxId: string | null }> = [];
       for (const run of targets) {
         const [seqRow] = await tx
           .select({ maxSeq: sql<number>`coalesce(max(${agentRunCommands.seq}), 0)` })
@@ -3794,13 +3817,21 @@ export class WorkflowService {
           .set({ controlState: "PAUSE_REQUESTED" })
           .where(eq(agentRuns.id, run.id));
 
-        if (cmd) createdCommands.push({ runId: run.id, commandId: cmd.id });
+        if (cmd) createdCommands.push({ runId: run.id, commandId: cmd.id, sandboxId: run.sandboxId });
       }
 
       return { task, createdCommands };
     });
 
     for (const item of result.createdCommands) {
+      if (item.sandboxId) {
+        void this.sandboxManager.sendRunControl(item.sandboxId, {
+          type: "RUN_CONTROL",
+          runId: item.runId,
+          commandId: item.commandId,
+          kind: "PAUSE",
+        });
+      }
       await this.deps.bus.emit(
         taskId,
         "AGENT_PAUSE_REQUESTED",
@@ -3867,7 +3898,7 @@ export class WorkflowService {
         throw new HttpError(409, "No PAUSED Agent Run matched resume request.");
       }
 
-      const createdCommands: Array<{ runId: string; commandId: string }> = [];
+      const createdCommands: Array<{ runId: string; commandId: string; sandboxId: string | null }> = [];
       for (const run of targets) {
         await tx
           .update(agentRunCommands)
@@ -3901,11 +3932,22 @@ export class WorkflowService {
           .set({ controlState: "RUNNING" })
           .where(eq(agentRuns.id, run.id));
 
-        if (cmd) createdCommands.push({ runId: run.id, commandId: cmd.id });
+        if (cmd) createdCommands.push({ runId: run.id, commandId: cmd.id, sandboxId: run.sandboxId });
       }
 
       return { task, createdCommands };
     });
+
+    for (const item of result.createdCommands) {
+      if (item.sandboxId) {
+        void this.sandboxManager.sendRunControl(item.sandboxId, {
+          type: "RUN_CONTROL",
+          runId: item.runId,
+          commandId: item.commandId,
+          kind: "RESUME",
+        });
+      }
+    }
 
     // Note: worker polls GET /control and sends POST /state { state: "RUNNING" },
     // which emits AGENT_RUN_RESUMED and TASK_STATUS_CHANGED post-commit.
@@ -3972,7 +4014,12 @@ export class WorkflowService {
         );
       }
 
-      const createdCommands: Array<{ runId: string; commandId: string; kind: "STEER" | "PAUSE_AND_STEER" }> = [];
+      const createdCommands: Array<{
+        runId: string;
+        commandId: string;
+        kind: "STEER" | "PAUSE_AND_STEER";
+        sandboxId: string | null;
+      }> = [];
       for (const run of targets) {
         const kind =
           input.pauseFirst || run.status !== "PAUSED" ? ("PAUSE_AND_STEER" as const) : ("STEER" as const);
@@ -4010,13 +4057,22 @@ export class WorkflowService {
             .where(eq(agentRuns.id, run.id));
         }
 
-        if (cmd) createdCommands.push({ runId: run.id, commandId: cmd.id, kind });
+        if (cmd) createdCommands.push({ runId: run.id, commandId: cmd.id, kind, sandboxId: run.sandboxId });
       }
 
       return { task, createdCommands };
     });
 
     for (const item of result.createdCommands) {
+      if (item.sandboxId) {
+        void this.sandboxManager.sendRunControl(item.sandboxId, {
+          type: "RUN_CONTROL",
+          runId: item.runId,
+          commandId: item.commandId,
+          kind: item.kind,
+          message: input.message,
+        });
+      }
       await this.deps.bus.emit(
         taskId,
         "AGENT_STEER_REQUESTED",
@@ -4372,12 +4428,22 @@ export class WorkflowService {
             pausedAt: null,
           })
           .where(and(eq(agentRuns.taskId, taskId), inArray(agentRuns.status, ["QUEUED", "RUNNING", "PAUSED"])))
-          .returning({ id: agentRuns.id, stageId: agentRuns.stageId, executionRef: agentRuns.executionRef }),
+          .returning({
+            id: agentRuns.id,
+            stageId: agentRuns.stageId,
+            executionRef: agentRuns.executionRef,
+            sandboxId: agentRuns.sandboxId,
+          }),
         tx
           .update(testRuns)
           .set(cancelledPatch)
           .where(and(eq(testRuns.taskId, taskId), inArray(testRuns.status, ["QUEUED", "RUNNING"])))
-          .returning({ id: testRuns.id, stageId: testRuns.stageId, executionRef: testRuns.executionRef }),
+          .returning({
+            id: testRuns.id,
+            stageId: testRuns.stageId,
+            executionRef: testRuns.executionRef,
+            sandboxId: testRuns.sandboxId,
+          }),
       ]);
 
       if (cancelledAgent.length > 0) {
@@ -4400,6 +4466,9 @@ export class WorkflowService {
 
     await this.cleanupCancelledRuns(taskId, stopped.cancelledAgent, stopped.cancelledTest);
     await this.preview.stopPreview(taskId, "Task stopped by operator").catch(() => undefined);
+    await this.sandboxManager
+      .stopSandboxForTask(taskId, "Stopped by operator", { saveHandoff: true })
+      .catch(() => undefined);
 
     await this.deps.bus.emit(
       taskId,
@@ -4481,14 +4550,19 @@ export class WorkflowService {
 
   private async cleanupCancelledRuns(
     taskId: string,
-    cancelledAgent: Array<{ id: string; stageId: string; executionRef: string | null }>,
-    cancelledTest: Array<{ id: string; stageId: string; executionRef: string | null }>,
+    cancelledAgent: Array<{ id: string; stageId: string; executionRef: string | null; sandboxId: string | null }>,
+    cancelledTest: Array<{ id: string; stageId: string; executionRef: string | null; sandboxId: string | null }>,
   ): Promise<void> {
     for (const r of cancelledAgent) {
       await this.flushLogBufferArtifact(taskId, r.stageId, r.id, true).catch(() => undefined);
       this.activeRunSpecs.delete(r.id);
       this.missingOrExitedSince.delete(r.id);
-      if (r.executionRef && !isControlPlaneTestRunRef(r.executionRef)) {
+      if (r.sandboxId) {
+        await this.sandboxManager
+          .sendRunControl(r.sandboxId, { type: "RUN_CONTROL", runId: r.id, kind: "CANCEL", message: "Cancelled" })
+          .catch(() => undefined);
+        await this.sandboxManager.onRunCompleted(r.sandboxId, r.id).catch(() => undefined);
+      } else if (r.executionRef && !isControlPlaneTestRunRef(r.executionRef)) {
         const pending = this.pendingStopTimers.get(r.executionRef);
         if (pending) {
           clearTimeout(pending.timer);
@@ -4501,7 +4575,12 @@ export class WorkflowService {
       await this.flushLogBufferArtifact(taskId, r.stageId, r.id, false).catch(() => undefined);
       this.activeRunSpecs.delete(r.id);
       this.missingOrExitedSince.delete(r.id);
-      if (r.executionRef && !isControlPlaneTestRunRef(r.executionRef)) {
+      if (r.sandboxId) {
+        await this.sandboxManager
+          .sendRunControl(r.sandboxId, { type: "RUN_CONTROL", runId: r.id, kind: "CANCEL", message: "Cancelled" })
+          .catch(() => undefined);
+        await this.sandboxManager.onRunCompleted(r.sandboxId, r.id).catch(() => undefined);
+      } else if (r.executionRef && !isControlPlaneTestRunRef(r.executionRef)) {
         const pending = this.pendingStopTimers.get(r.executionRef);
         if (pending) {
           clearTimeout(pending.timer);
@@ -4525,12 +4604,22 @@ export class WorkflowService {
           pausedAt: null,
         })
         .where(and(eq(agentRuns.taskId, taskId), inArray(agentRuns.status, ["QUEUED", "RUNNING", "PAUSED"])))
-        .returning({ id: agentRuns.id, stageId: agentRuns.stageId, executionRef: agentRuns.executionRef }),
+        .returning({
+          id: agentRuns.id,
+          stageId: agentRuns.stageId,
+          executionRef: agentRuns.executionRef,
+          sandboxId: agentRuns.sandboxId,
+        }),
       this.deps.db
         .update(testRuns)
         .set(cancelledPatch)
         .where(and(eq(testRuns.taskId, taskId), inArray(testRuns.status, ["QUEUED", "RUNNING"])))
-        .returning({ id: testRuns.id, stageId: testRuns.stageId, executionRef: testRuns.executionRef }),
+        .returning({
+          id: testRuns.id,
+          stageId: testRuns.stageId,
+          executionRef: testRuns.executionRef,
+          sandboxId: testRuns.sandboxId,
+        }),
     ]);
 
     await this.cleanupCancelledRuns(taskId, cancelledAgent, cancelledTest);
@@ -4545,6 +4634,9 @@ export class WorkflowService {
     await this.cancelActiveRuns(taskId, "Task deleted");
     await this.flushPendingStopsForTask(taskId);
     await this.preview.stopPreview(taskId, "Task deleted").catch(() => undefined);
+    await this.sandboxManager
+      .stopSandboxForTask(taskId, "Task deleted", { saveHandoff: false, forceImmediateStop: true })
+      .catch(() => undefined);
 
     let issuesClosed = 0;
     let pullRequestsClosed = 0;
@@ -5519,7 +5611,17 @@ export class WorkflowService {
         }).catch((err) => {
           console.error(`[workflow] reconcile paused-timeout onWorkerComplete(${run.id}) failed:`, err);
         });
-        if (run.executionRef) {
+        if (run.sandboxId) {
+          await this.sandboxManager
+            .sendRunControl(run.sandboxId, {
+              type: "RUN_CONTROL",
+              runId: run.id,
+              kind: "CANCEL",
+              message: `Paused run exceeded ${env.MAX_PAUSED_RUN_MIN}m idle limit`,
+            })
+            .catch(() => undefined);
+          await this.sandboxManager.onRunCompleted(run.sandboxId, run.id).catch(() => undefined);
+        } else if (run.executionRef) {
           const pending = this.pendingStopTimers.get(run.executionRef);
           if (pending) {
             clearTimeout(pending.timer);
@@ -5631,8 +5733,16 @@ export class WorkflowService {
       }).catch((err) => {
         console.error(`[workflow] reconcile onWorkerComplete(${run.id}) failed:`, err);
       });
-      await this.deps.executionPlane.stop(run.executionRef).catch(() => undefined);
+      if (!run.sandboxId) {
+        await this.deps.executionPlane.stop(run.executionRef).catch(() => undefined);
+      } else {
+        await this.sandboxManager.onRunCompleted(run.sandboxId, run.id).catch(() => undefined);
+      }
     }
+  }
+
+  async reconcileSandboxes(): Promise<void> {
+    await this.sandboxManager.reconcileSandboxes();
   }
 }
 

@@ -4,7 +4,17 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
-import { commitAndPush, scanDiffTextForSecrets, scanSecretsInStagedDiff, SecretScanError, setupRepo } from "./git.js";
+import {
+  commitAndPush,
+  ensureDetachedWorktree,
+  getHeadSha,
+  removeWorktree,
+  scanDiffTextForSecrets,
+  scanSecretsInStagedDiff,
+  SecretScanError,
+  setupRepo,
+  syncWorkspaceBranch,
+} from "./git.js";
 
 function initRepo(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sdlc-git-test-"));
@@ -213,6 +223,85 @@ describe("git secret scanning and commitAndPush", () => {
         .trim()
         .split("\n");
       assert.deepEqual(logSubjects, ["Address review feedback", "remote update", "first attempt"]);
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it("syncWorkspaceBranch preserves untracked deps and ensureDetachedWorktree isolates read-only stages", async () => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "sdlc-git-wt-"));
+    const bare = path.join(base, "remote.git");
+    const seed = path.join(base, "seed");
+    const workspace = path.join(base, "workspace");
+    const reviewWt = path.join(base, "review-wt");
+
+    try {
+      execFileSync("git", ["init", "--bare", "-q", bare]);
+      execFileSync("git", ["clone", "-q", bare, seed]);
+      execFileSync("git", ["config", "user.name", "Seed"], { cwd: seed });
+      execFileSync("git", ["config", "user.email", "seed@example.com"], { cwd: seed });
+      fs.writeFileSync(path.join(seed, "README.md"), "# init\n", "utf8");
+      execFileSync("git", ["add", "README.md"], { cwd: seed });
+      execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: seed });
+      execFileSync("git", ["push", "-q", "origin", "HEAD:refs/heads/main"], { cwd: seed });
+
+      await setupRepo({
+        gitProxyUrl: bare,
+        runToken: "tok-1",
+        defaultBranch: "main",
+        branchName: "task/wt",
+        checkoutMode: "branch",
+        cwd: workspace,
+      });
+
+      // Simulate warm deps and dirty tracked edit in /workspace
+      fs.mkdirSync(path.join(workspace, "node_modules"), { recursive: true });
+      fs.writeFileSync(path.join(workspace, "node_modules", "marker.txt"), "warm");
+      fs.writeFileSync(path.join(workspace, "README.md"), "dirty edit\n");
+
+      const syncedSha = await syncWorkspaceBranch({
+        gitProxyUrl: bare,
+        runToken: "tok-2",
+        defaultBranch: "main",
+        branchName: "task/wt",
+        cwd: workspace,
+      });
+      assert.ok(syncedSha && /^[0-9a-f]{40}$/i.test(syncedSha));
+      assert.equal(fs.readFileSync(path.join(workspace, "README.md"), "utf8"), "# init\n");
+      assert.equal(fs.readFileSync(path.join(workspace, "node_modules", "marker.txt"), "utf8"), "warm");
+
+      // Commit feature change, then pollute /workspace with .env and scratch file
+      fs.writeFileSync(path.join(workspace, "feature.txt"), "hello\n");
+      const pushed = await commitAndPush({
+        branchName: "task/wt",
+        message: "feat",
+        cwd: workspace,
+        gitProxyUrl: bare,
+        runToken: "tok-2",
+      });
+      assert.ok(pushed.headSha);
+
+      fs.writeFileSync(path.join(workspace, ".env"), "SECRET=xyz\n");
+      fs.writeFileSync(path.join(workspace, "scratch.txt"), "uncommitted\n");
+
+      const wtSha = await ensureDetachedWorktree({
+        repoDir: workspace,
+        worktreePath: reviewWt,
+        targetSha: pushed.headSha,
+        branchName: "task/wt",
+        defaultBranch: "main",
+        gitProxyUrl: bare,
+        runToken: "tok-2",
+      });
+
+      assert.equal(wtSha, pushed.headSha);
+      assert.equal(await getHeadSha(reviewWt), pushed.headSha);
+      assert.equal(fs.readFileSync(path.join(reviewWt, "feature.txt"), "utf8"), "hello\n");
+      assert.equal(fs.existsSync(path.join(reviewWt, ".env")), false);
+      assert.equal(fs.existsSync(path.join(reviewWt, "scratch.txt")), false);
+
+      await removeWorktree(workspace, reviewWt);
+      assert.equal(fs.existsSync(reviewWt), false);
     } finally {
       fs.rmSync(base, { recursive: true, force: true });
     }

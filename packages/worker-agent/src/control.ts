@@ -64,7 +64,7 @@ export class RunControlMonitor {
   private readonly runId: string;
   private readonly controlUrl?: string;
   private readonly stateUrl?: string;
-  private readonly runToken: string;
+  private runToken: string;
   private readonly outerController: AbortController;
   private readonly log?: LogFn;
   private readonly activePollMs: number;
@@ -136,6 +136,66 @@ export class RunControlMonitor {
       this.pollTimer = null;
     }
     this.endSegment();
+  }
+
+  updateRunToken(runToken: string): void {
+    this.runToken = runToken;
+  }
+
+  /**
+   * Accepts a `RUN_CONTROL` command pushed over the persistent sandbox SSE
+   * stream without waiting for the next 1.5s control poll tick.
+   */
+  pushCommand(cmd: {
+    id?: string;
+    kind: "PAUSE" | "RESUME" | "STEER" | "PAUSE_AND_STEER" | "CANCEL";
+    message?: string | null;
+  }): void {
+    if (this.stopped) return;
+    if (cmd.kind === "CANCEL") {
+      this.cancelled = true;
+      this.cancelReason = cmd.message?.trim() || "Cancelled by operator";
+      this.interruptSegment();
+      if (!this.outerController.signal.aborted) {
+        this.outerController.abort(new Error(this.cancelReason));
+      }
+      return;
+    }
+
+    const cmdId = cmd.id ?? `sse-${this.now()}-${this.seenCommandIds.size}`;
+    if (this.seenCommandIds.has(cmdId)) return;
+    this.seenCommandIds.add(cmdId);
+
+    switch (cmd.kind) {
+      case "PAUSE":
+        this.pauseRequested = true;
+        if (cmd.id) this.pendingAckCommandIds.add(cmd.id);
+        this.interruptSegment();
+        break;
+      case "PAUSE_AND_STEER":
+        this.pauseRequested = false;
+        if (cmd.id) this.pendingAckCommandIds.add(cmd.id);
+        if (cmd.message && cmd.message.trim().length > 0) {
+          this.queuedSteerMessages.push({ id: cmdId, message: cmd.message.trim() });
+        }
+        this.interruptSegment();
+        break;
+      case "STEER":
+        if (cmd.id) this.pendingAckCommandIds.add(cmd.id);
+        if (cmd.message && cmd.message.trim().length > 0) {
+          this.queuedSteerMessages.push({ id: cmdId, message: cmd.message.trim() });
+        }
+        if (this.paused) {
+          this.pauseRequested = false;
+        } else {
+          this.interruptSegment();
+        }
+        break;
+      case "RESUME":
+        this.pauseRequested = false;
+        if (cmd.id) this.pendingApplyCommandIds.add(cmd.id);
+        break;
+    }
   }
 
   beginSegment(outerSignal?: AbortSignal): AbortSignal {
