@@ -191,7 +191,7 @@ export async function runPreviewStage(
 
               handleCrash = (info) => {
                 const detail = `Preview process "${info.name}" exited unexpectedly (code=${info.exitCode ?? "null"}, signal=${info.exitSignal ?? "null"})`;
-                log(`${detail}\n${info.logTail}`, "stderr");
+                log(`${detail}\n${info.logTail}`, "stderr", info.name);
                 finish({
                   status: "FAILED",
                   exitCode: info.exitCode ?? 1,

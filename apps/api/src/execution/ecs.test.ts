@@ -11,7 +11,12 @@ import {
 import { SandboxError } from "../errors.js";
 import type { LaunchRunRequest, SidecarLogLine } from "../ports.js";
 import type { TaskDefCache, TaskDefCacheRow } from "./ecs-task-def-store.js";
-import { EcsExecutor, type CloudWatchLogsClientLike, type EcsClientLike } from "./ecs.js";
+import {
+  EcsExecutor,
+  parsePrefixedServiceLogLine,
+  type CloudWatchLogsClientLike,
+  type EcsClientLike,
+} from "./ecs.js";
 
 class InMemoryTaskDefCache implements TaskDefCache {
   readonly rows = new Map<string, TaskDefCacheRow>();
@@ -415,6 +420,81 @@ describe("EcsExecutor", () => {
         stream: "stdout",
         line: "database system is ready",
         at: new Date(1_733_220_001_000).toISOString(),
+      },
+    ]);
+  });
+
+  it("parsePrefixedServiceLogLine keeps configured services and drops internal or untagged lines", () => {
+    const allowed = new Set(["backend", "frontend"]);
+    assert.deepEqual(parsePrefixedServiceLogLine("[backend] Listening on 8080", allowed), {
+      service: "backend",
+      line: "Listening on 8080",
+    });
+    assert.deepEqual(parsePrefixedServiceLogLine("[frontend]Compiled successfully", allowed), {
+      service: "frontend",
+      line: "Compiled successfully",
+    });
+    assert.equal(parsePrefixedServiceLogLine("[worker-agent] internal flush", allowed), null);
+    assert.equal(parsePrefixedServiceLogLine("npm warn deprecated foo@1.0.0", allowed), null);
+  });
+
+  it("readPreviewLogsSnapshot reads worker service lines and sidecar lines from CloudWatch chronologically", async () => {
+    const requestedStreams: string[] = [];
+    const logsClient: CloudWatchLogsClientLike = {
+      async send(command: object) {
+        assert.ok(command instanceof GetLogEventsCommand);
+        const stream = command.input.logStreamName ?? "";
+        requestedStreams.push(stream);
+        if (stream === "worker/worker/task-snap-1") {
+          return {
+            events: [
+              { timestamp: 1_733_220_001_000, message: "[worker-agent] cloning repo" },
+              { timestamp: 1_733_220_003_000, message: "[backend] Now listening on http://0.0.0.0:8080" },
+              { timestamp: 1_733_220_005_000, message: "[frontend] Angular Live Development Server is listening" },
+              { timestamp: 1_733_220_006_000, message: "untagged prepare output" },
+            ],
+          };
+        }
+        if (stream === "sc-postgres/sc-postgres/task-snap-1") {
+          return {
+            events: [{ timestamp: 1_733_220_002_000, message: "database system is ready to accept connections" }],
+          };
+        }
+        throw Object.assign(new Error("Missing stream"), { name: "ResourceNotFoundException" });
+      },
+    };
+
+    const executor = makeExecutor(new FakeEcs(), undefined, { logsClient });
+    const lines = await executor.readPreviewLogsSnapshot({
+      runId: "prev-snap-1",
+      executionRef: "arn:aws:ecs:ap-south-1:123456789:task/sdlc-cluster/task-snap-1",
+      services: ["backend", "frontend"],
+      sidecars: ["postgres", "redis"],
+    });
+
+    assert.deepEqual(requestedStreams, [
+      "worker/worker/task-snap-1",
+      "sc-postgres/sc-postgres/task-snap-1",
+      "sc-redis/sc-redis/task-snap-1",
+    ]);
+    assert.deepEqual(lines, [
+      {
+        service: "postgres",
+        stream: "stdout",
+        line: "database system is ready to accept connections",
+        at: new Date(1_733_220_002_000).toISOString(),
+      },
+      {
+        service: "backend",
+        stream: "stdout",
+        line: "Now listening on http://0.0.0.0:8080",
+        at: new Date(1_733_220_003_000).toISOString(),
+      },
+      {
+        service: "frontend",
+        stream: "stdout",
+        line: "Angular Live Development Server is listening",
+        at: new Date(1_733_220_005_000).toISOString(),
       },
     ]);
   });

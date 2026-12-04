@@ -259,13 +259,14 @@ describe("preview stage", () => {
       });
 
       const controller = new AbortController();
+      const capturedLogs: Array<{ line: string; stream?: string; source?: string }> = [];
       const outcome = await runPreviewStage(
         {
           spec,
           runToken: "tok",
           repoDir,
           harness: unusedHarness,
-          log: () => undefined,
+          log: (line, stream, source) => capturedLogs.push({ line, stream, source }),
           signal: controller.signal,
         },
         {
@@ -277,6 +278,14 @@ describe("preview stage", () => {
       assert.equal(outcome.status, "FAILED");
       assert.equal(outcome.exitCode, 42);
       assert.match(outcome.error ?? "", /exited unexpectedly/i);
+      assert.ok(
+        capturedLogs.some(
+          (entry) =>
+            entry.source === "web" &&
+            entry.stream === "stderr" &&
+            /Preview process "web" exited unexpectedly/.test(entry.line),
+        ),
+      );
     } finally {
       fs.rmSync(repoDir, { recursive: true, force: true });
     }

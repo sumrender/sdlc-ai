@@ -300,7 +300,7 @@ export function taskRoutes(deps: Deps, workflow: WorkflowService) {
   });
 
   r.get("/:id/preview/logs", async (c) => {
-    const { preview, sidecars, secretValues } = await workflow.preview.getPreviewLogsContext(c.req.param("id"));
+    const { preview, services, sidecars, secretValues } = await workflow.preview.getPreviewLogsContext(c.req.param("id"));
     if (!preview) {
       throw new HttpError(404, "No preview found for this task");
     }
@@ -336,6 +336,7 @@ export function taskRoutes(deps: Deps, workflow: WorkflowService) {
         resolveClosed?.();
       };
 
+      const isTerminal = preview.status === "STOPPED" || preview.status === "FAILED";
       const buffered = workflow.preview.getBufferedServiceLogs(preview.id);
       const unsubscribe = workflow.preview.subscribeServiceLogs(
         preview.id,
@@ -367,6 +368,36 @@ export function taskRoutes(deps: Deps, workflow: WorkflowService) {
         if (!open) return;
         await writeLog(line);
       }
+
+      // Backfill service logs from CloudWatch when the API's in-memory buffer is empty
+      // (e.g. after an API deploy/restart or buffer eviction), and fetch terminal sidecar logs.
+      const snapshotServices = buffered.length === 0 ? services : [];
+      const snapshotSidecars = isTerminal ? sidecars : [];
+      if (
+        preview.executionRef &&
+        deps.executionPlane.readPreviewLogsSnapshot &&
+        (snapshotServices.length > 0 || snapshotSidecars.length > 0)
+      ) {
+        const snapshot = await deps.executionPlane
+          .readPreviewLogsSnapshot({
+            runId: preview.id,
+            executionRef: preview.executionRef,
+            services: snapshotServices,
+            sidecars: snapshotSidecars,
+            signal: abortController.signal,
+          })
+          .catch(() => []);
+        for (const entry of snapshot) {
+          if (!open) return;
+          await writeLog({
+            service: redactSecrets(entry.service, secretValues),
+            stream: entry.stream,
+            line: redactSecrets(entry.line, secretValues),
+            at: entry.at,
+          });
+        }
+      }
+
       while (pendingLive.length > 0) {
         const batch = pendingLive.splice(0, pendingLive.length);
         for (const line of batch) {
@@ -376,7 +407,6 @@ export function taskRoutes(deps: Deps, workflow: WorkflowService) {
       }
       flushingBuffered = false;
 
-      const isTerminal = preview.status === "STOPPED" || preview.status === "FAILED";
       if (!isTerminal && preview.executionRef && sidecars.length > 0 && deps.executionPlane.streamSidecarLogs) {
         void deps.executionPlane
           .streamSidecarLogs({

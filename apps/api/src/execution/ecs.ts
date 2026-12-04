@@ -7,7 +7,7 @@ import {
   StopTaskCommand,
   type RunTaskCommandInput,
 } from "@aws-sdk/client-ecs";
-import type { SandboxImageStatus } from "@sdlc-ai/shared";
+import type { PreviewLogLine, SandboxImageStatus } from "@sdlc-ai/shared";
 import { SandboxError } from "../errors.js";
 import type {
   ExecutionHandle,
@@ -16,6 +16,7 @@ import type {
   ExecutionStatus,
   LaunchRunRequest,
   PreviewEndpoint,
+  ReadPreviewLogsSnapshotInput,
   StreamSidecarLogsInput,
 } from "../ports.js";
 import type { TaskDefCache } from "./ecs-task-def-store.js";
@@ -163,6 +164,20 @@ function isInactiveTaskDefError(err: unknown): boolean {
 
 function tagValue(task: EcsTaskLike, key: string): string | undefined {
   return task.tags?.find((tag) => tag.key === key)?.value;
+}
+
+const PREFIXED_SERVICE_LOG_RE = /^\[([a-zA-Z0-9._-]+)\]\s?(.*)$/;
+
+/** Extracts `[service] message` lines mirrored by `LogBatcher` when `service` is a configured preview process. */
+export function parsePrefixedServiceLogLine(
+  raw: string,
+  allowedServices: ReadonlySet<string>,
+): { service: string; line: string } | null {
+  const match = raw.match(PREFIXED_SERVICE_LOG_RE);
+  if (!match || !match[1]) return null;
+  const service = match[1];
+  if (!allowedServices.has(service)) return null;
+  return { service, line: match[2] ?? "" };
 }
 
 export class EcsExecutor implements ExecutionPlane {
@@ -472,6 +487,75 @@ export class EcsExecutor implements ExecutionPlane {
         await sleepAbortable(this.sidecarLogPollMs, signal);
       }
     }
+  }
+
+  private async readCloudWatchLogTail(
+    logStreamName: string,
+    limit: number,
+    signal?: AbortSignal,
+  ): Promise<NonNullable<GetLogEventsResultLike["events"]>> {
+    if (!this.logsClient || signal?.aborted) return [];
+    try {
+      const res = (await this.logsClient.send(
+        new GetLogEventsCommand({
+          logGroupName: this.logGroup,
+          logStreamName,
+          limit,
+          startFromHead: false,
+        }),
+      )) as GetLogEventsResultLike;
+      return signal?.aborted ? [] : (res.events ?? []);
+    } catch (err) {
+      if (!isNotFoundError(err) && !signal?.aborted) {
+        // Transient CloudWatch read error; return empty slice for this stream.
+      }
+      return [];
+    }
+  }
+
+  async readPreviewLogsSnapshot({
+    executionRef,
+    services,
+    sidecars = [],
+    signal,
+  }: ReadPreviewLogsSnapshotInput): Promise<PreviewLogLine[]> {
+    const taskId = executionRef.split("/").pop()?.trim();
+    if (!taskId || !this.logsClient || signal?.aborted) {
+      return [];
+    }
+
+    const out: PreviewLogLine[] = [];
+
+    if (services.length > 0) {
+      const allowedServices = new Set(services);
+      const events = await this.readCloudWatchLogTail(`worker/worker/${taskId}`, 500, signal);
+      for (const evt of events) {
+        const parsed = parsePrefixedServiceLogLine(evt.message ?? "", allowedServices);
+        if (!parsed) continue;
+        out.push({
+          service: parsed.service,
+          stream: "stdout",
+          line: parsed.line,
+          at: evt.timestamp !== undefined ? new Date(evt.timestamp).toISOString() : new Date().toISOString(),
+        });
+      }
+    }
+
+    for (const sidecarName of sidecars) {
+      if (signal?.aborted) break;
+      const events = await this.readCloudWatchLogTail(`sc-${sidecarName}/sc-${sidecarName}/${taskId}`, 200, signal);
+      for (const evt of events) {
+        out.push({
+          service: sidecarName,
+          stream: "stdout",
+          line: evt.message ?? "",
+          at: evt.timestamp !== undefined ? new Date(evt.timestamp).toISOString() : new Date().toISOString(),
+        });
+      }
+    }
+
+    out.sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
+    return out;
   }
 
   async sweepOrphans(activeExecutionRefs: Set<string>): Promise<void> {

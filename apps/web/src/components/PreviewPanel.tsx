@@ -95,12 +95,14 @@ export function PreviewPanel({ task, previewConfig, mainPreview }: PreviewPanelP
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [logsOpen, setLogsOpen] = useState(false);
   const [logLines, setLogLines] = useState<PreviewLogLine[]>([]);
+  const [serviceFilter, setServiceFilter] = useState<string>("all");
   const [streamState, setStreamState] = useState<"idle" | "connecting" | "live" | "ended" | "error">("idle");
   const [pinnedToBottom, setPinnedToBottom] = useState(true);
   const paneRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     setLogLines([]);
+    setServiceFilter("all");
   }, [preview?.id]);
 
   useEffect(() => {
@@ -158,11 +160,20 @@ export function PreviewPanel({ task, previewConfig, mainPreview }: PreviewPanelP
     };
   }, [logsOpen, preview?.id, task.id, client, createEventSource]);
 
+  const serviceCounts = new Map<string, number>();
+  for (const entry of logLines) {
+    serviceCounts.set(entry.service, (serviceCounts.get(entry.service) ?? 0) + 1);
+  }
+  const distinctServices = Array.from(serviceCounts.keys());
+  const activeServiceFilter = serviceFilter === "all" || serviceCounts.has(serviceFilter) ? serviceFilter : "all";
+  const visibleLines =
+    activeServiceFilter === "all" ? logLines : logLines.filter((entry) => entry.service === activeServiceFilter);
+
   useEffect(() => {
     if (!logsOpen || !pinnedToBottom) return;
     const el = paneRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [logLines, pinnedToBottom, logsOpen]);
+  }, [visibleLines, pinnedToBottom, logsOpen]);
 
   const handleScroll = useCallback(() => {
     const el = paneRef.current;
@@ -478,6 +489,43 @@ export function PreviewPanel({ task, previewConfig, mainPreview }: PreviewPanelP
 
           {logsOpen && (
             <div className="relative">
+              {logLines.length > 0 && (
+                <div
+                  role="group"
+                  aria-label="Filter preview logs by service"
+                  className="flex flex-wrap items-center gap-1.5 border-t border-border bg-secondary/20 px-3 py-1.5"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setServiceFilter("all")}
+                    aria-pressed={activeServiceFilter === "all"}
+                    className={cn(
+                      "rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors",
+                      activeServiceFilter === "all"
+                        ? "bg-foreground text-background"
+                        : "bg-secondary text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    All ({logLines.length})
+                  </button>
+                  {distinctServices.map((svc) => (
+                    <button
+                      key={svc}
+                      type="button"
+                      onClick={() => setServiceFilter(svc)}
+                      aria-pressed={activeServiceFilter === svc}
+                      className={cn(
+                        "rounded-md px-2 py-0.5 font-mono text-[11px] font-medium transition-colors",
+                        activeServiceFilter === svc
+                          ? "bg-blue-700 text-white"
+                          : "bg-secondary text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      {svc} ({serviceCounts.get(svc) ?? 0})
+                    </button>
+                  ))}
+                </div>
+              )}
               <div
                 ref={paneRef}
                 onScroll={handleScroll}
@@ -486,14 +534,14 @@ export function PreviewPanel({ task, previewConfig, mainPreview }: PreviewPanelP
                 aria-label="Preview service logs"
                 className="h-64 overflow-auto border-t border-border bg-secondary/40 px-3 py-2.5 font-mono text-[12px] leading-5"
               >
-                {logLines.length === 0 ? (
+                {visibleLines.length === 0 ? (
                   <p className="text-muted-foreground">
                     {streamState === "ended"
                       ? "No service log lines recorded for this preview."
                       : "Waiting for service logs…"}
                   </p>
                 ) : (
-                  logLines.map((entry, idx) => (
+                  visibleLines.map((entry, idx) => (
                     <div
                       key={`${entry.at}-${entry.service}-${idx}`}
                       className={cn(
@@ -508,7 +556,7 @@ export function PreviewPanel({ task, previewConfig, mainPreview }: PreviewPanelP
                   ))
                 )}
               </div>
-              {!pinnedToBottom && logLines.length > 0 && (
+              {!pinnedToBottom && visibleLines.length > 0 && (
                 <Button
                   type="button"
                   size="sm"

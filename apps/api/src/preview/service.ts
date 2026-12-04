@@ -754,6 +754,7 @@ export class PreviewService {
 
   async getPreviewLogsContext(taskId: string): Promise<{
     preview: TaskPreviewRow | null;
+    services: string[];
     sidecars: string[];
     secretValues: string[];
   }> {
@@ -767,6 +768,8 @@ export class PreviewService {
 
     const runtime = await this.deps.registry.forProject(task.projectId).catch(() => null);
     const config = parseSnapshotConfig(task.configSnapshot) ?? runtime?.config ?? null;
+    const previewCfg = config?.preview ?? runtime?.config.preview ?? null;
+    const services = previewCfg?.processes.map((p) => p.name) ?? [];
     const sidecars = config?.runtime.sidecars.map((s) => s.name) ?? [];
     const activeSpec = row ? this.activeRunSpecs.get(row.id) : undefined;
     const secretValues = [
@@ -776,6 +779,7 @@ export class PreviewService {
 
     return {
       preview: row ?? null,
+      services,
       sidecars,
       secretValues,
     };

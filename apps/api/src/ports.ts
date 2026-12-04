@@ -3,6 +3,7 @@ import type {
   DeployTargetConfig,
   DeploymentStatus,
   GitHubWorkflowSummary,
+  PreviewLogLine,
   SandboxImageStatus,
   Sidecar,
   StageKind,
@@ -58,6 +59,14 @@ export interface StreamSidecarLogsInput {
   signal: AbortSignal;
 }
 
+export interface ReadPreviewLogsSnapshotInput {
+  runId: string;
+  executionRef: string;
+  services: readonly string[];
+  sidecars?: readonly string[];
+  signal?: AbortSignal;
+}
+
 export type ExecutionState = "RUNNING" | "EXITED" | "MISSING";
 
 export interface ExecutionStatus {
@@ -83,6 +92,7 @@ export interface ExecutionPlane {
   inspect(executionRef: string): Promise<ExecutionStatus>;
   resolvePreviewEndpoint(executionRef: string, containerPort: number): Promise<PreviewEndpoint | null>;
   streamSidecarLogs?(input: StreamSidecarLogsInput): Promise<void>;
+  readPreviewLogsSnapshot?(input: ReadPreviewLogsSnapshotInput): Promise<PreviewLogLine[]>;
   sweepOrphans(activeExecutionRefs: Set<string>): Promise<void>;
   checkRuntimeHealth(): Promise<SandboxImageStatus>;
   onControlPlaneShutdown(): Promise<void>;
