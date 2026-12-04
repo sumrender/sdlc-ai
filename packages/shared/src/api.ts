@@ -354,6 +354,10 @@ export const API_PATHS = {
     `/projects/${encodeURIComponent(projectId)}/secrets/${encodeURIComponent(name)}`,
   deleteProjectSecret: (projectId: string, name: string) =>
     `/projects/${encodeURIComponent(projectId)}/secrets/${encodeURIComponent(name)}`,
+  mcp: "/mcp",
+  mcpTokens: "/mcp-tokens",
+  mcpToken: (tokenId: string) => `/mcp-tokens/${encodeURIComponent(tokenId)}`,
+  revokeMcpToken: (tokenId: string) => `/mcp-tokens/${encodeURIComponent(tokenId)}/revoke`,
   events: "/events",
 } as const;
 
@@ -403,3 +407,41 @@ export const ProjectSettingsSchema = z.object({
   mainPreview: ProjectMainPreviewSchema.nullable().default(null),
 });
 export type ProjectSettings = z.infer<typeof ProjectSettingsSchema>;
+
+export const MCP_TOKEN_ROLES = ["read", "write", "admin"] as const;
+export const McpTokenRoleSchema = z.enum(MCP_TOKEN_ROLES);
+export type McpTokenRole = z.infer<typeof McpTokenRoleSchema>;
+
+export const McpTokenDtoSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  tokenPrefix: z.string(),
+  role: McpTokenRoleSchema,
+  projectIds: z.array(z.string()).nullable(),
+  expiresAt: z.string().nullable(),
+  lastUsedAt: z.string().nullable(),
+  revokedAt: z.string().nullable(),
+  createdAt: z.string(),
+});
+export type McpTokenDto = z.infer<typeof McpTokenDtoSchema>;
+
+export const CreateMcpTokenSchema = z.object({
+  name: z.string().trim().min(1, "Token name is required").max(100),
+  role: McpTokenRoleSchema.default("write"),
+  projectIds: z.array(z.string().uuid()).min(1).nullable().optional(),
+  expiresInDays: z.number().int().min(1).max(3650).nullable().optional(),
+});
+export type CreateMcpTokenInput = z.output<typeof CreateMcpTokenSchema>;
+export type CreateMcpTokenInputRaw = z.input<typeof CreateMcpTokenSchema>;
+
+export const CreateMcpTokenResponseSchema = z.object({
+  token: McpTokenDtoSchema,
+  rawToken: z.string(),
+});
+export type CreateMcpTokenResponse = z.infer<typeof CreateMcpTokenResponseSchema>;
+
+export const McpTokensListResponseSchema = z.object({
+  tokens: z.array(McpTokenDtoSchema),
+  mcpEndpointPath: z.string(),
+});
+export type McpTokensListResponse = z.infer<typeof McpTokensListResponseSchema>;

@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { createRootRouteWithContext, HeadContent, Link, Outlet, Scripts, useRouterState } from "@tanstack/react-router";
-import { Archive, ChevronRight, FolderGit2, KanbanSquare, Plus, Settings as SettingsIcon } from "lucide-react";
+import { Archive, ChevronRight, FolderGit2, KanbanSquare, Plug, Plus, Settings as SettingsIcon } from "lucide-react";
 import type { BoardTask, ProjectSummary } from "@sdlc-ai/shared";
 import type { ApiClient } from "~/lib/api";
 import { AppHeader } from "~/components/AppHeader";
@@ -46,13 +46,20 @@ function findCachedBoardTaskProjectId(queryClient: QueryClient, taskId: string |
   return null;
 }
 
-function useActiveProject(projects: readonly ProjectSummary[]): { activeProject: ProjectSummary | null; onSettings: boolean; onTask: boolean; onBoard: boolean } {
+function useActiveProject(projects: readonly ProjectSummary[]): {
+  activeProject: ProjectSummary | null;
+  onSettings: boolean;
+  onTask: boolean;
+  onBoard: boolean;
+  onMcpSettings: boolean;
+} {
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const match = pathname.match(/^\/projects\/([^/]+)(\/settings)?\/?$/);
   const rawSlug = safeDecodeParam(match?.[1]);
   const urlSlug = rawSlug && rawSlug !== "new" ? rawSlug : null;
   const onSettings = Boolean(urlSlug && match?.[2]);
   const onTask = pathname.startsWith("/tasks/");
+  const onMcpSettings = pathname === "/settings/mcp" || pathname === "/settings/mcp/";
   const onBoard = Boolean(urlSlug && !onSettings);
 
   const taskMatch = pathname.match(/^\/tasks\/([^/]+)\/?$/);
@@ -69,18 +76,25 @@ function useActiveProject(projects: readonly ProjectSummary[]): { activeProject:
     projects.find((p) => p.archivedAt === null) ??
     null;
 
-  return { activeProject, onSettings, onTask, onBoard };
+  return { activeProject, onSettings, onTask, onBoard, onMcpSettings };
 }
 
 function RootComponent() {
   const projectsQuery = useProjectsQuery();
   const projects = projectsQuery.data ?? [];
-  const { activeProject, onSettings, onTask, onBoard } = useActiveProject(projects);
+  const { activeProject, onSettings, onTask, onBoard, onMcpSettings } = useActiveProject(projects);
 
   return (
     <RootDocument>
       <div className="flex min-h-screen bg-background text-foreground">
-        <Sidebar projects={projects} activeProject={activeProject} onSettings={onSettings} onTask={onTask} onBoard={onBoard} />
+        <Sidebar
+          projects={projects}
+          activeProject={activeProject}
+          onSettings={onSettings}
+          onTask={onTask}
+          onBoard={onBoard}
+          onMcpSettings={onMcpSettings}
+        />
         <div className="flex min-w-0 flex-1 flex-col">
           <AppHeader activeProject={activeProject} />
           <main className="min-w-0 flex-1">
@@ -98,12 +112,14 @@ function Sidebar({
   onSettings,
   onTask,
   onBoard,
+  onMcpSettings,
 }: {
   projects: readonly ProjectSummary[];
   activeProject: ProjectSummary | null;
   onSettings: boolean;
   onTask: boolean;
   onBoard: boolean;
+  onMcpSettings: boolean;
 }) {
   const activeProjects = projects.filter((p) => p.archivedAt === null);
   const archivedProjects = projects.filter((p) => p.archivedAt !== null);
@@ -237,6 +253,22 @@ function Sidebar({
             </div>
           </>
         )}
+
+        <div>
+          <p className="px-2 pb-1.5 text-[11px] font-medium text-muted-foreground">Control Plane</p>
+          <div className="flex flex-col gap-0.5">
+            <Link
+              to="/settings/mcp"
+              className={cn(
+                "flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 transition-colors hover:bg-secondary/70",
+                onMcpSettings ? "bg-secondary font-medium text-foreground" : "text-muted-foreground hover:text-foreground",
+              )}
+            >
+              <Plug className="h-4 w-4" aria-hidden />
+              MCP Access
+            </Link>
+          </div>
+        </div>
       </nav>
       <div className="mt-auto border-t border-border px-4 py-3">
         <p className="text-[11px] leading-relaxed text-muted-foreground">

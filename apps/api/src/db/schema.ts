@@ -17,6 +17,7 @@ import {
   ARTIFACT_TYPES,
   DEPLOYMENT_STATUSES,
   HUMAN_REVIEW_DECISIONS,
+  MCP_TOKEN_ROLES,
   PREVIEW_STATUSES,
   QUESTION_STATUSES,
   RUN_STATUSES,
@@ -39,6 +40,7 @@ export const approvalStatusEnum = pgEnum("approval_status", APPROVAL_STATUSES);
 export const deploymentStatusEnum = pgEnum("deployment_status", DEPLOYMENT_STATUSES);
 export const artifactTypeEnum = pgEnum("artifact_type", ARTIFACT_TYPES);
 export const previewStatusEnum = pgEnum("preview_status", PREVIEW_STATUSES);
+export const mcpTokenRoleEnum = pgEnum("mcp_token_role", MCP_TOKEN_ROLES);
 
 const ts = (name: string) => timestamp(name, { withTimezone: true });
 
@@ -382,6 +384,23 @@ export const taskPreviews = pgTable(
   ],
 );
 
+export const mcpTokens = pgTable(
+  "mcp_tokens",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    name: text("name").notNull(),
+    tokenPrefix: text("token_prefix").notNull(),
+    tokenHash: text("token_hash").notNull().unique(),
+    role: mcpTokenRoleEnum("role").notNull().default("write"),
+    projectIds: jsonb("project_ids").$type<string[] | null>().default(null),
+    expiresAt: ts("expires_at"),
+    lastUsedAt: ts("last_used_at"),
+    revokedAt: ts("revoked_at"),
+    createdAt: ts("created_at").notNull().defaultNow(),
+  },
+  (t) => [index("mcp_tokens_created_at_idx").on(t.createdAt)],
+);
+
 export type ProjectRow = typeof projects.$inferSelect;
 export type ProjectSecretRow = typeof projectSecrets.$inferSelect;
 export type TaskRow = typeof tasks.$inferSelect;
@@ -396,3 +415,4 @@ export type ArtifactRow = typeof artifacts.$inferSelect;
 export type EventRow = typeof events.$inferSelect;
 export type EcsTaskDefinitionRow = typeof ecsTaskDefinitions.$inferSelect;
 export type TaskPreviewRow = typeof taskPreviews.$inferSelect;
+export type McpTokenRow = typeof mcpTokens.$inferSelect;

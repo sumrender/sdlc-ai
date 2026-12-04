@@ -7,16 +7,29 @@ import { HttpError } from "../errors.js";
 import { FakeExecutionPlane } from "../fakes/index.js";
 import { GitHubApiError } from "../integrations/github.js";
 import { listAvailableOpenCodeModels } from "../integrations/opencode-models.js";
+import { createInboundMcpRouter } from "../mcp/server.js";
+import { DbMcpTokenStore, type McpTokenStore } from "../mcp/tokens.js";
 import type { Deps } from "../pipeline/deps.js";
 import type { WorkflowService } from "../pipeline/workflow.js";
 import { eventRoutes } from "./events.js";
 import { createInternalRouter, resolveConfiguredLlmProvider } from "./internal.js";
 import { resolveConfiguredMcpServer } from "./mcp-proxy.js";
+import { mcpTokensRoutes } from "./mcp-tokens.js";
 import { projectsRoutes } from "./projects.js";
 import { taskRoutes } from "./tasks.js";
 
 export interface CreateAppOptions {
   controlPlaneUrl?: string;
+  mcpTokenStore?: McpTokenStore;
+}
+
+function isMcpPath(pathname: string): boolean {
+  return (
+    pathname === "/mcp" ||
+    pathname.startsWith("/mcp/") ||
+    pathname === "/api/mcp" ||
+    pathname.startsWith("/api/mcp/")
+  );
 }
 
 export function createApp(workflow: WorkflowService, options: CreateAppOptions = {}): Hono {
@@ -43,27 +56,38 @@ export function createApp(workflow: WorkflowService, options: CreateAppOptions =
     });
   }
 
+  const controlPlaneUrl = options.controlPlaneUrl ?? env.CONTROL_PLANE_URL;
+  const tokenStore = options.mcpTokenStore ?? new DbMcpTokenStore(deps.db);
+
   const allowedOrigins = new Set([
-    new URL(options.controlPlaneUrl ?? env.CONTROL_PLANE_URL).origin,
+    new URL(controlPlaneUrl).origin,
     ...parseOrigins(env.CORS_ALLOWED_ORIGINS),
   ]);
 
+  const mcpCors = cors({
+    origin: "*",
+    allowMethods: ["GET", "POST", "DELETE", "OPTIONS"],
+    allowHeaders: ["Content-Type", "Authorization", "Accept", "Mcp-Session-Id", "MCP-Protocol-Version"],
+    exposeHeaders: ["Mcp-Session-Id", "MCP-Protocol-Version"],
+    credentials: false,
+  });
+
+  const defaultCors = cors({
+    origin: (origin) => (allowedOrigins.has(origin) ? origin : ""),
+    allowMethods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allowHeaders: ["Content-Type", "Authorization"],
+  });
+
   app.use("*", async (c, next) => {
+    if (isMcpPath(c.req.path)) {
+      return mcpCors(c, next);
+    }
     const reqOrigin = c.req.header("origin");
     if (reqOrigin !== undefined && !allowedOrigins.has(reqOrigin)) {
       return c.json({ error: "Origin not allowed" }, 403);
     }
-    await next();
+    return defaultCors(c, next);
   });
-
-  app.use(
-    "*",
-    cors({
-      origin: (origin) => (allowedOrigins.has(origin) ? origin : ""),
-      allowMethods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-      allowHeaders: ["Content-Type", "Authorization"],
-    }),
-  );
 
   app.onError((err, c) => {
     if (err instanceof HttpError) {
@@ -186,7 +210,17 @@ export function createApp(workflow: WorkflowService, options: CreateAppOptions =
   });
   apiRouter.route(API_PATHS.tasks, taskRoutes(deps, workflow));
   apiRouter.route(API_PATHS.projects, projectsRoutes(deps, workflow));
+  apiRouter.route(API_PATHS.mcpTokens, mcpTokensRoutes(tokenStore));
   apiRouter.route(API_PATHS.events, eventRoutes(deps.bus));
+
+  const inboundMcpRouter = createInboundMcpRouter({
+    deps,
+    workflow,
+    tokenStore,
+    controlPlaneUrl,
+  });
+  app.route("/mcp", inboundMcpRouter);
+  app.route("/api/mcp", inboundMcpRouter);
 
   app.route("/api", apiRouter);
   app.route("/", apiRouter);

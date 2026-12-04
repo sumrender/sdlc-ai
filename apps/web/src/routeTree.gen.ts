@@ -11,6 +11,7 @@
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
 import { Route as ProjectsNewRouteImport } from './routes/projects.new'
+import { Route as SettingsMcpRouteImport } from './routes/settings.mcp'
 import { Route as TasksIdRouteImport } from './routes/tasks.$id'
 import { Route as ProjectsSlugIndexRouteImport } from './routes/projects.$slug.index'
 import { Route as ProjectsSlugSettingsRouteImport } from './routes/projects.$slug.settings'
@@ -23,6 +24,11 @@ const IndexRoute = IndexRouteImport.update({
 const ProjectsNewRoute = ProjectsNewRouteImport.update({
   id: '/projects/new',
   path: '/projects/new',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const SettingsMcpRoute = SettingsMcpRouteImport.update({
+  id: '/settings/mcp',
+  path: '/settings/mcp',
   getParentRoute: () => rootRouteImport,
 } as any)
 const TasksIdRoute = TasksIdRouteImport.update({
@@ -44,6 +50,7 @@ const ProjectsSlugSettingsRoute = ProjectsSlugSettingsRouteImport.update({
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/projects/new': typeof ProjectsNewRoute
+  '/settings/mcp': typeof SettingsMcpRoute
   '/tasks/$id': typeof TasksIdRoute
   '/projects/$slug/settings': typeof ProjectsSlugSettingsRoute
   '/projects/$slug/': typeof ProjectsSlugIndexRoute
@@ -51,6 +58,7 @@ export interface FileRoutesByFullPath {
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/projects/new': typeof ProjectsNewRoute
+  '/settings/mcp': typeof SettingsMcpRoute
   '/tasks/$id': typeof TasksIdRoute
   '/projects/$slug/settings': typeof ProjectsSlugSettingsRoute
   '/projects/$slug': typeof ProjectsSlugIndexRoute
@@ -59,6 +67,7 @@ export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
   '/projects/new': typeof ProjectsNewRoute
+  '/settings/mcp': typeof SettingsMcpRoute
   '/tasks/$id': typeof TasksIdRoute
   '/projects/$slug/settings': typeof ProjectsSlugSettingsRoute
   '/projects/$slug/': typeof ProjectsSlugIndexRoute
@@ -68,6 +77,7 @@ export interface FileRouteTypes {
   fullPaths:
     | '/'
     | '/projects/new'
+    | '/settings/mcp'
     | '/tasks/$id'
     | '/projects/$slug/settings'
     | '/projects/$slug/'
@@ -75,6 +85,7 @@ export interface FileRouteTypes {
   to:
     | '/'
     | '/projects/new'
+    | '/settings/mcp'
     | '/tasks/$id'
     | '/projects/$slug/settings'
     | '/projects/$slug'
@@ -82,6 +93,7 @@ export interface FileRouteTypes {
     | '__root__'
     | '/'
     | '/projects/new'
+    | '/settings/mcp'
     | '/tasks/$id'
     | '/projects/$slug/settings'
     | '/projects/$slug/'
@@ -90,6 +102,7 @@ export interface FileRouteTypes {
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
   ProjectsNewRoute: typeof ProjectsNewRoute
+  SettingsMcpRoute: typeof SettingsMcpRoute
   TasksIdRoute: typeof TasksIdRoute
   ProjectsSlugSettingsRoute: typeof ProjectsSlugSettingsRoute
   ProjectsSlugIndexRoute: typeof ProjectsSlugIndexRoute
@@ -109,6 +122,13 @@ declare module '@tanstack/react-router' {
       path: '/projects/new'
       fullPath: '/projects/new'
       preLoaderRoute: typeof ProjectsNewRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/settings/mcp': {
+      id: '/settings/mcp'
+      path: '/settings/mcp'
+      fullPath: '/settings/mcp'
+      preLoaderRoute: typeof SettingsMcpRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/tasks/$id': {
@@ -138,6 +158,7 @@ declare module '@tanstack/react-router' {
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   ProjectsNewRoute: ProjectsNewRoute,
+  SettingsMcpRoute: SettingsMcpRoute,
   TasksIdRoute: TasksIdRoute,
   ProjectsSlugSettingsRoute: ProjectsSlugSettingsRoute,
   ProjectsSlugIndexRoute: ProjectsSlugIndexRoute,

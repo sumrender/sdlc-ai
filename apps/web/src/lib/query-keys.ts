@@ -12,3 +12,5 @@ export const taskQueryKey = (taskId: string) => ["task", taskId] as const;
 
 export const modelsQueryKey = (projectId?: string) =>
   projectId ? (["models", projectId] as const) : (["models"] as const);
+
+export const mcpTokensQueryKey = ["mcp-tokens"] as const;

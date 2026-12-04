@@ -1,0 +1,712 @@
+import { useEffect, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { createFileRoute } from "@tanstack/react-router";
+import {
+  AlertTriangle,
+  Ban,
+  Check,
+  Copy,
+  KeyRound,
+  Plug,
+  Plus,
+  Terminal,
+  Trash2,
+  X,
+} from "lucide-react";
+import {
+  MCP_TOKEN_ROLES,
+  type CreateMcpTokenInputRaw,
+  type McpTokenDto,
+  type McpTokenRole,
+  type ProjectSummary,
+} from "@sdlc-ai/shared";
+import { Section } from "~/components/Section";
+import { Badge } from "~/components/ui/badge";
+import { Button } from "~/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "~/components/ui/dialog";
+import { Input } from "~/components/ui/input";
+import { Label } from "~/components/ui/label";
+import { BE_ORIGIN } from "~/lib/api";
+import { useApi } from "~/lib/api-context";
+import { mcpTokensQueryKey } from "~/lib/query-keys";
+import { useProjectsQuery } from "~/lib/settings-query";
+import { formatDateTime } from "~/lib/task-detail";
+import { cn } from "~/lib/utils";
+
+export const Route = createFileRoute("/settings/mcp")({
+  component: McpAccessPage,
+});
+
+type ClientSnippetTab = "claude-code" | "cursor" | "opencode" | "generic";
+
+const ROLE_DESCRIPTIONS: Record<McpTokenRole, { label: string; summary: string }> = {
+  read: {
+    label: "Read",
+    summary: "Inspect projects, config schema, tasks, status, previews, and preview logs.",
+  },
+  write: {
+    label: "Write",
+    summary: "Read access + create, start, steer, retry, and stop tasks; manage previews.",
+  },
+  admin: {
+    label: "Admin",
+    summary: "Write access + register_project (requires All projects scope).",
+  },
+};
+
+const ROLE_BADGE_VARIANT: Record<McpTokenRole, "secondary" | "info" | "warning"> = {
+  read: "secondary",
+  write: "info",
+  admin: "warning",
+};
+
+const EXPIRY_OPTIONS: Array<{ label: string; value: string }> = [
+  { label: "Never expires", value: "never" },
+  { label: "30 days", value: "30" },
+  { label: "90 days", value: "90" },
+  { label: "1 year (365 days)", value: "365" },
+];
+
+function computeDefaultMcpUrl(): string {
+  if (BE_ORIGIN.startsWith("/")) {
+    return "/mcp";
+  }
+  return `${BE_ORIGIN.replace(/\/+$/, "")}/mcp`;
+}
+
+function getTokenStatus(token: McpTokenDto): { label: "Active" | "Revoked" | "Expired"; variant: "success" | "destructive" | "secondary" } {
+  if (token.revokedAt) {
+    return { label: "Revoked", variant: "destructive" };
+  }
+  if (token.expiresAt && new Date(token.expiresAt).getTime() <= Date.now()) {
+    return { label: "Expired", variant: "secondary" };
+  }
+  return { label: "Active", variant: "success" };
+}
+
+function CopyButton({ value, label = "Copy" }: { value: string; label?: string }) {
+  const [copied, setCopied] = useState(false);
+
+  const handleCopy = () => {
+    if (typeof navigator === "undefined" || !navigator.clipboard) return;
+    void navigator.clipboard.writeText(value).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+    });
+  };
+
+  return (
+    <Button type="button" variant="outline" size="sm" onClick={handleCopy} className="shrink-0">
+      {copied ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
+      {copied ? "Copied" : label}
+    </Button>
+  );
+}
+
+function buildClientSnippets(mcpUrl: string, rawToken: string | null) {
+  const tokenValue = rawToken ?? "<YOUR_MCP_TOKEN>";
+  const claudeCli = `claude mcp add --transport http sdlc-ai "${mcpUrl}" \\\n  --header "Authorization: Bearer ${tokenValue}"`;
+  const claudeJson = JSON.stringify(
+    {
+      mcpServers: {
+        "sdlc-ai": {
+          type: "http",
+          url: mcpUrl,
+          headers: {
+            Authorization: `Bearer ${tokenValue}`,
+          },
+        },
+      },
+    },
+    null,
+    2,
+  );
+  const cursorJson = JSON.stringify(
+    {
+      mcpServers: {
+        "sdlc-ai": {
+          url: mcpUrl,
+          headers: {
+            Authorization: `Bearer ${tokenValue}`,
+          },
+        },
+      },
+    },
+    null,
+    2,
+  );
+  const opencodeJson = JSON.stringify(
+    {
+      mcp: {
+        "sdlc-ai": {
+          type: "remote",
+          url: mcpUrl,
+          headers: {
+            Authorization: `Bearer ${tokenValue}`,
+          },
+        },
+      },
+    },
+    null,
+    2,
+  );
+  const genericCurl = `curl -sS -X POST "${mcpUrl}" \\\n  -H "Content-Type: application/json" \\\n  -H "Accept: application/json, text/event-stream" \\\n  -H "Authorization: Bearer ${tokenValue}" \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"curl","version":"1.0"}}}'`;
+
+  return { claudeCli, claudeJson, cursorJson, opencodeJson, genericCurl };
+}
+
+function McpAccessPage() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  const projectsQuery = useProjectsQuery();
+  const projects = projectsQuery.data ?? [];
+
+  const tokensQuery = useQuery({
+    queryKey: mcpTokensQueryKey,
+    queryFn: () => client.listMcpTokens(),
+  });
+
+  const [mcpUrl, setMcpUrl] = useState<string>(computeDefaultMcpUrl);
+  useEffect(() => {
+    if (BE_ORIGIN.startsWith("/") && typeof window !== "undefined") {
+      setMcpUrl(`${window.location.origin}/mcp`);
+    }
+  }, []);
+
+  const [createdToken, setCreatedToken] = useState<{ token: McpTokenDto; rawToken: string } | null>(null);
+  const [createOpen, setCreateOpen] = useState(false);
+  const [activeTab, setActiveTab] = useState<ClientSnippetTab>("claude-code");
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  const revokeMutation = useMutation({
+    mutationFn: (tokenId: string) => client.revokeMcpToken(tokenId),
+    onSuccess: () => {
+      setActionError(null);
+      void queryClient.invalidateQueries({ queryKey: mcpTokensQueryKey });
+    },
+    onError: (err) => setActionError(err instanceof Error ? err.message : String(err)),
+  });
+
+  const deleteMutation = useMutation({
+    mutationFn: (tokenId: string) => client.deleteMcpToken(tokenId),
+    onSuccess: () => {
+      setActionError(null);
+      void queryClient.invalidateQueries({ queryKey: mcpTokensQueryKey });
+    },
+    onError: (err) => setActionError(err instanceof Error ? err.message : String(err)),
+  });
+
+  const projectById = new Map<string, ProjectSummary>(projects.map((p) => [p.id, p]));
+  const tokens = tokensQuery.data?.tokens ?? [];
+  const snippets = buildClientSnippets(mcpUrl, createdToken?.rawToken ?? null);
+
+  return (
+    <div className="flex flex-col gap-4 p-4 lg:p-6">
+      <header className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <div className="flex items-center gap-2 text-[13px] text-muted-foreground">
+            <Plug className="h-3.5 w-3.5" aria-hidden />
+            <span>Control Plane</span>
+            <span aria-hidden>/</span>
+            <span className="font-medium text-foreground">MCP Access</span>
+          </div>
+          <h1 className="mt-1.5 text-xl font-semibold tracking-tight">Hosted Inbound MCP Server</h1>
+          <p className="mt-1 max-w-2xl text-[13px] text-muted-foreground">
+            Connect Claude Code, Cursor, OpenCode, or any MCP client to inspect projects, queue and steer tasks, and
+            manage ephemeral previews over Streamable HTTP.
+          </p>
+        </div>
+        <Button size="sm" onClick={() => setCreateOpen(true)}>
+          <Plus className="h-4 w-4" aria-hidden /> New MCP Token
+        </Button>
+      </header>
+
+      {createdToken && (
+        <div
+          role="status"
+          className="rounded-lg border border-amber-300 bg-amber-50 p-4 text-amber-950"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden />
+              <div className="min-w-0">
+                <p className="text-[13px] font-semibold">
+                  Token &ldquo;{createdToken.token.name}&rdquo; created — copy it now
+                </p>
+                <p className="mt-0.5 text-xs text-amber-900">
+                  This raw Bearer token is shown only once and is pre-filled in the setup snippets below until you
+                  dismiss this banner.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setCreatedToken(null)}
+              aria-label="Dismiss token banner"
+              className="rounded p-1 text-amber-800 hover:bg-amber-200/60"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            <code className="min-w-0 flex-1 break-all rounded border border-amber-300 bg-white px-3 py-1.5 font-mono text-xs text-foreground">
+              {createdToken.rawToken}
+            </code>
+            <CopyButton value={createdToken.rawToken} label="Copy token" />
+          </div>
+        </div>
+      )}
+
+      {actionError && (
+        <div role="alert" className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+          {actionError}
+        </div>
+      )}
+
+      <Section
+        title="Streamable HTTP Endpoint"
+        aside={
+          <Badge variant="outline" className="font-mono text-[10px]">
+            Stateless · Bearer Auth
+          </Badge>
+        }
+      >
+        <div className="flex flex-wrap items-center gap-2">
+          <code className="min-w-0 flex-1 truncate rounded-md border border-border bg-secondary/40 px-3 py-2 font-mono text-xs">
+            {mcpUrl}
+          </code>
+          <CopyButton value={mcpUrl} label="Copy URL" />
+        </div>
+        <p className="mt-2.5 text-xs text-muted-foreground">
+          Also aliased at <code className="rounded bg-secondary px-1 py-0.5 font-mono">/api/mcp</code>. Send{" "}
+          <code className="rounded bg-secondary px-1 py-0.5 font-mono">Authorization: Bearer sdlc_mcp_...</code> with{" "}
+          <code className="rounded bg-secondary px-1 py-0.5 font-mono">Accept: application/json, text/event-stream</code>.
+          Secrets and human-review approvals are never exposed over MCP.
+        </p>
+      </Section>
+
+      <Section
+        title="Client Setup Snippets"
+        aside={
+          <div className="flex flex-wrap items-center gap-1">
+            {(
+              [
+                ["claude-code", "Claude Code"],
+                ["cursor", "Cursor"],
+                ["opencode", "OpenCode"],
+                ["generic", "Generic HTTP"],
+              ] as const
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setActiveTab(id)}
+                className={cn(
+                  "rounded-md px-2.5 py-1 text-xs font-medium transition-colors",
+                  activeTab === id
+                    ? "bg-secondary text-foreground"
+                    : "text-muted-foreground hover:bg-secondary/50 hover:text-foreground",
+                )}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        }
+      >
+        {activeTab === "claude-code" && (
+          <div className="flex flex-col gap-4">
+            <div>
+              <div className="mb-1.5 flex items-center justify-between gap-2">
+                <p className="flex items-center gap-1.5 text-xs font-medium text-foreground">
+                  <Terminal className="h-3.5 w-3.5 text-muted-foreground" aria-hidden />
+                  CLI command
+                </p>
+                <CopyButton value={snippets.claudeCli} />
+              </div>
+              <pre className="overflow-x-auto rounded-md border border-border bg-secondary/40 p-3 font-mono text-xs leading-relaxed">
+                {snippets.claudeCli}
+              </pre>
+            </div>
+            <div>
+              <div className="mb-1.5 flex items-center justify-between gap-2">
+                <p className="text-xs font-medium text-foreground">
+                  Or add to <code className="font-mono">.mcp.json</code>
+                </p>
+                <CopyButton value={snippets.claudeJson} />
+              </div>
+              <pre className="overflow-x-auto rounded-md border border-border bg-secondary/40 p-3 font-mono text-xs leading-relaxed">
+                {snippets.claudeJson}
+              </pre>
+            </div>
+          </div>
+        )}
+
+        {activeTab === "cursor" && (
+          <div>
+            <div className="mb-1.5 flex items-center justify-between gap-2">
+              <p className="text-xs font-medium text-foreground">
+                Add to <code className="font-mono">.cursor/mcp.json</code> or{" "}
+                <code className="font-mono">~/.cursor/mcp.json</code>
+              </p>
+              <CopyButton value={snippets.cursorJson} />
+            </div>
+            <pre className="overflow-x-auto rounded-md border border-border bg-secondary/40 p-3 font-mono text-xs leading-relaxed">
+              {snippets.cursorJson}
+            </pre>
+          </div>
+        )}
+
+        {activeTab === "opencode" && (
+          <div>
+            <div className="mb-1.5 flex items-center justify-between gap-2">
+              <p className="text-xs font-medium text-foreground">
+                Add to <code className="font-mono">opencode.json</code>
+              </p>
+              <CopyButton value={snippets.opencodeJson} />
+            </div>
+            <pre className="overflow-x-auto rounded-md border border-border bg-secondary/40 p-3 font-mono text-xs leading-relaxed">
+              {snippets.opencodeJson}
+            </pre>
+          </div>
+        )}
+
+        {activeTab === "generic" && (
+          <div>
+            <div className="mb-1.5 flex items-center justify-between gap-2">
+              <p className="text-xs font-medium text-foreground">Smoke test with curl (MCP initialize)</p>
+              <CopyButton value={snippets.genericCurl} />
+            </div>
+            <pre className="overflow-x-auto rounded-md border border-border bg-secondary/40 p-3 font-mono text-xs leading-relaxed">
+              {snippets.genericCurl}
+            </pre>
+          </div>
+        )}
+      </Section>
+
+      <Section
+        title={`API Tokens (${tokens.length})`}
+        aside={
+          <Button size="sm" variant="outline" onClick={() => setCreateOpen(true)}>
+            <Plus className="h-3.5 w-3.5" aria-hidden /> Create Token
+          </Button>
+        }
+        flush
+      >
+        {tokensQuery.isLoading ? (
+          <p className="p-4 text-xs text-muted-foreground">Loading tokens...</p>
+        ) : tokensQuery.error ? (
+          <p className="p-4 text-xs text-red-600">
+            Failed to load MCP tokens:{" "}
+            {tokensQuery.error instanceof Error ? tokensQuery.error.message : String(tokensQuery.error)}
+          </p>
+        ) : tokens.length === 0 ? (
+          <div className="flex flex-col items-center justify-center gap-2 px-4 py-10 text-center">
+            <KeyRound className="h-6 w-6 text-muted-foreground" aria-hidden />
+            <p className="text-[13px] font-medium text-foreground">No MCP tokens yet</p>
+            <p className="max-w-md text-xs text-muted-foreground">
+              Create a Bearer token to connect Claude Code, Cursor, or OpenCode to this SDLC-AI control plane.
+            </p>
+            <Button size="sm" className="mt-1" onClick={() => setCreateOpen(true)}>
+              <Plus className="h-3.5 w-3.5" aria-hidden /> New MCP Token
+            </Button>
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full border-collapse text-left text-xs">
+              <thead>
+                <tr className="border-b border-border bg-secondary/30 text-[11px] font-medium text-muted-foreground">
+                  <th className="px-4 py-2.5">Name</th>
+                  <th className="px-4 py-2.5">Prefix</th>
+                  <th className="px-4 py-2.5">Role</th>
+                  <th className="px-4 py-2.5">Scope</th>
+                  <th className="px-4 py-2.5">Expires</th>
+                  <th className="px-4 py-2.5">Last Used</th>
+                  <th className="px-4 py-2.5">Status</th>
+                  <th className="px-4 py-2.5 text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border">
+                {tokens.map((t) => {
+                  const status = getTokenStatus(t);
+                  const isActive = status.label === "Active";
+                  return (
+                    <tr key={t.id} className="hover:bg-secondary/20">
+                      <td className="px-4 py-2.5 font-medium text-foreground">{t.name}</td>
+                      <td className="px-4 py-2.5 font-mono text-[11px] text-muted-foreground">
+                        {t.tokenPrefix}…
+                      </td>
+                      <td className="px-4 py-2.5">
+                        <Badge variant={ROLE_BADGE_VARIANT[t.role]}>{t.role}</Badge>
+                      </td>
+                      <td className="px-4 py-2.5">
+                        {t.projectIds === null ? (
+                          <span className="text-muted-foreground">All projects</span>
+                        ) : (
+                          <div className="flex flex-wrap gap-1">
+                            {t.projectIds.map((pid) => {
+                              const proj = projectById.get(pid);
+                              return (
+                                <Badge key={pid} variant="outline" className="font-mono text-[10px]">
+                                  {proj ? proj.slug : pid.slice(0, 8)}
+                                </Badge>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </td>
+                      <td className="px-4 py-2.5 text-muted-foreground">
+                        {t.expiresAt ? formatDateTime(t.expiresAt) : "Never"}
+                      </td>
+                      <td className="px-4 py-2.5 text-muted-foreground">
+                        {t.lastUsedAt ? formatDateTime(t.lastUsedAt) : "Never"}
+                      </td>
+                      <td className="px-4 py-2.5">
+                        <Badge variant={status.variant}>{status.label}</Badge>
+                      </td>
+                      <td className="px-4 py-2.5">
+                        <div className="flex items-center justify-end gap-1.5">
+                          {isActive && (
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              disabled={revokeMutation.isPending}
+                              onClick={() => revokeMutation.mutate(t.id)}
+                            >
+                              <Ban className="h-3.5 w-3.5" aria-hidden /> Revoke
+                            </Button>
+                          )}
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            aria-label={`Delete token ${t.name}`}
+                            disabled={deleteMutation.isPending}
+                            onClick={() => deleteMutation.mutate(t.id)}
+                          >
+                            <Trash2 className="h-3.5 w-3.5 text-muted-foreground hover:text-red-600" />
+                          </Button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Section>
+
+      <CreateMcpTokenDialog
+        open={createOpen}
+        onOpenChange={setCreateOpen}
+        projects={projects}
+        onCreated={(res) => {
+          setCreatedToken(res);
+          setCreateOpen(false);
+          void queryClient.invalidateQueries({ queryKey: mcpTokensQueryKey });
+        }}
+      />
+    </div>
+  );
+}
+
+function CreateMcpTokenDialog({
+  open,
+  onOpenChange,
+  projects,
+  onCreated,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  projects: readonly ProjectSummary[];
+  onCreated: (res: { token: McpTokenDto; rawToken: string }) => void;
+}) {
+  const { client } = useApi();
+  const [name, setName] = useState("");
+  const [role, setRole] = useState<McpTokenRole>("write");
+  const [scopeAll, setScopeAll] = useState(true);
+  const [selectedProjectIds, setSelectedProjectIds] = useState<string[]>([]);
+  const [expiryChoice, setExpiryChoice] = useState("never");
+  const [error, setError] = useState<string | null>(null);
+
+  const createMutation = useMutation({
+    mutationFn: (input: CreateMcpTokenInputRaw) => client.createMcpToken(input),
+    onSuccess: (res) => {
+      setName("");
+      setRole("write");
+      setScopeAll(true);
+      setSelectedProjectIds([]);
+      setExpiryChoice("never");
+      setError(null);
+      onCreated(res);
+    },
+    onError: (err) => setError(err instanceof Error ? err.message : String(err)),
+  });
+
+  const toggleProject = (projectId: string) => {
+    setSelectedProjectIds((prev) =>
+      prev.includes(projectId) ? prev.filter((id) => id !== projectId) : [...prev, projectId],
+    );
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = name.trim();
+    if (!trimmed) {
+      setError("Token name is required.");
+      return;
+    }
+    if (!scopeAll && selectedProjectIds.length === 0) {
+      setError("Select at least one project or switch scope to All projects.");
+      return;
+    }
+    const expiresInDays = expiryChoice === "never" ? null : Number(expiryChoice);
+    createMutation.mutate({
+      name: trimmed,
+      role,
+      projectIds: scopeAll ? null : selectedProjectIds,
+      expiresInDays,
+    });
+  };
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="max-w-md">
+        <DialogHeader>
+          <DialogTitle>Create MCP API Token</DialogTitle>
+          <DialogDescription>
+            Issue a scoped Bearer token for an external coding agent or MCP client.
+          </DialogDescription>
+        </DialogHeader>
+        <form onSubmit={handleSubmit} className="flex flex-col gap-4">
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="mcp-token-name">Token Name</Label>
+            <Input
+              id="mcp-token-name"
+              placeholder="e.g. Claude Code (laptop)"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              maxLength={100}
+              autoFocus
+            />
+          </div>
+
+          <div className="flex flex-col gap-1.5">
+            <Label>Role</Label>
+            <div className="grid grid-cols-1 gap-2">
+              {MCP_TOKEN_ROLES.map((r) => {
+                const info = ROLE_DESCRIPTIONS[r];
+                const active = role === r;
+                return (
+                  <button
+                    key={r}
+                    type="button"
+                    onClick={() => setRole(r)}
+                    className={cn(
+                      "flex flex-col items-start rounded-md border px-3 py-2 text-left transition-colors",
+                      active ? "border-primary bg-primary/5" : "border-border hover:bg-secondary/40",
+                    )}
+                  >
+                    <span className="text-xs font-semibold text-foreground">{info.label}</span>
+                    <span className="mt-0.5 text-[11px] text-muted-foreground">{info.summary}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-1.5">
+            <Label>Project Scope</Label>
+            <div className="flex gap-2">
+              <Button
+                type="button"
+                size="sm"
+                variant={scopeAll ? "default" : "outline"}
+                onClick={() => setScopeAll(true)}
+              >
+                All projects
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant={!scopeAll ? "default" : "outline"}
+                disabled={projects.length === 0}
+                onClick={() => setScopeAll(false)}
+              >
+                Specific projects
+              </Button>
+            </div>
+            {role === "admin" && !scopeAll && (
+              <p className="text-[11px] text-amber-700">
+                Note: <code className="font-mono">register_project</code> requires an unrestricted{" "}
+                <strong>All projects</strong> admin token.
+              </p>
+            )}
+            {!scopeAll && projects.length > 0 && (
+              <div className="mt-1 max-h-36 overflow-y-auto rounded-md border border-border p-2">
+                {projects.map((p) => {
+                  const checked = selectedProjectIds.includes(p.id);
+                  return (
+                    <label
+                      key={p.id}
+                      className="flex cursor-pointer items-center gap-2 rounded px-1.5 py-1 text-xs hover:bg-secondary/50"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleProject(p.id)}
+                        className="h-3.5 w-3.5 accent-primary"
+                      />
+                      <span className="truncate font-medium">{p.name}</span>
+                      <span className="ml-auto font-mono text-[10px] text-muted-foreground">{p.slug}</span>
+                    </label>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="mcp-token-expiry">Expiration</Label>
+            <select
+              id="mcp-token-expiry"
+              value={expiryChoice}
+              onChange={(e) => setExpiryChoice(e.target.value)}
+              className="h-9 rounded-md border border-input bg-background px-3 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              {EXPIRY_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {error && (
+            <p role="alert" className="text-xs text-red-600">
+              {error}
+            </p>
+          )}
+
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
+              Cancel
+            </Button>
+            <Button type="submit" disabled={createMutation.isPending}>
+              {createMutation.isPending ? "Creating..." : "Create Token"}
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}

@@ -19,6 +19,7 @@
     "@aws-sdk/client-ecs": "^3.750.0",
     "@aws-sdk/client-s3": "^3.750.0",
     "@hono/node-server": "^1.13.0",
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "@sdlc-ai/shared": "workspace:*",
     "drizzle-orm": "^0.38.0",
     "hono": "^4.6.0",

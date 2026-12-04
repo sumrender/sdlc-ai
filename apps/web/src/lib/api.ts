@@ -5,11 +5,14 @@ import {
   AvailableModelsResponseSchema,
   BoardTaskListSchema,
   BoardTaskSchema,
+  CreateMcpTokenResponseSchema,
   DeleteProjectResultSchema,
   DeleteTaskResultSchema,
   GitHubConnectionSchema,
   GitHubWorkflowsResponseSchema,
   McpServerTestResultSchema,
+  McpTokenDtoSchema,
+  McpTokensListResponseSchema,
   PreviewSessionResponseSchema,
   ProjectConfigV3Schema,
   ProjectMainPreviewSchema,
@@ -23,6 +26,8 @@ import {
   type ArtifactDto,
   type AvailableModelsResponse,
   type BoardTask,
+  type CreateMcpTokenInputRaw,
+  type CreateMcpTokenResponse,
   type CreatePreviewSessionInput,
   type CreateProjectInputRaw,
   type CreateTaskInput,
@@ -35,6 +40,8 @@ import {
   type GitHubWorkflowsResponse,
   type HumanReviewInput,
   type McpServerTestResult,
+  type McpTokenDto,
+  type McpTokensListResponse,
   type PauseTaskInput,
   type PreviewSessionResponse,
   type ProjectMainPreview,
@@ -153,6 +160,10 @@ export interface ApiClient {
   getProjectMainPreview(projectId: string): Promise<ProjectMainPreview>;
   createProjectMainPreviewSession(projectId: string): Promise<PreviewSessionResponse>;
   demoteProjectMainPreview(projectId: string): Promise<ProjectMainPreview>;
+  listMcpTokens(): Promise<McpTokensListResponse>;
+  createMcpToken(input: CreateMcpTokenInputRaw): Promise<CreateMcpTokenResponse>;
+  revokeMcpToken(tokenId: string): Promise<McpTokenDto>;
+  deleteMcpToken(tokenId: string): Promise<void>;
 }
 
 export interface ApiClientOptions {
@@ -261,6 +272,12 @@ export function createApiClient({ origin, fetch = globalThis.fetch }: ApiClientO
       post(API_PATHS.projectMainPreviewSession(projectId), PreviewSessionResponseSchema),
     demoteProjectMainPreview: (projectId) =>
       post(API_PATHS.demoteProjectMainPreview(projectId), ProjectMainPreviewSchema),
+    listMcpTokens: () => request(API_PATHS.mcpTokens, McpTokensListResponseSchema),
+    createMcpToken: (input) => post(API_PATHS.mcpTokens, CreateMcpTokenResponseSchema, input),
+    revokeMcpToken: (tokenId) => post(API_PATHS.revokeMcpToken(tokenId), McpTokenDtoSchema),
+    deleteMcpToken: async (tokenId) => {
+      await request(API_PATHS.mcpToken(tokenId), DeleteSecretResponseSchema, { method: "DELETE" });
+    },
   };
 }
 
