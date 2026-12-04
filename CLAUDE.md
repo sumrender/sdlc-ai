@@ -12,3 +12,7 @@ Uses the five canonical triage labels as-is (`needs-triage`, `needs-info`, `read
 ### Domain docs
 
 Single-context layout (`CONTEXT.md` + `docs/adr/` at the repo root). See `docs/agents/domain.md`.
+
+### Product backlog
+
+Planned SaaS and product features (multi-tenancy, hosted inbound MCP, warm sandbox pools, standalone ephemeral E2E environments, team governance/budgets, BYOC) are tracked in `TODO.md` at the repo root.
