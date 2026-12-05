@@ -373,4 +373,188 @@ describe("OpenCodeServerHarness", () => {
     assert.equal(res.usage?.inputTokens, 50);
     assert.ok(lines.includes("Recovered after SSE drop"));
   });
+
+  it("caps serverFailed crash recovery retries at one fresh session and propagates external AbortSignal", async () => {
+    const repoDir = makeRepoDir();
+    let sessionSeq = 0;
+    let promptCalls = 0;
+
+    const srv = http.createServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (req.method === "GET" && url.pathname === "/api/info") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ version: "2.0.8", pid: 1, urls: [], paths: { tmp: os.tmpdir() } }));
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/api/event") {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write(`data: ${JSON.stringify({ type: "server.connected", data: {} })}\n\n`);
+        return;
+      }
+      if (req.method === "DELETE" && url.pathname === "/api/debug/location") {
+        res.writeHead(200);
+        res.end();
+        return;
+      }
+      req.resume();
+      req.on("end", () => {
+        if (req.method === "POST" && url.pathname === "/api/session") {
+          sessionSeq += 1;
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ data: { id: `ses_fail_${sessionSeq}` } }));
+          return;
+        }
+        if (req.method === "POST" && /^\/api\/session\/[^/]+\/prompt$/.test(url.pathname)) {
+          promptCalls += 1;
+          if (promptCalls > 10) {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ ok: true }));
+            return;
+          }
+          res.writeHead(500, { "Content-Type": "text/plain" });
+          res.end("boom");
+          return;
+        }
+        if (url.pathname === "/api/hang") {
+          // Intentionally keep connection open until client aborts.
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+    servers.push(srv);
+    await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", () => resolve()));
+    const addr = srv.address();
+    assert.ok(addr && typeof addr === "object");
+
+    const mgr = new OpenCodeServerManager({ baseUrl: `http://127.0.0.1:${addr.port}`, password: "pw" });
+    managers.push(mgr);
+    const harness = new OpenCodeServerHarness(mgr);
+
+    const lines: string[] = [];
+    const res = await harness.run({
+      runId: "r-cap-retry",
+      repoDir,
+      agentName: "sdlc-planner",
+      agentDescription: "Planner",
+      agentRolePrompt: "Plan",
+      permissionMode: "read-only",
+      model: "opencode-go/deepseek-v4-pro",
+      prompt: "Plan task",
+      llmProxyUrl: "http://127.0.0.1:9999/llm",
+      runToken: "tok-cap",
+      timeoutMs: 30_000,
+      onLine: (l) => lines.push(l),
+    });
+
+    assert.equal(res.exitCode, 1);
+    assert.equal(res.timedOut, false);
+    assert.equal(promptCalls, 2);
+    assert.equal(sessionSeq, 2);
+
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(new Error("external abort")), 20);
+    await assert.rejects(
+      () => mgr.requestJson("GET", "/api/hang", undefined, 15_000, ac.signal),
+    );
+  });
+
+  it("replies to permission.asked with decision: reject schema required by OpenCode v2.0.8", async () => {
+    const repoDir = makeRepoDir();
+    const permissionReplies: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const sseClients = new Set<http.ServerResponse>();
+
+    const srv = http.createServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (req.method === "GET" && url.pathname === "/api/info") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ version: "2.0.8", pid: 1, urls: [], paths: { tmp: os.tmpdir() } }));
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/api/event") {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write(`data: ${JSON.stringify({ type: "server.connected", data: {} })}\n\n`);
+        sseClients.add(res);
+        req.on("close", () => sseClients.delete(res));
+        return;
+      }
+      if (req.method === "DELETE" && url.pathname === "/api/debug/location") {
+        res.writeHead(200);
+        res.end();
+        return;
+      }
+      let body = "";
+      req.on("data", (c) => (body += c));
+      req.on("end", () => {
+        const parsed = body.trim() ? (JSON.parse(body) as Record<string, unknown>) : {};
+        if (req.method === "POST" && url.pathname === "/api/session") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ data: { id: "ses_perm_1" } }));
+          return;
+        }
+        if (req.method === "POST" && url.pathname === "/api/session/ses_perm_1/prompt") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ data: { id: "msg_1", sessionID: "ses_perm_1" } }));
+          const emit = (ev: Record<string, unknown>) => {
+            const frame = `data: ${JSON.stringify(ev)}\n\n`;
+            for (const client of sseClients) {
+              if (!client.writableEnded) client.write(frame);
+            }
+          };
+          setTimeout(() => {
+            emit({ type: "permission.asked", data: { id: "per_123", sessionID: "ses_perm_1" } });
+          }, 15);
+          return;
+        }
+        if (req.method === "POST" && url.pathname === "/api/session/ses_perm_1/permission/per_123/reply") {
+          permissionReplies.push({ url: url.pathname, body: parsed });
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true }));
+          const emit = (ev: Record<string, unknown>) => {
+            const frame = `data: ${JSON.stringify(ev)}\n\n`;
+            for (const client of sseClients) {
+              if (!client.writableEnded) client.write(frame);
+            }
+          };
+          setTimeout(() => {
+            emit({ type: "session.text.ended", data: { sessionID: "ses_perm_1", text: "Continued after reject" } });
+            emit({ type: "session.execution.succeeded", data: { sessionID: "ses_perm_1" } });
+          }, 15);
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+    servers.push(srv);
+    await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", () => resolve()));
+    const addr = srv.address();
+    assert.ok(addr && typeof addr === "object");
+
+    const mgr = new OpenCodeServerManager({ baseUrl: `http://127.0.0.1:${addr.port}`, password: "pw" });
+    managers.push(mgr);
+    const harness = new OpenCodeServerHarness(mgr);
+
+    const res = await harness.run({
+      runId: "r-perm",
+      repoDir,
+      agentName: "sdlc-developer",
+      agentDescription: "Dev",
+      agentRolePrompt: "Dev",
+      permissionMode: "full",
+      model: "opencode-go/deepseek-v4-pro",
+      prompt: "Do work",
+      llmProxyUrl: "http://127.0.0.1:9999/llm",
+      runToken: "tok-perm",
+      timeoutMs: 5_000,
+      onLine: () => undefined,
+    });
+
+    assert.equal(res.exitCode, 0);
+    assert.equal(res.text, "Continued after reject");
+    assert.equal(permissionReplies.length, 1);
+    assert.equal(permissionReplies[0]!.body.decision, "reject");
+    assert.equal(typeof permissionReplies[0]!.body.message, "string");
+  });
 });

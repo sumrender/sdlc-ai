@@ -14,6 +14,7 @@ import { createInternalRouter } from "./internal.js";
 import { probeMcpServer, resolveConfiguredMcpServer } from "./mcp-proxy.js";
 
 const SECRET = "test-mcp-router-secret-32-bytes!";
+const ORG_ID = "11111111-1111-4111-8111-111111111111";
 const tempDirs: string[] = [];
 
 function makeTempStore(): LocalFsArtifactStore {
@@ -151,7 +152,7 @@ describe("MCP proxy resolution & security boundaries", () => {
       onComplete: async () => undefined,
       getProjectGitTarget: async () => null,
       resolveLlmProvider: async () => null,
-      resolveMcpServer: async (_projectId, serverId, configOverride) =>
+      resolveMcpServer: async (_orgId, _projectId, serverId, configOverride) =>
         resolveConfiguredMcpServer(serverId, configOverride ?? buildSampleConfig(), {
           ATLASSIAN_MCP_TOKEN: "real-remote-token-123",
           CUSTOM_MCP_HDR: "tenant-key-456",
@@ -198,6 +199,7 @@ describe("MCP proxy resolution & security boundaries", () => {
 
     const planToken = mintRunTokenForStage(
       {
+        orgId: ORG_ID,
         runId: "run-mcp-1",
         taskId: "task-1",
         projectId: "proj-1",
@@ -230,6 +232,7 @@ describe("MCP proxy resolution & security boundaries", () => {
     // 3. VERIFY token without "mcp" scope is rejected with 403
     const verifyToken = signRunToken(
       {
+        orgId: ORG_ID,
         runId: "run-mcp-1",
         taskId: "task-1",
         projectId: "proj-1",
@@ -352,5 +355,72 @@ describe("MCP proxy resolution & security boundaries", () => {
     assert.equal(errProbe.ok, false);
     assert.ok(errProbe.error);
     assert.equal(errProbe.error.includes("super-secret-probe-key"), false);
+  });
+
+  it("blocks private IPs literally and via DNS resolution in probeMcpServer and internal proxy", async () => {
+    const privateLiteralCfg = ProjectConfigV3Schema.parse({
+      version: 3,
+      agent: {
+        mcpServers: [{ type: "remote", id: "priv", url: "http://10.0.0.5:8080/mcp" }],
+      },
+      components: [{ id: "app", name: "App" }],
+      pipeline: [{ id: "dev", name: "Dev", kind: "DEVELOPMENT" }],
+    });
+    assert.throws(() => resolveConfiguredMcpServer("priv", privateLiteralCfg, {}), /forbidden/i);
+
+    const resolved = resolveConfiguredMcpServer("atlassian", buildSampleConfig(), {
+      ATLASSIAN_MCP_TOKEN: "tok",
+      CUSTOM_MCP_HDR: "hdr",
+    })!;
+    let probedFetch = false;
+    const dnsBlocked = await probeMcpServer(
+      resolved,
+      async () => {
+        probedFetch = true;
+        return new Response("ok");
+      },
+      5_000,
+      async () => [{ address: "127.0.0.1", family: 4 }],
+    );
+    assert.equal(probedFetch, false);
+    assert.equal(dnsBlocked.ok, false);
+    assert.match(dnsBlocked.error ?? "", /forbidden/i);
+
+    let proxyFetched = false;
+    const router = createInternalRouter({
+      runTokenSecret: SECRET,
+      artifacts: makeTempStore(),
+      getRunSpec: async () => buildRunSpec(),
+      onLogs: async () => undefined,
+      recordArtifact: async () => undefined,
+      onComplete: async () => undefined,
+      getProjectGitTarget: async () => null,
+      resolveLlmProvider: async () => null,
+      resolveMcpServer: async () => resolved,
+      lookupFn: async () => [{ address: "10.0.0.5", family: 4 }],
+      fetch: async () => {
+        proxyFetched = true;
+        return new Response("ok");
+      },
+    });
+    const planToken = mintRunTokenForStage(
+      {
+        orgId: ORG_ID,
+        runId: "run-mcp-1",
+        taskId: "task-1",
+        projectId: "proj-1",
+        stageId: "plan",
+        stageKind: "PLANNING",
+        allowedBranch: null,
+      },
+      SECRET,
+    );
+    const res = await router.request("http://api.local/internal/proxy/mcp/atlassian", {
+      method: "POST",
+      headers: { authorization: `Bearer ${planToken}`, "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" }),
+    });
+    assert.equal(res.status, 403);
+    assert.equal(proxyFetched, false);
   });
 });

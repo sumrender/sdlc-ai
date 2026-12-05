@@ -193,6 +193,82 @@ export type ReviewOutput = z.infer<typeof ReviewOutputSchema>;
 
 const iso = z.string();
 
+export const ORG_MEMBER_ROLES = ["owner", "admin", "member"] as const;
+export const OrgMemberRoleSchema = z.enum(ORG_MEMBER_ROLES);
+export type OrgMemberRole = z.infer<typeof OrgMemberRoleSchema>;
+
+export const UserSummarySchema = z.object({
+  id: z.string(),
+  githubLogin: z.string(),
+  name: z.string(),
+  email: z.string().nullable(),
+  avatarUrl: z.string().nullable(),
+});
+export type UserSummary = z.infer<typeof UserSummarySchema>;
+
+export const OrganizationSummarySchema = z.object({
+  id: z.string(),
+  slug: z.string(),
+  name: z.string(),
+  isPersonal: z.boolean(),
+  role: OrgMemberRoleSchema,
+  maxConcurrentTasks: MaxConcurrentTasksSchema,
+  createdAt: iso,
+});
+export type OrganizationSummary = z.infer<typeof OrganizationSummarySchema>;
+
+export const OrganizationDetailSchema = OrganizationSummarySchema.extend({
+  dekVersion: z.number().int().nonnegative(),
+  hasEfsAccessPoint: z.boolean(),
+  updatedAt: iso,
+});
+export type OrganizationDetail = z.infer<typeof OrganizationDetailSchema>;
+
+export const OrgMemberDtoSchema = z.object({
+  id: z.string(),
+  orgId: z.string(),
+  userId: z.string(),
+  role: OrgMemberRoleSchema,
+  user: UserSummarySchema,
+  createdAt: iso,
+});
+export type OrgMemberDto = z.infer<typeof OrgMemberDtoSchema>;
+
+export const OrgInvitationDtoSchema = z.object({
+  id: z.string(),
+  orgId: z.string(),
+  email: z.string().nullable(),
+  role: OrgMemberRoleSchema,
+  expiresAt: iso,
+  acceptedAt: iso.nullable(),
+  createdAt: iso,
+  inviteUrl: z.string().optional(),
+});
+export type OrgInvitationDto = z.infer<typeof OrgInvitationDtoSchema>;
+
+export const GitHubInstallationDtoSchema = z.object({
+  id: z.string(),
+  orgId: z.string(),
+  installationId: z.string(),
+  accountLogin: z.string(),
+  accountType: z.string(),
+  accountAvatarUrl: z.string().nullable(),
+  repositorySelection: z.string(),
+  suspendedAt: iso.nullable(),
+  createdAt: iso,
+});
+export type GitHubInstallationDto = z.infer<typeof GitHubInstallationDtoSchema>;
+
+export const GitHubRepoOptionSchema = z.object({
+  id: z.number().int(),
+  owner: z.string(),
+  repo: z.string(),
+  fullName: z.string(),
+  defaultBranch: z.string(),
+  private: z.boolean(),
+});
+export type GitHubRepoOption = z.infer<typeof GitHubRepoOptionSchema>;
+
 export const GitHubWorkflowSummarySchema = z.object({
   id: z.number().int(),
   name: z.string(),
@@ -206,11 +282,14 @@ export type GitHubWorkflowSummary = z.infer<typeof GitHubWorkflowSummarySchema>;
 
 export const ProjectSummarySchema = z.object({
   id: z.string(),
+  orgId: z.string(),
   slug: z.string(),
+  previewSlug: z.string(),
   name: z.string(),
   owner: z.string(),
   repo: z.string(),
   defaultBranch: z.string(),
+  githubInstallationId: z.string().nullable().default(null),
   archivedAt: iso.nullable(),
   activeTaskCount: z.number().int(),
   maxConcurrentTasks: MaxConcurrentTasksSchema,
@@ -221,11 +300,14 @@ export const ProjectSummaryListSchema = z.array(ProjectSummarySchema);
 
 export const ProjectDetailSchema = z.object({
   id: z.string(),
+  orgId: z.string(),
   slug: z.string(),
+  previewSlug: z.string(),
   name: z.string(),
   owner: z.string(),
   repo: z.string(),
   defaultBranch: z.string(),
+  githubInstallationId: z.string().nullable().default(null),
   config: ProjectConfigV3Schema,
   configHash: z.string(),
   maxConcurrentTasks: MaxConcurrentTasksSchema,
@@ -237,6 +319,7 @@ export type ProjectDetail = z.infer<typeof ProjectDetailSchema>;
 
 export const TaskSummarySchema = z.object({
   id: z.string(),
+  orgId: z.string(),
   projectId: z.string(),
   title: z.string(),
   description: z.string(),
@@ -421,6 +504,7 @@ export type EventDto = z.infer<typeof EventDtoSchema>;
 
 export const TaskPreviewDtoSchema = z.object({
   id: z.string(),
+  orgId: z.string(),
   taskId: z.string(),
   projectId: z.string(),
   slug: z.string(),
@@ -477,9 +561,10 @@ export const TaskDetailSchema = TaskSummarySchema.extend({
 export type TaskDetail = z.infer<typeof TaskDetailSchema>;
 
 export const SseMessageSchema = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("event"), projectId: z.string(), event: EventDtoSchema }),
+  z.object({ kind: z.literal("event"), orgId: z.string(), projectId: z.string(), event: EventDtoSchema }),
   z.object({
     kind: z.literal("agent_output"),
+    orgId: z.string(),
     projectId: z.string(),
     taskId: z.string(),
     agentRunId: z.string().nullable(),
@@ -489,6 +574,7 @@ export const SseMessageSchema = z.discriminatedUnion("kind", [
   }),
   z.object({
     kind: z.literal("agent_usage"),
+    orgId: z.string(),
     projectId: z.string(),
     taskId: z.string(),
     agentRunId: z.string(),

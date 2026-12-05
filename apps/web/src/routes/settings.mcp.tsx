@@ -18,6 +18,7 @@ import {
   type CreateMcpTokenInputRaw,
   type McpTokenDto,
   type McpTokenRole,
+  type OrgMemberRole,
   type ProjectSummary,
 } from "@sdlc-ai/shared";
 import { Section } from "~/components/Section";
@@ -35,7 +36,8 @@ import { Input } from "~/components/ui/input";
 import { Label } from "~/components/ui/label";
 import { BE_ORIGIN } from "~/lib/api";
 import { useApi } from "~/lib/api-context";
-import { mcpTokensQueryKey } from "~/lib/query-keys";
+import { useAuthMe } from "~/lib/auth-query";
+import { mcpTokensQueryKey, scopedMcpTokensQueryKey } from "~/lib/query-keys";
 import { useProjectsQuery } from "~/lib/settings-query";
 import { formatDateTime } from "~/lib/task-detail";
 import { cn } from "~/lib/utils";
@@ -165,11 +167,13 @@ function buildClientSnippets(mcpUrl: string, rawToken: string | null) {
 function McpAccessPage() {
   const { client } = useApi();
   const queryClient = useQueryClient();
+  const authMe = useAuthMe();
+  const activeOrg = authMe.data?.activeOrg;
   const projectsQuery = useProjectsQuery();
   const projects = projectsQuery.data ?? [];
 
   const tokensQuery = useQuery({
-    queryKey: mcpTokensQueryKey,
+    queryKey: scopedMcpTokensQueryKey(activeOrg?.id),
     queryFn: () => client.listMcpTokens(),
   });
 
@@ -217,10 +221,17 @@ function McpAccessPage() {
             <span aria-hidden>/</span>
             <span className="font-medium text-foreground">MCP Access</span>
           </div>
-          <h1 className="mt-1.5 text-xl font-semibold tracking-tight">Hosted Inbound MCP Server</h1>
+          <div className="flex flex-wrap items-center gap-2">
+            <h1 className="mt-1.5 text-xl font-semibold tracking-tight">Hosted Inbound MCP Server</h1>
+            {activeOrg && (
+              <Badge variant="outline" data-testid="mcp-active-org-badge" className="mt-1.5 font-mono text-[11px]">
+                Org: {activeOrg.name} ({activeOrg.slug})
+              </Badge>
+            )}
+          </div>
           <p className="mt-1 max-w-2xl text-[13px] text-muted-foreground">
             Connect Claude Code, Cursor, OpenCode, or any MCP client to inspect projects, queue and steer tasks, and
-            manage ephemeral previews over Streamable HTTP.
+            manage ephemeral previews over Streamable HTTP. Tokens are scoped to the active organization.
           </p>
         </div>
         <Button size="sm" onClick={() => setCreateOpen(true)}>
@@ -509,6 +520,7 @@ function McpAccessPage() {
         open={createOpen}
         onOpenChange={setCreateOpen}
         projects={projects}
+        activeOrgRole={activeOrg?.role}
         onCreated={(res) => {
           setCreatedToken(res);
           setCreateOpen(false);
@@ -523,20 +535,29 @@ function CreateMcpTokenDialog({
   open,
   onOpenChange,
   projects,
+  activeOrgRole,
   onCreated,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   projects: readonly ProjectSummary[];
+  activeOrgRole?: OrgMemberRole;
   onCreated: (res: { token: McpTokenDto; rawToken: string }) => void;
 }) {
   const { client } = useApi();
+  const isMemberOnly = activeOrgRole === "member";
   const [name, setName] = useState("");
   const [role, setRole] = useState<McpTokenRole>("write");
-  const [scopeAll, setScopeAll] = useState(true);
+  const [scopeAll, setScopeAll] = useState(!isMemberOnly || projects.length === 0);
   const [selectedProjectIds, setSelectedProjectIds] = useState<string[]>([]);
   const [expiryChoice, setExpiryChoice] = useState("never");
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (isMemberOnly && role === "admin") {
+      setRole("write");
+    }
+  }, [isMemberOnly, role]);
 
   const createMutation = useMutation({
     mutationFn: (input: CreateMcpTokenInputRaw) => client.createMcpToken(input),
@@ -606,17 +627,30 @@ function CreateMcpTokenDialog({
               {MCP_TOKEN_ROLES.map((r) => {
                 const info = ROLE_DESCRIPTIONS[r];
                 const active = role === r;
+                const disabled = r === "admin" && isMemberOnly;
                 return (
                   <button
                     key={r}
                     type="button"
+                    disabled={disabled}
                     onClick={() => setRole(r)}
                     className={cn(
                       "flex flex-col items-start rounded-md border px-3 py-2 text-left transition-colors",
-                      active ? "border-primary bg-primary/5" : "border-border hover:bg-secondary/40",
+                      disabled
+                        ? "cursor-not-allowed border-border bg-secondary/20 opacity-50"
+                        : active
+                          ? "border-primary bg-primary/5"
+                          : "border-border hover:bg-secondary/40",
                     )}
                   >
-                    <span className="text-xs font-semibold text-foreground">{info.label}</span>
+                    <span className="flex items-center gap-2 text-xs font-semibold text-foreground">
+                      {info.label}
+                      {disabled && (
+                        <span className="font-normal text-[10px] text-muted-foreground">
+                          (Requires org admin or owner)
+                        </span>
+                      )}
+                    </span>
                     <span className="mt-0.5 text-[11px] text-muted-foreground">{info.summary}</span>
                   </button>
                 );

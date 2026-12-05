@@ -1,26 +1,55 @@
 import { Hono } from "hono";
 import { cors } from "hono/cors";
-import type { ZodType, ZodTypeDef } from "zod";
-import { API_PATHS, redactSecrets } from "@sdlc-ai/shared";
-import { env } from "../env.js";
+import { API_PATHS, redactSecrets, type AuthMode } from "@sdlc-ai/shared";
+import { createCsrfMiddleware } from "../auth/csrf.js";
+import { createAuthMiddleware, getAuth } from "../auth/middleware.js";
+import { sessionCookieName } from "../auth/session.js";
+import { env, isDockerExecutionPlane } from "../env.js";
 import { HttpError } from "../errors.js";
 import { FakeExecutionPlane } from "../fakes/index.js";
 import { GitHubApiError } from "../integrations/github.js";
-import { listAvailableOpenCodeModels } from "../integrations/opencode-models.js";
+import {
+  DEFAULT_OPENCODE_BASE_URL,
+  DEFAULT_OPENCODE_GO_BASE_URL,
+  listAvailableOpenCodeModels,
+} from "../integrations/opencode-models.js";
 import { createInboundMcpRouter } from "../mcp/server.js";
 import { DbMcpTokenStore, type McpTokenStore } from "../mcp/tokens.js";
 import type { Deps } from "../pipeline/deps.js";
+import { deleteOrganizationRecord } from "../pipeline/projects-service.js";
 import type { WorkflowService } from "../pipeline/workflow.js";
+import { assertSafeOutboundUrl, type OutboundDnsLookupFn } from "../security/outbound-url.js";
+import { authRoutes } from "./auth.js";
+import { parseBody, readJson } from "./body.js";
 import { eventRoutes } from "./events.js";
-import { createInternalRouter, resolveConfiguredLlmProvider } from "./internal.js";
+import { githubAppProtectedRoutes, githubAppPublicRoutes } from "./github-app.js";
+import {
+  createInternalRouter,
+  resolveConfiguredLlmProvider,
+  type DefaultLlmEnvKeys,
+} from "./internal.js";
 import { resolveConfiguredMcpServer } from "./mcp-proxy.js";
 import { mcpTokensRoutes } from "./mcp-tokens.js";
+import { orgRoutes } from "./orgs.js";
 import { projectsRoutes } from "./projects.js";
 import { taskRoutes } from "./tasks.js";
+
+export { parseBody, readJson };
+
+export interface GitHubOAuthConfig {
+  clientId?: string;
+  clientSecret?: string;
+  fetchFn?: typeof fetch;
+}
 
 export interface CreateAppOptions {
   controlPlaneUrl?: string;
   mcpTokenStore?: McpTokenStore;
+  authMode?: AuthMode;
+  allowPlatformLlmFallback?: boolean;
+  githubOAuthConfig?: GitHubOAuthConfig;
+  lookupFn?: OutboundDnsLookupFn;
+  fetchFn?: typeof fetch;
 }
 
 function isMcpPath(pathname: string): boolean {
@@ -57,7 +86,11 @@ export function createApp(workflow: WorkflowService, options: CreateAppOptions =
   }
 
   const controlPlaneUrl = options.controlPlaneUrl ?? env.CONTROL_PLANE_URL;
-  const tokenStore = options.mcpTokenStore ?? new DbMcpTokenStore(deps.db);
+  const tokenStore = options.mcpTokenStore ?? new DbMcpTokenStore(deps.dbScope);
+  const authMode: AuthMode = options.authMode ?? env.AUTH_MODE;
+  const allowPlatformLlmFallback = options.allowPlatformLlmFallback ?? env.ALLOW_PLATFORM_LLM_FALLBACK;
+  const githubOAuthClientId = options.githubOAuthConfig?.clientId ?? env.GITHUB_OAUTH_CLIENT_ID;
+  const githubOAuthClientSecret = options.githubOAuthConfig?.clientSecret ?? env.GITHUB_OAUTH_CLIENT_SECRET;
 
   const allowedOrigins = new Set([
     new URL(controlPlaneUrl).origin,
@@ -75,7 +108,8 @@ export function createApp(workflow: WorkflowService, options: CreateAppOptions =
   const defaultCors = cors({
     origin: (origin) => (allowedOrigins.has(origin) ? origin : ""),
     allowMethods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allowHeaders: ["Content-Type", "Authorization"],
+    allowHeaders: ["Content-Type", "Authorization", "X-Org-Id"],
+    credentials: true,
   });
 
   app.use("*", async (c, next) => {
@@ -109,13 +143,25 @@ export function createApp(workflow: WorkflowService, options: CreateAppOptions =
   });
   app.notFound((c) => c.json({ error: "Not Found" }, 404));
 
+  const envLlmKeys: DefaultLlmEnvKeys = allowPlatformLlmFallback
+    ? {
+        OPENCODE_API_KEY: env.OPENCODE_API_KEY,
+        ANTHROPIC_API_KEY: env.ANTHROPIC_API_KEY,
+        OPENAI_API_KEY: env.OPENAI_API_KEY,
+        GEMINI_API_KEY: env.GEMINI_API_KEY,
+      }
+    : {};
+
   const internalRouter = createInternalRouter({
     runTokenSecret: deps.runTokenSecret,
     artifacts: deps.artifacts,
     sandbox: workflow.sandboxManager,
+    allowLocalOllama: isDockerExecutionPlane(env.EXECUTION_PLANE),
+    lookupFn: options.lookupFn,
+    fetch: options.fetchFn,
     getRunSpec: async (runId) =>
       (await workflow.getRunSpec(runId)) ?? (await workflow.preview.getRunSpecForPreview(runId)),
-    getSecretsForRun: (projectId, runId) => workflow.getSecretsForRun(projectId, runId),
+    getSecretsForRun: (orgId, projectId, runId) => workflow.getSecretsForRun(orgId, projectId, runId),
     onLogs: async (runId, batch) =>
       (await workflow.preview.isPreviewRun(runId))
         ? workflow.preview.onPreviewLogs(runId, batch)
@@ -130,10 +176,10 @@ export function createApp(workflow: WorkflowService, options: CreateAppOptions =
     onRunState: (runId, report) => workflow.handleWorkerState(runId, report),
     onProxyUsage: (runId, delta) => workflow.recordProxyUsage(runId, delta),
     onPreviewReady: (runId, payload) => workflow.preview.onPreviewReady(runId, payload),
-    getProjectGitTarget: async (projectId) => {
-      const runtime = await deps.registry.forProject(projectId).catch(() => null);
+    getProjectGitTarget: async (orgId, projectId) => {
+      const runtime = await deps.registry.forProject(orgId, projectId).catch(() => null);
       if (!runtime) return null;
-      const githubToken = runtime.secrets.GITHUB_TOKEN;
+      const githubToken = await runtime.resolveVcsToken().catch(() => "");
       if (!githubToken) return null;
       return {
         owner: runtime.project.owner,
@@ -141,22 +187,17 @@ export function createApp(workflow: WorkflowService, options: CreateAppOptions =
         githubToken,
       };
     },
-    resolveLlmProvider: async (projectId, provider) => {
-      const runtime = await deps.registry.forProject(projectId).catch(() => null);
+    resolveLlmProvider: async (orgId, projectId, provider) => {
+      const runtime = await deps.registry.forProject(orgId, projectId).catch(() => null);
       return resolveConfiguredLlmProvider(
         provider,
         runtime?.config ?? null,
         runtime?.secrets ?? {},
-        {
-          OPENCODE_API_KEY: env.OPENCODE_API_KEY,
-          ANTHROPIC_API_KEY: env.ANTHROPIC_API_KEY,
-          OPENAI_API_KEY: env.OPENAI_API_KEY,
-          GEMINI_API_KEY: env.GEMINI_API_KEY,
-        },
+        envLlmKeys,
       );
     },
-    resolveMcpServer: async (projectId, serverId, configOverride) => {
-      const runtime = await deps.registry.forProject(projectId).catch(() => null);
+    resolveMcpServer: async (orgId, projectId, serverId, configOverride) => {
+      const runtime = await deps.registry.forProject(orgId, projectId).catch(() => null);
       if (!runtime) return null;
       return resolveConfiguredMcpServer(serverId, configOverride ?? runtime.config, runtime.secrets);
     },
@@ -174,31 +215,98 @@ export function createApp(workflow: WorkflowService, options: CreateAppOptions =
 
   app.route("/", internalRouter);
 
+  const csrfMiddleware = createCsrfMiddleware({
+    allowedOrigins,
+    sessionCookieName: sessionCookieName(controlPlaneUrl),
+  });
+
+  const authMiddleware = createAuthMiddleware({
+    dbScope: deps.dbScope,
+    vault: deps.vault,
+    authMode,
+    controlPlaneUrl,
+    sessionTtlDays: env.SESSION_TTL_DAYS,
+  });
+
   const apiRouter = new Hono();
+  apiRouter.use("*", csrfMiddleware);
+
+  // Public routes on apiRouter (each manages its own auth/HMAC/state verification).
   apiRouter.get(API_PATHS.health, (c) => c.json({ ok: true, at: new Date().toISOString() }));
-  apiRouter.get(API_PATHS.models, async (c) => {
+  apiRouter.route(
+    "/",
+    authRoutes({
+      dbScope: deps.dbScope,
+      vault: deps.vault,
+      authMode,
+      controlPlaneUrl,
+      sessionTtlDays: env.SESSION_TTL_DAYS,
+      stateSecret: deps.runTokenSecret,
+      githubOAuthClientId,
+      githubOAuthClientSecret,
+      githubAppEnabled: deps.githubApp.isEnabled(),
+      fetchFn: options.githubOAuthConfig?.fetchFn,
+    }),
+  );
+  apiRouter.route(
+    "/",
+    githubAppPublicRoutes({
+      dbScope: deps.dbScope,
+      vault: deps.vault,
+      authMode,
+      controlPlaneUrl,
+      sessionTtlDays: env.SESSION_TTL_DAYS,
+      githubApp: deps.githubApp,
+      githubOAuthClientId,
+      githubOAuthClientSecret,
+      registry: deps.registry,
+    }),
+  );
+
+  // Protected routes on apiRouter.
+  const protectedApi = new Hono();
+  protectedApi.use("*", authMiddleware);
+
+  protectedApi.get(API_PATHS.models, async (c) => {
+    const auth = getAuth(c);
     const projectId = c.req.query("projectId")?.trim() || undefined;
     const refreshParam = c.req.query("refresh")?.trim().toLowerCase();
     const refresh = refreshParam === "true" || refreshParam === "1";
 
-    const runtime = projectId ? await deps.registry.forProject(projectId) : null;
+    const runtime = projectId ? await deps.registry.forProject(auth.orgId, projectId) : null;
+    const tenantSecrets = runtime
+      ? runtime.secrets
+      : await deps.registry.loadOrgSecrets(auth.orgId).catch(() => ({}));
+    const modelEnvKeys: DefaultLlmEnvKeys = allowPlatformLlmFallback
+      ? { OPENCODE_API_KEY: env.OPENCODE_API_KEY }
+      : {};
     const goResolved = resolveConfiguredLlmProvider(
       "opencode-go",
       runtime?.config ?? null,
-      runtime?.secrets ?? {},
-      { OPENCODE_API_KEY: env.OPENCODE_API_KEY },
+      tenantSecrets,
+      modelEnvKeys,
     );
     const zenResolved = resolveConfiguredLlmProvider(
       "opencode",
       runtime?.config ?? null,
-      runtime?.secrets ?? {},
-      { OPENCODE_API_KEY: env.OPENCODE_API_KEY },
+      tenantSecrets,
+      modelEnvKeys,
     );
+
+    const goBaseUrl = goResolved?.baseUrl ?? runtime?.config.agent.providers["opencode-go"]?.baseUrl;
+    const zenBaseUrl = zenResolved?.baseUrl ?? runtime?.config.agent.providers.opencode?.baseUrl;
+
+    if (goBaseUrl && goBaseUrl !== DEFAULT_OPENCODE_GO_BASE_URL) {
+      await assertSafeOutboundUrl(goBaseUrl, options.lookupFn ? { lookupFn: options.lookupFn } : undefined);
+    }
+    if (zenBaseUrl && zenBaseUrl !== DEFAULT_OPENCODE_BASE_URL) {
+      await assertSafeOutboundUrl(zenBaseUrl, options.lookupFn ? { lookupFn: options.lookupFn } : undefined);
+    }
 
     const result = await listAvailableOpenCodeModels({
       fakes: env.SDLC_FAKES,
-      goBaseUrl: goResolved?.baseUrl ?? runtime?.config.agent.providers["opencode-go"]?.baseUrl,
-      zenBaseUrl: zenResolved?.baseUrl ?? runtime?.config.agent.providers.opencode?.baseUrl,
+      goBaseUrl,
+      zenBaseUrl,
       goApiKey: goResolved?.apiKey,
       zenApiKey: zenResolved?.apiKey,
       defaultModels: {
@@ -206,13 +314,43 @@ export function createApp(workflow: WorkflowService, options: CreateAppOptions =
         fast: env.MODEL_FAST,
       },
       refresh,
+      lookupFn: options.lookupFn,
     });
     return c.json(result);
   });
-  apiRouter.route(API_PATHS.tasks, taskRoutes(deps, workflow));
-  apiRouter.route(API_PATHS.projects, projectsRoutes(deps, workflow));
-  apiRouter.route(API_PATHS.mcpTokens, mcpTokensRoutes(tokenStore));
-  apiRouter.route(API_PATHS.events, eventRoutes(deps.bus));
+
+  protectedApi.route(
+    "/",
+    orgRoutes({
+      dbScope: deps.dbScope,
+      vault: deps.vault,
+      authMode,
+      controlPlaneUrl,
+      sessionTtlDays: env.SESSION_TTL_DAYS,
+      registry: deps.registry,
+      onDeleteOrg: (orgId) => deleteOrganizationRecord(deps, workflow, orgId),
+    }),
+  );
+  protectedApi.route(
+    "/",
+    githubAppProtectedRoutes({
+      dbScope: deps.dbScope,
+      vault: deps.vault,
+      authMode,
+      controlPlaneUrl,
+      sessionTtlDays: env.SESSION_TTL_DAYS,
+      githubApp: deps.githubApp,
+      githubOAuthClientId,
+      githubOAuthClientSecret,
+      registry: deps.registry,
+    }),
+  );
+  protectedApi.route(API_PATHS.tasks, taskRoutes(deps, workflow));
+  protectedApi.route(API_PATHS.projects, projectsRoutes(deps, workflow));
+  protectedApi.route(API_PATHS.mcpTokens, mcpTokensRoutes(tokenStore));
+  protectedApi.route(API_PATHS.events, eventRoutes(deps.bus, deps.dbScope));
+
+  apiRouter.route("/", protectedApi);
 
   const inboundMcpRouter = createInboundMcpRouter({
     deps,
@@ -249,25 +387,4 @@ function isGitHubError(err: unknown): err is Error & { status: number } {
     return true;
   }
   return err instanceof Error && typeof (err as { status?: unknown }).status === "number" && "request" in err;
-}
-
-export async function readJson(request: Request): Promise<unknown> {
-  const text = await request.text();
-  if (!text.trim()) return {};
-  try {
-    return JSON.parse(text);
-  } catch {
-    throw new HttpError(400, "Body must be valid JSON");
-  }
-}
-
-export async function parseBody<T>(request: Request, schema: ZodType<T, ZodTypeDef, unknown>): Promise<T> {
-  const result = schema.safeParse(await readJson(request));
-  if (!result.success) {
-    throw new HttpError(
-      400,
-      result.error.issues.map((i) => `${i.path.join(".") || "body"}: ${i.message}`).join("; "),
-    );
-  }
-  return result.data;
 }

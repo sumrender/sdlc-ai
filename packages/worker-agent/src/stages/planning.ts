@@ -18,6 +18,7 @@ Rules:
 - Read the repository's own agent guidelines (AGENTS.md or similar) if present and respect them in the plan.
 - The plan must name the files to change and the concrete changes, in order, including how to verify.
 - You may ask the human operator at most ONE clarifying question, and only when the task is genuinely ambiguous in a way that changes the implementation. Prefer proposing fixed options. If a question is not necessary, set it to null.
+- Never call an interactive \`question\` tool (this run is headless); return any clarifying question ONLY in the final fenced JSON block below.
 - If you ask a question, the plan may be null; you will be resumed with the answer.
 - Your final message MUST end with a fenced JSON block of this exact shape and nothing after it:
 

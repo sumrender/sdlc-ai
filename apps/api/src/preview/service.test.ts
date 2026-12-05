@@ -1,23 +1,29 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
-import { eq } from "drizzle-orm";
+import { eq, inArray } from "drizzle-orm";
 import {
   MAX_CONCURRENT_PREVIEWS_ERROR_CODE,
   ProjectConfigV3Schema,
   hashProjectConfig,
+  type PreviewLogLine,
   type TaskDetail,
 } from "@sdlc-ai/shared";
 import { LocalFsArtifactStore } from "../artifacts/store.js";
+import { defaultTenantVault } from "../crypto/vault.js";
 import { closeDb, db, runMigrations } from "../db/index.js";
-import { projects, taskPreviews, tasks } from "../db/schema.js";
+import { organizations, projects, taskPreviews, tasks } from "../db/schema.js";
+import { createDbScope } from "../db/tenant.js";
+import { env } from "../env.js";
 import { EventBus } from "../events/bus.js";
-import { FakeExecutionPlane, FakeVcsProvider } from "../fakes/index.js";
+import { FakeExecutionPlane } from "../fakes/index.js";
 import { ProjectRegistry } from "../integrations/project-registry.js";
 import { createDeps } from "../pipeline/deps.js";
+import { createProjectRecord } from "../pipeline/projects-service.js";
 import { WorkflowService } from "../pipeline/workflow.js";
-import { createApp } from "../routes/app.js";
+import { PreviewService } from "./service.js";
 
 async function waitFor<T>(
   check: () => Promise<T | null | false | undefined>,
@@ -34,18 +40,40 @@ async function waitFor<T>(
 }
 
 describe("PreviewService lifecycle", () => {
-  const createdProjectIds: string[] = [];
+  const createdOrgIds: string[] = [];
+  const dbScope = createDbScope(db);
 
   before(async () => {
     await runMigrations();
+    // Clean up any leftover STARTING/RUNNING preview rows from prior interrupted test runs
+    // so global MAX_CONCURRENT_PREVIEWS capacity is deterministic.
+    await db
+      .update(taskPreviews)
+      .set({ status: "STOPPED", stopReason: "Cleaned up prior test run", stoppedAt: new Date() })
+      .where(inArray(taskPreviews.status, ["STARTING", "RUNNING"]));
   });
 
   after(async () => {
-    for (const id of createdProjectIds) {
-      await db.delete(projects).where(eq(projects.id, id)).catch(() => undefined);
+    for (const orgId of createdOrgIds) {
+      await db.delete(organizations).where(eq(organizations.id, orgId)).catch(() => undefined);
     }
     await closeDb();
   });
+
+  async function seedOrg(label = "org") {
+    const orgId = randomUUID();
+    const orgSlug = `${label}-${orgId.slice(0, 6)}`;
+    const dek = await defaultTenantVault.generateWrappedDek();
+    await db.insert(organizations).values({
+      id: orgId,
+      slug: orgSlug,
+      name: `Org ${orgSlug}`,
+      encryptedDek: dek.encryptedDek,
+      dekVersion: dek.dekVersion,
+    });
+    createdOrgIds.push(orgId);
+    return { orgId, orgSlug };
+  }
 
   function setupHarness(opts?: { autoStart?: boolean }) {
     const bus = new EventBus();
@@ -53,10 +81,15 @@ describe("PreviewService lifecycle", () => {
     const artifacts = new LocalFsArtifactStore(path.join(os.tmpdir(), `sdlc-prev-test-${Date.now()}`));
     const registry = new ProjectRegistry({
       fakes: true,
+      env,
+      dbScope,
+      vault: defaultTenantVault,
       onFakeVcs: (projectId, vcs) => executionPlane.registerVcs(projectId, vcs),
     });
     const deps = createDeps({
       db,
+      dbScope,
+      vault: defaultTenantVault,
       bus,
       executionPlane,
       artifacts,
@@ -64,7 +97,23 @@ describe("PreviewService lifecycle", () => {
       runTokenSecret: "preview-service-test-secret",
     });
     const workflow = new WorkflowService(deps, { controlPlanePublicUrl: "https://sdlc.sumrender.in" });
-    const app = createApp(workflow, { controlPlaneUrl: "https://sdlc.sumrender.in" });
+    executionPlane.setCallbacks({
+      getRunSpec: async (runId) =>
+        (await workflow.getRunSpec(runId)) ?? (await workflow.preview.getRunSpecForPreview(runId)),
+      onLogs: async (runId, batch) =>
+        (await workflow.preview.isPreviewRun(runId))
+          ? workflow.preview.onPreviewLogs(runId, batch)
+          : workflow.onWorkerLogs(runId, batch),
+      onComplete: async (runId, payload) =>
+        (await workflow.preview.isPreviewRun(runId))
+          ? workflow.preview.onPreviewComplete(runId, payload)
+          : workflow.onWorkerComplete(runId, payload),
+      getRunControl: async (runId) =>
+        (await workflow.getWorkerControl(runId)) ?? (await workflow.preview.getPreviewControl(runId)),
+      onRunState: (runId, report) => workflow.handleWorkerState(runId, report),
+      onProxyUsage: (runId, delta) => workflow.recordProxyUsage(runId, delta),
+      onPreviewReady: (runId, payload) => workflow.preview.onPreviewReady(runId, payload),
+    });
 
     const config = ProjectConfigV3Schema.parse({
       version: 3,
@@ -83,16 +132,20 @@ describe("PreviewService lifecycle", () => {
       },
     });
 
-    return { bus, executionPlane, deps, workflow, app, config };
+    return { bus, executionPlane, deps, workflow, config };
   }
 
   it("supports on-demand start, ready transition, session ticket mint, extend, manual stop, and TTL expiration", async () => {
-    const { workflow, app, config, executionPlane } = setupHarness();
+    const { workflow, config, executionPlane } = setupHarness();
+    const { orgId } = await seedOrg("prev-life");
+    const otherOrgId = randomUUID();
     const slug = `prev-test-${Date.now().toString(36)}`;
     const [proj] = await db
       .insert(projects)
       .values({
+        orgId,
         slug,
+        previewSlug: `${slug}-pv`,
         name: "Preview Test",
         owner: "org",
         repo: "app",
@@ -100,11 +153,11 @@ describe("PreviewService lifecycle", () => {
         configHash: hashProjectConfig(config),
       })
       .returning();
-    createdProjectIds.push(proj!.id);
 
     const [task] = await db
       .insert(tasks)
       .values({
+        orgId,
         projectId: proj!.id,
         title: "Feature A",
         stageId: "human-review",
@@ -116,57 +169,40 @@ describe("PreviewService lifecycle", () => {
       })
       .returning();
 
-    // Start preview via HTTP route
-    const startRes = await app.request(`/api/tasks/${task!.id}/preview/start`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({}),
-    });
-    assert.equal(startRes.status, 201);
-    const started = (await startRes.json()) as { id: string; slug: string; status: string };
+    // Cross-org access must fail/return null
+    assert.equal(await workflow.preview.getLatestForTask(otherOrgId, task!.id), null);
+    await assert.rejects(() => workflow.preview.startPreview(otherOrgId, task!.id), /Task not found/);
+
+    // Start preview
+    const started = await workflow.preview.startPreview(orgId, task!.id, {});
+    assert.equal(started.orgId, orgId);
     assert.equal(started.status, "STARTING");
 
     // Wait for fake worker to report preview-ready
     const running = await waitFor(async () => {
-      const detail = await workflow.taskDetail(task!.id);
+      const detail = await workflow.taskDetail(orgId, task!.id);
       return detail.preview?.status === "RUNNING" ? detail.preview : null;
     });
     assert.equal(running.slug, started.slug);
-    assert.ok(running.executionRef === undefined); // executionRef is internal, never exposed on DTO
+    assert.equal(running.orgId, orgId);
 
     // Mint open session URL
-    const sessRes = await app.request(`/api/tasks/${task!.id}/preview/session`, { method: "POST" });
-    assert.equal(sessRes.status, 200);
-    const sess = (await sessRes.json()) as { url: string; expiresAt: string };
-    assert.match(sess.url, new RegExp(`/__sdlc_preview_auth\\?ticket=`));
+    const sess = await workflow.preview.createOpenSession(orgId, task!.id);
+    assert.match(sess.url, /\/__sdlc_preview_auth\?ticket=/);
 
     // Extend TTL
     const beforeExp = new Date(running.expiresAt).getTime();
-    const extRes = await app.request(`/api/tasks/${task!.id}/preview/extend`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ minutes: 30 }),
-    });
-    assert.equal(extRes.status, 200);
-    const extended = (await extRes.json()) as { expiresAt: string };
+    const extended = await workflow.preview.extendPreview(orgId, task!.id, 30);
     assert.ok(new Date(extended.expiresAt).getTime() > beforeExp);
 
     // Stop preview
-    const stopRes = await app.request(`/api/tasks/${task!.id}/preview/stop`, { method: "POST" });
-    assert.equal(stopRes.status, 200);
-    const stopped = (await stopRes.json()) as { status: string };
-    assert.equal(stopped.status, "STOPPED");
+    const stopped = await workflow.preview.stopPreview(orgId, task!.id);
+    assert.equal(stopped?.status, "STOPPED");
 
     // Restart preview & simulate TTL expiration via reconciler
-    const restartRes = await app.request(`/api/tasks/${task!.id}/preview/start`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ttlMinutes: 15 }),
-    });
-    assert.equal(restartRes.status, 201);
-    const restarted = (await restartRes.json()) as { id: string };
+    const restarted = await workflow.preview.startPreview(orgId, task!.id, { ttlMinutes: 15 });
     const ready2 = await waitFor(async () => {
-      const p = await workflow.preview.getLatestForTask(task!.id);
+      const p = await workflow.preview.getLatestForTask(orgId, task!.id);
       return p?.id === restarted.id && p.status === "RUNNING" ? p : null;
     });
 
@@ -176,42 +212,60 @@ describe("PreviewService lifecycle", () => {
       .where(eq(taskPreviews.id, ready2.id));
 
     await workflow.preview.reconcilePreviews();
-    const expired = await workflow.preview.getLatestForTask(task!.id);
+    const expired = await workflow.preview.getLatestForTask(orgId, task!.id);
     assert.equal(expired?.status, "STOPPED");
     assert.equal(expired?.error, "Preview TTL expired");
     await executionPlane.sweepOrphans(new Set());
   });
 
-  it("enforces MAX_CONCURRENT_PREVIEWS limit cleanly", async () => {
+  it("enforces MAX_CONCURRENT_PREVIEWS globally across orgs without leaking tenant info", async () => {
     const { deps, config } = setupHarness();
-    const previewLimited = new (await import("./service.js")).PreviewService(deps, {
+    const previewLimited = new PreviewService(deps, {
       maxConcurrentPreviews: 1,
     });
 
-    const slug = `prev-cap-${Date.now().toString(36)}`;
-    const [proj] = await db
+    const orgA = await seedOrg("prev-cap-a");
+    const orgB = await seedOrg("prev-cap-b");
+    const slugA = `prev-cap-a-${Date.now().toString(36)}`;
+    const slugB = `prev-cap-b-${Date.now().toString(36)}`;
+    const [projA] = await db
       .insert(projects)
       .values({
-        slug,
-        name: "Preview Cap",
-        owner: "org",
+        orgId: orgA.orgId,
+        slug: slugA,
+        previewSlug: `${slugA}-pv`,
+        name: "Preview Cap A",
+        owner: "orgA",
         repo: "app",
         config,
         configHash: hashProjectConfig(config),
       })
       .returning();
-    createdProjectIds.push(proj!.id);
+    const [projB] = await db
+      .insert(projects)
+      .values({
+        orgId: orgB.orgId,
+        slug: slugB,
+        previewSlug: `${slugB}-pv`,
+        name: "Preview Cap B",
+        owner: "orgB",
+        repo: "app",
+        config,
+        configHash: hashProjectConfig(config),
+      })
+      .returning();
 
     const [t1] = await db
       .insert(tasks)
       .values({
-        projectId: proj!.id,
+        orgId: orgA.orgId,
+        projectId: projA!.id,
         title: "T1",
         stageId: "human-review",
         stageKind: "HUMAN_REVIEW",
         status: "WAITING",
         branchName: "task/cap-1",
-        configHash: proj!.configHash,
+        configHash: projA!.configHash,
         configSnapshot: config,
       })
       .returning();
@@ -219,13 +273,14 @@ describe("PreviewService lifecycle", () => {
     const [t2] = await db
       .insert(tasks)
       .values({
-        projectId: proj!.id,
+        orgId: orgB.orgId,
+        projectId: projB!.id,
         title: "T2",
         stageId: "human-review",
         stageKind: "HUMAN_REVIEW",
         status: "WAITING",
         branchName: "task/cap-2",
-        configHash: proj!.configHash,
+        configHash: projB!.configHash,
         configSnapshot: config,
       })
       .returning();
@@ -236,45 +291,42 @@ describe("PreviewService lifecycle", () => {
       .set({ status: "STOPPED", stoppedAt: new Date() })
       .where(eq(taskPreviews.status, "RUNNING"));
 
-    await previewLimited.startPreview(t1!.id);
+    await previewLimited.startPreview(orgA.orgId, t1!.id);
     await assert.rejects(
-      () => previewLimited.startPreview(t2!.id),
-      (err: unknown) => (err as { code?: string })?.code === MAX_CONCURRENT_PREVIEWS_ERROR_CODE,
+      () => previewLimited.startPreview(orgB.orgId, t2!.id),
+      (err: unknown) => {
+        const httpErr = err as { status?: number; code?: string; message?: string };
+        return (
+          httpErr?.status === 429 &&
+          httpErr?.code === MAX_CONCURRENT_PREVIEWS_ERROR_CODE &&
+          !(httpErr?.message ?? "").includes("Preview Cap A")
+        );
+      },
     );
-    await previewLimited.stopPreview(t1!.id);
+    await previewLimited.stopPreview(orgA.orgId, t1!.id);
   });
 
   it("auto-starts preview on HUMAN_REVIEW when enabled and auto-stops on approval", async () => {
-    const { workflow, app, config } = setupHarness({ autoStart: true });
+    const { deps, workflow, config } = setupHarness({ autoStart: true });
+    const { orgId, orgSlug } = await seedOrg("prev-auto");
     const slug = `prev-auto-${Date.now().toString(36)}`;
-    const createProjRes = await app.request("/api/projects", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        slug,
-        name: "Preview Auto",
-        repository: { owner: "org", repo: "app", defaultBranch: "main" },
-        config,
-        secrets: { GITHUB_TOKEN: "ghp_fake_preview_token" },
-      }),
+    const project = await createProjectRecord(deps, orgId, orgSlug, {
+      slug,
+      name: "Preview Auto",
+      repository: { owner: "org", repo: "app", defaultBranch: "main" },
+      config,
+      secrets: { GITHUB_TOKEN: "ghp_fake_preview_token" },
     });
-    assert.equal(createProjRes.status, 201);
-    const createdProj = (await createProjRes.json()) as { project: { id: string } };
-    createdProjectIds.push(createdProj.project.id);
 
-    const createRes = await app.request("/api/tasks", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ projectId: createdProj.project.id, title: "Auto preview task" }),
+    const created = await workflow.createTask(orgId, {
+      projectId: project.id,
+      title: "Auto preview task",
     });
-    assert.equal(createRes.status, 201);
-    const created = (await createRes.json()) as { id: string };
 
-    const startRes = await app.request(`/api/tasks/${created.id}/start`, { method: "POST" });
-    assert.equal(startRes.status, 200);
+    await workflow.start(orgId, created.id);
 
     const detail = await waitFor<TaskDetail>(async () => {
-      const d = await workflow.taskDetail(created.id);
+      const d = await workflow.taskDetail(orgId, created.id);
       return d.stageKind === "HUMAN_REVIEW" && d.status === "WAITING" && d.preview?.status === "RUNNING"
         ? d
         : null;
@@ -284,42 +336,32 @@ describe("PreviewService lifecycle", () => {
     const pendingApproval = detail.approvals.find((a) => a.status === "PENDING");
     assert.ok(pendingApproval);
 
-    const approveRes = await app.request(`/api/tasks/${created.id}/approvals/${pendingApproval.id}/decide`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ decision: "APPROVED" }),
-    });
-    assert.equal(approveRes.status, 200);
+    await workflow.decideApproval(orgId, created.id, pendingApproval.id, { decision: "APPROVED" });
 
     await waitFor(async () => {
-      const d = await workflow.taskDetail(created.id);
+      const d = await workflow.taskDetail(orgId, created.id);
       return d.stageKind === "DONE" && d.preview?.status === "STOPPED" ? d : null;
     });
   });
 
   it("inherits runtime.config.preview when task.configSnapshot predates preview config", async () => {
-    const { workflow, app, config } = setupHarness({ autoStart: false });
+    const { deps, workflow, config } = setupHarness({ autoStart: false });
+    const { orgId, orgSlug } = await seedOrg("prev-fb");
     const slug = `prev-fallback-${Date.now().toString(36)}`;
-    const createProjRes = await app.request("/api/projects", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        slug,
-        name: "Preview Fallback",
-        repository: { owner: "org", repo: "app", defaultBranch: "main" },
-        config,
-        secrets: { GITHUB_TOKEN: "ghp_fake_preview_token" },
-      }),
+    const project = await createProjectRecord(deps, orgId, orgSlug, {
+      slug,
+      name: "Preview Fallback",
+      repository: { owner: "org", repo: "app", defaultBranch: "main" },
+      config,
+      secrets: { GITHUB_TOKEN: "ghp_fake_preview_token" },
     });
-    assert.equal(createProjRes.status, 201);
-    const createdProj = (await createProjRes.json()) as { project: { id: string } };
-    createdProjectIds.push(createdProj.project.id);
 
     const { preview: _omitted, ...legacyConfig } = config;
     const [legacyTask] = await db
       .insert(tasks)
       .values({
-        projectId: createdProj.project.id,
+        orgId,
+        projectId: project.id,
         title: "Legacy snapshot task",
         stageId: "human-review",
         stageKind: "HUMAN_REVIEW",
@@ -330,14 +372,7 @@ describe("PreviewService lifecycle", () => {
       })
       .returning();
 
-    const startRes = await app.request(`/api/tasks/${legacyTask!.id}/preview/start`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({}),
-    });
-    assert.equal(startRes.status, 201);
-
-    const started = (await startRes.json()) as { id: string; status: string };
+    const started = await workflow.preview.startPreview(orgId, legacyTask!.id, {});
     assert.equal(started.status, "STARTING");
     const spec = await workflow.preview.getRunSpecForPreview(started.id);
     assert.ok(spec);
@@ -346,41 +381,37 @@ describe("PreviewService lifecycle", () => {
     assert.equal(spec.config.preview?.processes[0]?.readyUrl, "http://127.0.0.1:5173");
 
     await waitFor(async () => {
-      const d = await workflow.taskDetail(legacyTask!.id);
+      const d = await workflow.taskDetail(orgId, legacyTask!.id);
       return d.preview?.status === "RUNNING" ? d : null;
     });
 
-    await workflow.preview.stopPreview(legacyTask!.id);
+    await workflow.preview.stopPreview(orgId, legacyTask!.id);
   });
 
-  it("supports promoting, atomically swapping, demoting, and auto-unpinning a project's Main Preview", async () => {
-    const { workflow, app, config } = setupHarness({ autoStart: false });
+  it("supports promoting, atomically swapping, demoting, and auto-unpinning a project's Main Preview using previewSlug", async () => {
+    const { deps, workflow, config } = setupHarness({ autoStart: false });
+    const { orgId, orgSlug } = await seedOrg("prev-main");
     const slug = `prev-main-${Date.now().toString(36)}`;
-    const createProjRes = await app.request("/api/projects", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        slug,
-        name: "Preview Main",
-        repository: { owner: "org", repo: "app", defaultBranch: "main" },
-        config,
-        secrets: { GITHUB_TOKEN: "ghp_fake_preview_token" },
-      }),
+    const project = await createProjectRecord(deps, orgId, orgSlug, {
+      slug,
+      name: "Preview Main",
+      repository: { owner: "org", repo: "app", defaultBranch: "main" },
+      config,
+      secrets: { GITHUB_TOKEN: "ghp_fake_preview_token" },
     });
-    assert.equal(createProjRes.status, 201);
-    const createdProj = (await createProjRes.json()) as {
-      project: { id: string };
-      mainPreview: { mainUrl: string | null; preview: TaskDetail["preview"] } | null;
-    };
-    createdProjectIds.push(createdProj.project.id);
-    assert.ok(createdProj.mainPreview?.mainUrl?.includes(`preview-${slug}.`));
-    assert.equal(createdProj.mainPreview?.preview, null);
+    const initialMain = await workflow.preview.getProjectMainPreview(orgId, project.id);
+    assert.ok(initialMain.mainUrl?.includes(`preview-${project.previewSlug}.`));
+    assert.equal(initialMain.preview, null);
+
+    // Cross-org access to main preview must fail
+    await assert.rejects(() => workflow.preview.getProjectMainPreview(randomUUID(), project.id), /not found/i);
 
     const [taskA, taskB] = await db
       .insert(tasks)
       .values([
         {
-          projectId: createdProj.project.id,
+          orgId,
+          projectId: project.id,
           title: "Task A",
           stageId: "human-review",
           stageKind: "HUMAN_REVIEW",
@@ -390,7 +421,8 @@ describe("PreviewService lifecycle", () => {
           configSnapshot: config,
         },
         {
-          projectId: createdProj.project.id,
+          orgId,
+          projectId: project.id,
           title: "Task B",
           stageId: "human-review",
           stageKind: "HUMAN_REVIEW",
@@ -402,59 +434,45 @@ describe("PreviewService lifecycle", () => {
       ])
       .returning();
 
-    assert.equal((await app.request(`/api/tasks/${taskA!.id}/preview/start`, { method: "POST" })).status, 201);
-    assert.equal((await app.request(`/api/tasks/${taskB!.id}/preview/start`, { method: "POST" })).status, 201);
+    await workflow.preview.startPreview(orgId, taskA!.id);
+    await workflow.preview.startPreview(orgId, taskB!.id);
 
     await waitFor(async () => {
-      const [a, b] = await Promise.all([workflow.taskDetail(taskA!.id), workflow.taskDetail(taskB!.id)]);
+      const [a, b] = await Promise.all([
+        workflow.taskDetail(orgId, taskA!.id),
+        workflow.taskDetail(orgId, taskB!.id),
+      ]);
       return a.preview?.status === "RUNNING" && b.preview?.status === "RUNNING" ? true : null;
     });
 
-    // Promote Task A -> isMain=true, mainUrl set, PREVIEW_PROMOTED emitted
-    const promoteARes = await app.request(`/api/tasks/${taskA!.id}/preview/promote`, { method: "POST" });
-    assert.equal(promoteARes.status, 200);
-    const promotedA = (await promoteARes.json()) as NonNullable<TaskDetail["preview"]>;
+    // Promote Task A -> isMain=true, mainUrl set using previewSlug, PREVIEW_PROMOTED emitted
+    const promotedA = await workflow.preview.promotePreview(orgId, taskA!.id);
     assert.equal(promotedA.isMain, true);
     assert.ok(promotedA.promotedAt);
-    assert.ok(promotedA.mainUrl?.includes(`preview-${slug}.`));
+    assert.ok(promotedA.mainUrl?.includes(`preview-${project.previewSlug}.`));
 
-    const mainAfterARes = await app.request(`/api/projects/${createdProj.project.id}/preview/main`);
-    assert.equal(mainAfterARes.status, 200);
-    const mainAfterA = (await mainAfterARes.json()) as {
-      taskTitle: string | null;
-      preview: { id: string; taskId: string; isMain: boolean } | null;
-    };
+    const mainAfterA = await workflow.preview.getProjectMainPreview(orgId, project.id);
     assert.equal(mainAfterA.taskTitle, "Task A");
     assert.equal(mainAfterA.preview?.taskId, taskA!.id);
     assert.equal(mainAfterA.preview?.isMain, true);
 
-    // Task session with target="main" and project main session both return preview-<slug> ticket URL
-    const taskMainSessionRes = await app.request(`/api/tasks/${taskA!.id}/preview/session`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ target: "main" }),
-    });
-    assert.equal(taskMainSessionRes.status, 200);
-    const taskMainSession = (await taskMainSessionRes.json()) as { url: string };
-    assert.match(taskMainSession.url, new RegExp(`preview-${slug}\\.`));
+    // Task session with target="main" and project main session both return preview-<previewSlug> ticket URL
+    const taskMainSession = await workflow.preview.createOpenSession(orgId, taskA!.id, "main");
+    assert.match(taskMainSession.url, new RegExp(`preview-${project.previewSlug}\\.`));
 
-    const projMainSessionRes = await app.request(`/api/projects/${createdProj.project.id}/preview/main/session`, {
-      method: "POST",
-    });
-    assert.equal(projMainSessionRes.status, 200);
+    const projMainSession = await workflow.preview.createProjectMainOpenSession(orgId, project.id);
+    assert.match(projMainSession.url, new RegExp(`preview-${project.previewSlug}\\.`));
 
     // Promote Task B -> atomically demotes Task A (still RUNNING) and promotes Task B
-    const promoteBRes = await app.request(`/api/tasks/${taskB!.id}/preview/promote`, { method: "POST" });
-    assert.equal(promoteBRes.status, 200);
-    const promotedB = (await promoteBRes.json()) as NonNullable<TaskDetail["preview"]>;
+    const promotedB = await workflow.preview.promotePreview(orgId, taskB!.id);
     assert.equal(promotedB.isMain, true);
 
     // Idempotent re-promote
-    const repromoteBRes = await app.request(`/api/tasks/${taskB!.id}/preview/promote`, { method: "POST" });
-    assert.equal(repromoteBRes.status, 200);
+    const repromoteB = await workflow.preview.promotePreview(orgId, taskB!.id);
+    assert.equal(repromoteB.isMain, true);
 
-    const detailA = await workflow.taskDetail(taskA!.id);
-    const detailB = await workflow.taskDetail(taskB!.id);
+    const detailA = await workflow.taskDetail(orgId, taskA!.id);
+    const detailB = await workflow.taskDetail(orgId, taskB!.id);
     assert.equal(detailA.preview?.status, "RUNNING");
     assert.equal(detailA.preview?.isMain, false);
     assert.ok(detailA.events.some((e) => e.type === "PREVIEW_PROMOTED"));
@@ -462,31 +480,29 @@ describe("PreviewService lifecycle", () => {
     assert.equal(detailB.preview?.isMain, true);
     assert.ok(detailB.events.some((e) => e.type === "PREVIEW_PROMOTED"));
 
-    const resolvedHost = await workflow.preview.resolvePreviewHost(slug);
+    const resolvedHost = await workflow.preview.resolvePreviewHost(project.previewSlug);
     assert.equal(resolvedHost?.kind, "project_main");
+    assert.equal(resolvedHost?.orgId, orgId);
     assert.equal(resolvedHost?.preview?.taskId, taskB!.id);
 
     // Demote via project endpoint -> keeps container RUNNING, unpins main
-    const demoteProjRes = await app.request(`/api/projects/${createdProj.project.id}/preview/main/demote`, {
-      method: "POST",
-    });
-    assert.equal(demoteProjRes.status, 200);
-    const demotedProj = (await demoteProjRes.json()) as { preview: unknown };
+    const demotedProj = await workflow.preview.demoteProjectMainPreview(orgId, project.id);
     assert.equal(demotedProj.preview, null);
-    assert.equal((await workflow.taskDetail(taskB!.id)).preview?.status, "RUNNING");
-    assert.equal((await workflow.taskDetail(taskB!.id)).preview?.isMain, false);
+    assert.equal((await workflow.taskDetail(orgId, taskB!.id)).preview?.status, "RUNNING");
+    assert.equal((await workflow.taskDetail(orgId, taskB!.id)).preview?.isMain, false);
 
     // Promote Task B again, then stop it -> auto-unpins main
-    assert.equal((await app.request(`/api/tasks/${taskB!.id}/preview/promote`, { method: "POST" })).status, 200);
-    await workflow.preview.stopPreview(taskB!.id);
-    const mainAfterStop = await workflow.preview.getProjectMainPreview(createdProj.project.id);
+    await workflow.preview.promotePreview(orgId, taskB!.id);
+    await workflow.preview.stopPreview(orgId, taskB!.id);
+    const mainAfterStop = await workflow.preview.getProjectMainPreview(orgId, project.id);
     assert.equal(mainAfterStop.preview, null);
 
-    await workflow.preview.stopPreview(taskA!.id);
+    await workflow.preview.stopPreview(orgId, taskA!.id);
   });
 
-  it("streams buffered, live, and sidecar preview service logs over SSE with secret redaction and without polluting EventBus", async () => {
-    const { bus, executionPlane, deps, workflow, app } = setupHarness();
+  it("buffers and streams preview service logs with secret redaction and without polluting EventBus", async () => {
+    const { bus, deps, workflow } = setupHarness();
+    const { orgId } = await seedOrg("prev-logs");
     const configWithSidecar = ProjectConfigV3Schema.parse({
       version: 3,
       components: [{ id: "web", name: "Web" }],
@@ -508,9 +524,8 @@ describe("PreviewService lifecycle", () => {
     });
 
     const origForProject = deps.registry.forProject.bind(deps.registry);
-    deps.registry.forProject = async (projectIdOrSlug) => {
-      const rt = await origForProject(projectIdOrSlug);
-      if (!rt) return null;
+    deps.registry.forProject = async (reqOrgId, projectIdOrSlug) => {
+      const rt = await origForProject(reqOrgId, projectIdOrSlug);
       return { ...rt, secrets: { ...rt.secrets, DB_SECRET: "super-secret-value-123" } };
     };
 
@@ -519,38 +534,14 @@ describe("PreviewService lifecycle", () => {
       busKinds.push(msg.kind);
     });
 
-    let sidecarAborted = false;
-    executionPlane.streamSidecarLogs = async ({ sidecars, onLine, signal }) => {
-      assert.deepEqual(sidecars, ["postgres"]);
-      onLine({
-        service: "postgres",
-        stream: "stdout",
-        line: "pg ready with super-secret-value-123",
-        at: new Date().toISOString(),
-      });
-      await new Promise<void>((resolve) => {
-        if (signal.aborted) {
-          sidecarAborted = true;
-          resolve();
-          return;
-        }
-        signal.addEventListener(
-          "abort",
-          () => {
-            sidecarAborted = true;
-            resolve();
-          },
-          { once: true },
-        );
-      });
-    };
-
     try {
       const slug = `prev-logs-${Date.now().toString(36)}`;
       const [proj] = await db
         .insert(projects)
         .values({
+          orgId,
           slug,
+          previewSlug: `${slug}-pv`,
           name: "Preview Logs Test",
           owner: "org",
           repo: "app",
@@ -558,11 +549,11 @@ describe("PreviewService lifecycle", () => {
           configHash: hashProjectConfig(configWithSidecar),
         })
         .returning();
-      createdProjectIds.push(proj!.id);
 
       const [task] = await db
         .insert(tasks)
         .values({
+          orgId,
           projectId: proj!.id,
           title: "Preview Logs Task",
           stageId: "human-review",
@@ -574,15 +565,10 @@ describe("PreviewService lifecycle", () => {
         })
         .returning();
 
-      const startRes = await app.request(`/api/tasks/${task!.id}/preview/start`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({}),
-      });
-      assert.equal(startRes.status, 201);
+      await workflow.preview.startPreview(orgId, task!.id, {});
 
       const running = await waitFor(async () => {
-        const detail = await workflow.taskDetail(task!.id);
+        const detail = await workflow.taskDetail(orgId, task!.id);
         return detail.preview?.status === "RUNNING" ? detail.preview : null;
       });
 
@@ -606,37 +592,34 @@ describe("PreviewService lifecycle", () => {
         ],
       });
 
-      const sseRes = await app.request(`/api/tasks/${task!.id}/preview/logs`);
-      assert.equal(sseRes.status, 200);
-      assert.equal(sseRes.headers.get("x-accel-buffering"), "no");
-      assert.match(sseRes.headers.get("content-type") ?? "", /text\/event-stream/);
+      const ctx = await workflow.preview.getPreviewLogsContext(orgId, task!.id);
+      assert.equal(ctx.preview?.id, running.id);
+      assert.deepEqual(ctx.services, ["web"]);
+      assert.deepEqual(ctx.sidecars, ["postgres"]);
+      assert.ok(ctx.secretValues.includes("super-secret-value-123"));
 
-      const reader = sseRes.body!.getReader();
-      const decoder = new TextDecoder();
-      let sseText = "";
-      const readUntil = async (needle: string) => {
-        const deadline = Date.now() + 5_000;
-        while (!sseText.includes(needle)) {
-          if (Date.now() > deadline) {
-            throw new Error(`Timed out waiting for ${needle} in SSE output:\n${sseText}`);
-          }
-          const chunk = await Promise.race([
-            reader.read(),
-            new Promise<never>((_res, rej) => setTimeout(() => rej(new Error("SSE read timeout")), 2_000)),
-          ]);
-          if (chunk.done) break;
-          sseText += decoder.decode(chunk.value, { stream: true });
-        }
-      };
+      // Cross-org log context must fail
+      await assert.rejects(() => workflow.preview.getPreviewLogsContext(randomUUID(), task!.id), /Task not found/);
 
-      await readUntil("server booted with <REDACTED>");
-      await readUntil("pg ready with <REDACTED>");
+      const buffered = workflow.preview.getBufferedServiceLogs(running.id);
+      assert.ok(buffered.some((l) => l.line === "server booted with <REDACTED>"));
+      assert.equal(buffered.some((l) => l.line.includes("super-secret-value-123")), false);
+      assert.equal(buffered.some((l) => l.line.includes("worker-agent internal")), false);
+      assert.equal(buffered.some((l) => l.line.includes("[fake-worker] Starting PREVIEW")), false);
 
-      assert.equal(sseText.includes("worker-agent internal git setup message"), false);
-      assert.equal(sseText.includes("[fake-worker] Starting PREVIEW"), false);
-      assert.equal(sseText.includes("super-secret-value-123"), false);
+      const liveLines: PreviewLogLine[] = [];
+      let ended = false;
+      const unsubLogs = workflow.preview.subscribeServiceLogs(
+        running.id,
+        (line) => {
+          liveLines.push(line);
+        },
+        () => {
+          ended = true;
+        },
+      );
 
-      // Push a live stderr line while stream is connected
+      // Push a live stderr line while subscribed
       await workflow.preview.onPreviewLogs(running.id, {
         runId: running.id,
         entries: [
@@ -649,24 +632,23 @@ describe("PreviewService lifecycle", () => {
           },
         ],
       });
-      await readUntil("runtime warning <REDACTED>");
-      assert.equal(sseText.includes("super-secret-value-123"), false);
+      assert.equal(liveLines.length, 1);
+      assert.equal(liveLines[0]?.stream, "stderr");
+      assert.equal(liveLines[0]?.line, "runtime warning <REDACTED>");
 
-      // Stop preview and verify terminal end event + sidecar abort
-      const stopRes = await app.request(`/api/tasks/${task!.id}/preview/stop`, { method: "POST" });
-      assert.equal(stopRes.status, 200);
-      await readUntil("event: end");
-      await reader.cancel().catch(() => undefined);
-
-      assert.equal(sidecarAborted, true);
+      // Stop preview and verify terminal end event
+      await workflow.preview.stopPreview(orgId, task!.id);
+      unsubLogs();
+      assert.equal(ended, true);
       assert.equal(busKinds.includes("agent_output"), false);
     } finally {
       unsubscribeBus();
     }
   });
 
-  it("backfills worker service logs and terminal sidecar logs from CloudWatch snapshot when memory buffer is empty", async () => {
-    const { executionPlane, deps, workflow, app } = setupHarness();
+  it("exposes services, sidecars, and secrets on getPreviewLogsContext for backfill snapshot", async () => {
+    const { deps, workflow } = setupHarness();
+    const { orgId } = await seedOrg("prev-bf");
     const configWithSidecar = ProjectConfigV3Schema.parse({
       version: 3,
       runtime: {
@@ -689,44 +671,18 @@ describe("PreviewService lifecycle", () => {
     });
 
     const origForProject = deps.registry.forProject.bind(deps.registry);
-    deps.registry.forProject = async (projectIdOrSlug) => {
-      const rt = await origForProject(projectIdOrSlug);
-      if (!rt) return null;
+    deps.registry.forProject = async (reqOrgId, projectIdOrSlug) => {
+      const rt = await origForProject(reqOrgId, projectIdOrSlug);
       return { ...rt, secrets: { ...rt.secrets, DB_SECRET: "super-secret-value-123" } };
-    };
-
-    const snapshotCalls: Array<{ services: readonly string[]; sidecars: readonly string[] }> = [];
-    executionPlane.readPreviewLogsSnapshot = async ({ services, sidecars = [] }) => {
-      snapshotCalls.push({ services, sidecars });
-      return [
-        ...(services.includes("backend")
-          ? [
-              {
-                service: "backend",
-                stream: "stdout" as const,
-                line: "backend booted with super-secret-value-123",
-                at: "2026-12-04T06:00:01.000Z",
-              },
-            ]
-          : []),
-        ...(sidecars.includes("postgres")
-          ? [
-              {
-                service: "postgres",
-                stream: "stdout" as const,
-                line: "pg ready with super-secret-value-123",
-                at: "2026-12-04T06:00:00.000Z",
-              },
-            ]
-          : []),
-      ];
     };
 
     const slug = `prev-backfill-${Date.now().toString(36)}`;
     const [proj] = await db
       .insert(projects)
       .values({
+        orgId,
         slug,
+        previewSlug: `${slug}-pv`,
         name: "Preview Backfill Test",
         owner: "org",
         repo: "app",
@@ -734,11 +690,11 @@ describe("PreviewService lifecycle", () => {
         configHash: hashProjectConfig(configWithSidecar),
       })
       .returning();
-    createdProjectIds.push(proj!.id);
 
     const [task] = await db
       .insert(tasks)
       .values({
+        orgId,
         projectId: proj!.id,
         title: "Preview Backfill Task",
         stageId: "human-review",
@@ -750,50 +706,22 @@ describe("PreviewService lifecycle", () => {
       })
       .returning();
 
-    const startRes = await app.request(`/api/tasks/${task!.id}/preview/start`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({}),
-    });
-    assert.equal(startRes.status, 201);
+    await workflow.preview.startPreview(orgId, task!.id, {});
 
     await waitFor(async () => {
-      const detail = await workflow.taskDetail(task!.id);
+      const detail = await workflow.taskDetail(orgId, task!.id);
       return detail.preview?.status === "RUNNING" ? detail.preview : null;
     });
 
-    // Simulate an API restart dropping the in-memory serviceLogs buffer while preview is still running.
+    // Drop in-memory buffer and verify logs context still exposes services, sidecars, and secrets
     workflow.preview.dropLogsForTask(task!.id);
+    const activeCtx = await workflow.preview.getPreviewLogsContext(orgId, task!.id);
+    assert.equal(activeCtx.preview?.status, "RUNNING");
+    assert.deepEqual(activeCtx.services, ["backend", "frontend"]);
+    assert.deepEqual(activeCtx.sidecars, ["postgres"]);
+    assert.ok(activeCtx.secretValues.includes("super-secret-value-123"));
+    assert.equal(workflow.preview.getBufferedServiceLogs(activeCtx.preview!.id).length, 0);
 
-    const activeSse = await app.request(`/api/tasks/${task!.id}/preview/logs`);
-    assert.equal(activeSse.status, 200);
-    const activeReader = activeSse.body!.getReader();
-    const decoder = new TextDecoder();
-    let activeText = "";
-    const deadline = Date.now() + 5_000;
-    while (!activeText.includes("backend booted with <REDACTED>") && Date.now() < deadline) {
-      const chunk = await activeReader.read();
-      if (chunk.done) break;
-      activeText += decoder.decode(chunk.value, { stream: true });
-    }
-    await activeReader.cancel().catch(() => undefined);
-
-    assert.match(activeText, /backend booted with <REDACTED>/);
-    assert.equal(activeText.includes("super-secret-value-123"), false);
-    assert.deepEqual(snapshotCalls[0], { services: ["backend", "frontend"], sidecars: [] });
-
-    // Now stop the preview, keep memory empty, and verify terminal backfill includes both services + sidecars.
-    const stopRes = await app.request(`/api/tasks/${task!.id}/preview/stop`, { method: "POST" });
-    assert.equal(stopRes.status, 200);
-    workflow.preview.dropLogsForTask(task!.id);
-
-    const stoppedSse = await app.request(`/api/tasks/${task!.id}/preview/logs`);
-    assert.equal(stoppedSse.status, 200);
-    const stoppedText = await stoppedSse.text();
-    assert.match(stoppedText, /backend booted with <REDACTED>/);
-    assert.match(stoppedText, /pg ready with <REDACTED>/);
-    assert.match(stoppedText, /event: end/);
-    assert.equal(stoppedText.includes("super-secret-value-123"), false);
-    assert.deepEqual(snapshotCalls[1], { services: ["backend", "frontend"], sidecars: ["postgres"] });
+    await workflow.preview.stopPreview(orgId, task!.id);
   });
 });

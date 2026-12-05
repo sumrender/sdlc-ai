@@ -153,3 +153,60 @@ variable "gemini_api_key" {
   sensitive   = true
   description = "Optional LLM fallback key stored in SSM."
 }
+
+variable "auth_mode" {
+  type        = string
+  default     = "required"
+  description = "API authentication mode ('required' or 'dev')."
+  validation {
+    condition     = contains(["required", "dev"], var.auth_mode)
+    error_message = "auth_mode must be 'required' or 'dev'."
+  }
+}
+
+variable "allow_platform_llm_fallback" {
+  type        = bool
+  default     = false
+  description = "Allow platform-level LLM API keys as fallback when an organization has not configured its own."
+}
+
+variable "github_oauth_client_id" {
+  type        = string
+  default     = ""
+  sensitive   = true
+  description = "Optional GitHub OAuth App client ID stored in SSM."
+}
+
+variable "github_oauth_client_secret" {
+  type        = string
+  default     = ""
+  sensitive   = true
+  description = "Optional GitHub OAuth App client secret stored in SSM."
+}
+
+variable "github_app_id" {
+  type        = string
+  default     = ""
+  sensitive   = true
+  description = "Optional GitHub App ID stored in SSM."
+}
+
+variable "github_app_slug" {
+  type        = string
+  default     = ""
+  description = "Optional GitHub App URL slug."
+}
+
+variable "github_app_private_key" {
+  type        = string
+  default     = ""
+  sensitive   = true
+  description = "Optional GitHub App PEM private key stored in SSM."
+}
+
+variable "github_app_webhook_secret" {
+  type        = string
+  default     = ""
+  sensitive   = true
+  description = "Optional GitHub App webhook secret stored in SSM."
+}

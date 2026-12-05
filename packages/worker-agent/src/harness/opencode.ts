@@ -18,6 +18,8 @@ import type {
 const READ_ONLY_PERMISSION = `permission:
   edit: deny
   webfetch: deny
+  question: deny
+  external_directory: deny
   bash:
     "*": deny
     "git status*": allow
@@ -53,6 +55,8 @@ const READ_ONLY_PERMISSION = `permission:
 const FULL_PERMISSION = `permission:
   edit: allow
   webfetch: deny
+  question: deny
+  external_directory: deny
   bash:
     "*": allow
     "git commit*": deny
@@ -186,7 +190,7 @@ export function buildOpenCodeConfig(
     .filter((m) => m.length > 0)
     .map((m) => splitProviderAndModel(normalizeModel(m)));
 
-  const providerNames = new Set<string>(["opencode", ...modelRefs.map((m) => m.provider)]);
+  const providerNames = new Set<string>(["opencode", "opencode-go", ...modelRefs.map((m) => m.provider)]);
   for (const name of Object.keys(providers ?? {})) {
     if (name.trim().length > 0) {
       providerNames.add(name.trim());

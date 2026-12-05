@@ -116,7 +116,7 @@ export function PreviewPanel({ task, previewConfig, mainPreview }: PreviewPanelP
     setPinnedToBottom(true);
 
     const url = client.previewLogsUrl(task.id);
-    const source: EventSourceLike = (createEventSource ?? ((u) => new EventSource(u)))(url);
+    const source: EventSourceLike = (createEventSource ?? ((u) => new EventSource(u, { withCredentials: true })))(url);
     let closedByEnd = false;
     let hadError = false;
 

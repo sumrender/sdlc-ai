@@ -389,6 +389,82 @@ export type ArtifactStoreFactoryConfig =
   | { kind: "fs"; dir: string }
   | { kind: "s3"; bucket: string; region?: string; prefix?: string };
 
+const ORG_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Organization-scoped wrapper around an `ArtifactStore` that enforces tenant key
+ * isolation under `orgs/<orgId>/` and blocks cross-tenant or traversal keys.
+ */
+export class TenantArtifactStore implements ArtifactStore {
+  readonly orgId: string;
+  private readonly inner: ArtifactStore;
+  private readonly orgPrefix: string;
+
+  constructor(inner: ArtifactStore, orgId: string) {
+    if (!ORG_UUID_RE.test(orgId)) {
+      throw new HttpError(400, "Invalid organization ID");
+    }
+    this.inner = inner;
+    this.orgId = orgId;
+    this.orgPrefix = `orgs/${orgId}`;
+  }
+
+  static forOrg(inner: ArtifactStore, orgId: string): TenantArtifactStore {
+    return new TenantArtifactStore(inner, orgId);
+  }
+
+  private scopeKey(rawKey: string, allowTrailingSlash: boolean): string {
+    const clean = validateAndNormalizeKey(rawKey, allowTrailingSlash);
+    const segments = clean.split("/");
+    if (segments.some((seg) => seg === META_DIR || seg === TMP_DIR)) {
+      throw new HttpError(403, `Reserved artifact key segment in "${rawKey}"`);
+    }
+
+    if (clean === "orgs") {
+      throw new HttpError(403, "Cross-tenant artifact access forbidden");
+    }
+
+    const suffix = allowTrailingSlash && rawKey.endsWith("/") ? "/" : "";
+    if (clean.startsWith("orgs/")) {
+      if (clean === this.orgPrefix) {
+        if (!allowTrailingSlash) {
+          throw new HttpError(403, "Invalid tenant artifact key");
+        }
+        return `${clean}${suffix}`;
+      }
+      if (!clean.startsWith(`${this.orgPrefix}/`)) {
+        throw new HttpError(403, "Cross-tenant artifact access forbidden");
+      }
+      return `${clean}${suffix}`;
+    }
+
+    return `${this.orgPrefix}/${clean}${suffix}`;
+  }
+
+  async put(
+    key: string,
+    body: Buffer | Uint8Array | string,
+    contentType: string,
+  ): Promise<PutArtifactResult> {
+    const tenantKey = this.scopeKey(key, false);
+    const res = await this.inner.put(tenantKey, body, contentType);
+    return {
+      ...res,
+      storageKey: tenantKey,
+    };
+  }
+
+  async getStream(key: string): Promise<GetArtifactStreamResult> {
+    const tenantKey = this.scopeKey(key, false);
+    return this.inner.getStream(tenantKey);
+  }
+
+  async deletePrefix(prefix: string): Promise<void> {
+    const tenantPrefix = this.scopeKey(prefix, true);
+    return this.inner.deletePrefix(tenantPrefix);
+  }
+}
+
 export function createArtifactStore(config: ArtifactStoreFactoryConfig): ArtifactStore {
   if (config.kind === "s3") {
     return new S3ArtifactStore({

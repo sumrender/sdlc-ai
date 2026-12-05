@@ -350,4 +350,51 @@ describe("opencode-models integration", () => {
     assert.equal(computeCostUsd({ inputTokens: 1000, outputTokens: 500 }, pricing, "free"), 0);
     assert.equal(computeCostUsd({ inputTokens: 1000, outputTokens: 500 }, pricing, "go"), null);
   });
+
+  it("blocks SSRF custom goBaseUrl/zenBaseUrl cleanly with a warning without calling fetch", async () => {
+    let fetchCalls = 0;
+    const result = await listAvailableOpenCodeModels({
+      fakes: false,
+      goBaseUrl: "http://169.254.169.254/latest/meta-data",
+      zenBaseUrl: "https://internal.example.com/v1",
+      apiKey: "oc_sk_secret",
+      defaultModels: DEFAULTS,
+      lookupFn: async () => [{ address: "10.0.0.5", family: 4 }],
+      fetch: async () => {
+        fetchCalls += 1;
+        throw new Error("should not fetch unsafe baseUrl");
+      },
+    });
+
+    assert.equal(fetchCalls, 0);
+    assert.equal(result.source, "fallback");
+    assert.match(result.warning ?? "", /forbidden/i);
+  });
+
+  it("H2: passes redirect: 'error' to fetch and rejects simulated 302 redirects cleanly without leaking API key", async () => {
+    const seenRedirects: Array<RequestRedirect | undefined> = [];
+    const result = await listAvailableOpenCodeModels({
+      fakes: false,
+      goBaseUrl: "https://models.example.com/go/v1",
+      zenBaseUrl: "https://models.example.com/zen/v1",
+      apiKey: "oc_sk_redirect_secret",
+      defaultModels: DEFAULTS,
+      lookupFn: async () => [{ address: "93.184.216.34", family: 4 }],
+      fetch: async (_input, init) => {
+        seenRedirects.push(init?.redirect);
+        if (init?.redirect === "error") {
+          throw new TypeError("redirect mode is set to error (302 to http://169.254.169.254/)");
+        }
+        return new Response(null, {
+          status: 302,
+          headers: { Location: "http://169.254.169.254/latest/meta-data" },
+        });
+      },
+    });
+
+    assert.deepEqual(seenRedirects, ["error", "error"]);
+    assert.equal(result.source, "fallback");
+    assert.match(result.warning ?? "", /redirect/i);
+    assert.equal((result.warning ?? "").includes("oc_sk_redirect_secret"), false);
+  });
 });

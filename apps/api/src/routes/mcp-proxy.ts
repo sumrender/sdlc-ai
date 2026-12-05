@@ -9,6 +9,12 @@ import {
   type StageKind,
 } from "@sdlc-ai/shared";
 import { HttpError } from "../errors.js";
+import {
+  assertSafeOutboundUrl,
+  assertSafeOutboundUrlLiteral,
+  type OutboundDnsLookupFn,
+  type OutboundUrlOptions,
+} from "../security/outbound-url.js";
 
 export interface ResolvedMcpServer {
   id: string;
@@ -22,33 +28,15 @@ export interface ResolvedMcpServer {
   enabled: boolean;
 }
 
-const BLOCKED_METADATA_HOSTS = new Set([
-  "169.254.169.254",
-  "169.254.170.2",
-  "fd00:ec2::254",
-  "[fd00:ec2::254]",
-  "metadata.google.internal",
-  "metadata.goog",
-]);
-
 export function assertSafeMcpUpstreamUrl(rawUrl: string): URL {
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl);
-  } catch {
-    throw new HttpError(400, "Invalid MCP server URL");
-  }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new HttpError(400, "MCP server URL must use http or https");
-  }
-  if (parsed.username || parsed.password) {
-    throw new HttpError(400, "MCP server URL must not contain embedded credentials");
-  }
-  const hostname = parsed.hostname.toLowerCase();
-  if (BLOCKED_METADATA_HOSTS.has(hostname)) {
-    throw new HttpError(403, `MCP upstream host "${hostname}" is forbidden`);
-  }
-  return parsed;
+  return assertSafeOutboundUrlLiteral(rawUrl);
+}
+
+export async function assertSafeMcpUpstreamAddress(
+  rawUrl: string,
+  options?: OutboundUrlOptions,
+): Promise<URL> {
+  return assertSafeOutboundUrl(rawUrl, options);
 }
 
 function extractSecretName(ref: string): string {
@@ -341,6 +329,7 @@ export async function probeMcpServer(
   server: ResolvedMcpServer,
   fetchFn: typeof fetch = fetch,
   timeoutMs = 10_000,
+  lookupFn?: OutboundDnsLookupFn,
 ): Promise<McpServerTestResult> {
   const startedAt = Date.now();
   const baseHeaders: Record<string, string> = {
@@ -350,6 +339,8 @@ export async function probeMcpServer(
   };
 
   try {
+    await assertSafeMcpUpstreamAddress(server.url, lookupFn ? { lookupFn } : undefined);
+
     const initController = new AbortController();
     const initTimer = setTimeout(() => initController.abort(), timeoutMs);
     let initRes: Response;

@@ -643,10 +643,23 @@ export class GitHubVcsProvider implements VcsProvider {
     try {
       const octokit = this.client(token);
       await octokit.rest.repos.get({ owner: input.owner, repo: input.repo });
-      const userRes = await octokit.rest.users.getAuthenticated().catch(() => null);
+      let login = "github-token";
+      try {
+        const userRes = await octokit.rest.users.getAuthenticated();
+        login = userRes.data.login;
+      } catch (userErr) {
+        const status =
+          typeof userErr === "object" && userErr !== null
+            ? (userErr as { status?: unknown }).status
+            : undefined;
+        const message = userErr instanceof Error ? userErr.message : String(userErr);
+        if (status === 403 || message.includes("Resource not accessible by integration")) {
+          login = "github-app[bot]";
+        }
+      }
       return {
         ok: true,
-        login: userRes?.data.login ?? "github-token",
+        login,
       };
     } catch (err) {
       return {

@@ -25,13 +25,30 @@ export function isValidPreviewHostSlug(slug: string, hostPrefix: string): boolea
   return cleanPrefix.length + cleanSlug.length <= MAX_DNS_LABEL_LENGTH;
 }
 
-const PreviewTokenClaimsSchema = z.object({
-  kind: z.enum(["ticket", "session"]),
+export const PreviewTicketClaimsSchema = z.object({
+  kind: z.literal("ticket"),
+  orgId: z.string().min(1),
   previewId: z.string().min(1),
   slug: z.string().min(1).max(MAX_DNS_LABEL_LENGTH).regex(PREVIEW_HOST_SLUG_RE),
   taskId: z.string().min(1),
   exp: z.number().int().positive(),
 });
+export type PreviewTicketClaims = z.infer<typeof PreviewTicketClaimsSchema>;
+
+export const PreviewCookieClaimsSchema = z.object({
+  kind: z.literal("session"),
+  orgId: z.string().min(1),
+  previewId: z.string().min(1),
+  slug: z.string().min(1).max(MAX_DNS_LABEL_LENGTH).regex(PREVIEW_HOST_SLUG_RE),
+  taskId: z.string().min(1),
+  exp: z.number().int().positive(),
+});
+export type PreviewCookieClaims = z.infer<typeof PreviewCookieClaimsSchema>;
+
+const PreviewTokenClaimsSchema = z.discriminatedUnion("kind", [
+  PreviewTicketClaimsSchema,
+  PreviewCookieClaimsSchema,
+]);
 
 export type PreviewTokenClaims = z.infer<typeof PreviewTokenClaimsSchema>;
 
@@ -96,11 +113,12 @@ function verifyClaims(
 
 export function signPreviewTicket(
   signingKey: Buffer,
-  input: { previewId: string; slug: string; taskId: string; ttlSec?: number; nowMs?: number },
+  input: { orgId: string; previewId: string; slug: string; taskId: string; ttlSec?: number; nowMs?: number },
 ): string {
   const nowSec = Math.floor((input.nowMs ?? Date.now()) / 1000);
   return signClaims(signingKey, {
     kind: "ticket",
+    orgId: input.orgId,
     previewId: input.previewId,
     slug: input.slug,
     taskId: input.taskId,
@@ -118,10 +136,11 @@ export function verifyPreviewTicket(
 
 export function signPreviewCookie(
   signingKey: Buffer,
-  input: { previewId: string; slug: string; taskId: string; expSec: number },
+  input: { orgId: string; previewId: string; slug: string; taskId: string; expSec: number },
 ): string {
   return signClaims(signingKey, {
     kind: "session",
+    orgId: input.orgId,
     previewId: input.previewId,
     slug: input.slug,
     taskId: input.taskId,

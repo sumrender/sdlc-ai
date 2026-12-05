@@ -4,10 +4,24 @@ A multi-project control plane: a human hands a software task for a configured Pr
 
 ## Language
 
+### Tenancy & Access
+
+**Organization**:
+The multi-tenant security and billing boundary (`organizations`, `org_id`, `slug`). Owns Projects, Tasks, Members (`owner`, `admin`, `member`), Invitations, GitHub App Installations, MCP API Tokens, an envelope-encrypted Secret Vault, a per-org concurrency cap (`maxConcurrentTasks`), an Amazon EFS Access Point (`/orgs/<orgId>`), and an S3 Artifact prefix (`orgs/<orgId>/`). Every user gets a personal Organization on first GitHub sign-in and may belong to or switch between multiple Organizations.
+_Avoid_: workspace (Workspace is reserved strictly for Sandbox git checkouts), tenant (in UI copy), team
+
+**Secret Vault**:
+Per-Organization and per-Project AES-256-GCM envelope-encrypted storage (`org_secrets` and `project_secrets`). Each Organization owns a random 256-bit Data Encryption Key (`organizations.encrypted_dek`) wrapped by a `KekProvider` (AWS KMS in production, HKDF-derived local KEK in dev). Secrets are write-only (only masked hints are returned to the UI), bound via AES-GCM AAD (`v1:<orgId>:<scope>:<name>`), and resolved with project-overrides-org precedence inside the control plane before injection into Sandbox `.env` files or outbound LLM/MCP proxies.
+_Avoid_: env vars (host config is `.env`; tenant credentials live in the Secret Vault)
+
+**GitHub App Installation**:
+An Organization-scoped link to an installed GitHub App (`github_installations`), verified against GitHub's `/user/installations` endpoint to prevent installation hijacking and enforced unique across Organizations. Projects attached to an Installation authenticate git operations, PRs, and workflow queries using short-lived installation access tokens without requiring a personal access token.
+_Avoid_: OAuth app (GitHub OAuth identifies Users at sign-in; GitHub App Installations authorize repository access for an Organization)
+
 ### Work
 
 **Project**:
-A configured target repository (`slug`, GitHub owner/repo, default branch, manifest, deploy targets, and lifecycle `archivedAt`) managed by the control plane. One control-plane instance operates across multiple Projects stored in PostgreSQL and managed via the UI.
+A configured target repository (`slug`, GitHub owner/repo, default branch, optional GitHub App Installation, manifest, deploy targets, and lifecycle `archivedAt`) scoped to an Organization (`org_id`). Project `slug` is unique within an Organization rather than globally.
 _Avoid_: repo (when meaning the Project), workspace
 
 **Task**:

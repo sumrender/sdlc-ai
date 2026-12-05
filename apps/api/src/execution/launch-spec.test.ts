@@ -6,6 +6,7 @@ import { prepareLaunchSpec } from "./launch-spec.js";
 
 function makeRequest(overrides: Partial<LaunchRunRequest> = {}): LaunchRunRequest {
   return {
+    orgId: "11111111-1111-4111-8111-111111111111",
     runId: "run-1",
     taskId: "task-1",
     projectId: "project-1",
@@ -63,6 +64,7 @@ describe("prepareLaunchSpec", () => {
   });
 
   it("rejects invalid identifiers and images", () => {
+    assert.throws(() => prepareLaunchSpec(makeRequest({ orgId: "bad:org" })), SandboxError);
     assert.throws(() => prepareLaunchSpec(makeRequest({ runId: "-bad" })), SandboxError);
     assert.throws(() => prepareLaunchSpec(makeRequest({ projectSlug: "bad/slug" })), SandboxError);
     assert.throws(() => prepareLaunchSpec(makeRequest({ image: "-rm" })), SandboxError);

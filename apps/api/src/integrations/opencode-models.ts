@@ -10,6 +10,7 @@ import {
   type PricingTier,
 } from "@sdlc-ai/shared";
 import { z } from "zod";
+import { assertSafeOutboundUrl, type OutboundDnsLookupFn } from "../security/outbound-url.js";
 
 export const DEFAULT_OPENCODE_GO_BASE_URL = "https://opencode.ai/zen/go/v1";
 export const DEFAULT_OPENCODE_BASE_URL = "https://opencode.ai/zen/v1";
@@ -295,6 +296,7 @@ async function fetchProviderCatalog(
   baseUrl: string,
   apiKey: string,
   fetchImpl: typeof globalThis.fetch,
+  lookupFn?: OutboundDnsLookupFn,
 ): Promise<CatalogFetchOutcome> {
   if (!apiKey) {
     return { ok: false, warning: `${label} API key is not configured.` };
@@ -302,12 +304,19 @@ async function fetchProviderCatalog(
 
   const endpoint = `${baseUrl}/models`;
   try {
+    const isCustomBaseUrl =
+      baseUrl !== DEFAULT_OPENCODE_GO_BASE_URL && baseUrl !== DEFAULT_OPENCODE_BASE_URL;
+    if (isCustomBaseUrl) {
+      await assertSafeOutboundUrl(endpoint, lookupFn ? { lookupFn } : undefined);
+    }
+
     const res = await fetchImpl(endpoint, {
       method: "GET",
       headers: {
         Authorization: `Bearer ${apiKey}`,
         Accept: "application/json",
       },
+      redirect: "error",
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
 
@@ -351,6 +360,7 @@ export interface ListAvailableModelsOptions {
   };
   refresh?: boolean;
   fetch?: typeof globalThis.fetch;
+  lookupFn?: OutboundDnsLookupFn;
   now?: () => number;
 }
 
@@ -423,8 +433,8 @@ export async function listAvailableOpenCodeModels(
 
   const fetchImpl = options.fetch ?? globalThis.fetch;
   const [goSettled, zenSettled] = await Promise.allSettled([
-    fetchProviderCatalog("OpenCode Go", "opencode-go", cleanGoBaseUrl, goKey, fetchImpl),
-    fetchProviderCatalog("OpenCode Zen", "opencode", cleanZenBaseUrl, zenKey, fetchImpl),
+    fetchProviderCatalog("OpenCode Go", "opencode-go", cleanGoBaseUrl, goKey, fetchImpl, options.lookupFn),
+    fetchProviderCatalog("OpenCode Zen", "opencode", cleanZenBaseUrl, zenKey, fetchImpl, options.lookupFn),
   ]);
 
   const allModels: AvailableModel[] = [];

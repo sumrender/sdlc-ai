@@ -21,16 +21,22 @@ export class GitHubActionsDeployProvider implements DeployProvider {
   ): Promise<DeployPollResult> {
     const fetchFn = context.fetch ?? fetch;
     const publicUrl = target.config.url ?? target.config.publicUrl ?? null;
+    const secretsForRedaction = context.vcsToken
+      ? { ...context.secrets, __vcsToken: context.vcsToken }
+      : context.secrets;
 
     let token: string | null;
     try {
-      token = resolveConfigString(target.config, "token", context.secrets, ["GITHUB_TOKEN"]);
+      token =
+        resolveConfigString(target.config, "token", context.secrets, ["GITHUB_TOKEN"]) ??
+        context.vcsToken?.trim() ??
+        null;
     } catch (err) {
       return {
         status: "FAILED",
         url: publicUrl,
         providerRef: null,
-        error: safeSecretError(err, context.secrets),
+        error: safeSecretError(err, secretsForRedaction),
       };
     }
 
@@ -104,7 +110,7 @@ export class GitHubActionsDeployProvider implements DeployProvider {
         status: "PENDING",
         url: publicUrl,
         providerRef: null,
-        error: safeSecretError(err, context.secrets),
+        error: safeSecretError(err, secretsForRedaction),
       };
     }
   }

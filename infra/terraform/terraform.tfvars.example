@@ -33,3 +33,15 @@ opencode_api_key  = ""
 anthropic_api_key = ""
 openai_api_key    = ""
 gemini_api_key    = ""
+
+# Authentication & Multi-Tenancy
+auth_mode                   = "required"
+allow_platform_llm_fallback = false
+
+# Optional GitHub OAuth & GitHub App credentials (blank = SSM parameter not created).
+github_oauth_client_id     = ""
+github_oauth_client_secret = ""
+github_app_id              = ""
+github_app_slug            = ""
+github_app_private_key     = ""
+github_app_webhook_secret  = ""

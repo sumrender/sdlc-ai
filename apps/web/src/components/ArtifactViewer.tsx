@@ -50,7 +50,7 @@ export function ArtifactViewer({ taskId, artifact, onClose }: ArtifactViewerProp
             ) : artifact.type === "VIDEO" && url ? (
               <video src={url} controls className="mx-auto max-h-[65vh]" />
             ) : artifact.type === "REPORT" && isHtml(artifact) && frameUrl ? (
-              <iframe src={frameUrl} title={artifact.name} className="h-[65vh] w-full bg-white" sandbox="allow-scripts allow-same-origin" />
+              <iframe src={frameUrl} title={artifact.name} className="h-[65vh] w-full bg-white" sandbox="allow-scripts" />
             ) : (
               <p className="p-6 text-sm text-muted-foreground">This Artifact has no inline preview. Download it to inspect.</p>
             )}

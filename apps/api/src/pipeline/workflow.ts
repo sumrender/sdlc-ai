@@ -55,6 +55,7 @@ import {
   artifacts,
   deployments,
   events,
+  organizations,
   projects,
   questions,
   reviews,
@@ -63,10 +64,14 @@ import {
   testRuns,
   type AgentRunCommandRow,
   type AgentRunRow,
+  type ApprovalRow,
+  type QuestionRow,
   type ReviewRow,
   type TaskRow,
   type TestRunRow,
 } from "../db/schema.js";
+import type { DbExecutor } from "../db/tenant.js";
+import { TenantArtifactStore } from "../artifacts/store.js";
 import { env } from "../env.js";
 import { HttpError, errorMessage } from "../errors.js";
 import { mintRunTokenForStage } from "../execution/run-tokens.js";
@@ -278,6 +283,7 @@ export class WorkflowService {
   readonly preview: PreviewService;
   private readonly chains = new Map<string, Promise<void>>();
   private readonly activeRunSpecs = new Map<string, RunSpec>();
+  private readonly runOrgIds = new Map<string, string>();
   private readonly logBuffers = new Map<string, { chunks: string[]; bytes: number }>();
   private readonly missingOrExitedSince = new Map<string, number>();
   private adoptedTaskIds = new Set<string>();
@@ -296,7 +302,7 @@ export class WorkflowService {
     this.controlPlanePublicUrl = (options.controlPlanePublicUrl ?? env.CONTROL_PLANE_URL).replace(/\/+$/, "");
     this.sandboxManager = new TaskSandboxManager(
       {
-        db: deps.db,
+        dbScope: deps.dbScope,
         executionPlane: deps.executionPlane,
         bus: deps.bus,
         registry: deps.registry,
@@ -340,10 +346,18 @@ export class WorkflowService {
     for (const [runId, spec] of this.activeRunSpecs.entries()) {
       if (spec.taskId === taskId) {
         this.activeRunSpecs.delete(runId);
+        this.runOrgIds.delete(runId);
         this.logBuffers.delete(runId);
         this.missingOrExitedSince.delete(runId);
       }
     }
+  }
+
+  private async resolveOrgIdForProject(projectId: string): Promise<string | null> {
+    const [row] = await this.deps.dbScope.system().query((tx) =>
+      tx.select({ orgId: projects.orgId }).from(projects).where(eq(projects.id, projectId)).limit(1),
+    );
+    return row?.orgId ?? null;
   }
 
   // ---- Internal Router Callbacks ------------------------------------------
@@ -353,21 +367,24 @@ export class WorkflowService {
     if (cached) return cached;
     if (!isUuid(runId)) return null;
 
-    const [agentRun] = await this.deps.db
-      .select()
-      .from(agentRuns)
-      .where(eq(agentRuns.id, runId))
-      .limit(1);
+    const [agentRun] = await this.deps.dbScope.system().query((tx) =>
+      tx.select().from(agentRuns).where(eq(agentRuns.id, runId)).limit(1),
+    );
 
     if (agentRun) {
-      const task = await this.deps.db
-        .select()
-        .from(tasks)
-        .where(eq(tasks.id, agentRun.taskId))
-        .limit(1)
-        .then((r) => r[0]);
+      const orgId = agentRun.orgId;
+      const task = await this.deps.dbScope
+        .forOrg(orgId)
+        .query((tx) =>
+          tx
+            .select()
+            .from(tasks)
+            .where(and(eq(tasks.orgId, orgId), eq(tasks.id, agentRun.taskId)))
+            .limit(1)
+            .then((r) => r[0]),
+        );
       if (!task) return null;
-      const runtime = await this.deps.registry.forProject(task.projectId);
+      const runtime = await this.deps.registry.forProject(orgId, task.projectId);
       const config = parseSnapshotConfig(task.configSnapshot) ?? runtime.config;
       const stage = config.pipeline.find((s) => s.id === agentRun.stageId);
       if (!stage) return null;
@@ -387,27 +404,31 @@ export class WorkflowService {
         verifyComponentId: agentRun.componentId,
         model: agentRun.model,
       });
+      this.runOrgIds.set(runId, orgId);
       if (isActiveRun(agentRun.status)) {
         this.activeRunSpecs.set(runId, spec);
       }
       return spec;
     }
 
-    const [testRun] = await this.deps.db
-      .select()
-      .from(testRuns)
-      .where(eq(testRuns.id, runId))
-      .limit(1);
+    const [testRun] = await this.deps.dbScope.system().query((tx) =>
+      tx.select().from(testRuns).where(eq(testRuns.id, runId)).limit(1),
+    );
     if (!testRun) return null;
 
-    const task = await this.deps.db
-      .select()
-      .from(tasks)
-      .where(eq(tasks.id, testRun.taskId))
-      .limit(1)
-      .then((r) => r[0]);
+    const orgId = testRun.orgId;
+    const task = await this.deps.dbScope
+      .forOrg(orgId)
+      .query((tx) =>
+        tx
+          .select()
+          .from(tasks)
+          .where(and(eq(tasks.orgId, orgId), eq(tasks.id, testRun.taskId)))
+          .limit(1)
+          .then((r) => r[0]),
+      );
     if (!task) return null;
-    const runtime = await this.deps.registry.forProject(task.projectId);
+    const runtime = await this.deps.registry.forProject(orgId, task.projectId);
     const config = parseSnapshotConfig(task.configSnapshot) ?? runtime.config;
     const stage = config.pipeline.find((s) => s.id === testRun.stageId);
     if (!stage) return null;
@@ -427,24 +448,27 @@ export class WorkflowService {
       verifyComponentId: testRun.componentId,
       model: null,
     });
+    this.runOrgIds.set(runId, orgId);
     if (isActiveRun(testRun.status)) {
       this.activeRunSpecs.set(runId, spec);
     }
     return spec;
   }
 
-  async getSecretsForRun(projectId: string, _runId: string): Promise<readonly string[]> {
-    const runtime = await this.deps.registry.forProject(projectId);
+  async getSecretsForRun(orgId: string, projectId: string, _runId: string): Promise<readonly string[]> {
+    const runtime = await this.deps.registry.forProject(orgId, projectId);
     return Object.values(runtime.secrets);
   }
 
   async onWorkerLogs(runId: string, batch: WorkerLogBatch): Promise<void> {
     const spec = await this.getRunSpec(runId);
     if (!spec) return;
+    const orgId = this.runOrgIds.get(runId) ?? (await this.resolveOrgIdForProject(spec.projectId));
+    if (!orgId) return;
     const isTestRun = spec.runKind === "VERIFY" || spec.runKind === "COMMAND_GATE";
     const ref = isTestRun ? { testRunId: runId } : { agentRunId: runId };
 
-    const runtime = await this.deps.registry.forProject(spec.projectId).catch(() => null);
+    const runtime = await this.deps.registry.forProject(orgId, spec.projectId).catch(() => null);
     const secretValues = runtime ? Object.values(runtime.secrets) : [];
     const shouldBuffer = this.activeRunSpecs.has(runId);
 
@@ -456,7 +480,7 @@ export class WorkflowService {
 
     for (const entry of batch.entries) {
       const safeLine = redactSecrets(entry.line, secretValues);
-      this.deps.bus.output(spec.taskId, ref, safeLine, spec.projectId);
+      this.deps.bus.output(spec.taskId, ref, safeLine, { orgId, projectId: spec.projectId });
       if (buf) {
         const formatted = `${entry.at} [${entry.stream}] ${safeLine}\n`;
         if (buf.bytes + formatted.length <= MAX_BUFFERED_LOG_BYTES) {
@@ -468,32 +492,56 @@ export class WorkflowService {
   }
 
   async recordArtifact(input: RecordArtifactInput): Promise<void> {
-    const [agentRun] = await this.deps.db
-      .select({ id: agentRuns.id })
-      .from(agentRuns)
-      .where(eq(agentRuns.id, input.runId))
-      .limit(1);
-    const agentRunId = agentRun ? input.runId : null;
-    const testRunId = agentRun ? null : input.runId;
-
-    await this.deps.db.insert(artifacts).values({
-      taskId: input.taskId,
-      stageId: input.stageId,
-      agentRunId,
-      testRunId,
-      type: input.type,
-      name: input.name,
-      storageKey: input.storageKey,
-      contentType: input.contentType,
-      sizeBytes: input.sizeBytes,
+    const resolved = await this.deps.dbScope.system().query(async (tx) => {
+      const [agentRun] = await tx
+        .select({ id: agentRuns.id, orgId: agentRuns.orgId })
+        .from(agentRuns)
+        .where(eq(agentRuns.id, input.runId))
+        .limit(1);
+      if (agentRun) {
+        return { orgId: agentRun.orgId, isAgent: true };
+      }
+      const [testRun] = await tx
+        .select({ orgId: testRuns.orgId })
+        .from(testRuns)
+        .where(eq(testRuns.id, input.runId))
+        .limit(1);
+      if (testRun) {
+        return { orgId: testRun.orgId, isAgent: false };
+      }
+      const [task] = await tx
+        .select({ orgId: tasks.orgId })
+        .from(tasks)
+        .where(eq(tasks.id, input.taskId))
+        .limit(1);
+      return task ? { orgId: task.orgId, isAgent: false } : null;
     });
+    if (!resolved) return;
+
+    const agentRunId = resolved.isAgent ? input.runId : null;
+    const testRunId = resolved.isAgent ? null : input.runId;
+
+    await this.deps.dbScope.forOrg(resolved.orgId).query((tx) =>
+      tx.insert(artifacts).values({
+        orgId: resolved.orgId,
+        taskId: input.taskId,
+        stageId: input.stageId,
+        agentRunId,
+        testRunId,
+        type: input.type,
+        name: input.name,
+        storageKey: input.storageKey,
+        contentType: input.contentType,
+        sizeBytes: input.sizeBytes,
+      }),
+    );
   }
 
   async onWorkerComplete(runId: string, payload: WorkerCompletePayload): Promise<void> {
     if (!isUuid(runId)) return;
 
     // 1. Determine whether this runId belongs to agentRuns or testRuns and claim atomically.
-    const claimed = await this.deps.db.transaction(async (tx) => {
+    const claimed = await this.deps.dbScope.system().transaction(async (tx) => {
       const now = new Date();
       const [existingAgent] = await tx
         .select()
@@ -577,6 +625,7 @@ export class WorkflowService {
             const [revRow] = await tx
               .insert(reviews)
               .values({
+                orgId: agentClaimed.orgId,
                 taskId: agentClaimed.taskId,
                 stageId: agentClaimed.stageId,
                 stageVisit: agentClaimed.stageVisit,
@@ -619,34 +668,42 @@ export class WorkflowService {
     const specProjectId = this.activeRunSpecs.get(runId)?.projectId;
     this.missingOrExitedSince.delete(runId);
     this.activeRunSpecs.delete(runId);
+    this.runOrgIds.delete(runId);
 
     if (!claimed) {
       // Run was already settled (duplicate callback, reconciler, or CANCELLED by stop).
       // Flush any buffered logs safely if present, without modifying run status or advancing the task.
       if (this.logBuffers.has(runId)) {
-        const [cancelledAgent] = await this.deps.db
-          .select({ taskId: agentRuns.taskId, stageId: agentRuns.stageId })
-          .from(agentRuns)
-          .where(eq(agentRuns.id, runId))
-          .limit(1);
-        if (cancelledAgent) {
-          await this.flushLogBufferArtifact(cancelledAgent.taskId, cancelledAgent.stageId, runId, true).catch(() => undefined);
-        } else {
-          const [cancelledTest] = await this.deps.db
-            .select({ taskId: testRuns.taskId, stageId: testRuns.stageId })
+        const cancelled = await this.deps.dbScope.system().query(async (tx) => {
+          const [cancelledAgent] = await tx
+            .select({ orgId: agentRuns.orgId, taskId: agentRuns.taskId, stageId: agentRuns.stageId })
+            .from(agentRuns)
+            .where(eq(agentRuns.id, runId))
+            .limit(1);
+          if (cancelledAgent) return { ...cancelledAgent, isAgent: true };
+          const [cancelledTest] = await tx
+            .select({ orgId: testRuns.orgId, taskId: testRuns.taskId, stageId: testRuns.stageId })
             .from(testRuns)
             .where(eq(testRuns.id, runId))
             .limit(1);
-          if (cancelledTest) {
-            await this.flushLogBufferArtifact(cancelledTest.taskId, cancelledTest.stageId, runId, false).catch(() => undefined);
-          } else {
-            this.logBuffers.delete(runId);
-          }
+          return cancelledTest ? { ...cancelledTest, isAgent: false } : null;
+        });
+        if (cancelled) {
+          await this.flushLogBufferArtifact(
+            cancelled.orgId,
+            cancelled.taskId,
+            cancelled.stageId,
+            runId,
+            cancelled.isAgent,
+          ).catch(() => undefined);
+        } else {
+          this.logBuffers.delete(runId);
         }
       }
       return;
     }
 
+    const orgId = claimed.row.orgId;
     const taskId = claimed.row.taskId;
     const execRef = claimed.row.executionRef;
     if (claimed.row.sandboxId) {
@@ -665,6 +722,7 @@ export class WorkflowService {
     }
 
     await this.flushLogBufferArtifact(
+      orgId,
       taskId,
       claimed.row.stageId,
       runId,
@@ -681,17 +739,26 @@ export class WorkflowService {
         reconciled.cacheWriteTokens > 0 ||
         reconciled.costUsd !== null
       ) {
-        this.deps.bus.usage(taskId, runId, reconciled, specProjectId);
+        this.deps.bus.usage(
+          taskId,
+          runId,
+          reconciled,
+          specProjectId ? { orgId, projectId: specProjectId } : { orgId },
+        );
       }
     }
 
     await this.withTaskChain(taskId, async () => {
-      const task = await this.deps.db
-        .select()
-        .from(tasks)
-        .where(eq(tasks.id, taskId))
-        .limit(1)
-        .then((r) => r[0]);
+      const task = await this.deps.dbScope
+        .forOrg(orgId)
+        .query((tx) =>
+          tx
+            .select()
+            .from(tasks)
+            .where(and(eq(tasks.orgId, orgId), eq(tasks.id, taskId)))
+            .limit(1)
+            .then((r) => r[0]),
+        );
       if (!task || task.status === "FAILED" || task.status === "COMPLETED") {
         return;
       }
@@ -699,16 +766,18 @@ export class WorkflowService {
         return;
       }
 
-      const runtime = await this.deps.registry.forProject(task.projectId);
+      const runtime = await this.deps.registry.forProject(orgId, task.projectId);
       const config = parseSnapshotConfig(task.configSnapshot) ?? runtime.config;
       const stage = config.pipeline.find((s) => s.id === task.stageId);
       if (!stage) {
-        await failTask(
-          task.id,
-          `Stage "${task.stageId}" missing from configSnapshot`,
-          this.deps.db,
-          this.deps.bus,
-          { stageId: task.stageId, stageVisit: task.stageVisit },
+        await this.deps.dbScope.forOrg(orgId).query((tx) =>
+          failTask(
+            task.id,
+            `Stage "${task.stageId}" missing from configSnapshot`,
+            tx,
+            this.deps.bus,
+            { stageId: task.stageId, stageVisit: task.stageVisit },
+          ),
         );
         return;
       }
@@ -722,6 +791,7 @@ export class WorkflowService {
   }
 
   private async flushLogBufferArtifact(
+    orgId: string,
     taskId: string,
     stageId: string,
     runId: string,
@@ -731,32 +801,42 @@ export class WorkflowService {
     this.logBuffers.delete(runId);
     if (!buf || buf.chunks.length === 0) return;
 
-    const existing = await this.deps.db
-      .select({ id: artifacts.id })
-      .from(artifacts)
-      .where(
-        and(
-          eq(artifacts.taskId, taskId),
-          eq(artifacts.type, "LOG"),
-          isAgent ? eq(artifacts.agentRunId, runId) : eq(artifacts.testRunId, runId),
-        ),
-      )
-      .limit(1);
+    const orgDb = this.deps.dbScope.forOrg(orgId);
+    const existing = await orgDb.query((tx) =>
+      tx
+        .select({ id: artifacts.id })
+        .from(artifacts)
+        .where(
+          and(
+            eq(artifacts.taskId, taskId),
+            eq(artifacts.type, "LOG"),
+            isAgent ? eq(artifacts.agentRunId, runId) : eq(artifacts.testRunId, runId),
+          ),
+        )
+        .limit(1),
+    );
     if (existing.length > 0) return;
 
     const key = `tasks/${taskId}/runs/${runId}/run.log`;
-    const stored = await this.deps.artifacts.put(key, buf.chunks.join(""), "text/plain; charset=utf-8");
-    await this.deps.db.insert(artifacts).values({
-      taskId,
-      stageId,
-      agentRunId: isAgent ? runId : null,
-      testRunId: isAgent ? null : runId,
-      type: "LOG",
-      name: "run.log",
-      storageKey: stored.storageKey,
-      contentType: stored.contentType,
-      sizeBytes: stored.sizeBytes,
-    });
+    const stored = await TenantArtifactStore.forOrg(this.deps.artifacts, orgId).put(
+      key,
+      buf.chunks.join(""),
+      "text/plain; charset=utf-8",
+    );
+    await orgDb.query((tx) =>
+      tx.insert(artifacts).values({
+        orgId,
+        taskId,
+        stageId,
+        agentRunId: isAgent ? runId : null,
+        testRunId: isAgent ? null : runId,
+        type: "LOG",
+        name: "run.log",
+        storageKey: stored.storageKey,
+        contentType: stored.contentType,
+        sizeBytes: stored.sizeBytes,
+      }),
+    );
   }
 
   // ---- Stage Completion Handlers ------------------------------------------
@@ -770,6 +850,9 @@ export class WorkflowService {
     payload: WorkerCompletePayload,
     createdReview: ReviewRow | null,
   ): Promise<void> {
+    const orgId = task.orgId;
+    const orgDb = this.deps.dbScope.forOrg(orgId);
+    const scope = { orgId, projectId: task.projectId };
     const runKind = RunKindSchema.parse(run.agent);
 
     if (runKind === "REVIEWER") {
@@ -782,7 +865,7 @@ export class WorkflowService {
           reviewerId: run.reviewerId,
           status: payload.status,
         },
-        task.projectId,
+        scope,
       );
 
       if (createdReview) {
@@ -795,7 +878,7 @@ export class WorkflowService {
             verdict: createdReview.verdict,
             findingCount: createdReview.findings.length,
           },
-          task.projectId,
+          scope,
         );
       }
 
@@ -808,14 +891,16 @@ export class WorkflowService {
         task.id,
         "AGENT_RUN_FAILED",
         { agentRunId: run.id, agent: runKind, status: payload.status, error: payload.error },
-        task.projectId,
+        scope,
       );
-      await failTask(
-        task.id,
-        payload.error ?? `${runKind} ${payload.status}`,
-        this.deps.db,
-        this.deps.bus,
-        { stageId: stage.id, stageVisit: task.stageVisit },
+      await orgDb.query((tx) =>
+        failTask(
+          task.id,
+          payload.error ?? `${runKind} ${payload.status}`,
+          tx,
+          this.deps.bus,
+          { stageId: stage.id, stageVisit: task.stageVisit },
+        ),
       );
       return;
     }
@@ -841,78 +926,93 @@ export class WorkflowService {
             }
           : {}),
       },
-      task.projectId,
+      scope,
     );
 
     if (runKind === "PLANNER" && stage.kind === "PLANNING") {
       const planner = payload.planner;
       if (planner?.question && planner.question.text.trim().length > 0) {
-        const [q] = await this.deps.db
-          .insert(questions)
-          .values({
-            taskId: task.id,
-            stageId: stage.id,
-            stageVisit: task.stageVisit,
-            agentRunId: run.id,
-            text: planner.question.text.trim(),
-            options: planner.question.options ?? null,
-            status: "PENDING",
-          })
-          .returning();
+        const q = await orgDb.query(async (tx) => {
+          const [insertedQ] = await tx
+            .insert(questions)
+            .values({
+              orgId,
+              taskId: task.id,
+              stageId: stage.id,
+              stageVisit: task.stageVisit,
+              agentRunId: run.id,
+              text: planner.question!.text.trim(),
+              options: planner.question!.options ?? null,
+              status: "PENDING",
+            })
+            .returning();
+          return insertedQ!;
+        });
         await this.deps.bus.emit(
           task.id,
           "QUESTION_CREATED",
-          { question: toQuestionDto(q!) },
-          task.projectId,
+          { question: toQuestionDto(q) },
+          scope,
         );
-        await setStatus(task, "WAITING", { agent: "PLANNER" }, this.deps.db, this.deps.bus);
+        await orgDb.query((tx) => setStatus(task, "WAITING", { agent: "PLANNER" }, tx, this.deps.bus));
         return;
       }
 
       if (planner?.plan && planner.plan.trim().length > 0) {
-        const [updatedTask] = await this.deps.db
-          .update(tasks)
-          .set({ plan: planner.plan.trim(), pendingFeedback: null, updatedAt: new Date() })
-          .where(
-            and(
-              eq(tasks.id, task.id),
-              eq(tasks.stageId, task.stageId),
-              eq(tasks.stageVisit, task.stageVisit),
-              notInArray(tasks.status, ["FAILED", "COMPLETED"]),
-            ),
-          )
-          .returning();
-        if (!updatedTask) return;
-
-        if (stage.requireApproval) {
-          const [ap] = await this.deps.db
+        const planResult = await orgDb.query(async (tx) => {
+          const [updatedTask] = await tx
+            .update(tasks)
+            .set({ plan: planner.plan!.trim(), pendingFeedback: null, updatedAt: new Date() })
+            .where(
+              and(
+                eq(tasks.orgId, orgId),
+                eq(tasks.id, task.id),
+                eq(tasks.stageId, task.stageId),
+                eq(tasks.stageVisit, task.stageVisit),
+                notInArray(tasks.status, ["FAILED", "COMPLETED"]),
+              ),
+            )
+            .returning();
+          if (!updatedTask) return null;
+          if (!stage.requireApproval) return { updatedTask, approval: null };
+          const [ap] = await tx
             .insert(approvals)
             .values({
+              orgId,
               taskId: task.id,
               stageId: stage.id,
               stageVisit: task.stageVisit,
               status: "PENDING",
             })
             .returning();
+          return { updatedTask, approval: ap! };
+        });
+        if (!planResult) return;
+
+        if (planResult.approval) {
           await this.deps.bus.emit(
             task.id,
             "APPROVAL_REQUESTED",
-            { approvalId: ap!.id, stageId: stage.id, stageVisit: task.stageVisit },
-            task.projectId,
+            { approvalId: planResult.approval.id, stageId: stage.id, stageVisit: task.stageVisit },
+            scope,
           );
-          await setStatus(updatedTask, "WAITING", { approvalId: ap!.id }, this.deps.db, this.deps.bus);
+          await orgDb.query((tx) =>
+            setStatus(planResult.updatedTask, "WAITING", { approvalId: planResult.approval!.id }, tx, this.deps.bus),
+          );
           return;
         }
-        await this.advanceToNextStage(updatedTask, runtime, config);
+        await this.advanceToNextStage(planResult.updatedTask, runtime, config);
         return;
       }
 
-      await failTask(
-        task.id,
-        "Planner completed without returning a plan or clarifying question",
-        this.deps.db,
-        this.deps.bus,
-        { stageId: stage.id, stageVisit: task.stageVisit },
+      await orgDb.query((tx) =>
+        failTask(
+          task.id,
+          "Planner completed without returning a plan or clarifying question",
+          tx,
+          this.deps.bus,
+          { stageId: stage.id, stageVisit: task.stageVisit },
+        ),
       );
       return;
     }
@@ -920,17 +1020,19 @@ export class WorkflowService {
     if (runKind === "DEVELOPER" && stage.kind === "DEVELOPMENT") {
       const branchName = task.branchName;
       if (!branchName) {
-        await failTask(
-          task.id,
-          "Developer completed without branchName",
-          this.deps.db,
-          this.deps.bus,
-          { stageId: stage.id, stageVisit: task.stageVisit },
+        await orgDb.query((tx) =>
+          failTask(
+            task.id,
+            "Developer completed without branchName",
+            tx,
+            this.deps.bus,
+            { stageId: stage.id, stageVisit: task.stageVisit },
+          ),
         );
         return;
       }
 
-      const token = this.requireGitHubToken(runtime);
+      const token = await this.requireVcsToken(runtime);
       const prBody = renderPrDescription({
         task,
         plan: task.plan,
@@ -952,23 +1054,26 @@ export class WorkflowService {
       );
 
       // Re-verify task was not stopped/failed while VCS call was in flight
-      const [updatedTask] = await this.deps.db
-        .update(tasks)
-        .set({
-          pullRequestNumber: prRef.number,
-          pullRequestUrl: prRef.url,
-          pendingFeedback: null,
-          updatedAt: new Date(),
-        })
-        .where(
-          and(
-            eq(tasks.id, task.id),
-            eq(tasks.stageId, task.stageId),
-            eq(tasks.stageVisit, task.stageVisit),
-            notInArray(tasks.status, ["FAILED", "COMPLETED"]),
-          ),
-        )
-        .returning();
+      const [updatedTask] = await orgDb.query((tx) =>
+        tx
+          .update(tasks)
+          .set({
+            pullRequestNumber: prRef.number,
+            pullRequestUrl: prRef.url,
+            pendingFeedback: null,
+            updatedAt: new Date(),
+          })
+          .where(
+            and(
+              eq(tasks.orgId, orgId),
+              eq(tasks.id, task.id),
+              eq(tasks.stageId, task.stageId),
+              eq(tasks.stageVisit, task.stageVisit),
+              notInArray(tasks.status, ["FAILED", "COMPLETED"]),
+            ),
+          )
+          .returning(),
+      );
       if (!updatedTask) return;
 
       if (prRef.created) {
@@ -976,7 +1081,7 @@ export class WorkflowService {
           task.id,
           "PR_CREATED",
           { number: prRef.number, url: prRef.url, branch: branchName },
-          task.projectId,
+          scope,
         );
       }
 
@@ -994,21 +1099,23 @@ export class WorkflowService {
           generatedSpecPath: payload.testSummary?.generatedSpecPath ?? null,
           rationale: payload.testSummary?.summaryMarkdown ?? null,
         },
-        task.projectId,
+        scope,
       );
-      const freshTask = await getTask(task.id, this.deps.db, this.deps.bus);
-      if (
-        !freshTask ||
-        (freshTask.status !== "RUNNING" && freshTask.status !== "PAUSED") ||
-        freshTask.stageId !== stage.id ||
-        freshTask.stageVisit !== task.stageVisit
-      ) {
-        return;
-      }
-      const runningTask =
-        freshTask.status === "PAUSED"
-          ? await setStatus(freshTask, "RUNNING", {}, this.deps.db, this.deps.bus)
+      const runningTask = await orgDb.query(async (tx) => {
+        const freshTask = await getTask(orgId, task.id, tx, this.deps.bus);
+        if (
+          !freshTask ||
+          (freshTask.status !== "RUNNING" && freshTask.status !== "PAUSED") ||
+          freshTask.stageId !== stage.id ||
+          freshTask.stageVisit !== task.stageVisit
+        ) {
+          return null;
+        }
+        return freshTask.status === "PAUSED"
+          ? setStatus(freshTask, "RUNNING", {}, tx, this.deps.bus)
           : freshTask;
+      });
+      if (!runningTask) return;
       await this.launchVerifyRun(runningTask, runtime, config, stage, payload.testSummary?.generatedSpecPath ?? null);
     }
   }
@@ -1021,6 +1128,9 @@ export class WorkflowService {
     run: TestRunRow,
     payload: WorkerCompletePayload,
   ): Promise<void> {
+    const orgId = task.orgId;
+    const orgDb = this.deps.dbScope.forOrg(orgId);
+    const scope = { orgId, projectId: task.projectId };
     const passed = payload.status === "COMPLETED" && (payload.exitCode ?? 1) === 0;
 
     if (stage.kind === "VERIFY_COMPONENT") {
@@ -1034,15 +1144,17 @@ export class WorkflowService {
           passed,
           exitCode: payload.exitCode,
         },
-        task.projectId,
+        scope,
       );
 
       if (task.pullRequestNumber) {
-        const runArtifacts = await this.deps.db
-          .select()
-          .from(artifacts)
-          .where(eq(artifacts.testRunId, run.id))
-          .orderBy(asc(artifacts.createdAt));
+        const runArtifacts = await orgDb.query((tx) =>
+          tx
+            .select()
+            .from(artifacts)
+            .where(eq(artifacts.testRunId, run.id))
+            .orderBy(asc(artifacts.createdAt)),
+        );
 
         const commentBody = renderVerificationComment({
           stageName: stage.name,
@@ -1053,8 +1165,8 @@ export class WorkflowService {
           controlPlaneUrl: this.controlPlanePublicUrl,
         });
 
-        const token = runtime.secrets.GITHUB_TOKEN ?? "";
-        if (token || env.SDLC_FAKES) {
+        const token = (await runtime.resolveVcsToken().catch(() => "")) || (env.SDLC_FAKES ? "fake-token" : "");
+        if (token) {
           const posted = await runtime.vcs
             .commentOnPr(
               {
@@ -1063,7 +1175,7 @@ export class WorkflowService {
                 pullNumber: task.pullRequestNumber,
                 body: commentBody,
               },
-              token || "fake-token",
+              token,
             )
             .catch(() => null);
           if (posted) {
@@ -1071,7 +1183,7 @@ export class WorkflowService {
               task.id,
               "PR_COMMENT_POSTED",
               { url: posted.url, testRunId: run.id },
-              task.projectId,
+              scope,
             );
           }
         }
@@ -1098,7 +1210,7 @@ export class WorkflowService {
           passed,
           exitCode: payload.exitCode,
         },
-        task.projectId,
+        scope,
       );
 
       if (passed) {
@@ -1137,7 +1249,9 @@ export class WorkflowService {
           rejectorCount: number;
         };
 
-    const outcome: SettlementOutcome = await this.deps.db.transaction(async (tx) => {
+    const orgId = task.orgId;
+    const scope = { orgId, projectId: task.projectId };
+    const outcome: SettlementOutcome = await this.deps.dbScope.forOrg(orgId).transaction(async (tx) => {
       await acquireTaskLock(tx, task.id);
 
       const [freshTask] = await tx
@@ -1391,7 +1505,7 @@ export class WorkflowService {
           stageKind: stage.kind,
           stageVisit: outcome.fromTask.stageVisit,
         },
-        outcome.fromTask.projectId,
+        scope,
       );
       return;
     }
@@ -1401,14 +1515,14 @@ export class WorkflowService {
       return;
     }
 
-    const runtime = await this.deps.registry.forProject(outcome.updatedTask.projectId);
+    const runtime = await this.deps.registry.forProject(orgId, outcome.updatedTask.projectId);
 
     if (outcome.kind === "completed") {
       await this.deps.bus.emit(
         outcome.fromTask.id,
         "STAGE_COMPLETED",
         outcome.stageCompletedPayload,
-        outcome.fromTask.projectId,
+        scope,
       );
       await emitStageTransitionEvents(
         outcome.fromTask,
@@ -1431,7 +1545,7 @@ export class WorkflowService {
             stageId: "DONE",
             stageKind: "DONE",
           },
-          outcome.fromTask.projectId,
+          scope,
         );
         return;
       }
@@ -1448,7 +1562,7 @@ export class WorkflowService {
         stageVisit: outcome.fromTask.stageVisit,
         rejectorCount: outcome.rejectorCount,
       },
-      outcome.fromTask.projectId,
+      scope,
     );
     await emitStageTransitionEvents(
       outcome.fromTask,
@@ -1464,6 +1578,7 @@ export class WorkflowService {
   }
 
   private async emitTaskFailedEvents(fromTask: TaskRow, error: string): Promise<void> {
+    const scope = { orgId: fromTask.orgId, projectId: fromTask.projectId };
     await this.deps.bus.emit(
       fromTask.id,
       "TASK_STATUS_CHANGED",
@@ -1475,7 +1590,7 @@ export class WorkflowService {
         stageKind: fromTask.stageKind,
         stageVisit: fromTask.stageVisit,
       },
-      fromTask.projectId,
+      scope,
     );
     await this.deps.bus.emit(
       fromTask.id,
@@ -1486,7 +1601,7 @@ export class WorkflowService {
         stageVisit: fromTask.stageVisit,
         error,
       },
-      fromTask.projectId,
+      scope,
     );
   }
 
@@ -1497,6 +1612,7 @@ export class WorkflowService {
     stage: Extract<StageConfig, { kind: "VERIFY_COMPONENT" | "COMMAND_GATE" | "GITHUB_CHECKS" }>,
     feedback: string,
   ): Promise<void> {
+    const scope = { orgId: task.orgId, projectId: task.projectId };
     const usedLoops = task.rejectCounts?.[stage.id] ?? 0;
     if (stage.onFailure === "reject_to_dev" && usedLoops < stage.maxRejectLoops) {
       const devStage = this.findPrecedingDevelopmentStage(config.pipeline, stage.id);
@@ -1514,7 +1630,7 @@ export class WorkflowService {
                 loop: usedLoops + 1,
                 maxRejectLoops: stage.maxRejectLoops,
               },
-              task.projectId,
+              scope,
             );
           },
         });
@@ -1522,10 +1638,12 @@ export class WorkflowService {
       }
     }
 
-    await failTask(task.id, feedback, this.deps.db, this.deps.bus, {
-      stageId: stage.id,
-      stageVisit: task.stageVisit,
-    });
+    await this.deps.dbScope.forOrg(task.orgId).query((tx) =>
+      failTask(task.id, feedback, tx, this.deps.bus, {
+        stageId: stage.id,
+        stageVisit: task.stageVisit,
+      }),
+    );
   }
 
   // ---- Stage Progression & Dispatch ---------------------------------------
@@ -1548,19 +1666,29 @@ export class WorkflowService {
     runtime: ProjectRuntime,
     config: ProjectConfigV3,
   ): Promise<void> {
+    const orgId = task.orgId;
+    const orgDb = this.deps.dbScope.forOrg(orgId);
+    const scope = { orgId, projectId: task.projectId };
     const idx = config.pipeline.findIndex((s) => s.id === task.stageId);
     if (idx === -1) {
-      await failTask(task.id, `Stage "${task.stageId}" not found in pipeline`, this.deps.db, this.deps.bus, {
-        stageId: task.stageId,
-        stageVisit: task.stageVisit,
-      });
+      await orgDb.query((tx) =>
+        failTask(task.id, `Stage "${task.stageId}" not found in pipeline`, tx, this.deps.bus, {
+          stageId: task.stageId,
+          stageVisit: task.stageVisit,
+        }),
+      );
       return;
     }
 
     if (idx + 1 >= config.pipeline.length) {
-      const claimed = await this.deps.db.transaction(async (tx) => {
+      const claimed = await orgDb.transaction(async (tx) => {
         await acquireTaskLock(tx, task.id);
-        const [fresh] = await tx.select().from(tasks).where(eq(tasks.id, task.id)).for("update").limit(1);
+        const [fresh] = await tx
+          .select()
+          .from(tasks)
+          .where(and(eq(tasks.orgId, orgId), eq(tasks.id, task.id)))
+          .for("update")
+          .limit(1);
         if (!fresh) return null;
         if (fresh.stageId !== task.stageId || fresh.stageVisit !== task.stageVisit) return null;
         if (fresh.status === "FAILED" || fresh.status === "COMPLETED") return null;
@@ -1582,22 +1710,24 @@ export class WorkflowService {
         task.id,
         "TASK_STATUS_CHANGED",
         { status: "COMPLETED", from: claimed.prev.status, to: "COMPLETED", stageId: "DONE", stageKind: "DONE" },
-        task.projectId,
+        scope,
       );
-      const hasMainPreview = await this.deps.db
-        .select({ id: taskPreviews.id })
-        .from(taskPreviews)
-        .where(
-          and(
-            eq(taskPreviews.taskId, task.id),
-            eq(taskPreviews.isMain, true),
-            inArray(taskPreviews.status, ["STARTING", "RUNNING"]),
-          ),
-        )
-        .limit(1)
-        .then((rows) => rows.length > 0);
+      const hasMainPreview = await orgDb.query((tx) =>
+        tx
+          .select({ id: taskPreviews.id })
+          .from(taskPreviews)
+          .where(
+            and(
+              eq(taskPreviews.taskId, task.id),
+              eq(taskPreviews.isMain, true),
+              inArray(taskPreviews.status, ["STARTING", "RUNNING"]),
+            ),
+          )
+          .limit(1)
+          .then((rows) => rows.length > 0),
+      );
       if (!hasMainPreview) {
-        await this.sandboxManager.stopSandboxForTask(task.id, "Task completed", { saveHandoff: false }).catch(() => undefined);
+        await this.sandboxManager.stopSandboxForTask(orgId, task.id, "Task completed", { saveHandoff: false }).catch(() => undefined);
       }
       return;
     }
@@ -1618,9 +1748,15 @@ export class WorkflowService {
       beforeDispatch?: () => Promise<void>;
     },
   ): Promise<boolean> {
-    const claimed = await this.deps.db.transaction(async (tx) => {
+    const orgId = task.orgId;
+    const claimed = await this.deps.dbScope.forOrg(orgId).transaction(async (tx) => {
       await acquireTaskLock(tx, task.id);
-      const [fresh] = await tx.select().from(tasks).where(eq(tasks.id, task.id)).for("update").limit(1);
+      const [fresh] = await tx
+        .select()
+        .from(tasks)
+        .where(and(eq(tasks.orgId, orgId), eq(tasks.id, task.id)))
+        .for("update")
+        .limit(1);
       if (!fresh) return null;
       if (fresh.stageId !== task.stageId || fresh.stageVisit !== task.stageVisit) return null;
       if (!options?.allowFromFailed && (fresh.status === "FAILED" || fresh.status === "COMPLETED")) {
@@ -1677,14 +1813,16 @@ export class WorkflowService {
   }
 
   async dispatchStage(task: TaskRow, providedRuntime?: ProjectRuntime, providedConfig?: ProjectConfigV3): Promise<void> {
-    const runtime = providedRuntime ?? (await this.deps.registry.forProject(task.projectId));
+    const runtime = providedRuntime ?? (await this.deps.registry.forProject(task.orgId, task.projectId));
     const config = providedConfig ?? parseSnapshotConfig(task.configSnapshot) ?? runtime.config;
 
     if (task.stageKind === "TODO" || task.stageKind === "DONE") return;
 
     const stage = config.pipeline.find((s) => s.id === task.stageId);
     if (!stage) {
-      await failTask(task.id, `Stage "${task.stageId}" missing from pipeline`, this.deps.db, this.deps.bus);
+      await this.deps.dbScope
+        .forOrg(task.orgId)
+        .query((tx) => failTask(task.id, `Stage "${task.stageId}" missing from pipeline`, tx, this.deps.bus));
       return;
     }
 
@@ -1722,40 +1860,50 @@ export class WorkflowService {
     config: ProjectConfigV3,
     stage: Extract<StageConfig, { kind: "PLANNING" }>,
   ): Promise<void> {
-    const [pendingQ] = await this.deps.db
-      .select()
-      .from(questions)
-      .where(
-        and(
-          eq(questions.taskId, task.id),
-          eq(questions.stageId, stage.id),
-          eq(questions.stageVisit, task.stageVisit),
-          eq(questions.status, "PENDING"),
-        ),
-      )
-      .limit(1);
-    if (pendingQ) {
-      await setStatus(task, "WAITING", { agent: "PLANNER" }, this.deps.db, this.deps.bus);
-      return;
-    }
+    const orgId = task.orgId;
+    const orgDb = this.deps.dbScope.forOrg(orgId);
+    const planState = await orgDb.query(async (tx) => {
+      const [pendingQ] = await tx
+        .select()
+        .from(questions)
+        .where(
+          and(
+            eq(questions.taskId, task.id),
+            eq(questions.stageId, stage.id),
+            eq(questions.stageVisit, task.stageVisit),
+            eq(questions.status, "PENDING"),
+          ),
+        )
+        .limit(1);
+      if (pendingQ) {
+        await setStatus(task, "WAITING", { agent: "PLANNER" }, tx, this.deps.bus);
+        return "waiting_q" as const;
+      }
 
-    const [latestAp] = await this.deps.db
-      .select()
-      .from(approvals)
-      .where(
-        and(
-          eq(approvals.taskId, task.id),
-          eq(approvals.stageId, stage.id),
-          eq(approvals.stageVisit, task.stageVisit),
-        ),
-      )
-      .orderBy(desc(approvals.createdAt))
-      .limit(1);
-    if (latestAp?.status === "PENDING") {
-      await setStatus(task, "WAITING", { approvalId: latestAp.id }, this.deps.db, this.deps.bus);
-      return;
-    }
-    if (latestAp?.status === "APPROVED") {
+      const [latestAp] = await tx
+        .select()
+        .from(approvals)
+        .where(
+          and(
+            eq(approvals.taskId, task.id),
+            eq(approvals.stageId, stage.id),
+            eq(approvals.stageVisit, task.stageVisit),
+          ),
+        )
+        .orderBy(desc(approvals.createdAt))
+        .limit(1);
+      if (latestAp?.status === "PENDING") {
+        await setStatus(task, "WAITING", { approvalId: latestAp.id }, tx, this.deps.bus);
+        return "waiting_ap" as const;
+      }
+      if (latestAp?.status === "APPROVED") {
+        return "approved" as const;
+      }
+      return "launch" as const;
+    });
+
+    if (planState === "waiting_q" || planState === "waiting_ap") return;
+    if (planState === "approved") {
       await this.advanceToNextStage(task, runtime, config);
       return;
     }
@@ -1775,6 +1923,7 @@ export class WorkflowService {
     config: ProjectConfigV3,
     stage: Extract<StageConfig, { kind: "DEVELOPMENT" }>,
   ): Promise<void> {
+    const orgDb = this.deps.dbScope.forOrg(task.orgId);
     let activeTask = task;
     if (!activeTask.branchName) {
       const branchName = renderBranchName(
@@ -1783,7 +1932,7 @@ export class WorkflowService {
         activeTask.title,
         activeTask.issueNumber,
       );
-      activeTask = await updateTask(activeTask.id, { branchName }, this.deps.db);
+      activeTask = await orgDb.query((tx) => updateTask(activeTask.id, { branchName }, tx));
     }
 
     await this.launchAgentRun(activeTask, runtime, config, stage, {
@@ -1801,6 +1950,8 @@ export class WorkflowService {
     config: ProjectConfigV3,
     stage: Extract<StageConfig, { kind: "VERIFY_COMPONENT" }>,
   ): Promise<void> {
+    const orgId = task.orgId;
+    const orgDb = this.deps.dbScope.forOrg(orgId);
     let activeTask = task;
     if (!activeTask.branchName) {
       const branchName = renderBranchName(
@@ -1809,35 +1960,39 @@ export class WorkflowService {
         activeTask.title,
         activeTask.issueNumber,
       );
-      activeTask = await updateTask(activeTask.id, { branchName }, this.deps.db);
+      activeTask = await orgDb.query((tx) => updateTask(activeTask.id, { branchName }, tx));
     }
 
     const comp = config.components.find((c) => c.id === stage.componentId);
     if (!comp || !comp.verify) {
-      await failTask(
-        activeTask.id,
-        `Component "${stage.componentId}" or its verify config was not found`,
-        this.deps.db,
-        this.deps.bus,
+      await orgDb.query((tx) =>
+        failTask(
+          activeTask.id,
+          `Component "${stage.componentId}" or its verify config was not found`,
+          tx,
+          this.deps.bus,
+        ),
       );
       return;
     }
 
     const coverage = comp.verify.coverage;
     if (coverage?.enabled && coverage.writeTestsOnMiss) {
-      const [existingWriter] = await this.deps.db
-        .select()
-        .from(agentRuns)
-        .where(
-          and(
-            eq(agentRuns.taskId, activeTask.id),
-            eq(agentRuns.stageId, stage.id),
-            eq(agentRuns.stageVisit, activeTask.stageVisit),
-            eq(agentRuns.agent, "TEST_WRITER"),
-            ne(agentRuns.status, "CANCELLED"),
-          ),
-        )
-        .limit(1);
+      const [existingWriter] = await orgDb.query((tx) =>
+        tx
+          .select()
+          .from(agentRuns)
+          .where(
+            and(
+              eq(agentRuns.taskId, activeTask.id),
+              eq(agentRuns.stageId, stage.id),
+              eq(agentRuns.stageVisit, activeTask.stageVisit),
+              eq(agentRuns.agent, "TEST_WRITER"),
+              ne(agentRuns.status, "CANCELLED"),
+            ),
+          )
+          .limit(1),
+      );
 
       if (!existingWriter) {
         const changedFiles = await this.resolveChangedFiles(activeTask, runtime);
@@ -1870,6 +2025,9 @@ export class WorkflowService {
     config: ProjectConfigV3,
     stage: Extract<StageConfig, { kind: "COMMAND_GATE" }>,
   ): Promise<void> {
+    const orgId = task.orgId;
+    const orgDb = this.deps.dbScope.forOrg(orgId);
+    const scope = { orgId, projectId: task.projectId };
     let activeTask = task;
     if (!activeTask.branchName) {
       const branchName = renderBranchName(
@@ -1878,15 +2036,20 @@ export class WorkflowService {
         activeTask.title,
         activeTask.issueNumber,
       );
-      activeTask = await updateTask(activeTask.id, { branchName }, this.deps.db);
+      activeTask = await orgDb.query((tx) => updateTask(activeTask.id, { branchName }, tx));
     }
 
     const runId = randomUUID();
     const commandSummary = stage.commands.map((c) => c.command).join(" && ");
 
-    const inserted = await this.deps.db.transaction(async (tx) => {
+    const inserted = await orgDb.transaction(async (tx) => {
       await acquireTaskLock(tx, activeTask.id);
-      const [fresh] = await tx.select().from(tasks).where(eq(tasks.id, activeTask.id)).for("update").limit(1);
+      const [fresh] = await tx
+        .select()
+        .from(tasks)
+        .where(and(eq(tasks.orgId, orgId), eq(tasks.id, activeTask.id)))
+        .for("update")
+        .limit(1);
       if (
         !fresh ||
         fresh.status !== "RUNNING" ||
@@ -1898,6 +2061,7 @@ export class WorkflowService {
       const attempt = await nextTestAttempt(fresh.id, tx);
       await tx.insert(testRuns).values({
         id: runId,
+        orgId,
         taskId: fresh.id,
         stageId: stage.id,
         stageVisit: fresh.stageVisit,
@@ -1929,10 +2093,12 @@ export class WorkflowService {
       model: null,
     });
     this.activeRunSpecs.set(runId, spec);
+    this.runOrgIds.set(runId, orgId);
 
     const runToken = mintRunTokenForStage(
       {
         runId,
+        orgId,
         taskId: activeTask.id,
         projectId: activeTask.projectId,
         stageId: stage.id,
@@ -1947,7 +2113,7 @@ export class WorkflowService {
       activeTask.id,
       "COMMAND_GATE_STARTED",
       { testRunId: runId, stageId: stage.id, commands: stage.commands.map((c) => c.command) },
-      activeTask.projectId,
+      scope,
     );
 
     await this.launchExecution(runId, "test", activeTask, runtime, config, stage, spec, runToken);
@@ -1959,27 +2125,34 @@ export class WorkflowService {
     config: ProjectConfigV3,
     stage: Extract<StageConfig, { kind: "GITHUB_CHECKS" }>,
   ): Promise<void> {
+    const orgId = task.orgId;
+    const orgDb = this.deps.dbScope.forOrg(orgId);
+    const scope = { orgId, projectId: task.projectId };
     let activeTask = task;
     const branchName = activeTask.branchName;
     if (!branchName) {
-      await failTask(
-        activeTask.id,
-        "GITHUB_CHECKS requires a task branch (run DEVELOPMENT first)",
-        this.deps.db,
-        this.deps.bus,
-        { stageId: stage.id, stageVisit: activeTask.stageVisit },
+      await orgDb.query((tx) =>
+        failTask(
+          activeTask.id,
+          "GITHUB_CHECKS requires a task branch (run DEVELOPMENT first)",
+          tx,
+          this.deps.bus,
+          { stageId: stage.id, stageVisit: activeTask.stageVisit },
+        ),
       );
       return;
     }
 
-    const token = runtime.secrets.GITHUB_TOKEN ?? (env.SDLC_FAKES ? "fake-token" : "");
+    const token = (await runtime.resolveVcsToken().catch(() => "")) || (env.SDLC_FAKES ? "fake-token" : "");
     if (!token) {
-      await failTask(
-        activeTask.id,
-        "GITHUB_CHECKS requires GITHUB_TOKEN in Project Settings",
-        this.deps.db,
-        this.deps.bus,
-        { stageId: stage.id, stageVisit: activeTask.stageVisit },
+      await orgDb.query((tx) =>
+        failTask(
+          activeTask.id,
+          "GITHUB_CHECKS requires GitHub App installation or GITHUB_TOKEN in Project Settings",
+          tx,
+          this.deps.bus,
+          { stageId: stage.id, stageVisit: activeTask.stageVisit },
+        ),
       );
       return;
     }
@@ -2004,45 +2177,47 @@ export class WorkflowService {
           },
           token,
         );
-        activeTask = await updateTask(
-          activeTask.id,
-          { pullRequestNumber: prRef.number, pullRequestUrl: prRef.url },
-          this.deps.db,
+        activeTask = await orgDb.query((tx) =>
+          updateTask(activeTask.id, { pullRequestNumber: prRef.number, pullRequestUrl: prRef.url }, tx),
         );
         if (prRef.created) {
           await this.deps.bus.emit(
             activeTask.id,
             "PR_CREATED",
             { number: prRef.number, url: prRef.url },
-            activeTask.projectId,
+            scope,
           );
         }
       } catch (err) {
-        await failTask(
-          activeTask.id,
-          `GITHUB_CHECKS could not open pull request: ${errorMessage(err)}`,
-          this.deps.db,
-          this.deps.bus,
-          { stageId: stage.id, stageVisit: activeTask.stageVisit },
+        await orgDb.query((tx) =>
+          failTask(
+            activeTask.id,
+            `GITHUB_CHECKS could not open pull request: ${errorMessage(err)}`,
+            tx,
+            this.deps.bus,
+            { stageId: stage.id, stageVisit: activeTask.stageVisit },
+          ),
         );
         return;
       }
     }
 
-    let existingRun = await this.deps.db
-      .select()
-      .from(testRuns)
-      .where(
-        and(
-          eq(testRuns.taskId, activeTask.id),
-          eq(testRuns.stageId, stage.id),
-          eq(testRuns.stageVisit, activeTask.stageVisit),
-          inArray(testRuns.status, ["QUEUED", "RUNNING"]),
-        ),
-      )
-      .orderBy(desc(testRuns.createdAt))
-      .limit(1)
-      .then((rows) => rows[0] ?? null);
+    let existingRun = await orgDb.query((tx) =>
+      tx
+        .select()
+        .from(testRuns)
+        .where(
+          and(
+            eq(testRuns.taskId, activeTask.id),
+            eq(testRuns.stageId, stage.id),
+            eq(testRuns.stageVisit, activeTask.stageVisit),
+            inArray(testRuns.status, ["QUEUED", "RUNNING"]),
+          ),
+        )
+        .orderBy(desc(testRuns.createdAt))
+        .limit(1)
+        .then((rows) => rows[0] ?? null),
+    );
 
     if (!existingRun) {
       let headSha: string | null = null;
@@ -2056,32 +2231,41 @@ export class WorkflowService {
           token,
         );
       } catch (err) {
-        await failTask(
-          activeTask.id,
-          `GITHUB_CHECKS failed to resolve branch SHA for "${branchName}": ${errorMessage(err)}`,
-          this.deps.db,
-          this.deps.bus,
-          { stageId: stage.id, stageVisit: activeTask.stageVisit },
+        await orgDb.query((tx) =>
+          failTask(
+            activeTask.id,
+            `GITHUB_CHECKS failed to resolve branch SHA for "${branchName}": ${errorMessage(err)}`,
+            tx,
+            this.deps.bus,
+            { stageId: stage.id, stageVisit: activeTask.stageVisit },
+          ),
         );
         return;
       }
 
       if (!headSha) {
-        await failTask(
-          activeTask.id,
-          `Branch "${branchName}" was not found on GitHub`,
-          this.deps.db,
-          this.deps.bus,
-          { stageId: stage.id, stageVisit: activeTask.stageVisit },
+        await orgDb.query((tx) =>
+          failTask(
+            activeTask.id,
+            `Branch "${branchName}" was not found on GitHub`,
+            tx,
+            this.deps.bus,
+            { stageId: stage.id, stageVisit: activeTask.stageVisit },
+          ),
         );
         return;
       }
 
       const runId = randomUUID();
       const commandSummary = describeGitHubChecksCommand(stage);
-      const inserted = await this.deps.db.transaction(async (tx) => {
+      const inserted = await orgDb.transaction(async (tx) => {
         await acquireTaskLock(tx, activeTask.id);
-        const [fresh] = await tx.select().from(tasks).where(eq(tasks.id, activeTask.id)).for("update").limit(1);
+        const [fresh] = await tx
+          .select()
+          .from(tasks)
+          .where(and(eq(tasks.orgId, orgId), eq(tasks.id, activeTask.id)))
+          .for("update")
+          .limit(1);
         if (
           !fresh ||
           fresh.status !== "RUNNING" ||
@@ -2095,6 +2279,7 @@ export class WorkflowService {
           .insert(testRuns)
           .values({
             id: runId,
+            orgId,
             taskId: fresh.id,
             stageId: stage.id,
             stageVisit: fresh.stageVisit,
@@ -2117,7 +2302,7 @@ export class WorkflowService {
         activeTask.id,
         "GITHUB_CHECKS_STARTED",
         { testRunId: existingRun.id, stageId: stage.id, headSha },
-        activeTask.projectId,
+        scope,
       );
     }
 
@@ -2130,33 +2315,40 @@ export class WorkflowService {
     config: ProjectConfigV3,
     stage: Extract<StageConfig, { kind: "GITHUB_CHECKS" }>,
   ): Promise<void> {
-    const run = await this.deps.db
-      .select()
-      .from(testRuns)
-      .where(
-        and(
-          eq(testRuns.taskId, task.id),
-          eq(testRuns.stageId, stage.id),
-          eq(testRuns.stageVisit, task.stageVisit),
-          eq(testRuns.status, "RUNNING"),
-        ),
-      )
-      .orderBy(desc(testRuns.createdAt))
-      .limit(1)
-      .then((rows) => rows[0] ?? null);
+    const orgId = task.orgId;
+    const orgDb = this.deps.dbScope.forOrg(orgId);
+    const scope = { orgId, projectId: task.projectId };
+    const run = await orgDb.query((tx) =>
+      tx
+        .select()
+        .from(testRuns)
+        .where(
+          and(
+            eq(testRuns.taskId, task.id),
+            eq(testRuns.stageId, stage.id),
+            eq(testRuns.stageVisit, task.stageVisit),
+            eq(testRuns.status, "RUNNING"),
+          ),
+        )
+        .orderBy(desc(testRuns.createdAt))
+        .limit(1)
+        .then((rows) => rows[0] ?? null),
+    );
 
     if (!run) return;
 
-    const token = runtime.secrets.GITHUB_TOKEN ?? (env.SDLC_FAKES ? "fake-token" : "");
+    const token = (await runtime.resolveVcsToken().catch(() => "")) || (env.SDLC_FAKES ? "fake-token" : "");
     if (!token) {
-      const msg = "GITHUB_CHECKS requires GITHUB_TOKEN in Project Settings";
-      await this.deps.db
-        .update(testRuns)
-        .set({ status: "FAILED", exitCode: 1, error: msg, completedAt: new Date() })
-        .where(eq(testRuns.id, run.id));
-      await failTask(task.id, msg, this.deps.db, this.deps.bus, {
-        stageId: stage.id,
-        stageVisit: task.stageVisit,
+      const msg = "GITHUB_CHECKS requires GitHub App installation or GITHUB_TOKEN in Project Settings";
+      await orgDb.query(async (tx) => {
+        await tx
+          .update(testRuns)
+          .set({ status: "FAILED", exitCode: 1, error: msg, completedAt: new Date() })
+          .where(eq(testRuns.id, run.id));
+        await failTask(task.id, msg, tx, this.deps.bus, {
+          stageId: stage.id,
+          stageVisit: task.stageVisit,
+        });
       });
       return;
     }
@@ -2172,13 +2364,15 @@ export class WorkflowService {
     }
     if (!headSha) {
       const msg = "GITHUB_CHECKS could not determine commit SHA for branch";
-      await this.deps.db
-        .update(testRuns)
-        .set({ status: "FAILED", exitCode: 1, error: msg, completedAt: new Date() })
-        .where(eq(testRuns.id, run.id));
-      await failTask(task.id, msg, this.deps.db, this.deps.bus, {
-        stageId: stage.id,
-        stageVisit: task.stageVisit,
+      await orgDb.query(async (tx) => {
+        await tx
+          .update(testRuns)
+          .set({ status: "FAILED", exitCode: 1, error: msg, completedAt: new Date() })
+          .where(eq(testRuns.id, run.id));
+        await failTask(task.id, msg, tx, this.deps.bus, {
+          stageId: stage.id,
+          stageVisit: task.stageVisit,
+        });
       });
       return;
     }
@@ -2196,15 +2390,17 @@ export class WorkflowService {
       const errMsg = errorMessage(err);
       if (elapsedMs > stage.timeoutSec * 1000) {
         const msg = `GITHUB_CHECKS failed querying GitHub checks after ${stage.timeoutSec}s: ${errMsg}`;
-        await this.deps.db
-          .update(testRuns)
-          .set({ status: "TIMED_OUT", exitCode: 1, durationMs: elapsedMs, error: msg, completedAt: new Date() })
-          .where(eq(testRuns.id, run.id));
+        await orgDb.query((tx) =>
+          tx
+            .update(testRuns)
+            .set({ status: "TIMED_OUT", exitCode: 1, durationMs: elapsedMs, error: msg, completedAt: new Date() })
+            .where(eq(testRuns.id, run.id)),
+        );
         await this.deps.bus.emit(
           task.id,
           "GITHUB_CHECKS_COMPLETED",
           { testRunId: run.id, stageId: stage.id, status: "TIMED_OUT", error: msg },
-          task.projectId,
+          scope,
         );
         await this.handleRejectToDevOrFail(task, runtime, config, stage, msg);
       } else {
@@ -2216,16 +2412,18 @@ export class WorkflowService {
     const evalRes = evaluateGitHubChecks(checks, stage, elapsedMs, headSha);
 
     if (evalRes.state === "PENDING") {
-      await this.deps.db
-        .update(testRuns)
-        .set({
-          passed: evalRes.passed,
-          failed: evalRes.failed,
-          skipped: evalRes.skipped,
-          durationMs: elapsedMs,
-          summaryMarkdown: evalRes.summaryMarkdown,
-        })
-        .where(eq(testRuns.id, run.id));
+      await orgDb.query((tx) =>
+        tx
+          .update(testRuns)
+          .set({
+            passed: evalRes.passed,
+            failed: evalRes.failed,
+            skipped: evalRes.skipped,
+            durationMs: elapsedMs,
+            summaryMarkdown: evalRes.summaryMarkdown,
+          })
+          .where(eq(testRuns.id, run.id)),
+      );
       if (evalRes.summaryMarkdown !== run.summaryMarkdown) {
         await this.deps.bus.emit(
           task.id,
@@ -2237,27 +2435,29 @@ export class WorkflowService {
             failed: evalRes.failed,
             skipped: evalRes.skipped,
           },
-          task.projectId,
+          scope,
         );
       }
       return;
     }
 
     if (evalRes.state === "PASSED") {
-      await this.deps.db
-        .update(testRuns)
-        .set({
-          status: "COMPLETED",
-          exitCode: 0,
-          passed: evalRes.passed,
-          failed: evalRes.failed,
-          skipped: evalRes.skipped,
-          durationMs: elapsedMs,
-          summaryMarkdown: evalRes.summaryMarkdown,
-          error: null,
-          completedAt: new Date(),
-        })
-        .where(eq(testRuns.id, run.id));
+      await orgDb.query((tx) =>
+        tx
+          .update(testRuns)
+          .set({
+            status: "COMPLETED",
+            exitCode: 0,
+            passed: evalRes.passed,
+            failed: evalRes.failed,
+            skipped: evalRes.skipped,
+            durationMs: elapsedMs,
+            summaryMarkdown: evalRes.summaryMarkdown,
+            error: null,
+            completedAt: new Date(),
+          })
+          .where(eq(testRuns.id, run.id)),
+      );
       await this.deps.bus.emit(
         task.id,
         "GITHUB_CHECKS_COMPLETED",
@@ -2269,27 +2469,29 @@ export class WorkflowService {
           failed: evalRes.failed,
           skipped: evalRes.skipped,
         },
-        task.projectId,
+        scope,
       );
       await this.advanceToNextStage(task, runtime, config);
       return;
     }
 
     const finalRunStatus = evalRes.state === "TIMED_OUT" ? ("TIMED_OUT" as const) : ("FAILED" as const);
-    await this.deps.db
-      .update(testRuns)
-      .set({
-        status: finalRunStatus,
-        exitCode: 1,
-        passed: evalRes.passed,
-        failed: evalRes.failed,
-        skipped: evalRes.skipped,
-        durationMs: elapsedMs,
-        summaryMarkdown: evalRes.summaryMarkdown,
-        error: evalRes.error,
-        completedAt: new Date(),
-      })
-      .where(eq(testRuns.id, run.id));
+    await orgDb.query((tx) =>
+      tx
+        .update(testRuns)
+        .set({
+          status: finalRunStatus,
+          exitCode: 1,
+          passed: evalRes.passed,
+          failed: evalRes.failed,
+          skipped: evalRes.skipped,
+          durationMs: elapsedMs,
+          summaryMarkdown: evalRes.summaryMarkdown,
+          error: evalRes.error,
+          completedAt: new Date(),
+        })
+        .where(eq(testRuns.id, run.id)),
+    );
     await this.deps.bus.emit(
       task.id,
       "GITHUB_CHECKS_COMPLETED",
@@ -2302,7 +2504,7 @@ export class WorkflowService {
         skipped: evalRes.skipped,
         error: evalRes.error,
       },
-      task.projectId,
+      scope,
     );
     await this.handleRejectToDevOrFail(task, runtime, config, stage, evalRes.feedback);
   }
@@ -2313,6 +2515,9 @@ export class WorkflowService {
     config: ProjectConfigV3,
     stage: Extract<StageConfig, { kind: "AGENT_REVIEW" }>,
   ): Promise<void> {
+    const orgId = task.orgId;
+    const orgDb = this.deps.dbScope.forOrg(orgId);
+    const scope = { orgId, projectId: task.projectId };
     const changedFiles = await this.resolveChangedFiles(task, runtime);
     const affected = affectedComponents(config, changedFiles);
     const reviewersToRun = applicableReviewers(
@@ -2332,7 +2537,7 @@ export class WorkflowService {
           skipped: true,
           reason: "No applicable reviewers for changed files",
         },
-        task.projectId,
+        scope,
       );
       await this.advanceToNextStage(task, runtime, config);
       return;
@@ -2349,9 +2554,14 @@ export class WorkflowService {
       );
     }
 
-    const claimed = await this.deps.db.transaction(async (tx) => {
+    const claimed = await orgDb.transaction(async (tx) => {
       await acquireTaskLock(tx, task.id);
-      const [fresh] = await tx.select().from(tasks).where(eq(tasks.id, task.id)).for("update").limit(1);
+      const [fresh] = await tx
+        .select()
+        .from(tasks)
+        .where(and(eq(tasks.orgId, orgId), eq(tasks.id, task.id)))
+        .for("update")
+        .limit(1);
       if (
         !fresh ||
         fresh.status !== "RUNNING" ||
@@ -2369,6 +2579,7 @@ export class WorkflowService {
         const attempt = nextAttempt++;
         await tx.insert(agentRuns).values({
           id: runId,
+          orgId,
           taskId: fresh.id,
           stageId: stage.id,
           stageVisit: fresh.stageVisit,
@@ -2415,10 +2626,12 @@ export class WorkflowService {
         model: runtime.models.fast,
       });
       this.activeRunSpecs.set(item.runId, spec);
+      this.runOrgIds.set(item.runId, orgId);
 
       const runToken = mintRunTokenForStage(
         {
           runId: item.runId,
+          orgId,
           taskId: claimed.fresh.id,
           projectId: claimed.fresh.projectId,
           stageId: stage.id,
@@ -2442,7 +2655,7 @@ export class WorkflowService {
           attempt: item.attempt,
           model: runtime.models.fast,
         },
-        claimed.fresh.projectId,
+        scope,
       );
 
       prepared.push({ runId: item.runId, reviewerId: item.reviewerId, spec, runToken });
@@ -2459,43 +2672,51 @@ export class WorkflowService {
     config: ProjectConfigV3,
     stage: Extract<StageConfig, { kind: "HUMAN_REVIEW" }>,
   ): Promise<void> {
-    const [existing] = await this.deps.db
-      .select()
-      .from(approvals)
-      .where(
-        and(
-          eq(approvals.taskId, task.id),
-          eq(approvals.stageId, stage.id),
-          eq(approvals.stageVisit, task.stageVisit),
-        ),
-      )
-      .orderBy(desc(approvals.createdAt))
-      .limit(1);
-
-    let approval = existing;
-    if (!approval) {
-      const [created] = await this.deps.db
+    const orgId = task.orgId;
+    const orgDb = this.deps.dbScope.forOrg(orgId);
+    const scope = { orgId, projectId: task.projectId };
+    const { existing, approval } = await orgDb.query(async (tx) => {
+      const [found] = await tx
+        .select()
+        .from(approvals)
+        .where(
+          and(
+            eq(approvals.taskId, task.id),
+            eq(approvals.stageId, stage.id),
+            eq(approvals.stageVisit, task.stageVisit),
+          ),
+        )
+        .orderBy(desc(approvals.createdAt))
+        .limit(1);
+      if (found) {
+        return { existing: found, approval: found };
+      }
+      const [created] = await tx
         .insert(approvals)
         .values({
+          orgId,
           taskId: task.id,
           stageId: stage.id,
           stageVisit: task.stageVisit,
           status: "PENDING",
         })
         .returning();
-      approval = created!;
+      return { existing: undefined, approval: created! };
+    });
+
+    if (!existing) {
       await this.deps.bus.emit(
         task.id,
         "APPROVAL_REQUESTED",
         { approvalId: approval.id, stageId: stage.id, stageVisit: task.stageVisit },
-        task.projectId,
+        scope,
       );
     }
 
     if (approval.status === "PENDING") {
-      await setStatus(task, "WAITING", { approvalId: approval.id }, this.deps.db, this.deps.bus);
+      await orgDb.query((tx) => setStatus(task, "WAITING", { approvalId: approval.id }, tx, this.deps.bus));
       if (!existing && config.preview?.enabled && config.preview.autoStartOnHumanReview && task.branchName) {
-        void this.preview.startPreview(task.id).catch((err) => {
+        void this.preview.startPreview(orgId, task.id).catch((err) => {
           console.warn(`[preview] auto-start skipped for task ${task.id}:`, err);
         });
       }
@@ -2513,33 +2734,39 @@ export class WorkflowService {
     config: ProjectConfigV3,
     stage: Extract<StageConfig, { kind: "DEPLOY" }>,
   ): Promise<void> {
+    const orgId = task.orgId;
+    const orgDb = this.deps.dbScope.forOrg(orgId);
     const matchingTargets = config.deployTargets.filter((t) => stage.deployTargetIds.includes(t.id));
     if (matchingTargets.length === 0) {
       await this.advanceToNextStage(task, runtime, config);
       return;
     }
 
-    let existingRows = await this.deps.db
-      .select()
-      .from(deployments)
-      .where(
-        and(
-          eq(deployments.taskId, task.id),
-          eq(deployments.stageId, stage.id),
-          eq(deployments.stageVisit, task.stageVisit),
+    const existingRows = await orgDb.query((tx) =>
+      tx
+        .select()
+        .from(deployments)
+        .where(
+          and(
+            eq(deployments.taskId, task.id),
+            eq(deployments.stageId, stage.id),
+            eq(deployments.stageVisit, task.stageVisit),
+          ),
         ),
-      );
+    );
 
     if (existingRows.length === 0) {
       let commitSha = task.mergedCommitSha;
       if (!commitSha) {
-        const token = runtime.secrets.GITHUB_TOKEN ?? (env.SDLC_FAKES ? "fake-token" : "");
+        const token = (await runtime.resolveVcsToken().catch(() => "")) || (env.SDLC_FAKES ? "fake-token" : "");
         if (!token) {
-          await failTask(
-            task.id,
-            "DEPLOY requires mergedCommitSha or GITHUB_TOKEN to read default branch SHA",
-            this.deps.db,
-            this.deps.bus,
+          await orgDb.query((tx) =>
+            failTask(
+              task.id,
+              "DEPLOY requires mergedCommitSha or GitHub connection to read default branch SHA",
+              tx,
+              this.deps.bus,
+            ),
           );
           return;
         }
@@ -2553,22 +2780,25 @@ export class WorkflowService {
         );
       }
 
-      existingRows = await this.deps.db
-        .insert(deployments)
-        .values(
-          matchingTargets.map((t) => ({
-            taskId: task.id,
-            stageId: stage.id,
-            stageVisit: task.stageVisit,
-            targetId: t.id,
-            componentId: t.componentId,
-            provider: t.provider,
-            commitSha,
-            url: t.config.url ?? t.config.healthUrl ?? null,
-            status: "PENDING" as const,
-          })),
-        )
-        .returning();
+      await orgDb.query((tx) =>
+        tx
+          .insert(deployments)
+          .values(
+            matchingTargets.map((t) => ({
+              orgId,
+              taskId: task.id,
+              stageId: stage.id,
+              stageVisit: task.stageVisit,
+              targetId: t.id,
+              componentId: t.componentId,
+              provider: t.provider,
+              commitSha,
+              url: t.config.url ?? t.config.healthUrl ?? null,
+              status: "PENDING" as const,
+            })),
+          )
+          .returning(),
+      );
     }
 
     await this.evaluateDeployStage(task, runtime, config, { ignorePollInterval: true });
@@ -2580,7 +2810,10 @@ export class WorkflowService {
     config: ProjectConfigV3,
     options?: { ignorePollInterval?: boolean },
   ): Promise<void> {
-    const rows = await pollDeploymentsForStage(this.deps, task, runtime, options);
+    const orgId = task.orgId;
+    const orgDb = this.deps.dbScope.forOrg(orgId);
+    const scope = { orgId, projectId: task.projectId };
+    const rows = await pollDeploymentsForStage(this.deps, orgId, task, runtime, options);
     if (rows.length === 0 || rows.every((d) => d.status === "LIVE")) {
       await this.advanceToNextStage(task, runtime, config);
       return;
@@ -2588,21 +2821,25 @@ export class WorkflowService {
 
     const failed = rows.find((d) => d.status === "FAILED");
     if (failed) {
-      await failTask(
-        task.id,
-        `Deployment of ${failed.targetId} (${failed.provider}) failed${failed.error ? `: ${failed.error}` : ""}`,
-        this.deps.db,
-        this.deps.bus,
+      await orgDb.query((tx) =>
+        failTask(
+          task.id,
+          `Deployment of ${failed.targetId} (${failed.provider}) failed${failed.error ? `: ${failed.error}` : ""}`,
+          tx,
+          this.deps.bus,
+        ),
       );
       return;
     }
 
     if (Date.now() - task.stageEnteredAt.getTime() > TIMEOUTS.DEPLOYMENT) {
       for (const d of rows.filter((row) => !isTerminalDeployment(row))) {
-        await this.deps.db
-          .update(deployments)
-          .set({ status: "TIMED_OUT", error: "Deployment timed out after 15 minutes" })
-          .where(eq(deployments.id, d.id));
+        await orgDb.query((tx) =>
+          tx
+            .update(deployments)
+            .set({ status: "TIMED_OUT", error: "Deployment timed out after 15 minutes" })
+            .where(eq(deployments.id, d.id)),
+        );
         await this.deps.bus.emit(
           task.id,
           "DEPLOYMENT_UPDATED",
@@ -2613,10 +2850,12 @@ export class WorkflowService {
             from: d.status,
             to: "TIMED_OUT",
           },
-          task.projectId,
+          scope,
         );
       }
-      await failTask(task.id, "Deployment not live within 15 minutes", this.deps.db, this.deps.bus);
+      await orgDb.query((tx) =>
+        failTask(task.id, "Deployment not live within 15 minutes", tx, this.deps.bus),
+      );
     }
   }
 
@@ -2635,12 +2874,20 @@ export class WorkflowService {
       allowedBranch: string | null;
     },
   ): Promise<void> {
+    const orgId = task.orgId;
+    const orgDb = this.deps.dbScope.forOrg(orgId);
+    const scope = { orgId, projectId: task.projectId };
     const runId = randomUUID();
     const prompt = await this.buildPromptForStage(task, config, stage, opts.runKind, opts.reviewerId);
 
-    const claimed = await this.deps.db.transaction(async (tx) => {
+    const claimed = await orgDb.transaction(async (tx) => {
       await acquireTaskLock(tx, task.id);
-      const [fresh] = await tx.select().from(tasks).where(eq(tasks.id, task.id)).for("update").limit(1);
+      const [fresh] = await tx
+        .select()
+        .from(tasks)
+        .where(and(eq(tasks.orgId, orgId), eq(tasks.id, task.id)))
+        .for("update")
+        .limit(1);
       if (
         !fresh ||
         fresh.status !== "RUNNING" ||
@@ -2652,6 +2899,7 @@ export class WorkflowService {
       const attempt = await nextAgentAttempt(fresh.id, opts.runKind, tx);
       await tx.insert(agentRuns).values({
         id: runId,
+        orgId,
         taskId: fresh.id,
         stageId: stage.id,
         stageVisit: fresh.stageVisit,
@@ -2685,10 +2933,12 @@ export class WorkflowService {
       model: opts.model,
     });
     this.activeRunSpecs.set(runId, spec);
+    this.runOrgIds.set(runId, orgId);
 
     const runToken = mintRunTokenForStage(
       {
         runId,
+        orgId,
         taskId: activeTask.id,
         projectId: activeTask.projectId,
         stageId: stage.id,
@@ -2712,7 +2962,7 @@ export class WorkflowService {
         attempt,
         model: opts.model,
       },
-      activeTask.projectId,
+      scope,
     );
 
     await this.launchExecution(runId, "agent", activeTask, runtime, config, stage, spec, runToken);
@@ -2725,13 +2975,21 @@ export class WorkflowService {
     stage: Extract<StageConfig, { kind: "VERIFY_COMPONENT" }>,
     generatedSpecPath: string | null,
   ): Promise<void> {
+    const orgId = task.orgId;
+    const orgDb = this.deps.dbScope.forOrg(orgId);
+    const scope = { orgId, projectId: task.projectId };
     const comp = config.components.find((c) => c.id === stage.componentId);
     const commandSummary = comp?.verify?.tests.map((t) => t.command).join(" && ") ?? "";
     const runId = randomUUID();
 
-    const claimed = await this.deps.db.transaction(async (tx) => {
+    const claimed = await orgDb.transaction(async (tx) => {
       await acquireTaskLock(tx, task.id);
-      const [fresh] = await tx.select().from(tasks).where(eq(tasks.id, task.id)).for("update").limit(1);
+      const [fresh] = await tx
+        .select()
+        .from(tasks)
+        .where(and(eq(tasks.orgId, orgId), eq(tasks.id, task.id)))
+        .for("update")
+        .limit(1);
       if (
         !fresh ||
         fresh.status !== "RUNNING" ||
@@ -2743,6 +3001,7 @@ export class WorkflowService {
       const attempt = await nextTestAttempt(fresh.id, tx);
       await tx.insert(testRuns).values({
         id: runId,
+        orgId,
         taskId: fresh.id,
         stageId: stage.id,
         stageVisit: fresh.stageVisit,
@@ -2760,7 +3019,7 @@ export class WorkflowService {
     if (!claimed) return;
     const activeTask = claimed.fresh;
     const attempt = claimed.attempt;
-    const headSha = await this.loadLatestDevCommitSha(activeTask.id);
+    const headSha = await this.loadLatestDevCommitSha(orgId, activeTask.id);
 
     const spec = this.assembleRunSpec({
       runId,
@@ -2778,10 +3037,12 @@ export class WorkflowService {
       headSha,
     });
     this.activeRunSpecs.set(runId, spec);
+    this.runOrgIds.set(runId, orgId);
 
     const runToken = mintRunTokenForStage(
       {
         runId,
+        orgId,
         taskId: activeTask.id,
         projectId: activeTask.projectId,
         stageId: stage.id,
@@ -2796,7 +3057,7 @@ export class WorkflowService {
       activeTask.id,
       "VERIFY_STARTED",
       { testRunId: runId, stageId: stage.id, componentId: stage.componentId, attempt },
-      activeTask.projectId,
+      scope,
     );
 
     await this.launchExecution(runId, "test", activeTask, runtime, config, stage, spec, runToken);
@@ -2812,23 +3073,26 @@ export class WorkflowService {
     spec: RunSpec,
     runToken: string,
   ): Promise<void> {
+    const orgId = task.orgId;
+    const orgDb = this.deps.dbScope.forOrg(orgId);
     this.inFlightLaunches.add(runId);
     try {
       const runSpecUrl = `${this.deps.workerControlPlaneUrl}/internal/runs/${runId}/spec`;
       if (this.sandboxManager.isEnabled()) {
         const sandbox = await this.sandboxManager.ensureSandbox(task, runtime, config, spec.repo.headSha ?? null);
-        const updatedRows =
+        const updatedRows = await orgDb.query((tx) =>
           kind === "agent"
-            ? await this.deps.db
+            ? tx
                 .update(agentRuns)
                 .set({ executionRef: sandbox.executionRef, sandboxId: sandbox.id })
                 .where(and(eq(agentRuns.id, runId), inArray(agentRuns.status, ["QUEUED", "RUNNING"])))
                 .returning({ id: agentRuns.id })
-            : await this.deps.db
+            : tx
                 .update(testRuns)
                 .set({ executionRef: sandbox.executionRef, sandboxId: sandbox.id })
                 .where(and(eq(testRuns.id, runId), inArray(testRuns.status, ["QUEUED", "RUNNING"])))
-                .returning({ id: testRuns.id });
+                .returning({ id: testRuns.id }),
+        );
 
         if (updatedRows.length === 0) {
           await this.sandboxManager.onRunCompleted(sandbox.id, runId).catch(() => undefined);
@@ -2839,8 +3103,17 @@ export class WorkflowService {
         return;
       }
 
+      const [orgRow] = await this.deps.dbScope.system().query((tx) =>
+        tx
+          .select({ efsAccessPointId: organizations.efsAccessPointId })
+          .from(organizations)
+          .where(eq(organizations.id, orgId))
+          .limit(1),
+      );
+
       const handle = await this.deps.executionPlane.launch({
         runId,
+        orgId,
         taskId: task.id,
         projectId: task.projectId,
         projectSlug: runtime.project.slug,
@@ -2853,20 +3126,22 @@ export class WorkflowService {
         resolvedSecrets: spec.resolvedSecrets,
         runSpecUrl,
         runToken,
+        ...(orgRow?.efsAccessPointId ? { efsAccessPointId: orgRow.efsAccessPointId } : {}),
       });
 
-      const updatedRows =
+      const updatedRows = await orgDb.query((tx) =>
         kind === "agent"
-          ? await this.deps.db
+          ? tx
               .update(agentRuns)
               .set({ executionRef: handle.executionRef })
               .where(and(eq(agentRuns.id, runId), inArray(agentRuns.status, ["QUEUED", "RUNNING"])))
               .returning({ id: agentRuns.id })
-          : await this.deps.db
+          : tx
               .update(testRuns)
               .set({ executionRef: handle.executionRef })
               .where(and(eq(testRuns.id, runId), inArray(testRuns.status, ["QUEUED", "RUNNING"])))
-              .returning({ id: testRuns.id });
+              .returning({ id: testRuns.id }),
+      );
 
       if (updatedRows.length === 0) {
         // Run was cancelled or settled while launch() was in flight; clean up container.
@@ -2875,36 +3150,43 @@ export class WorkflowService {
     } catch (err) {
       const msg = errorMessage(err);
       const now = new Date();
-      const updatedRows =
-        kind === "agent"
-          ? await this.deps.db
-              .update(agentRuns)
-              .set({ status: "FAILED", error: msg, completedAt: now })
-              .where(and(eq(agentRuns.id, runId), inArray(agentRuns.status, ["QUEUED", "RUNNING"])))
-              .returning({ id: agentRuns.id })
-          : await this.deps.db
-              .update(testRuns)
-              .set({ status: "FAILED", error: msg, completedAt: now })
-              .where(and(eq(testRuns.id, runId), inArray(testRuns.status, ["QUEUED", "RUNNING"])))
-              .returning({ id: testRuns.id });
+      const updatedRows = await orgDb.query(async (tx) => {
+        const rows =
+          kind === "agent"
+            ? await tx
+                .update(agentRuns)
+                .set({ status: "FAILED", error: msg, completedAt: now })
+                .where(and(eq(agentRuns.id, runId), inArray(agentRuns.status, ["QUEUED", "RUNNING"])))
+                .returning({ id: agentRuns.id })
+            : await tx
+                .update(testRuns)
+                .set({ status: "FAILED", error: msg, completedAt: now })
+                .where(and(eq(testRuns.id, runId), inArray(testRuns.status, ["QUEUED", "RUNNING"])))
+                .returning({ id: testRuns.id });
+        if (rows.length > 0) {
+          await failTask(task.id, `Failed to launch execution: ${msg}`, tx, this.deps.bus, {
+            stageId: stage.id,
+            stageVisit: task.stageVisit,
+          });
+        }
+        return rows;
+      });
       this.activeRunSpecs.delete(runId);
-      if (updatedRows.length > 0) {
-        await failTask(task.id, `Failed to launch execution: ${msg}`, this.deps.db, this.deps.bus, {
-          stageId: stage.id,
-          stageVisit: task.stageVisit,
-        });
-      }
+      this.runOrgIds.delete(runId);
+      void updatedRows;
     } finally {
       this.inFlightLaunches.delete(runId);
     }
   }
 
-  private async loadLatestDevCommitSha(taskId: string): Promise<string | undefined> {
-    const devEvents = await this.deps.db
-      .select()
-      .from(events)
-      .where(and(eq(events.taskId, taskId), eq(events.type, "AGENT_RUN_COMPLETED")))
-      .orderBy(desc(events.createdAt));
+  private async loadLatestDevCommitSha(orgId: string, taskId: string): Promise<string | undefined> {
+    const devEvents = await this.deps.dbScope.forOrg(orgId).query((tx) =>
+      tx
+        .select()
+        .from(events)
+        .where(and(eq(events.taskId, taskId), eq(events.type, "AGENT_RUN_COMPLETED")))
+        .orderBy(desc(events.createdAt)),
+    );
 
     for (const evt of devEvents) {
       const payload = evt.payload;
@@ -2986,11 +3268,13 @@ export class WorkflowService {
     reviewerId: string | null,
   ): Promise<string | null> {
     if (runKind === "PLANNER") {
-      const answeredQs = await this.deps.db
-        .select()
-        .from(questions)
-        .where(and(eq(questions.taskId, task.id), eq(questions.status, "ANSWERED")))
-        .orderBy(asc(questions.createdAt));
+      const answeredQs = await this.deps.dbScope.forOrg(task.orgId).query((tx) =>
+        tx
+          .select()
+          .from(questions)
+          .where(and(eq(questions.taskId, task.id), eq(questions.status, "ANSWERED")))
+          .orderBy(asc(questions.createdAt)),
+      );
 
       const sections = [`# Task: ${task.title}`, task.description || "(No description)"];
       if (answeredQs.length > 0) {
@@ -3031,7 +3315,7 @@ export class WorkflowService {
         reviewer ? `Reviewer: ${reviewer.name} (${reviewer.id})` : `Reviewer: ${reviewerId ?? "reviewer"}`,
       ];
       if (task.plan) sections.push(`## Plan\n${task.plan}`);
-      const verificationSummary = await this.loadPipelineVerificationSummary(task.id);
+      const verificationSummary = await this.loadPipelineVerificationSummary(task.orgId, task.id);
       if (verificationSummary) sections.push(verificationSummary);
       return sections.join("\n\n");
     }
@@ -3039,12 +3323,22 @@ export class WorkflowService {
     return null;
   }
 
-  private async loadPipelineVerificationSummary(taskId: string): Promise<string | null> {
-    const devEvents = await this.deps.db
-      .select()
-      .from(events)
-      .where(and(eq(events.taskId, taskId), eq(events.type, "AGENT_RUN_COMPLETED")))
-      .orderBy(desc(events.createdAt));
+  private async loadPipelineVerificationSummary(orgId: string, taskId: string): Promise<string | null> {
+    const { devEvents, allTestRuns } = await this.deps.dbScope.forOrg(orgId).query(async (tx) => {
+      const [evts, tests] = await Promise.all([
+        tx
+          .select()
+          .from(events)
+          .where(and(eq(events.taskId, taskId), eq(events.type, "AGENT_RUN_COMPLETED")))
+          .orderBy(desc(events.createdAt)),
+        tx
+          .select()
+          .from(testRuns)
+          .where(and(eq(testRuns.taskId, taskId), inArray(testRuns.status, ["COMPLETED", "FAILED"])))
+          .orderBy(desc(testRuns.createdAt)),
+      ]);
+      return { devEvents: evts, allTestRuns: tests };
+    });
 
     let devChecks: RecordedCheckSummary[] = [];
     for (const evt of devEvents) {
@@ -3070,12 +3364,6 @@ export class WorkflowService {
       break;
     }
 
-    const allTestRuns = await this.deps.db
-      .select()
-      .from(testRuns)
-      .where(and(eq(testRuns.taskId, taskId), inArray(testRuns.status, ["COMPLETED", "FAILED"])))
-      .orderBy(desc(testRuns.createdAt));
-
     const latestByKey = new Map<string, TestRunRow>();
     for (const run of allTestRuns) {
       const key = `${run.stageId}:${run.componentId ?? ""}`;
@@ -3088,7 +3376,7 @@ export class WorkflowService {
   }
 
   private async resolveChangedFiles(task: TaskRow, runtime: ProjectRuntime): Promise<string[] | null> {
-    const token = runtime.secrets.GITHUB_TOKEN ?? (env.SDLC_FAKES ? "fake-token" : "");
+    const token = (await runtime.resolveVcsToken().catch(() => "")) || (env.SDLC_FAKES ? "fake-token" : "");
     if (!token) return null;
 
     if (task.pullRequestNumber) {
@@ -3123,13 +3411,13 @@ export class WorkflowService {
     return null;
   }
 
-  private requireGitHubToken(runtime: ProjectRuntime): string {
-    const token = runtime.secrets.GITHUB_TOKEN;
+  private async requireVcsToken(runtime: ProjectRuntime): Promise<string> {
+    const token = await runtime.resolveVcsToken();
     if (token && token.trim().length > 0) return token;
     if (env.SDLC_FAKES) return "fake-token";
     throw new HttpError(
       422,
-      `Missing encrypted GITHUB_TOKEN secret for ${runtime.project.owner}/${runtime.project.repo}. Add it in Project Settings.`,
+      `Missing GitHub App installation or GITHUB_TOKEN secret for ${runtime.project.owner}/${runtime.project.repo}. Add it in Project Settings.`,
     );
   }
 
@@ -3154,8 +3442,9 @@ export class WorkflowService {
 
   // ---- Operator Actions ---------------------------------------------------
 
-  async createTask(input: CreateTaskInput): Promise<TaskRow> {
-    const runtime = await this.deps.registry.forProject(input.projectId);
+  async createTask(orgId: string, input: CreateTaskInput): Promise<TaskRow> {
+    const orgDb = this.deps.dbScope.forOrg(orgId);
+    const runtime = await this.deps.registry.forProject(orgId, input.projectId);
     const { project, vcs } = runtime;
     if (project.archivedAt) {
       throw new HttpError(409, `Project "${project.name}" is archived. Restore it before creating tasks.`);
@@ -3170,34 +3459,37 @@ export class WorkflowService {
       if (number == null) {
         throw new HttpError(400, `Could not parse PR reference "${input.pullRef}". Use a number or full PR URL.`);
       }
-      const token = this.requireGitHubToken(runtime);
+      const token = await this.requireVcsToken(runtime);
       const pr = await vcs.getPullRequest({ owner: project.owner, repo: project.repo, pullNumber: number }, token);
       if (pr.merged || pr.state !== "open") {
         throw new HttpError(422, `PR #${number} is ${pr.merged ? "merged" : pr.state}; only open PRs can be adopted.`);
       }
-      await this.throwIfDuplicate(project.id, pr.number, undefined, input.force, pr.head);
+      await this.throwIfDuplicate(orgId, project.id, pr.number, undefined, input.force, pr.head);
 
-      const [task] = await this.deps.db
-        .insert(tasks)
-        .values({
-          id,
-          projectId: project.id,
-          title: pr.title.slice(0, 200),
-          description: pr.body.slice(0, 10_000),
-          stageId: "TODO",
-          stageKind: "TODO",
-          stageVisit: 1,
-          status: "READY",
-          branchName: pr.head,
-          pullRequestNumber: pr.number,
-          pullRequestUrl: pr.url,
-          configHash,
-          configSnapshot: config,
-          stageEnteredAt: new Date(),
-        })
-        .returning();
+      const [task] = await orgDb.query((tx) =>
+        tx
+          .insert(tasks)
+          .values({
+            id,
+            orgId,
+            projectId: project.id,
+            title: pr.title.slice(0, 200),
+            description: pr.body.slice(0, 10_000),
+            stageId: "TODO",
+            stageKind: "TODO",
+            stageVisit: 1,
+            status: "READY",
+            branchName: pr.head,
+            pullRequestNumber: pr.number,
+            pullRequestUrl: pr.url,
+            configHash,
+            configSnapshot: config,
+            stageEnteredAt: new Date(),
+          })
+          .returning(),
+      );
 
-      this.deps.bus.bindTaskProject(id, project.id);
+      this.deps.bus.bindTaskScope(id, orgId, project.id);
       await vcs
         .commentOnPr(
           {
@@ -3218,33 +3510,36 @@ export class WorkflowService {
       if (number == null) {
         throw new HttpError(400, `Could not parse issue reference "${input.issueRef}". Use a number or full issue URL.`);
       }
-      const token = this.requireGitHubToken(runtime);
+      const token = await this.requireVcsToken(runtime);
       const issue = await vcs.getIssue({ owner: project.owner, repo: project.repo, issueNumber: number }, token);
-      await this.throwIfDuplicate(project.id, undefined, issue.number, input.force);
+      await this.throwIfDuplicate(orgId, project.id, undefined, issue.number, input.force);
       const title = issue.title.slice(0, 200);
       const branchName = renderBranchName(config.vcs.branchTemplate, id, title, issue.number);
 
-      const [task] = await this.deps.db
-        .insert(tasks)
-        .values({
-          id,
-          projectId: project.id,
-          title,
-          description: issue.body.slice(0, 10_000),
-          stageId: "TODO",
-          stageKind: "TODO",
-          stageVisit: 1,
-          status: "READY",
-          branchName,
-          issueNumber: issue.number,
-          issueUrl: issue.url,
-          configHash,
-          configSnapshot: config,
-          stageEnteredAt: new Date(),
-        })
-        .returning();
+      const [task] = await orgDb.query((tx) =>
+        tx
+          .insert(tasks)
+          .values({
+            id,
+            orgId,
+            projectId: project.id,
+            title,
+            description: issue.body.slice(0, 10_000),
+            stageId: "TODO",
+            stageKind: "TODO",
+            stageVisit: 1,
+            status: "READY",
+            branchName,
+            issueNumber: issue.number,
+            issueUrl: issue.url,
+            configHash,
+            configSnapshot: config,
+            stageEnteredAt: new Date(),
+          })
+          .returning(),
+      );
 
-      this.deps.bus.bindTaskProject(id, project.id);
+      this.deps.bus.bindTaskScope(id, orgId, project.id);
       await vcs
         .commentOnIssue(
           {
@@ -3262,24 +3557,27 @@ export class WorkflowService {
 
     if (!input.title) throw new HttpError(400, "title: Required");
 
-    const [task] = await this.deps.db
-      .insert(tasks)
-      .values({
-        id,
-        projectId: project.id,
-        title: input.title,
-        description: input.description,
-        stageId: "TODO",
-        stageKind: "TODO",
-        stageVisit: 1,
-        status: "READY",
-        configHash,
-        configSnapshot: config,
-        stageEnteredAt: new Date(),
-      })
-      .returning();
+    const [task] = await orgDb.query((tx) =>
+      tx
+        .insert(tasks)
+        .values({
+          id,
+          orgId,
+          projectId: project.id,
+          title: input.title!,
+          description: input.description,
+          stageId: "TODO",
+          stageKind: "TODO",
+          stageVisit: 1,
+          status: "READY",
+          configHash,
+          configSnapshot: config,
+          stageEnteredAt: new Date(),
+        })
+        .returning(),
+    );
 
-    this.deps.bus.bindTaskProject(id, project.id);
+    this.deps.bus.bindTaskScope(id, orgId, project.id);
     await this.emitTaskCreated(task!);
     return task!;
   }
@@ -3293,10 +3591,14 @@ export class WorkflowService {
       pendingQuestion: null,
       pendingApprovalId: null,
     };
-    await this.deps.bus.emit(task.id, "TASK_CREATED", { task: boardTask }, task.projectId);
+    await this.deps.bus.emit(task.id, "TASK_CREATED", { task: boardTask }, {
+      orgId: task.orgId,
+      projectId: task.projectId,
+    });
   }
 
   private async throwIfDuplicate(
+    orgId: string,
     projectId: string,
     pullNumber?: number,
     issueNumber?: number,
@@ -3305,17 +3607,19 @@ export class WorkflowService {
   ): Promise<void> {
     const isPrOrBranch = pullNumber != null || Boolean(branchName);
     if (force && !isPrOrBranch) return;
-    const conditions = [];
+    const conditions: ReturnType<typeof eq>[] = [];
     if (pullNumber != null) conditions.push(eq(tasks.pullRequestNumber, pullNumber));
     if (issueNumber != null && !force) conditions.push(eq(tasks.issueNumber, issueNumber));
     if (branchName) conditions.push(eq(tasks.branchName, branchName));
     if (conditions.length === 0) return;
 
-    const [existing] = await this.deps.db
-      .select({ id: tasks.id, title: tasks.title, stageId: tasks.stageId })
-      .from(tasks)
-      .where(and(eq(tasks.projectId, projectId), orConditions(conditions)))
-      .limit(1);
+    const [existing] = await this.deps.dbScope.forOrg(orgId).query((tx) =>
+      tx
+        .select({ id: tasks.id, title: tasks.title, stageId: tasks.stageId })
+        .from(tasks)
+        .where(and(eq(tasks.orgId, orgId), eq(tasks.projectId, projectId), orConditions(conditions)))
+        .limit(1),
+    );
 
     if (existing) {
       const ref =
@@ -3331,22 +3635,27 @@ export class WorkflowService {
     }
   }
 
-  async activeTasks(projectId?: string): Promise<TaskRow[]> {
-    const baseCond = activeTasksCondition();
+  async activeTasks(orgId: string, projectId?: string): Promise<TaskRow[]> {
+    const baseCond = and(eq(tasks.orgId, orgId), activeTasksCondition());
     const cond = projectId ? and(eq(tasks.projectId, projectId), baseCond) : baseCond;
-    return this.deps.db.select().from(tasks).where(cond).orderBy(asc(tasks.createdAt));
+    return this.deps.dbScope.forOrg(orgId).query((tx) => tx.select().from(tasks).where(cond).orderBy(asc(tasks.createdAt)));
   }
 
-  async start(taskId: string): Promise<TaskRow> {
+  async orgActiveTaskCount(orgId: string): Promise<number> {
+    const active = await this.activeTasks(orgId);
+    return active.length;
+  }
+
+  async start(orgId: string, taskId: string): Promise<TaskRow> {
     if (!isUuid(taskId)) throw new HttpError(404, "Task not found");
 
-    const { updatedTask, firstStage, config, project } = await this.deps.db.transaction(async (tx) => {
+    const { updatedTask, firstStage, config, project } = await this.deps.dbScope.system().transaction(async (tx) => {
       await tx.execute(sql`SELECT pg_advisory_xact_lock(${GLOBAL_START_LOCK_KEY})`);
 
       const [task] = await tx
         .select()
         .from(tasks)
-        .where(eq(tasks.id, taskId))
+        .where(and(eq(tasks.orgId, orgId), eq(tasks.id, taskId)))
         .for("update")
         .limit(1);
       if (!task) throw new HttpError(404, "Task not found");
@@ -3357,19 +3666,26 @@ export class WorkflowService {
       const [project] = await tx
         .select()
         .from(projects)
-        .where(eq(projects.id, task.projectId))
+        .where(and(eq(projects.orgId, orgId), eq(projects.id, task.projectId)))
         .limit(1);
       if (!project) throw new HttpError(404, `Project not found: ${task.projectId}`);
       if (project.archivedAt) {
         throw new HttpError(409, `Project "${project.name}" is archived. Restore it before starting tasks.`);
       }
 
+      const [orgRow] = await tx
+        .select({ id: organizations.id, maxConcurrentTasks: organizations.maxConcurrentTasks })
+        .from(organizations)
+        .where(eq(organizations.id, orgId))
+        .limit(1);
+      if (!orgRow) throw new HttpError(404, "Organization not found");
+
       const activeFilter = activeTasksCondition();
 
       const projectActive = await tx
         .select({ id: tasks.id })
         .from(tasks)
-        .where(and(eq(tasks.projectId, project.id), activeFilter));
+        .where(and(eq(tasks.orgId, orgId), eq(tasks.projectId, project.id), activeFilter));
 
       const projectLimit = project.maxConcurrentTasks ?? DEFAULT_MAX_CONCURRENT_TASKS;
       if (projectActive.length >= projectLimit) {
@@ -3380,11 +3696,24 @@ export class WorkflowService {
         );
       }
 
+      const orgActive = await tx
+        .select({ id: tasks.id })
+        .from(tasks)
+        .where(and(eq(tasks.orgId, orgId), activeFilter));
+      const orgLimit = orgRow.maxConcurrentTasks ?? DEFAULT_MAX_CONCURRENT_TASKS;
+      if (orgActive.length >= orgLimit) {
+        throw new HttpError(
+          409,
+          `Organization task limit reached (${orgActive.length} of ${orgLimit} active).`,
+          MAX_CONCURRENT_TASKS_ERROR_CODE,
+        );
+      }
+
       const globalActive = await tx.select({ id: tasks.id }).from(tasks).where(activeFilter);
       if (globalActive.length >= this.maxGlobalConcurrentTasks) {
         throw new HttpError(
-          409,
-          `Global host task limit reached (${globalActive.length} of ${this.maxGlobalConcurrentTasks} active across all projects).`,
+          429,
+          "Platform capacity limit reached. Please retry shortly.",
           MAX_CONCURRENT_TASKS_ERROR_CODE,
         );
       }
@@ -3409,7 +3738,7 @@ export class WorkflowService {
           error: null,
           updatedAt: now,
         })
-        .where(and(eq(tasks.id, task.id), eq(tasks.stageKind, "TODO"), eq(tasks.status, "READY")))
+        .where(and(eq(tasks.orgId, orgId), eq(tasks.id, task.id), eq(tasks.stageKind, "TODO"), eq(tasks.status, "READY")))
         .returning();
       if (!updated) {
         throw new HttpError(409, `Task cannot be started from ${task.stageId} (${task.status})`);
@@ -3418,13 +3747,15 @@ export class WorkflowService {
       return { updatedTask: updated, firstStage, config, project };
     });
 
-    this.deps.bus.bindTaskProject(updatedTask.id, project.id);
+    const orgDb = this.deps.dbScope.forOrg(orgId);
+    const scope = { orgId, projectId: project.id };
+    this.deps.bus.bindTaskScope(updatedTask.id, orgId, project.id);
 
-    const runtime = await this.deps.registry.forProject(project.id);
+    const runtime = await this.deps.registry.forProject(orgId, project.id);
     let currentTask = updatedTask;
 
     if (config.vcs.createIssueOnTask && !currentTask.issueNumber) {
-      const token = runtime.secrets.GITHUB_TOKEN ?? (env.SDLC_FAKES ? "fake-token" : "");
+      const token = (await runtime.resolveVcsToken().catch(() => "")) || (env.SDLC_FAKES ? "fake-token" : "");
       if (token) {
         try {
           const issue = await runtime.vcs.createIssue(
@@ -3436,20 +3767,20 @@ export class WorkflowService {
             },
             token,
           );
-          currentTask = await updateTask(
-            currentTask.id,
-            { issueNumber: issue.number, issueUrl: issue.url },
-            this.deps.db,
+          currentTask = await orgDb.query((tx) =>
+            updateTask(currentTask.id, { issueNumber: issue.number, issueUrl: issue.url }, tx),
           );
         } catch (err) {
-          await failTask(
-            currentTask.id,
-            `Failed to create GitHub issue: ${errorMessage(err)}`,
-            this.deps.db,
-            this.deps.bus,
-            { stageId: firstStage.id, stageVisit: 1 },
-          );
-          return requireTask(currentTask.id, this.deps.db, this.deps.bus);
+          return orgDb.query(async (tx) => {
+            await failTask(
+              currentTask.id,
+              `Failed to create GitHub issue: ${errorMessage(err)}`,
+              tx,
+              this.deps.bus,
+              { stageId: firstStage.id, stageVisit: 1 },
+            );
+            return requireTask(orgId, currentTask.id, tx, this.deps.bus);
+          });
         }
       }
     }
@@ -3465,35 +3796,42 @@ export class WorkflowService {
         stageVisit: 1,
         status: "RUNNING",
       },
-      project.id,
+      scope,
     );
     await this.deps.bus.emit(
       currentTask.id,
       "STAGE_ENTERED",
       { stageId: firstStage.id, stageKind: firstStage.kind, stageVisit: 1 },
-      project.id,
+      scope,
     );
 
     await this.withTaskChain(currentTask.id, async () => {
-      const fresh = await getTask(currentTask.id, this.deps.db, this.deps.bus);
+      const fresh = await orgDb.query((tx) => getTask(orgId, currentTask.id, tx, this.deps.bus));
       if (!fresh || fresh.status !== "RUNNING" || fresh.stageId !== firstStage.id || fresh.stageVisit !== 1) {
         return;
       }
       await this.dispatchStage(fresh, runtime, config);
     });
-    return requireTask(currentTask.id, this.deps.db, this.deps.bus);
+    return orgDb.query((tx) => requireTask(orgId, currentTask.id, tx, this.deps.bus));
   }
 
-  async retry(taskId: string): Promise<TaskRow> {
+  async retry(orgId: string, taskId: string): Promise<TaskRow> {
     if (!isUuid(taskId)) throw new HttpError(404, "Task not found");
 
-    const preTask = await requireTask(taskId, this.deps.db, this.deps.bus);
-    const runtime = await this.deps.registry.forProject(preTask.projectId);
+    const orgDb = this.deps.dbScope.forOrg(orgId);
+    const preTask = await orgDb.query((tx) => requireTask(orgId, taskId, tx, this.deps.bus));
+    const scope = { orgId, projectId: preTask.projectId };
+    const runtime = await this.deps.registry.forProject(orgId, preTask.projectId);
     const config = parseSnapshotConfig(preTask.configSnapshot) ?? runtime.config;
 
-    const claimed = await this.deps.db.transaction(async (tx) => {
+    const claimed = await orgDb.transaction(async (tx) => {
       await acquireTaskLock(tx, taskId);
-      const [task] = await tx.select().from(tasks).where(eq(tasks.id, taskId)).for("update").limit(1);
+      const [task] = await tx
+        .select()
+        .from(tasks)
+        .where(and(eq(tasks.orgId, orgId), eq(tasks.id, taskId)))
+        .for("update")
+        .limit(1);
       if (!task) throw new HttpError(404, "Task not found");
       const retryable = retryAvailability(toTaskSummary(task));
       if (!retryable.allowed) throw new HttpError(409, retryable.reason);
@@ -3562,7 +3900,7 @@ export class WorkflowService {
       taskId,
       "TASK_RETRIED",
       { stageId: claimed.prev.stageId, stageKind: claimed.prev.stageKind, previousError: claimed.prev.error },
-      claimed.prev.projectId,
+      scope,
     );
 
     if (claimed.mode === "deploy") {
@@ -3570,10 +3908,10 @@ export class WorkflowService {
         taskId,
         "TASK_STATUS_CHANGED",
         { status: "RUNNING", from: "FAILED", to: "RUNNING", stageId: claimed.prev.stageId, stageKind: claimed.prev.stageKind },
-        claimed.prev.projectId,
+        scope,
       );
       await this.withTaskChain(taskId, () => this.dispatchStage(claimed.updated, runtime, config));
-      return requireTask(taskId, this.deps.db, this.deps.bus);
+      return orgDb.query((tx) => requireTask(orgId, taskId, tx, this.deps.bus));
     }
 
     if (claimed.mode === "human") {
@@ -3585,7 +3923,7 @@ export class WorkflowService {
       } else {
         await this.withTaskChain(taskId, () => this.dispatchStage(claimed.updated, runtime, config));
       }
-      return requireTask(taskId, this.deps.db, this.deps.bus);
+      return orgDb.query((tx) => requireTask(orgId, taskId, tx, this.deps.bus));
     }
 
     await this.deps.bus.emit(
@@ -3599,24 +3937,26 @@ export class WorkflowService {
         stageKind: claimed.updated.stageKind,
         stageVisit: claimed.updated.stageVisit,
       },
-      claimed.prev.projectId,
+      scope,
     );
     await this.withTaskChain(taskId, () => this.dispatchStage(claimed.updated, runtime, config));
-    return requireTask(taskId, this.deps.db, this.deps.bus);
+    return orgDb.query((tx) => requireTask(orgId, taskId, tx, this.deps.bus));
   }
 
   /**
    * Retry with a fresh branch: generates `-r2` / `-r3` avoiding collision,
    * clears PR refs, resets to the DEVELOPMENT stage (`stageVisit + 1`), and dispatches DEVELOPMENT.
    */
-  async retryWithNewBranch(taskId: string): Promise<TaskRow> {
+  async retryWithNewBranch(orgId: string, taskId: string): Promise<TaskRow> {
     if (!isUuid(taskId)) throw new HttpError(404, "Task not found");
 
-    const task = await requireTask(taskId, this.deps.db, this.deps.bus);
+    const orgDb = this.deps.dbScope.forOrg(orgId);
+    const task = await orgDb.query((tx) => requireTask(orgId, taskId, tx, this.deps.bus));
+    const scope = { orgId, projectId: task.projectId };
     const retryable = retryWithNewBranchAvailability(toTaskSummary(task));
     if (!retryable.allowed) throw new HttpError(409, retryable.reason);
 
-    const runtime = await this.deps.registry.forProject(task.projectId);
+    const runtime = await this.deps.registry.forProject(orgId, task.projectId);
     const config = parseSnapshotConfig(task.configSnapshot) ?? runtime.config;
     const devStage =
       this.findPrecedingDevelopmentStage(config.pipeline, task.stageId) ??
@@ -3626,7 +3966,7 @@ export class WorkflowService {
       throw new HttpError(409, "Pipeline has no DEVELOPMENT stage to retry on a new branch.");
     }
 
-    const token = runtime.secrets.GITHUB_TOKEN ?? (env.SDLC_FAKES ? "fake-token" : "");
+    const token = (await runtime.resolveVcsToken().catch(() => "")) || (env.SDLC_FAKES ? "fake-token" : "");
     let candidate = nextRetryBranchName(
       task.branchName,
       task.id,
@@ -3644,9 +3984,14 @@ export class WorkflowService {
       }
     }
 
-    const claimed = await this.deps.db.transaction(async (tx) => {
+    const claimed = await orgDb.transaction(async (tx) => {
       await acquireTaskLock(tx, taskId);
-      const [fresh] = await tx.select().from(tasks).where(eq(tasks.id, taskId)).for("update").limit(1);
+      const [fresh] = await tx
+        .select()
+        .from(tasks)
+        .where(and(eq(tasks.orgId, orgId), eq(tasks.id, taskId)))
+        .for("update")
+        .limit(1);
       if (!fresh) throw new HttpError(404, "Task not found");
       const freshRetryable = retryWithNewBranchAvailability(toTaskSummary(fresh));
       if (!freshRetryable.allowed) throw new HttpError(409, freshRetryable.reason);
@@ -3676,7 +4021,7 @@ export class WorkflowService {
         previousError: claimed.prev.error,
         newBranch: candidate,
       },
-      claimed.prev.projectId,
+      scope,
     );
     await emitStageTransitionEvents(
       claimed.prev,
@@ -3690,18 +4035,19 @@ export class WorkflowService {
     );
 
     await this.withTaskChain(taskId, () => this.dispatchStage(claimed.updated, runtime, config));
-    return requireTask(taskId, this.deps.db, this.deps.bus);
+    return orgDb.query((tx) => requireTask(orgId, taskId, tx, this.deps.bus));
   }
 
-  async sendBackToDevelopment(taskId: string): Promise<TaskRow> {
+  async sendBackToDevelopment(orgId: string, taskId: string): Promise<TaskRow> {
     if (!isUuid(taskId)) throw new HttpError(404, "Task not found");
 
-    const task = await requireTask(taskId, this.deps.db, this.deps.bus);
+    const orgDb = this.deps.dbScope.forOrg(orgId);
+    const task = await orgDb.query((tx) => requireTask(orgId, taskId, tx, this.deps.bus));
     const config = parseSnapshotConfig(task.configSnapshot);
     const sendable = sendBackAvailability(toTaskSummary(task), { configSnapshot: config });
     if (!sendable.allowed) throw new HttpError(409, sendable.reason);
 
-    const runtime = await this.deps.registry.forProject(task.projectId);
+    const runtime = await this.deps.registry.forProject(orgId, task.projectId);
     const effectiveConfig = config ?? runtime.config;
     const devStage = this.findPrecedingDevelopmentStage(effectiveConfig.pipeline, task.stageId);
     if (!devStage) {
@@ -3710,15 +4056,17 @@ export class WorkflowService {
 
     let feedback = "Sent back to Development by operator.";
     if (task.stageKind === "AGENT_REVIEW") {
-      const cycleReviews = await reviewsForLatestReviewCycle(task.id, this.deps.db);
+      const cycleReviews = await orgDb.query((tx) => reviewsForLatestReviewCycle(task.id, tx));
       feedback = formatReviewRejectFeedback("Sent back to Development by operator", cycleReviews);
     } else {
-      const [latestTr] = await this.deps.db
-        .select()
-        .from(testRuns)
-        .where(and(eq(testRuns.taskId, task.id), ne(testRuns.status, "CANCELLED")))
-        .orderBy(desc(testRuns.createdAt))
-        .limit(1);
+      const [latestTr] = await orgDb.query((tx) =>
+        tx
+          .select()
+          .from(testRuns)
+          .where(and(eq(testRuns.taskId, task.id), ne(testRuns.status, "CANCELLED")))
+          .orderBy(desc(testRuns.createdAt))
+          .limit(1),
+      );
       if (latestTr) {
         feedback = latestTr.summaryMarkdown || latestTr.error || `Stage ${task.stageId} failed (exit ${latestTr.exitCode ?? "?"}).`;
       }
@@ -3733,19 +4081,25 @@ export class WorkflowService {
     if (!transitioned) {
       throw new HttpError(409, "Task state changed concurrently.");
     }
-    await this.preview.stopPreview(taskId, "Sent back to Development").catch(() => undefined);
-    return requireTask(taskId, this.deps.db, this.deps.bus);
+    await this.preview.stopPreview(orgId, taskId, "Sent back to Development").catch(() => undefined);
+    return orgDb.query((tx) => requireTask(orgId, taskId, tx, this.deps.bus));
   }
 
-  async pauseTask(taskId: string, input: PauseTaskInput = {}): Promise<TaskRow> {
+  async pauseTask(orgId: string, taskId: string, input: PauseTaskInput = {}): Promise<TaskRow> {
     if (!isUuid(taskId)) throw new HttpError(404, "Task not found");
     if (input.agentRunId && !isUuid(input.agentRunId)) {
       throw new HttpError(404, "Agent run not found");
     }
 
-    const result = await this.deps.db.transaction(async (tx) => {
+    const orgDb = this.deps.dbScope.forOrg(orgId);
+    const result = await orgDb.transaction(async (tx) => {
       await acquireTaskLock(tx, taskId);
-      const [task] = await tx.select().from(tasks).where(eq(tasks.id, taskId)).for("update").limit(1);
+      const [task] = await tx
+        .select()
+        .from(tasks)
+        .where(and(eq(tasks.orgId, orgId), eq(tasks.id, taskId)))
+        .for("update")
+        .limit(1);
       if (!task) throw new HttpError(404, "Task not found");
 
       const stageRuns = await tx
@@ -3804,6 +4158,7 @@ export class WorkflowService {
         const [cmd] = await tx
           .insert(agentRunCommands)
           .values({
+            orgId,
             agentRunId: run.id,
             taskId,
             seq: nextSeq,
@@ -3823,6 +4178,7 @@ export class WorkflowService {
       return { task, createdCommands };
     });
 
+    const scope = { orgId, projectId: result.task.projectId };
     for (const item of result.createdCommands) {
       if (item.sandboxId) {
         void this.sandboxManager.sendRunControl(item.sandboxId, {
@@ -3836,22 +4192,27 @@ export class WorkflowService {
         taskId,
         "AGENT_PAUSE_REQUESTED",
         { agentRunId: item.runId, commandId: item.commandId },
-        result.task.projectId,
+        scope,
       );
     }
 
-    return requireTask(taskId, this.deps.db, this.deps.bus);
+    return orgDb.query((tx) => requireTask(orgId, taskId, tx, this.deps.bus));
   }
 
-  async resumeTask(taskId: string, input: ResumeTaskInput = {}): Promise<TaskRow> {
+  async resumeTask(orgId: string, taskId: string, input: ResumeTaskInput = {}): Promise<TaskRow> {
     if (!isUuid(taskId)) throw new HttpError(404, "Task not found");
     if (input.agentRunId && !isUuid(input.agentRunId)) {
       throw new HttpError(404, "Agent run not found");
     }
 
-    const result = await this.deps.db.transaction(async (tx) => {
+    const result = await this.deps.dbScope.forOrg(orgId).transaction(async (tx) => {
       await acquireTaskLock(tx, taskId);
-      const [task] = await tx.select().from(tasks).where(eq(tasks.id, taskId)).for("update").limit(1);
+      const [task] = await tx
+        .select()
+        .from(tasks)
+        .where(and(eq(tasks.orgId, orgId), eq(tasks.id, taskId)))
+        .for("update")
+        .limit(1);
       if (!task) throw new HttpError(404, "Task not found");
 
       const stageRuns = await tx
@@ -3919,6 +4280,7 @@ export class WorkflowService {
         const [cmd] = await tx
           .insert(agentRunCommands)
           .values({
+            orgId,
             agentRunId: run.id,
             taskId,
             seq: nextSeq,
@@ -3954,15 +4316,21 @@ export class WorkflowService {
     return result.task;
   }
 
-  async steerTask(taskId: string, input: SteerTaskInput): Promise<TaskRow> {
+  async steerTask(orgId: string, taskId: string, input: SteerTaskInput): Promise<TaskRow> {
     if (!isUuid(taskId)) throw new HttpError(404, "Task not found");
     if (input.agentRunId && !isUuid(input.agentRunId)) {
       throw new HttpError(404, "Agent run not found");
     }
 
-    const result = await this.deps.db.transaction(async (tx) => {
+    const orgDb = this.deps.dbScope.forOrg(orgId);
+    const result = await orgDb.transaction(async (tx) => {
       await acquireTaskLock(tx, taskId);
-      const [task] = await tx.select().from(tasks).where(eq(tasks.id, taskId)).for("update").limit(1);
+      const [task] = await tx
+        .select()
+        .from(tasks)
+        .where(and(eq(tasks.orgId, orgId), eq(tasks.id, taskId)))
+        .for("update")
+        .limit(1);
       if (!task) throw new HttpError(404, "Task not found");
 
       const stageRuns = await tx
@@ -4031,6 +4399,7 @@ export class WorkflowService {
         const [cmd] = await tx
           .insert(agentRunCommands)
           .values({
+            orgId,
             agentRunId: run.id,
             taskId,
             seq: nextSeq,
@@ -4063,6 +4432,7 @@ export class WorkflowService {
       return { task, createdCommands };
     });
 
+    const scope = { orgId, projectId: result.task.projectId };
     for (const item of result.createdCommands) {
       if (item.sandboxId) {
         void this.sandboxManager.sendRunControl(item.sandboxId, {
@@ -4082,32 +4452,36 @@ export class WorkflowService {
           kind: item.kind,
           message: input.message,
         },
-        result.task.projectId,
+        scope,
       );
     }
 
-    return requireTask(taskId, this.deps.db, this.deps.bus);
+    return orgDb.query((tx) => requireTask(orgId, taskId, tx, this.deps.bus));
   }
 
   async getWorkerControl(runId: string): Promise<WorkerControlResponse | null> {
     if (!isUuid(runId)) return null;
-    const [run] = await this.deps.db
-      .select({ id: agentRuns.id, controlState: agentRuns.controlState })
-      .from(agentRuns)
-      .where(eq(agentRuns.id, runId))
-      .limit(1);
+    const [run] = await this.deps.dbScope.system().query((tx) =>
+      tx
+        .select({ id: agentRuns.id, orgId: agentRuns.orgId, controlState: agentRuns.controlState })
+        .from(agentRuns)
+        .where(eq(agentRuns.id, runId))
+        .limit(1),
+    );
     if (!run) return null;
 
-    const commands = await this.deps.db
-      .select()
-      .from(agentRunCommands)
-      .where(
-        and(
-          eq(agentRunCommands.agentRunId, runId),
-          inArray(agentRunCommands.status, ["PENDING", "ACKED"]),
-        ),
-      )
-      .orderBy(asc(agentRunCommands.seq));
+    const commands = await this.deps.dbScope.forOrg(run.orgId).query((tx) =>
+      tx
+        .select()
+        .from(agentRunCommands)
+        .where(
+          and(
+            eq(agentRunCommands.agentRunId, runId),
+            inArray(agentRunCommands.status, ["PENDING", "ACKED"]),
+          ),
+        )
+        .orderBy(asc(agentRunCommands.seq)),
+    );
 
     return {
       controlState: run.controlState,
@@ -4119,7 +4493,7 @@ export class WorkflowService {
   async handleWorkerState(runId: string, report: WorkerStateReport): Promise<void> {
     if (!isUuid(runId)) return;
 
-    const committed = await this.deps.db.transaction(async (tx) => {
+    const committed = await this.deps.dbScope.system().transaction(async (tx) => {
       // Take the per-task advisory lock BEFORE the agent_runs row lock to match
       // the ordering in pauseTask/resumeTask/steerTask. Taking the row lock
       // first here deadlocks (40P01) against a concurrent operator action that
@@ -4303,13 +4677,14 @@ export class WorkflowService {
 
     const { task, updatedRun, appliedCommands, pausedNow, resumedNow, prevTaskStatus, nextTaskStatus, hasUsageReport } =
       committed;
+    const scope = { orgId: task.orgId, projectId: task.projectId };
 
     if (pausedNow) {
       await this.deps.bus.emit(
         task.id,
         "AGENT_RUN_PAUSED",
         { agentRunId: updatedRun.id, opencodeSessionId: updatedRun.opencodeSessionId },
-        task.projectId,
+        scope,
       );
     }
     if (resumedNow) {
@@ -4320,7 +4695,7 @@ export class WorkflowService {
           agentRunId: updatedRun.id,
           totalPausedMs: updatedRun.totalPausedMs,
         },
-        task.projectId,
+        scope,
       );
     }
     for (const cmd of appliedCommands) {
@@ -4334,7 +4709,7 @@ export class WorkflowService {
             kind: cmd.kind,
             message: cmd.message,
           },
-          task.projectId,
+          scope,
         );
       }
     }
@@ -4350,11 +4725,11 @@ export class WorkflowService {
           stageKind: task.stageKind,
           stageVisit: task.stageVisit,
         },
-        task.projectId,
+        scope,
       );
     }
     if (hasUsageReport) {
-      this.deps.bus.usage(task.id, updatedRun.id, reconcileAgentRunUsage(updatedRun), task.projectId);
+      this.deps.bus.usage(task.id, updatedRun.id, reconcileAgentRunUsage(updatedRun), scope);
     }
   }
 
@@ -4370,42 +4745,67 @@ export class WorkflowService {
       return;
     }
 
-    const [updated] = await this.deps.db
-      .update(agentRuns)
-      .set({
-        proxyInputTokens: sql`${agentRuns.proxyInputTokens} + ${delta.inputTokens}`,
-        proxyOutputTokens: sql`${agentRuns.proxyOutputTokens} + ${delta.outputTokens}`,
-        proxyReasoningTokens: sql`${agentRuns.proxyReasoningTokens} + ${delta.reasoningTokens}`,
-        proxyCacheReadTokens: sql`${agentRuns.proxyCacheReadTokens} + ${delta.cacheReadTokens}`,
-        proxyCacheWriteTokens: sql`${agentRuns.proxyCacheWriteTokens} + ${delta.cacheWriteTokens}`,
-      })
-      .where(eq(agentRuns.id, runId))
-      .returning();
+    const [updated] = await this.deps.dbScope.system().query((tx) =>
+      tx
+        .update(agentRuns)
+        .set({
+          proxyInputTokens: sql`${agentRuns.proxyInputTokens} + ${delta.inputTokens}`,
+          proxyOutputTokens: sql`${agentRuns.proxyOutputTokens} + ${delta.outputTokens}`,
+          proxyReasoningTokens: sql`${agentRuns.proxyReasoningTokens} + ${delta.reasoningTokens}`,
+          proxyCacheReadTokens: sql`${agentRuns.proxyCacheReadTokens} + ${delta.cacheReadTokens}`,
+          proxyCacheWriteTokens: sql`${agentRuns.proxyCacheWriteTokens} + ${delta.cacheWriteTokens}`,
+        })
+        .where(eq(agentRuns.id, runId))
+        .returning(),
+    );
 
     if (!updated) return;
     const usage: TokenUsage = reconcileAgentRunUsage(updated);
+    const orgDb = this.deps.dbScope.forOrg(updated.orgId);
     if (usage.costUsd !== updated.costUsd || usage.pricingTier !== updated.pricingTier) {
-      await this.deps.db
-        .update(agentRuns)
-        .set({ costUsd: usage.costUsd, pricingTier: usage.pricingTier })
-        .where(
-          and(
-            eq(agentRuns.id, runId),
-            lte(agentRuns.proxyInputTokens, updated.proxyInputTokens),
-            lte(agentRuns.proxyOutputTokens, updated.proxyOutputTokens),
+      await orgDb.query((tx) =>
+        tx
+          .update(agentRuns)
+          .set({ costUsd: usage.costUsd, pricingTier: usage.pricingTier })
+          .where(
+            and(
+              eq(agentRuns.id, runId),
+              lte(agentRuns.proxyInputTokens, updated.proxyInputTokens),
+              lte(agentRuns.proxyOutputTokens, updated.proxyOutputTokens),
+            ),
           ),
-        );
+      );
     }
-    const projectId = this.activeRunSpecs.get(runId)?.projectId;
-    this.deps.bus.usage(updated.taskId, updated.id, usage, projectId);
+    let projectId = this.activeRunSpecs.get(runId)?.projectId;
+    if (!projectId) {
+      const [taskRow] = await orgDb.query((tx) =>
+        tx
+          .select({ projectId: tasks.projectId })
+          .from(tasks)
+          .where(and(eq(tasks.orgId, updated.orgId), eq(tasks.id, updated.taskId)))
+          .limit(1),
+      );
+      projectId = taskRow?.projectId;
+    }
+    this.deps.bus.usage(
+      updated.taskId,
+      updated.id,
+      usage,
+      projectId ? { orgId: updated.orgId, projectId } : { orgId: updated.orgId },
+    );
   }
 
-  async stop(taskId: string): Promise<TaskRow> {
+  async stop(orgId: string, taskId: string): Promise<TaskRow> {
     if (!isUuid(taskId)) throw new HttpError(404, "Task not found");
 
-    const stopped = await this.deps.db.transaction(async (tx) => {
+    const stopped = await this.deps.dbScope.forOrg(orgId).transaction(async (tx) => {
       await acquireTaskLock(tx, taskId);
-      const [task] = await tx.select().from(tasks).where(eq(tasks.id, taskId)).for("update").limit(1);
+      const [task] = await tx
+        .select()
+        .from(tasks)
+        .where(and(eq(tasks.orgId, orgId), eq(tasks.id, taskId)))
+        .for("update")
+        .limit(1);
       if (!task) throw new HttpError(404, "Task not found");
       const stoppable = stopAvailability(task);
       if (!stoppable.allowed) throw new HttpError(409, stoppable.reason);
@@ -4414,7 +4814,7 @@ export class WorkflowService {
       const [updated] = await tx
         .update(tasks)
         .set({ status: "FAILED", error: "Stopped by operator", updatedAt: now })
-        .where(and(eq(tasks.id, taskId), inArray(tasks.status, ["RUNNING", "PAUSED"])))
+        .where(and(eq(tasks.orgId, orgId), eq(tasks.id, taskId), inArray(tasks.status, ["RUNNING", "PAUSED"])))
         .returning();
       if (!updated) throw new HttpError(409, "Task is no longer RUNNING or PAUSED.");
 
@@ -4464,12 +4864,13 @@ export class WorkflowService {
       return { prev: task, updated, cancelledAgent, cancelledTest };
     });
 
-    await this.cleanupCancelledRuns(taskId, stopped.cancelledAgent, stopped.cancelledTest);
-    await this.preview.stopPreview(taskId, "Task stopped by operator").catch(() => undefined);
+    await this.cleanupCancelledRuns(orgId, taskId, stopped.cancelledAgent, stopped.cancelledTest);
+    await this.preview.stopPreview(orgId, taskId, "Task stopped by operator").catch(() => undefined);
     await this.sandboxManager
-      .stopSandboxForTask(taskId, "Stopped by operator", { saveHandoff: true })
+      .stopSandboxForTask(orgId, taskId, "Stopped by operator", { saveHandoff: true })
       .catch(() => undefined);
 
+    const scope = { orgId, projectId: stopped.prev.projectId };
     await this.deps.bus.emit(
       taskId,
       "TASK_STATUS_CHANGED",
@@ -4481,7 +4882,7 @@ export class WorkflowService {
         stageKind: stopped.prev.stageKind,
         stageVisit: stopped.prev.stageVisit,
       },
-      stopped.prev.projectId,
+      scope,
     );
     await this.deps.bus.emit(
       taskId,
@@ -4492,7 +4893,7 @@ export class WorkflowService {
         stageVisit: stopped.prev.stageVisit,
         error: "Stopped by operator",
       },
-      stopped.prev.projectId,
+      scope,
     );
 
     return stopped.updated;
@@ -4549,13 +4950,15 @@ export class WorkflowService {
   }
 
   private async cleanupCancelledRuns(
+    orgId: string,
     taskId: string,
     cancelledAgent: Array<{ id: string; stageId: string; executionRef: string | null; sandboxId: string | null }>,
     cancelledTest: Array<{ id: string; stageId: string; executionRef: string | null; sandboxId: string | null }>,
   ): Promise<void> {
     for (const r of cancelledAgent) {
-      await this.flushLogBufferArtifact(taskId, r.stageId, r.id, true).catch(() => undefined);
+      await this.flushLogBufferArtifact(orgId, taskId, r.stageId, r.id, true).catch(() => undefined);
       this.activeRunSpecs.delete(r.id);
+      this.runOrgIds.delete(r.id);
       this.missingOrExitedSince.delete(r.id);
       if (r.sandboxId) {
         await this.sandboxManager
@@ -4572,8 +4975,9 @@ export class WorkflowService {
       }
     }
     for (const r of cancelledTest) {
-      await this.flushLogBufferArtifact(taskId, r.stageId, r.id, false).catch(() => undefined);
+      await this.flushLogBufferArtifact(orgId, taskId, r.stageId, r.id, false).catch(() => undefined);
       this.activeRunSpecs.delete(r.id);
+      this.runOrgIds.delete(r.id);
       this.missingOrExitedSince.delete(r.id);
       if (r.sandboxId) {
         await this.sandboxManager
@@ -4591,52 +4995,54 @@ export class WorkflowService {
     }
   }
 
-  private async cancelActiveRuns(taskId: string, reason: string): Promise<void> {
+  private async cancelActiveRuns(orgId: string, taskId: string, reason: string): Promise<void> {
+    const orgDb = this.deps.dbScope.forOrg(orgId);
     const now = new Date();
     const cancelledPatch = { status: "CANCELLED" as const, completedAt: now, error: reason };
 
-    const [cancelledAgent, cancelledTest] = await Promise.all([
-      this.deps.db
-        .update(agentRuns)
-        .set({
-          ...cancelledPatch,
-          controlState: "CANCEL_REQUESTED" as RunControlState,
-          pausedAt: null,
-        })
-        .where(and(eq(agentRuns.taskId, taskId), inArray(agentRuns.status, ["QUEUED", "RUNNING", "PAUSED"])))
-        .returning({
-          id: agentRuns.id,
-          stageId: agentRuns.stageId,
-          executionRef: agentRuns.executionRef,
-          sandboxId: agentRuns.sandboxId,
-        }),
-      this.deps.db
-        .update(testRuns)
-        .set(cancelledPatch)
-        .where(and(eq(testRuns.taskId, taskId), inArray(testRuns.status, ["QUEUED", "RUNNING"])))
-        .returning({
-          id: testRuns.id,
-          stageId: testRuns.stageId,
-          executionRef: testRuns.executionRef,
-          sandboxId: testRuns.sandboxId,
-        }),
-    ]);
+    const [cancelledAgent, cancelledTest] = await orgDb.query((tx) =>
+      Promise.all([
+        tx
+          .update(agentRuns)
+          .set({
+            ...cancelledPatch,
+            controlState: "CANCEL_REQUESTED" as RunControlState,
+            pausedAt: null,
+          })
+          .where(and(eq(agentRuns.taskId, taskId), inArray(agentRuns.status, ["QUEUED", "RUNNING", "PAUSED"])))
+          .returning({
+            id: agentRuns.id,
+            stageId: agentRuns.stageId,
+            executionRef: agentRuns.executionRef,
+            sandboxId: agentRuns.sandboxId,
+          }),
+        tx
+          .update(testRuns)
+          .set(cancelledPatch)
+          .where(and(eq(testRuns.taskId, taskId), inArray(testRuns.status, ["QUEUED", "RUNNING"])))
+          .returning({
+            id: testRuns.id,
+            stageId: testRuns.stageId,
+            executionRef: testRuns.executionRef,
+            sandboxId: testRuns.sandboxId,
+          }),
+      ]),
+    );
 
-    await this.cleanupCancelledRuns(taskId, cancelledAgent, cancelledTest);
+    await this.cleanupCancelledRuns(orgId, taskId, cancelledAgent, cancelledTest);
   }
 
-  async deleteTask(taskId: string, input: DeleteTaskInput): Promise<DeleteTaskResult> {
-    const task = await requireTask(taskId, this.deps.db, this.deps.bus);
+  async deleteTask(orgId: string, taskId: string, input: DeleteTaskInput): Promise<DeleteTaskResult> {
+    const orgDb = this.deps.dbScope.forOrg(orgId);
+    const task = await orgDb.query((tx) => requireTask(orgId, taskId, tx, this.deps.bus));
 
     if (task.status === "RUNNING" || task.status === "PAUSED") {
-      await this.stop(taskId).catch(() => undefined);
+      await this.stop(orgId, taskId).catch(() => undefined);
     }
-    await this.cancelActiveRuns(taskId, "Task deleted");
+    await this.cancelActiveRuns(orgId, taskId, "Task deleted");
     await this.flushPendingStopsForTask(taskId);
-    await this.preview.stopPreview(taskId, "Task deleted").catch(() => undefined);
-    await this.sandboxManager
-      .stopSandboxForTask(taskId, "Task deleted", { saveHandoff: false, forceImmediateStop: true })
-      .catch(() => undefined);
+    await this.preview.stopPreview(orgId, taskId, "Task deleted").catch(() => undefined);
+    await this.sandboxManager.stopSandboxesForTask(orgId, taskId, "Task deleted").catch(() => undefined);
 
     let issuesClosed = 0;
     let pullRequestsClosed = 0;
@@ -4644,8 +5050,8 @@ export class WorkflowService {
       (input.closePullRequest && task.pullRequestNumber && !task.mergedCommitSha) ||
       (input.closeIssue && task.issueNumber)
     ) {
-      const runtime = await this.deps.registry.forProject(task.projectId);
-      const token = runtime.secrets.GITHUB_TOKEN ?? (env.SDLC_FAKES ? "fake-token" : "");
+      const runtime = await this.deps.registry.forProject(orgId, task.projectId);
+      const token = (await runtime.resolveVcsToken().catch(() => "")) || (env.SDLC_FAKES ? "fake-token" : "");
       if (token) {
         if (input.closePullRequest && task.pullRequestNumber && !task.mergedCommitSha) {
           await runtime.vcs
@@ -4672,22 +5078,28 @@ export class WorkflowService {
       }
     }
 
-    await this.deps.bus.emit(taskId, "TASK_DELETED", { title: task.title }, task.projectId);
-    await this.deps.db.delete(tasks).where(eq(tasks.id, taskId));
-    await this.deps.artifacts.deletePrefix(`tasks/${taskId}/`).catch(() => undefined);
+    await this.deps.bus.emit(taskId, "TASK_DELETED", { title: task.title }, { orgId, projectId: task.projectId });
+    await orgDb.query((tx) => tx.delete(tasks).where(and(eq(tasks.orgId, orgId), eq(tasks.id, taskId))));
+    await TenantArtifactStore.forOrg(this.deps.artifacts, orgId).deletePrefix(`tasks/${taskId}/`).catch(() => undefined);
     this.dropTaskState(taskId);
     this.deps.bus.unbindTask(taskId);
     return { id: task.id, title: task.title, issuesClosed, pullRequestsClosed };
   }
 
-  async answerQuestion(taskId: string, questionId: string, answer: string): Promise<TaskRow> {
+  async answerQuestion(orgId: string, taskId: string, questionId: string, answer: string): Promise<TaskRow> {
     if (!isUuid(taskId)) throw new HttpError(404, "Task not found");
     if (!isUuid(questionId)) throw new HttpError(404, "Question not found");
 
-    const claimed = await this.deps.db.transaction(async (tx) => {
+    const orgDb = this.deps.dbScope.forOrg(orgId);
+    const claimed = await orgDb.transaction(async (tx) => {
       await acquireTaskLock(tx, taskId);
       const now = new Date();
-      const [prevTask] = await tx.select().from(tasks).where(eq(tasks.id, taskId)).for("update").limit(1);
+      const [prevTask] = await tx
+        .select()
+        .from(tasks)
+        .where(and(eq(tasks.orgId, orgId), eq(tasks.id, taskId)))
+        .for("update")
+        .limit(1);
       if (!prevTask) throw new HttpError(404, "Task not found");
 
       const [existingQ] = await tx
@@ -4734,8 +5146,9 @@ export class WorkflowService {
       return { prevTask, updatedTask };
     });
 
-    this.deps.bus.bindTaskProject(taskId, claimed.prevTask.projectId);
-    await this.deps.bus.emit(taskId, "QUESTION_ANSWERED", { questionId, answer }, claimed.prevTask.projectId);
+    const scope = { orgId, projectId: claimed.prevTask.projectId };
+    this.deps.bus.bindTaskScope(taskId, orgId, claimed.prevTask.projectId);
+    await this.deps.bus.emit(taskId, "QUESTION_ANSWERED", { questionId, answer }, scope);
 
     if (claimed.updatedTask) {
       const resumed = claimed.updatedTask;
@@ -4751,50 +5164,60 @@ export class WorkflowService {
           stageVisit: resumed.stageVisit,
           agent: "PLANNER",
         },
-        resumed.projectId,
+        scope,
       );
       await this.withTaskChain(taskId, () => this.dispatchStage(resumed));
     }
-    return requireTask(taskId, this.deps.db, this.deps.bus);
+    return orgDb.query((tx) => requireTask(orgId, taskId, tx, this.deps.bus));
   }
 
-  async humanReviewAction(taskId: string, input: HumanReviewInput): Promise<TaskRow> {
-    const task = await requireTask(taskId, this.deps.db, this.deps.bus);
-    if (task.stageKind !== "HUMAN_REVIEW" || task.status !== "WAITING") {
-      throw new HttpError(409, `Task is not WAITING in HUMAN_REVIEW (currently ${task.stageId} · ${task.status}).`);
-    }
-    const [approval] = await this.deps.db
-      .select()
-      .from(approvals)
-      .where(
-        and(
-          eq(approvals.taskId, taskId),
-          eq(approvals.stageId, task.stageId),
-          eq(approvals.stageVisit, task.stageVisit),
-          eq(approvals.status, "PENDING"),
-        ),
-      )
-      .orderBy(desc(approvals.createdAt))
-      .limit(1);
+  async humanReviewAction(orgId: string, taskId: string, input: HumanReviewInput): Promise<TaskRow> {
+    const orgDb = this.deps.dbScope.forOrg(orgId);
+    const approval = await orgDb.query(async (tx) => {
+      const task = await requireTask(orgId, taskId, tx, this.deps.bus);
+      if (task.stageKind !== "HUMAN_REVIEW" || task.status !== "WAITING") {
+        throw new HttpError(409, `Task is not WAITING in HUMAN_REVIEW (currently ${task.stageId} · ${task.status}).`);
+      }
+      const [found] = await tx
+        .select()
+        .from(approvals)
+        .where(
+          and(
+            eq(approvals.taskId, taskId),
+            eq(approvals.stageId, task.stageId),
+            eq(approvals.stageVisit, task.stageVisit),
+            eq(approvals.status, "PENDING"),
+          ),
+        )
+        .orderBy(desc(approvals.createdAt))
+        .limit(1);
+      return found;
+    });
 
     if (!approval) {
       throw new HttpError(409, "No pending approval found for the current stage.");
     }
-    return this.decideApproval(taskId, approval.id, input);
+    return this.decideApproval(orgId, taskId, approval.id, input);
   }
 
-  async decideApproval(taskId: string, approvalId: string, input: HumanReviewInput): Promise<TaskRow> {
+  async decideApproval(orgId: string, taskId: string, approvalId: string, input: HumanReviewInput): Promise<TaskRow> {
     if (!isUuid(taskId)) throw new HttpError(404, "Task not found");
     if (!isUuid(approvalId)) throw new HttpError(404, "Approval not found");
 
-    const preTask = await requireTask(taskId, this.deps.db, this.deps.bus);
-    const runtime = await this.deps.registry.forProject(preTask.projectId);
+    const orgDb = this.deps.dbScope.forOrg(orgId);
+    const preTask = await orgDb.query((tx) => requireTask(orgId, taskId, tx, this.deps.bus));
+    const runtime = await this.deps.registry.forProject(orgId, preTask.projectId);
     const feedback = input.decision === "REJECTED" ? input.feedback : null;
 
-    const claimed = await this.deps.db.transaction(async (tx) => {
+    const claimed = await orgDb.transaction(async (tx) => {
       await acquireTaskLock(tx, taskId);
 
-      const [task] = await tx.select().from(tasks).where(eq(tasks.id, taskId)).for("update").limit(1);
+      const [task] = await tx
+        .select()
+        .from(tasks)
+        .where(and(eq(tasks.orgId, orgId), eq(tasks.id, taskId)))
+        .for("update")
+        .limit(1);
       if (!task) throw new HttpError(404, "Task not found");
 
       const [approval] = await tx
@@ -4904,11 +5327,12 @@ export class WorkflowService {
       return { mode: "human_approved" as const, prevTask: task, updatedTask: runningTask, stage, config };
     });
 
+    const scope = { orgId, projectId: claimed.prevTask.projectId };
     await this.deps.bus.emit(
       taskId,
       "APPROVAL_DECIDED",
       { approvalId, decision: input.decision, feedback },
-      claimed.prevTask.projectId,
+      scope,
     );
 
     if (claimed.mode === "planning_approved") {
@@ -4923,17 +5347,17 @@ export class WorkflowService {
           stageKind: claimed.prevTask.stageKind,
           stageVisit: claimed.prevTask.stageVisit,
         },
-        claimed.prevTask.projectId,
+        scope,
       );
       await this.withTaskChain(taskId, () =>
         this.advanceToNextStage(claimed.updatedTask, runtime, claimed.config),
       );
-      return requireTask(taskId, this.deps.db, this.deps.bus);
+      return orgDb.query((tx) => requireTask(orgId, taskId, tx, this.deps.bus));
     }
 
     if (claimed.mode === "planning_rejected" || claimed.mode === "human_rejected") {
       if (claimed.mode === "human_rejected") {
-        await this.preview.stopPreview(taskId, "Changes requested in Human Review").catch(() => undefined);
+        await this.preview.stopPreview(orgId, taskId, "Changes requested in Human Review").catch(() => undefined);
       }
       await emitStageTransitionEvents(
         claimed.prevTask,
@@ -4948,7 +5372,7 @@ export class WorkflowService {
       await this.withTaskChain(taskId, () =>
         this.dispatchStage(claimed.updatedTask, runtime, claimed.config),
       );
-      return requireTask(taskId, this.deps.db, this.deps.bus);
+      return orgDb.query((tx) => requireTask(orgId, taskId, tx, this.deps.bus));
     }
 
     const humanStage = claimed.stage as Extract<StageConfig, { kind: "HUMAN_REVIEW" }>;
@@ -4964,12 +5388,12 @@ export class WorkflowService {
         stageVisit: claimed.prevTask.stageVisit,
         merging: humanStage.allowMerge,
       },
-      claimed.prevTask.projectId,
+      scope,
     );
     await this.withTaskChain(taskId, () =>
       this.completeApprovedHumanReview(claimed.updatedTask, runtime, claimed.config, humanStage),
     );
-    return requireTask(taskId, this.deps.db, this.deps.bus);
+    return orgDb.query((tx) => requireTask(orgId, taskId, tx, this.deps.bus));
   }
 
   private async completeApprovedHumanReview(
@@ -4978,22 +5402,29 @@ export class WorkflowService {
     config: ProjectConfigV3,
     stage: Extract<StageConfig, { kind: "HUMAN_REVIEW" }>,
   ): Promise<void> {
-    await this.preview.stopPreview(task.id, "Approved in Human Review").catch(() => undefined);
-    let activeTask = await setStatus(task, "RUNNING", { merging: stage.allowMerge }, this.deps.db, this.deps.bus);
+    const orgId = task.orgId;
+    const orgDb = this.deps.dbScope.forOrg(orgId);
+    const scope = { orgId, projectId: task.projectId };
+    await this.preview.stopPreview(orgId, task.id, "Approved in Human Review").catch(() => undefined);
+    let activeTask = await orgDb.query((tx) =>
+      setStatus(task, "RUNNING", { merging: stage.allowMerge }, tx, this.deps.bus),
+    );
 
     if (stage.allowMerge && !activeTask.mergedCommitSha) {
       if (!activeTask.pullRequestNumber || !activeTask.branchName) {
-        await failTask(
-          activeTask.id,
-          "Approved Task has no pull request to merge",
-          this.deps.db,
-          this.deps.bus,
-          { stageId: stage.id, stageVisit: activeTask.stageVisit },
+        await orgDb.query((tx) =>
+          failTask(
+            activeTask.id,
+            "Approved Task has no pull request to merge",
+            tx,
+            this.deps.bus,
+            { stageId: stage.id, stageVisit: activeTask.stageVisit },
+          ),
         );
         return;
       }
 
-      const token = this.requireGitHubToken(runtime);
+      const token = await this.requireVcsToken(runtime);
       try {
         const changedFiles = await runtime.vcs
           .getPullRequestFiles(
@@ -5020,18 +5451,21 @@ export class WorkflowService {
           )
           .catch(() => undefined);
 
-        const [mergedTask] = await this.deps.db
-          .update(tasks)
-          .set({ mergedCommitSha: sha, updatedAt: new Date() })
-          .where(
-            and(
-              eq(tasks.id, activeTask.id),
-              eq(tasks.stageId, stage.id),
-              eq(tasks.stageVisit, activeTask.stageVisit),
-              notInArray(tasks.status, ["FAILED", "COMPLETED"]),
-            ),
-          )
-          .returning();
+        const [mergedTask] = await orgDb.query((tx) =>
+          tx
+            .update(tasks)
+            .set({ mergedCommitSha: sha, updatedAt: new Date() })
+            .where(
+              and(
+                eq(tasks.orgId, orgId),
+                eq(tasks.id, activeTask.id),
+                eq(tasks.stageId, stage.id),
+                eq(tasks.stageVisit, activeTask.stageVisit),
+                notInArray(tasks.status, ["FAILED", "COMPLETED"]),
+              ),
+            )
+            .returning(),
+        );
         if (!mergedTask) return;
         activeTask = mergedTask;
 
@@ -5039,15 +5473,17 @@ export class WorkflowService {
           activeTask.id,
           "MERGED",
           { sha, pullRequestNumber: activeTask.pullRequestNumber, changedFiles },
-          activeTask.projectId,
+          scope,
         );
       } catch (err) {
-        await failTask(
-          activeTask.id,
-          `Failed to merge PR: ${errorMessage(err)}`,
-          this.deps.db,
-          this.deps.bus,
-          { stageId: stage.id, stageVisit: activeTask.stageVisit },
+        await orgDb.query((tx) =>
+          failTask(
+            activeTask.id,
+            `Failed to merge PR: ${errorMessage(err)}`,
+            tx,
+            this.deps.bus,
+            { stageId: stage.id, stageVisit: activeTask.stageVisit },
+          ),
         );
         return;
       }
@@ -5056,17 +5492,21 @@ export class WorkflowService {
     await this.advanceToNextStage(activeTask, runtime, config);
   }
 
-  async decideReview(taskId: string, reviewId: string, input: DecideReviewInput): Promise<TaskRow> {
-    const task = await requireTask(taskId, this.deps.db, this.deps.bus);
-    const review = await this.requireReview(taskId, reviewId);
+  async decideReview(orgId: string, taskId: string, reviewId: string, input: DecideReviewInput): Promise<TaskRow> {
+    const orgDb = this.deps.dbScope.forOrg(orgId);
     const comment = input.comment.trim();
     if (input.decision === "REJECTED" && !comment) {
       throw new HttpError(400, "A comment is required when marking a review invalid.");
     }
-    await this.deps.db
-      .update(reviews)
-      .set({ humanDecision: input.decision, humanComment: comment || null, humanDecidedAt: new Date() })
-      .where(eq(reviews.id, review.id));
+    const { task, review } = await orgDb.query(async (tx) => {
+      const t = await requireTask(orgId, taskId, tx, this.deps.bus);
+      const r = await this.requireReview(orgId, taskId, reviewId, tx);
+      await tx
+        .update(reviews)
+        .set({ humanDecision: input.decision, humanComment: comment || null, humanDecidedAt: new Date() })
+        .where(eq(reviews.id, r.id));
+      return { task: t, review: r };
+    });
     await this.deps.bus.emit(
       taskId,
       input.decision === "ACCEPTED" ? "REVIEW_ACCEPTED" : "REVIEW_REJECTED",
@@ -5076,23 +5516,27 @@ export class WorkflowService {
         decision: input.decision,
         comment: comment || null,
       },
-      task.projectId,
+      { orgId, projectId: task.projectId },
     );
-    return requireTask(taskId, this.deps.db, this.deps.bus);
+    return orgDb.query((tx) => requireTask(orgId, taskId, tx, this.deps.bus));
   }
 
-  async updateReview(taskId: string, reviewId: string, input: UpdateReviewInput): Promise<TaskRow> {
-    const task = await requireTask(taskId, this.deps.db, this.deps.bus);
-    const review = await this.requireReview(taskId, reviewId);
-    const patch: Partial<typeof reviews.$inferInsert> = {};
-    if (input.verdict !== undefined) patch.verdict = input.verdict as Verdict;
-    if (input.findings !== undefined) patch.findings = input.findings as Finding[];
-    if (!review.humanEdited) {
-      patch.originalVerdict = review.verdict;
-      patch.originalFindings = review.findings;
-    }
-    patch.humanEdited = true;
-    await this.deps.db.update(reviews).set(patch).where(eq(reviews.id, review.id));
+  async updateReview(orgId: string, taskId: string, reviewId: string, input: UpdateReviewInput): Promise<TaskRow> {
+    const orgDb = this.deps.dbScope.forOrg(orgId);
+    const { task, review, patch } = await orgDb.query(async (tx) => {
+      const t = await requireTask(orgId, taskId, tx, this.deps.bus);
+      const r = await this.requireReview(orgId, taskId, reviewId, tx);
+      const nextPatch: Partial<typeof reviews.$inferInsert> = {};
+      if (input.verdict !== undefined) nextPatch.verdict = input.verdict as Verdict;
+      if (input.findings !== undefined) nextPatch.findings = input.findings as Finding[];
+      if (!r.humanEdited) {
+        nextPatch.originalVerdict = r.verdict;
+        nextPatch.originalFindings = r.findings;
+      }
+      nextPatch.humanEdited = true;
+      await tx.update(reviews).set(nextPatch).where(eq(reviews.id, r.id));
+      return { task: t, review: r, patch: nextPatch };
+    });
     await this.deps.bus.emit(
       taskId,
       "REVIEW_EDITED",
@@ -5102,12 +5546,13 @@ export class WorkflowService {
         verdict: patch.verdict ?? review.verdict,
         findingCount: (patch.findings ?? review.findings).length,
       },
-      task.projectId,
+      { orgId, projectId: task.projectId },
     );
-    return requireTask(taskId, this.deps.db, this.deps.bus);
+    return orgDb.query((tx) => requireTask(orgId, taskId, tx, this.deps.bus));
   }
 
   async sendReviewBackToDeveloper(
+    orgId: string,
     taskId: string,
     reviewId: string,
     input: SendReviewBackInput,
@@ -5115,13 +5560,19 @@ export class WorkflowService {
     if (!isUuid(taskId)) throw new HttpError(404, "Task not found");
     if (!isUuid(reviewId)) throw new HttpError(404, "Review not found");
 
-    const preTask = await requireTask(taskId, this.deps.db, this.deps.bus);
-    const runtime = await this.deps.registry.forProject(preTask.projectId);
+    const orgDb = this.deps.dbScope.forOrg(orgId);
+    const preTask = await orgDb.query((tx) => requireTask(orgId, taskId, tx, this.deps.bus));
+    const runtime = await this.deps.registry.forProject(orgId, preTask.projectId);
 
-    const claimed = await this.deps.db.transaction(async (tx) => {
+    const claimed = await orgDb.transaction(async (tx) => {
       await acquireTaskLock(tx, taskId);
 
-      const [task] = await tx.select().from(tasks).where(eq(tasks.id, taskId)).for("update").limit(1);
+      const [task] = await tx
+        .select()
+        .from(tasks)
+        .where(and(eq(tasks.orgId, orgId), eq(tasks.id, taskId)))
+        .for("update")
+        .limit(1);
       if (!task) throw new HttpError(404, "Task not found");
       const [review] = await tx
         .select()
@@ -5228,6 +5679,7 @@ export class WorkflowService {
       };
     });
 
+    const scope = { orgId, projectId: claimed.prevTask.projectId };
     if (claimed.reviewEdited) {
       await this.deps.bus.emit(
         taskId,
@@ -5238,7 +5690,7 @@ export class WorkflowService {
           verdict: claimed.effective.verdict,
           findingCount: claimed.effective.findings.length,
         },
-        claimed.prevTask.projectId,
+        scope,
       );
     }
 
@@ -5246,13 +5698,13 @@ export class WorkflowService {
       taskId,
       "APPROVAL_DECIDED",
       { approvalId: claimed.approvalId, decision: "REJECTED", feedback: claimed.approvalFeedback },
-      claimed.prevTask.projectId,
+      scope,
     );
     await this.deps.bus.emit(
       taskId,
       "REVIEW_SENT_BACK",
       { reviewId: claimed.effective.id, reviewerId: claimed.effective.reviewerId, approvalId: claimed.approvalId },
-      claimed.prevTask.projectId,
+      scope,
     );
     await emitStageTransitionEvents(
       claimed.prevTask,
@@ -5264,17 +5716,22 @@ export class WorkflowService {
       },
       this.deps.bus,
     );
-    await this.preview.stopPreview(taskId, "Review sent back to Development").catch(() => undefined);
+    await this.preview.stopPreview(orgId, taskId, "Review sent back to Development").catch(() => undefined);
 
     await this.withTaskChain(taskId, () =>
       this.dispatchStage(claimed.updatedTask, runtime, claimed.config),
     );
-    return requireTask(taskId, this.deps.db, this.deps.bus);
+    return orgDb.query((tx) => requireTask(orgId, taskId, tx, this.deps.bus));
   }
 
-  private async requireReview(taskId: string, reviewId: string): Promise<ReviewRow> {
+  private async requireReview(
+    _orgId: string,
+    taskId: string,
+    reviewId: string,
+    database: DbExecutor,
+  ): Promise<ReviewRow> {
     if (!isUuid(reviewId)) throw new HttpError(404, "Review not found");
-    const [review] = await this.deps.db
+    const [review] = await database
       .select()
       .from(reviews)
       .where(and(eq(reviews.id, reviewId), eq(reviews.taskId, taskId)))
@@ -5285,44 +5742,67 @@ export class WorkflowService {
 
   // ---- Reads --------------------------------------------------------------
 
-  async listTasks(projectIdOrSlug?: string): Promise<BoardTask[]> {
-    let resolvedProjectId: string | undefined;
-    if (projectIdOrSlug) {
-      const project = await requireProject(projectIdOrSlug, this.deps.db);
-      resolvedProjectId = project.id;
-    }
+  async listTasks(orgId: string, projectIdOrSlug?: string): Promise<BoardTask[]> {
+    const orgDb = this.deps.dbScope.forOrg(orgId);
+    const { rows, activeAgentRuns, activeTestRuns, pendingQuestions, pendingApprovals } = await orgDb.query(
+      async (tx) => {
+        let resolvedProjectId: string | undefined;
+        if (projectIdOrSlug) {
+          const project = await requireProject(orgId, projectIdOrSlug, tx);
+          resolvedProjectId = project.id;
+        }
 
-    const rows = resolvedProjectId
-      ? await this.deps.db
-          .select()
-          .from(tasks)
-          .where(eq(tasks.projectId, resolvedProjectId))
-          .orderBy(desc(tasks.createdAt))
-      : await this.deps.db.select().from(tasks).orderBy(desc(tasks.createdAt));
+        const taskRows = resolvedProjectId
+          ? await tx
+              .select()
+              .from(tasks)
+              .where(and(eq(tasks.orgId, orgId), eq(tasks.projectId, resolvedProjectId)))
+              .orderBy(desc(tasks.createdAt))
+          : await tx.select().from(tasks).where(eq(tasks.orgId, orgId)).orderBy(desc(tasks.createdAt));
+
+        if (taskRows.length === 0) {
+          return {
+            rows: taskRows,
+            activeAgentRuns: [] as AgentRunRow[],
+            activeTestRuns: [] as TestRunRow[],
+            pendingQuestions: [] as QuestionRow[],
+            pendingApprovals: [] as ApprovalRow[],
+          };
+        }
+        const taskIds = taskRows.map((t) => t.id);
+
+        const [agents, tests, pendingQs, pendingAps] = await Promise.all([
+          tx
+            .select()
+            .from(agentRuns)
+            .where(and(inArray(agentRuns.taskId, taskIds), inArray(agentRuns.status, ["QUEUED", "RUNNING", "PAUSED"])))
+            .orderBy(asc(agentRuns.createdAt)),
+          tx
+            .select()
+            .from(testRuns)
+            .where(and(inArray(testRuns.taskId, taskIds), inArray(testRuns.status, ["QUEUED", "RUNNING"])))
+            .orderBy(asc(testRuns.createdAt)),
+          tx
+            .select()
+            .from(questions)
+            .where(and(inArray(questions.taskId, taskIds), eq(questions.status, "PENDING"))),
+          tx
+            .select()
+            .from(approvals)
+            .where(and(inArray(approvals.taskId, taskIds), eq(approvals.status, "PENDING"))),
+        ]);
+
+        return {
+          rows: taskRows,
+          activeAgentRuns: agents,
+          activeTestRuns: tests,
+          pendingQuestions: pendingQs,
+          pendingApprovals: pendingAps,
+        };
+      },
+    );
 
     if (rows.length === 0) return [];
-    const taskIds = rows.map((t) => t.id);
-
-    const [activeAgentRuns, activeTestRuns, pendingQuestions, pendingApprovals] = await Promise.all([
-      this.deps.db
-        .select()
-        .from(agentRuns)
-        .where(and(inArray(agentRuns.taskId, taskIds), inArray(agentRuns.status, ["QUEUED", "RUNNING", "PAUSED"])))
-        .orderBy(asc(agentRuns.createdAt)),
-      this.deps.db
-        .select()
-        .from(testRuns)
-        .where(and(inArray(testRuns.taskId, taskIds), inArray(testRuns.status, ["QUEUED", "RUNNING"])))
-        .orderBy(asc(testRuns.createdAt)),
-      this.deps.db
-        .select()
-        .from(questions)
-        .where(and(inArray(questions.taskId, taskIds), eq(questions.status, "PENDING"))),
-      this.deps.db
-        .select()
-        .from(approvals)
-        .where(and(inArray(approvals.taskId, taskIds), eq(approvals.status, "PENDING"))),
-    ]);
 
     return rows.map((t) => {
       const activeAgent = activeAgentRuns.find((r) => r.taskId === t.id);
@@ -5363,30 +5843,57 @@ export class WorkflowService {
     });
   }
 
-  async boardTask(taskId: string): Promise<BoardTask> {
-    const taskRow = await requireTask(taskId, this.deps.db, this.deps.bus);
-    const match = (await this.listTasks(taskRow.projectId)).find((t) => t.id === taskId);
+  async boardTask(orgId: string, taskId: string): Promise<BoardTask> {
+    const taskRow = await this.deps.dbScope.forOrg(orgId).query((tx) => requireTask(orgId, taskId, tx, this.deps.bus));
+    const match = (await this.listTasks(orgId, taskRow.projectId)).find((t) => t.id === taskId);
     if (!match) throw new HttpError(404, "Task not found");
     return match;
   }
 
-  async taskDetail(taskId: string): Promise<TaskDetail> {
-    const task = await requireTask(taskId, this.deps.db, this.deps.bus);
-    const [runs, commands, tests, qs, rvs, aps, deps, preview, arts, evs] = await Promise.all([
-      this.deps.db.select().from(agentRuns).where(eq(agentRuns.taskId, taskId)).orderBy(asc(agentRuns.createdAt)),
-      this.deps.db
-        .select()
-        .from(agentRunCommands)
-        .where(eq(agentRunCommands.taskId, taskId))
-        .orderBy(asc(agentRunCommands.seq)),
-      this.deps.db.select().from(testRuns).where(eq(testRuns.taskId, taskId)).orderBy(asc(testRuns.createdAt)),
-      this.deps.db.select().from(questions).where(eq(questions.taskId, taskId)).orderBy(asc(questions.createdAt)),
-      this.deps.db.select().from(reviews).where(eq(reviews.taskId, taskId)).orderBy(asc(reviews.createdAt)),
-      this.deps.db.select().from(approvals).where(eq(approvals.taskId, taskId)).orderBy(asc(approvals.createdAt)),
-      this.deps.db.select().from(deployments).where(eq(deployments.taskId, taskId)).orderBy(asc(deployments.createdAt)),
-      this.preview.getLatestForTask(taskId),
-      this.deps.db.select().from(artifacts).where(eq(artifacts.taskId, taskId)).orderBy(asc(artifacts.createdAt)),
-      this.deps.db.select().from(events).where(eq(events.taskId, taskId)).orderBy(asc(events.createdAt)),
+  async taskDetail(orgId: string, taskId: string): Promise<TaskDetail> {
+    const orgDb = this.deps.dbScope.forOrg(orgId);
+    const [{ task, runs, commands, tests, qs, rvs, aps, deps, arts, evs }, preview] = await Promise.all([
+      orgDb.query(async (tx) => {
+        const taskRow = await requireTask(orgId, taskId, tx, this.deps.bus);
+        const [
+          agentRunRows,
+          commandRows,
+          testRunRows,
+          questionRows,
+          reviewRows,
+          approvalRows,
+          deploymentRows,
+          artifactRows,
+          eventRows,
+        ] = await Promise.all([
+          tx.select().from(agentRuns).where(eq(agentRuns.taskId, taskId)).orderBy(asc(agentRuns.createdAt)),
+          tx
+            .select()
+            .from(agentRunCommands)
+            .where(eq(agentRunCommands.taskId, taskId))
+            .orderBy(asc(agentRunCommands.seq)),
+          tx.select().from(testRuns).where(eq(testRuns.taskId, taskId)).orderBy(asc(testRuns.createdAt)),
+          tx.select().from(questions).where(eq(questions.taskId, taskId)).orderBy(asc(questions.createdAt)),
+          tx.select().from(reviews).where(eq(reviews.taskId, taskId)).orderBy(asc(reviews.createdAt)),
+          tx.select().from(approvals).where(eq(approvals.taskId, taskId)).orderBy(asc(approvals.createdAt)),
+          tx.select().from(deployments).where(eq(deployments.taskId, taskId)).orderBy(asc(deployments.createdAt)),
+          tx.select().from(artifacts).where(eq(artifacts.taskId, taskId)).orderBy(asc(artifacts.createdAt)),
+          tx.select().from(events).where(eq(events.taskId, taskId)).orderBy(asc(events.createdAt)),
+        ]);
+        return {
+          task: taskRow,
+          runs: agentRunRows,
+          commands: commandRows,
+          tests: testRunRows,
+          qs: questionRows,
+          rvs: reviewRows,
+          aps: approvalRows,
+          deps: deploymentRows,
+          arts: artifactRows,
+          evs: eventRows,
+        };
+      }),
+      this.preview.getLatestForTask(orgId, taskId),
     ]);
 
     return buildTaskDetailDto(task, {
@@ -5406,6 +5913,7 @@ export class WorkflowService {
   // ---- Lifecycle / Recovery / Reconciler ----------------------------------
 
   async recover(): Promise<void> {
+    const sysDb = this.deps.dbScope.system();
     const survivesRestart = this.deps.executionPlane.capabilities.survivesApiRestart;
     const interrupted = {
       status: "CANCELLED" as const,
@@ -5416,14 +5924,16 @@ export class WorkflowService {
     };
 
     if (!survivesRestart) {
-      await this.deps.db
-        .update(agentRuns)
-        .set({ ...interrupted, pausedAt: null, controlState: "RUNNING" })
-        .where(inArray(agentRuns.status, ["QUEUED", "RUNNING", "PAUSED"]));
-      await this.deps.db
-        .update(testRuns)
-        .set(interrupted)
-        .where(inArray(testRuns.status, ["QUEUED", "RUNNING"]));
+      await sysDb.query(async (tx) => {
+        await tx
+          .update(agentRuns)
+          .set({ ...interrupted, pausedAt: null, controlState: "RUNNING" })
+          .where(inArray(agentRuns.status, ["QUEUED", "RUNNING", "PAUSED"]));
+        await tx
+          .update(testRuns)
+          .set(interrupted)
+          .where(inArray(testRuns.status, ["QUEUED", "RUNNING"]));
+      });
     } else {
       await this.adoptOrCancelRunningRuns(interrupted);
     }
@@ -5435,15 +5945,17 @@ export class WorkflowService {
     if (this.adoptedTaskIds.size > 0) {
       unpauseConditions.push(notInArray(tasks.id, [...this.adoptedTaskIds]));
     }
-    await this.deps.db
-      .update(tasks)
-      .set({ status: "RUNNING", updatedAt: new Date() })
-      .where(and(...unpauseConditions));
+    const open = await sysDb.query(async (tx) => {
+      await tx
+        .update(tasks)
+        .set({ status: "RUNNING", updatedAt: new Date() })
+        .where(and(...unpauseConditions));
 
-    const open = await this.deps.db
-      .select()
-      .from(tasks)
-      .where(and(eq(tasks.status, "RUNNING"), notInArray(tasks.stageKind, ["TODO", "DONE"])));
+      return tx
+        .select()
+        .from(tasks)
+        .where(and(eq(tasks.status, "RUNNING"), notInArray(tasks.stageKind, ["TODO", "DONE"])));
+    });
 
     for (const t of open) {
       if (this.adoptedTaskIds.has(t.id)) continue;
@@ -5463,16 +5975,19 @@ export class WorkflowService {
     completedAt: Date;
     error: string;
   }): Promise<void> {
-    const [activeAgents, activeTests] = await Promise.all([
-      this.deps.db
-        .select()
-        .from(agentRuns)
-        .where(inArray(agentRuns.status, ["QUEUED", "RUNNING", "PAUSED"])),
-      this.deps.db
-        .select()
-        .from(testRuns)
-        .where(inArray(testRuns.status, ["QUEUED", "RUNNING"])),
-    ]);
+    const sysDb = this.deps.dbScope.system();
+    const [activeAgents, activeTests] = await sysDb.query((tx) =>
+      Promise.all([
+        tx
+          .select()
+          .from(agentRuns)
+          .where(inArray(agentRuns.status, ["QUEUED", "RUNNING", "PAUSED"])),
+        tx
+          .select()
+          .from(testRuns)
+          .where(inArray(testRuns.status, ["QUEUED", "RUNNING"])),
+      ]),
+    );
 
     const adoptedTaskIds = new Set<string>();
 
@@ -5487,10 +6002,12 @@ export class WorkflowService {
           continue;
         }
       }
-      await this.deps.db
-        .update(agentRuns)
-        .set({ ...interrupted, pausedAt: null, controlState: "RUNNING" })
-        .where(eq(agentRuns.id, run.id));
+      await this.deps.dbScope.forOrg(run.orgId).query((tx) =>
+        tx
+          .update(agentRuns)
+          .set({ ...interrupted, pausedAt: null, controlState: "RUNNING" })
+          .where(eq(agentRuns.id, run.id)),
+      );
     }
 
     for (const run of activeTests) {
@@ -5508,28 +6025,41 @@ export class WorkflowService {
           continue;
         }
       }
-      await this.deps.db.update(testRuns).set(interrupted).where(eq(testRuns.id, run.id));
+      await this.deps.dbScope.forOrg(run.orgId).query((tx) =>
+        tx
+          .update(testRuns)
+          .set(interrupted)
+          .where(eq(testRuns.id, run.id)),
+      );
     }
 
     this.adoptedTaskIds = adoptedTaskIds;
   }
 
   async pollDeployments(): Promise<void> {
-    const rows = await this.deps.db
-      .select()
-      .from(tasks)
-      .where(and(eq(tasks.stageKind, "DEPLOY"), eq(tasks.status, "RUNNING")));
+    const rows = await this.deps.dbScope
+      .system()
+      .query((tx) =>
+        tx
+          .select()
+          .from(tasks)
+          .where(and(eq(tasks.stageKind, "DEPLOY"), eq(tasks.status, "RUNNING"))),
+      );
 
     for (const task of rows) {
       await this.withTaskChain(task.id, async () => {
-        const fresh = await this.deps.db
-          .select()
-          .from(tasks)
-          .where(eq(tasks.id, task.id))
-          .limit(1)
-          .then((r) => r[0]);
+        const fresh = await this.deps.dbScope
+          .forOrg(task.orgId)
+          .query((tx) =>
+            tx
+              .select()
+              .from(tasks)
+              .where(and(eq(tasks.orgId, task.orgId), eq(tasks.id, task.id)))
+              .limit(1)
+              .then((r) => r[0]),
+          );
         if (!fresh || fresh.stageKind !== "DEPLOY" || fresh.status !== "RUNNING") return;
-        const runtime = await this.deps.registry.forProject(fresh.projectId);
+        const runtime = await this.deps.registry.forProject(fresh.orgId, fresh.projectId);
         const config = parseSnapshotConfig(fresh.configSnapshot) ?? runtime.config;
         await this.evaluateDeployStage(fresh, runtime, config);
       }).catch((err) => {
@@ -5539,21 +6069,29 @@ export class WorkflowService {
   }
 
   async pollGitHubChecks(): Promise<void> {
-    const rows = await this.deps.db
-      .select()
-      .from(tasks)
-      .where(and(eq(tasks.stageKind, "GITHUB_CHECKS"), eq(tasks.status, "RUNNING")));
+    const rows = await this.deps.dbScope
+      .system()
+      .query((tx) =>
+        tx
+          .select()
+          .from(tasks)
+          .where(and(eq(tasks.stageKind, "GITHUB_CHECKS"), eq(tasks.status, "RUNNING"))),
+      );
 
     for (const task of rows) {
       await this.withTaskChain(task.id, async () => {
-        const fresh = await this.deps.db
-          .select()
-          .from(tasks)
-          .where(eq(tasks.id, task.id))
-          .limit(1)
-          .then((r) => r[0]);
+        const fresh = await this.deps.dbScope
+          .forOrg(task.orgId)
+          .query((tx) =>
+            tx
+              .select()
+              .from(tasks)
+              .where(and(eq(tasks.orgId, task.orgId), eq(tasks.id, task.id)))
+              .limit(1)
+              .then((r) => r[0]),
+          );
         if (!fresh || fresh.stageKind !== "GITHUB_CHECKS" || fresh.status !== "RUNNING") return;
-        const runtime = await this.deps.registry.forProject(fresh.projectId);
+        const runtime = await this.deps.registry.forProject(fresh.orgId, fresh.projectId);
         const config = parseSnapshotConfig(fresh.configSnapshot) ?? runtime.config;
         const stage = config.pipeline.find((s) => s.id === fresh.stageId);
         if (!stage || stage.kind !== "GITHUB_CHECKS") return;
@@ -5565,16 +6103,19 @@ export class WorkflowService {
   }
 
   async reconcileActiveRuns(): Promise<void> {
-    const [liveAgents, liveTests] = await Promise.all([
-      this.deps.db
-        .select()
-        .from(agentRuns)
-        .where(inArray(agentRuns.status, ["QUEUED", "RUNNING", "PAUSED"])),
-      this.deps.db
-        .select()
-        .from(testRuns)
-        .where(inArray(testRuns.status, ["QUEUED", "RUNNING"])),
-    ]);
+    const sysDb = this.deps.dbScope.system();
+    const [liveAgents, liveTests] = await sysDb.query((tx) =>
+      Promise.all([
+        tx
+          .select()
+          .from(agentRuns)
+          .where(inArray(agentRuns.status, ["QUEUED", "RUNNING", "PAUSED"])),
+        tx
+          .select()
+          .from(testRuns)
+          .where(inArray(testRuns.status, ["QUEUED", "RUNNING"])),
+      ]),
+    );
 
     const activeRefs = [...liveAgents, ...liveTests];
     const activeIds = new Set(activeRefs.map((r) => r.id));

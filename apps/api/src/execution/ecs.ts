@@ -20,6 +20,7 @@ import type {
   StreamSidecarLogsInput,
 } from "../ports.js";
 import type { TaskDefCache } from "./ecs-task-def-store.js";
+import type { EfsAccessPointManager } from "./efs-access-points.js";
 import {
   buildRegisterTaskDefInput,
   computeTaskDefShapeHash,
@@ -55,7 +56,7 @@ export interface EcsExecutorOptions {
   taskRoleArn: string;
   logGroup: string;
   efsFileSystemId: string;
-  efsAccessPointId: string;
+  efsAccessPointManager?: Pick<EfsAccessPointManager, "ensureOrgAccessPoint">;
   taskFamilyPrefix: string;
   cpuArchitecture: EcsCpuArchitecture;
   workerEphemeralStorageGiB: number;
@@ -200,7 +201,7 @@ export class EcsExecutor implements ExecutionPlane {
   private readonly taskRoleArn: string;
   private readonly logGroup: string;
   private readonly efsFileSystemId: string;
-  private readonly efsAccessPointId: string;
+  private readonly efsAccessPointManager?: Pick<EfsAccessPointManager, "ensureOrgAccessPoint">;
   private readonly taskFamilyPrefix: string;
   private readonly cpuArchitecture: EcsCpuArchitecture;
   private readonly workerEphemeralStorageGiB: number;
@@ -221,7 +222,7 @@ export class EcsExecutor implements ExecutionPlane {
     this.taskRoleArn = options.taskRoleArn;
     this.logGroup = options.logGroup;
     this.efsFileSystemId = options.efsFileSystemId;
-    this.efsAccessPointId = options.efsAccessPointId;
+    this.efsAccessPointManager = options.efsAccessPointManager;
     this.taskFamilyPrefix = options.taskFamilyPrefix;
     this.cpuArchitecture = options.cpuArchitecture;
     this.workerEphemeralStorageGiB = options.workerEphemeralStorageGiB;
@@ -264,6 +265,12 @@ export class EcsExecutor implements ExecutionPlane {
       throw new SandboxError("ECS container overrides exceed the 8 KiB RunTask limit");
     }
 
+    const accessPointId =
+      req.efsAccessPointId ?? (await this.efsAccessPointManager?.ensureOrgAccessPoint(req.orgId));
+    if (!accessPointId) {
+      throw new SandboxError(`Missing EFS access point ID for organization "${req.orgId}"`);
+    }
+
     const sizing = snapToFargateSizing(req.resources.cpu, req.resources.memoryMb);
     const shape: EcsTaskDefShape = {
       runtimeImage: this.runtimeImage,
@@ -279,7 +286,7 @@ export class EcsExecutor implements ExecutionPlane {
         ports: sidecar.ports,
       })),
       efsFileSystemId: this.efsFileSystemId,
-      efsAccessPointId: this.efsAccessPointId,
+      efsAccessPointId: accessPointId,
       logGroup: this.logGroup,
       region: this.region,
       executionRoleArn: this.executionRoleArn,
@@ -287,7 +294,7 @@ export class EcsExecutor implements ExecutionPlane {
       ...(req.publishPort !== undefined ? { previewPort: req.publishPort } : {}),
     };
     const shapeHash = computeTaskDefShapeHash(shape);
-    const family = `${this.taskFamilyPrefix}-${shapeHash.slice(0, 12)}`;
+    const family = `${this.taskFamilyPrefix}-${req.orgId.slice(0, 8)}-${shapeHash.slice(0, 8)}`;
 
     this.launchingRunIds.add(req.runId);
     try {
@@ -310,6 +317,7 @@ export class EcsExecutor implements ExecutionPlane {
         enableECSManagedTags: true,
         tags: [
           { key: "sdlc:managed", value: "true" },
+          { key: "sdlc:org-id", value: req.orgId },
           { key: "sdlc:run-id", value: req.runId },
           { key: "sdlc:task-id", value: req.taskId },
           { key: "sdlc:project", value: req.projectSlug },

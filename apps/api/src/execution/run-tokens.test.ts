@@ -12,6 +12,7 @@ import {
 } from "./run-tokens.js";
 
 const TEST_SECRET = "test-run-token-signing-secret-32bytes";
+const ORG_ID = "11111111-1111-4111-8111-111111111111";
 
 describe("resolveRunTokenSecret", () => {
   it("prefers explicit RUN_TOKEN_SECRET over SECRETS_ENCRYPTION_KEY", () => {
@@ -42,6 +43,7 @@ describe("signRunToken & verifyRunToken", () => {
     const nowSec = 1_700_000_000;
     const token = signRunToken(
       {
+        orgId: ORG_ID,
         runId: "run-1",
         taskId: "task-1",
         projectId: "proj-1",
@@ -55,6 +57,7 @@ describe("signRunToken & verifyRunToken", () => {
     );
 
     const claims = verifyRunToken(token, TEST_SECRET, { nowMs: (nowSec + 100) * 1000 });
+    assert.equal(claims.orgId, ORG_ID);
     assert.equal(claims.runId, "run-1");
     assert.equal(claims.taskId, "task-1");
     assert.equal(claims.projectId, "proj-1");
@@ -63,10 +66,39 @@ describe("signRunToken & verifyRunToken", () => {
     assert.deepEqual(claims.scopes, ["spec", "logs", "git:read", "git:push"]);
   });
 
+  it("rejects non-UUID orgId on signRunToken and signSandboxToken", () => {
+    assert.throws(() =>
+      signRunToken(
+        {
+          orgId: "not-a-uuid",
+          runId: "run-1",
+          taskId: "task-1",
+          projectId: "proj-1",
+          stageId: "dev",
+          allowedBranch: null,
+          scopes: ["spec"],
+        },
+        TEST_SECRET,
+      ),
+    );
+    assert.throws(() =>
+      signSandboxToken(
+        {
+          orgId: "not-a-uuid",
+          sandboxId: "sb-1",
+          taskId: "task-1",
+          projectId: "proj-1",
+        },
+        TEST_SECRET,
+      ),
+    );
+  });
+
   it("rejects expired tokens with EXPIRED code", () => {
     const nowSec = 1_700_000_000;
     const token = signRunToken(
       {
+        orgId: ORG_ID,
         runId: "run-1",
         taskId: "task-1",
         projectId: "proj-1",
@@ -89,6 +121,7 @@ describe("signRunToken & verifyRunToken", () => {
     const nowSec = 1_700_000_000;
     const token = signRunToken(
       {
+        orgId: ORG_ID,
         runId: "run-1",
         taskId: "task-1",
         projectId: "proj-1",
@@ -109,6 +142,7 @@ describe("signRunToken & verifyRunToken", () => {
     const [h, p, s] = token.split(".");
     const tamperedPayload = Buffer.from(
       JSON.stringify({
+        orgId: ORG_ID,
         runId: "run-1",
         taskId: "task-1",
         projectId: "proj-1",
@@ -157,6 +191,7 @@ describe("stage scope enforcement", () => {
       () =>
         mintRunTokenForStage(
           {
+            orgId: ORG_ID,
             runId: "run-1",
             taskId: "task-1",
             projectId: "proj-1",
@@ -174,6 +209,7 @@ describe("stage scope enforcement", () => {
       () =>
         mintRunTokenForStage(
           {
+            orgId: ORG_ID,
             runId: "run-2",
             taskId: "task-1",
             projectId: "proj-1",
@@ -193,6 +229,7 @@ describe("stage scope enforcement", () => {
       () =>
         mintRunTokenForStage(
           {
+            orgId: ORG_ID,
             runId: "run-3",
             taskId: "task-1",
             projectId: "proj-1",
@@ -207,6 +244,7 @@ describe("stage scope enforcement", () => {
 
     const token = mintRunTokenForStage(
       {
+        orgId: ORG_ID,
         runId: "run-4",
         taskId: "task-1",
         projectId: "proj-1",
@@ -217,6 +255,7 @@ describe("stage scope enforcement", () => {
       TEST_SECRET,
     );
     const claims = verifyRunToken(token, TEST_SECRET);
+    assert.equal(claims.orgId, ORG_ID);
     assert.equal(claims.allowedBranch, "task/1-fix");
     assert.equal(claims.scopes.includes("git:push"), true);
   });
@@ -224,6 +263,7 @@ describe("stage scope enforcement", () => {
   it("mints least-privilege PREVIEW scopes without git:push, llm, mcp, or artifacts", () => {
     const token = mintRunTokenForStage(
       {
+        orgId: ORG_ID,
         runId: "prev-1",
         taskId: "task-1",
         projectId: "proj-1",
@@ -235,6 +275,7 @@ describe("stage scope enforcement", () => {
       TEST_SECRET,
     );
     const claims = verifyRunToken(token, TEST_SECRET);
+    assert.equal(claims.orgId, ORG_ID);
     assert.deepEqual(claims.scopes, ["spec", "logs", "complete", "control", "git:read", "preview"]);
   });
 });
@@ -244,6 +285,7 @@ describe("signSandboxToken & verifySandboxToken", () => {
     const nowSec = 1_700_000_000;
     const sandboxToken = signSandboxToken(
       {
+        orgId: ORG_ID,
         sandboxId: "sb-1",
         taskId: "task-1",
         projectId: "proj-1",
@@ -255,6 +297,7 @@ describe("signSandboxToken & verifySandboxToken", () => {
 
     const claims = verifySandboxToken(sandboxToken, TEST_SECRET, { nowMs: (nowSec + 10) * 1000 });
     assert.equal(claims.kind, "sandbox");
+    assert.equal(claims.orgId, ORG_ID);
     assert.equal(claims.sandboxId, "sb-1");
     assert.equal(claims.taskId, "task-1");
     assert.equal(claims.projectId, "proj-1");
@@ -267,6 +310,7 @@ describe("signSandboxToken & verifySandboxToken", () => {
 
     const runToken = signRunToken(
       {
+        orgId: ORG_ID,
         runId: "run-1",
         taskId: "task-1",
         projectId: "proj-1",

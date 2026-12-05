@@ -21,7 +21,7 @@ const flag = () => z.preprocess((v) => v === "true" || v === "1", z.boolean());
 const flagWithDefault = (value: boolean) =>
   z.preprocess((v) => (v === undefined || v === "" ? value : v === "true" || v === "1"), z.boolean());
 
-export const EnvSchema = z.object({
+const EnvBaseSchema = z.object({
   PORT: z.preprocess(blankToUndefined, z.coerce.number().int().default(3998)),
   DATABASE_URL: z.string().min(1),
   // Master 32-byte key (64 hex chars or base64) used to AES-256-GCM encrypt per-project secrets in Postgres.
@@ -29,6 +29,17 @@ export const EnvSchema = z.object({
   SECRETS_ENCRYPTION_KEY_PREVIOUS: optional(),
   // HMAC secret for signing short-lived worker run JWTs (derived from SECRETS_ENCRYPTION_KEY if unset).
   RUN_TOKEN_SECRET: optional(),
+  // ---- Auth & Sessions -----------------------------------------------------
+  AUTH_MODE: z.preprocess(blankToUndefined, z.enum(["required", "dev"]).optional()),
+  ALLOW_PLATFORM_LLM_FALLBACK: z.preprocess(blankToUndefined, z.enum(["true", "false", "1", "0"]).optional()),
+  SESSION_TTL_DAYS: z.preprocess(blankToUndefined, z.coerce.number().int().min(1).max(90).default(14)),
+  // ---- GitHub OAuth & GitHub App -------------------------------------------
+  GITHUB_OAUTH_CLIENT_ID: optional(),
+  GITHUB_OAUTH_CLIENT_SECRET: optional(),
+  GITHUB_APP_ID: optional(),
+  GITHUB_APP_SLUG: optional(),
+  GITHUB_APP_PRIVATE_KEY: optional(),
+  GITHUB_APP_WEBHOOK_SECRET: optional(),
   OPENCODE_API_KEY: optional(),
   ANTHROPIC_API_KEY: optional(),
   OPENAI_API_KEY: optional(),
@@ -59,7 +70,6 @@ export const EnvSchema = z.object({
   ECS_TASK_ROLE_ARN: optional(),
   ECS_LOG_GROUP: optional(),
   ECS_EFS_FILE_SYSTEM_ID: optional(),
-  ECS_EFS_ACCESS_POINT_ID: optional(),
   ECS_TASK_FAMILY_PREFIX: withDefault("sdlc-worker"),
   ECS_CPU_ARCHITECTURE: z.preprocess(
     blankToUndefined,
@@ -89,6 +99,29 @@ export const EnvSchema = z.object({
   SDLC_FAKES: flag(),
   // Set to false to leave seeded Tasks untouched on boot (frontend work against seed data).
   SDLC_RESUME_ON_START: z.preprocess((v) => v !== "false" && v !== "0", z.boolean()),
+});
+
+export const EnvSchema = EnvBaseSchema.transform((raw, ctx) => {
+  const authMode: "required" | "dev" = raw.AUTH_MODE ?? (raw.SDLC_FAKES ? "dev" : "required");
+  if (process.env.NODE_ENV === "production" && authMode !== "required") {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["AUTH_MODE"],
+      message: "AUTH_MODE must be 'required' in production",
+    });
+    return z.NEVER;
+  }
+
+  const allowPlatformLlmFallback =
+    raw.ALLOW_PLATFORM_LLM_FALLBACK !== undefined
+      ? raw.ALLOW_PLATFORM_LLM_FALLBACK === "true" || raw.ALLOW_PLATFORM_LLM_FALLBACK === "1"
+      : raw.SDLC_FAKES || authMode === "dev";
+
+  return {
+    ...raw,
+    AUTH_MODE: authMode,
+    ALLOW_PLATFORM_LLM_FALLBACK: allowPlatformLlmFallback,
+  };
 });
 
 export type Env = z.infer<typeof EnvSchema>;

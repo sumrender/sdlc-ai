@@ -30,8 +30,11 @@ afterEach(() => {
   }
 });
 
+const ORG_ID = "11111111-1111-4111-8111-111111111111";
+
 function baseLaunchRequest(overrides: Partial<LaunchRunRequest> = {}): LaunchRunRequest {
   return {
+    orgId: ORG_ID,
     runId: "12345678-aaaa-bbbb-cccc-1234567890ab",
     taskId: "task-9999",
     projectId: "proj-1",
@@ -109,6 +112,7 @@ describe("LocalDockerExecutor", () => {
     assert.ok(volCreate, "ephemeral runtime volume should be created");
     assert.equal(volCreate.args.includes("sdlc.managed=true"), true);
     assert.equal(volCreate.args.includes("sdlc.ephemeral=true"), true);
+    assert.equal(volCreate.args.includes(`sdlc.org-id=${ORG_ID}`), true);
     assert.equal(volCreate.args.includes("sdlc.run-id=12345678-aaaa-bbbb-cccc-1234567890ab"), true);
     assert.equal(volCreate.args[volCreate.args.length - 1], "sdlc-rt-12345678");
 
@@ -116,6 +120,7 @@ describe("LocalDockerExecutor", () => {
     const initRun = calls.find((c) => c.args[0] === "run" && c.args.includes("--rm"));
     assert.ok(initRun, "init container should be invoked");
     assert.equal(initRun.args.includes("--user"), true);
+    assert.equal(initRun.args.includes(`sdlc.org-id=${ORG_ID}`), true);
     assert.equal(initRun.args.includes("sdlc-rt-12345678:/target"), true);
     assert.equal(initRun.args.includes("custom-runtime:v2"), true);
     assert.deepEqual(initRun.args.slice(-2), ["-c", "cp -a /opt/sdlc-runtime/. /target/"]);
@@ -129,11 +134,12 @@ describe("LocalDockerExecutor", () => {
     assert.equal(workerRun.args.includes("--user"), true);
     assert.equal(workerRun.args.includes("--add-host=host.docker.internal:host-gateway"), true);
     assert.equal(workerRun.args.includes("--add-host=postgres:127.0.0.1"), true);
-    assert.equal(workerRun.args.includes("sdlc-cache-my-app:/cache"), true);
+    assert.equal(workerRun.args.includes(`sdlc-cache-${ORG_ID}-my-app:/cache`), true);
     assert.equal(workerRun.args.includes("sdlc-rt-12345678:/opt/sdlc-runtime:ro"), true);
     assert.equal(workerRun.args.includes("--cpus=2"), true);
     assert.equal(workerRun.args.includes("--memory=4096m"), true);
     assert.equal(workerRun.args.includes("sdlc.managed=true"), true);
+    assert.equal(workerRun.args.includes(`sdlc.org-id=${ORG_ID}`), true);
     assert.equal(workerRun.args.includes("sdlc.run-id=12345678-aaaa-bbbb-cccc-1234567890ab"), true);
     assert.equal(workerRun.args.includes("sdlc.task-id=task-9999"), true);
     assert.deepEqual(workerRun.args.slice(-4), [
@@ -155,6 +161,7 @@ describe("LocalDockerExecutor", () => {
     assert.ok(sidecarRun, "sidecar docker run should be invoked");
     assert.equal(sidecarRun.args.includes("--network"), true);
     assert.equal(sidecarRun.args.includes("container:sdlc-run-12345678"), true);
+    assert.equal(sidecarRun.args.includes(`sdlc.org-id=${ORG_ID}`), true);
     assert.equal(sidecarRun.args.includes("sdlc.sidecar=postgres"), true);
     assert.deepEqual(sidecarRun.args.slice(-4), ["postgres:16-alpine", "postgres", "-c", "fsync=off"]);
     assert.equal(sidecarRun.envFileSnapshot?.mode, 0o600);

@@ -2,8 +2,8 @@ import { EventEmitter } from "node:events";
 import { eq } from "drizzle-orm";
 import postgres from "postgres";
 import { EventTypeSchema, SseMessageSchema, type EventType, type SseMessage, type TokenUsage } from "@sdlc-ai/shared";
-import { db } from "../db/index.js";
 import { events, tasks, type EventRow } from "../db/schema.js";
+import type { DbScope } from "../db/tenant.js";
 
 export const SDLC_EVENTS_CHANNEL = "sdlc_events";
 export const MAX_PG_NOTIFY_BYTES = 7500;
@@ -137,18 +137,29 @@ function defaultPgClientFactory(databaseUrl: string): PgNotifyListenClient {
   });
 }
 
-const MAX_CACHED_TASK_PROJECTS = 10_000;
+const MAX_CACHED_TASK_SCOPES = 10_000;
+
+export interface TaskEventScope {
+  orgId: string;
+  projectId: string;
+}
 
 export class EventBus {
   private readonly emitter = new EventEmitter();
-  private readonly taskProjects = new Map<string, string>();
+  private readonly taskScope = new Map<string, TaskEventScope>();
+  private dbScope: DbScope | null;
   private pgClient: PgNotifyListenClient | null = null;
   private listenHandle: { unlisten(): Promise<void> } | null = null;
   private connectedUrl: string | null = null;
   private connectInFlight: Promise<void> | null = null;
 
-  constructor() {
+  constructor(dbScope?: DbScope) {
+    this.dbScope = dbScope ?? null;
     this.emitter.setMaxListeners(0);
+  }
+
+  setDbScope(dbScope: DbScope): void {
+    this.dbScope = dbScope;
   }
 
   async connect(
@@ -214,54 +225,98 @@ export class EventBus {
     }
   }
 
-  bindTaskProject(taskId: string, projectId: string): void {
-    if (!this.taskProjects.has(taskId) && this.taskProjects.size >= MAX_CACHED_TASK_PROJECTS) {
-      const oldestKey = this.taskProjects.keys().next().value;
+  bindTaskScope(taskId: string, orgId: string, projectId: string): void {
+    if (!this.taskScope.has(taskId) && this.taskScope.size >= MAX_CACHED_TASK_SCOPES) {
+      const oldestKey = this.taskScope.keys().next().value;
       if (oldestKey !== undefined) {
-        this.taskProjects.delete(oldestKey);
+        this.taskScope.delete(oldestKey);
       }
     }
-    this.taskProjects.set(taskId, projectId);
+    this.taskScope.set(taskId, { orgId, projectId });
   }
 
   unbindTask(taskId: string): void {
-    this.taskProjects.delete(taskId);
+    this.taskScope.delete(taskId);
   }
 
-  private async resolveProjectId(taskId: string, explicit?: string): Promise<string> {
-    if (explicit) {
-      this.bindTaskProject(taskId, explicit);
-      return explicit;
+  private async resolveTaskScope(taskId: string, explicit?: Partial<TaskEventScope>): Promise<TaskEventScope> {
+    if (explicit?.orgId && explicit?.projectId) {
+      this.bindTaskScope(taskId, explicit.orgId, explicit.projectId);
+      return { orgId: explicit.orgId, projectId: explicit.projectId };
     }
-    const cached = this.taskProjects.get(taskId);
-    if (cached) return cached;
-    const [row] = await db.select({ projectId: tasks.projectId }).from(tasks).where(eq(tasks.id, taskId)).limit(1);
-    if (row) {
-      this.bindTaskProject(taskId, row.projectId);
-      return row.projectId;
+
+    const cached = this.taskScope.get(taskId);
+    const cachedOrgId = explicit?.orgId ?? cached?.orgId;
+    const cachedProjectId = explicit?.projectId ?? cached?.projectId;
+    if (cachedOrgId && cachedProjectId) {
+      this.bindTaskScope(taskId, cachedOrgId, cachedProjectId);
+      return { orgId: cachedOrgId, projectId: cachedProjectId };
     }
-    return "";
+
+    if (this.dbScope) {
+      const [row] = await this.dbScope.system().query((tx) =>
+        tx
+          .select({ orgId: tasks.orgId, projectId: tasks.projectId })
+          .from(tasks)
+          .where(eq(tasks.id, taskId))
+          .limit(1),
+      );
+      if (row) {
+        const orgId = explicit?.orgId ?? row.orgId;
+        const projectId = explicit?.projectId ?? row.projectId;
+        this.bindTaskScope(taskId, orgId, projectId);
+        return { orgId, projectId };
+      }
+    }
+
+    return {
+      orgId: cachedOrgId ?? "",
+      projectId: cachedProjectId ?? "",
+    };
   }
 
   async emit(
     taskId: string,
     type: EventType,
     payload: Record<string, unknown> = {},
-    explicitProjectId?: string,
+    scope?: Partial<TaskEventScope>,
   ): Promise<EventRow> {
-    const projectId = await this.resolveProjectId(taskId, explicitProjectId);
-    const [row] = await db.insert(events).values({ taskId, type, payload }).returning();
+    if (!this.dbScope) {
+      throw new Error(`EventBus requires DbScope to persist event "${type}" for task "${taskId}"`);
+    }
+    const resolved = await this.resolveTaskScope(taskId, scope);
+    if (!resolved.orgId) {
+      throw new Error(`Cannot emit event "${type}" for task "${taskId}" without orgId`);
+    }
+
+    const [row] = await this.dbScope.forOrg(resolved.orgId).query((tx) =>
+      tx.insert(events).values({ orgId: resolved.orgId, taskId, type, payload }).returning(),
+    );
     if (!row) {
       throw new Error(`Failed to persist event "${type}" for task "${taskId}"`);
     }
-    await this.publish({ kind: "event", projectId, event: serialize(row) });
+    await this.publish({
+      kind: "event",
+      orgId: resolved.orgId,
+      projectId: resolved.projectId,
+      event: serialize(row),
+    });
     return row;
   }
 
-  output(taskId: string, ref: { agentRunId?: string; testRunId?: string }, line: string, explicitProjectId?: string): void {
-    const projectId = explicitProjectId ?? this.taskProjects.get(taskId) ?? "";
+  output(
+    taskId: string,
+    ref: { agentRunId?: string; testRunId?: string },
+    line: string,
+    scope?: Partial<TaskEventScope>,
+  ): void {
+    const cached = this.taskScope.get(taskId);
+    const orgId = scope?.orgId ?? cached?.orgId ?? "";
+    if (!orgId) return;
+    const projectId = scope?.projectId ?? cached?.projectId ?? "";
     const msg: SseMessage = {
       kind: "agent_output",
+      orgId,
       projectId,
       taskId,
       agentRunId: ref.agentRunId ?? null,
@@ -272,10 +327,19 @@ export class EventBus {
     void this.publish(msg).catch(() => undefined);
   }
 
-  usage(taskId: string, agentRunId: string, usage: TokenUsage, explicitProjectId?: string): void {
-    const projectId = explicitProjectId ?? this.taskProjects.get(taskId) ?? "";
+  usage(
+    taskId: string,
+    agentRunId: string,
+    usage: TokenUsage,
+    scope?: Partial<TaskEventScope>,
+  ): void {
+    const cached = this.taskScope.get(taskId);
+    const orgId = scope?.orgId ?? cached?.orgId ?? "";
+    if (!orgId) return;
+    const projectId = scope?.projectId ?? cached?.projectId ?? "";
     const msg: SseMessage = {
       kind: "agent_usage",
+      orgId,
       projectId,
       taskId,
       agentRunId,
@@ -305,6 +369,10 @@ export class EventBus {
 }
 
 export const bus = new EventBus();
+
+export function messageOrgId(message: SseMessage): string {
+  return message.orgId;
+}
 
 export function messageTaskId(message: SseMessage): string {
   return message.kind === "event" ? message.event.taskId : message.taskId;

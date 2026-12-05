@@ -55,6 +55,8 @@ export default defineConfig({
               SDLC_RESUME_ON_START: "false",
               PORT: apiPort,
               CONTROL_PLANE_URL: baseURL,
+              AUTH_MODE: "dev",
+              ALLOW_PLATFORM_LLM_FALLBACK: "true",
               MODEL_DEVELOPER: "opencode/deepseek-v4.1-flash-free",
               MODEL_FAST: "opencode/deepseek-v4.1-flash-free",
             },
@@ -66,7 +68,8 @@ export default defineConfig({
             timeout: 60_000,
             env: {
               ...serverBaseEnv,
-              VITE_BE_ORIGIN: apiURL,
+              VITE_BE_ORIGIN: "/api",
+              VITE_API_PROXY_TARGET: apiURL,
             },
           },
         ],

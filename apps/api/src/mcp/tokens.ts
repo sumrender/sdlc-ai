@@ -1,13 +1,17 @@
 import crypto from "node:crypto";
-import { desc, eq, inArray } from "drizzle-orm";
+import { and, desc, eq, inArray } from "drizzle-orm";
 import type { CreateMcpTokenInput, McpTokenDto, McpTokenRole } from "@sdlc-ai/shared";
-import type { Db } from "../db/index.js";
 import { mcpTokens, projects, type McpTokenRow } from "../db/schema.js";
+import type { DbScope } from "../db/tenant.js";
 import { HttpError } from "../errors.js";
-import { isUuid } from "../pipeline/tasks.js";
 
 export const MCP_TOKEN_PREFIX = "sdlc_mcp_";
 const LAST_USED_TOUCH_INTERVAL_MS = 60_000;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isUuid(value: string): boolean {
+  return UUID_RE.test(value);
+}
 
 const ROLE_RANK: Record<McpTokenRole, number> = {
   read: 1,
@@ -17,6 +21,7 @@ const ROLE_RANK: Record<McpTokenRole, number> = {
 
 export interface AuthenticatedMcpToken {
   id: string;
+  orgId: string;
   name: string;
   tokenPrefix: string;
   role: McpTokenRole;
@@ -25,10 +30,10 @@ export interface AuthenticatedMcpToken {
 }
 
 export interface McpTokenStore {
-  listTokens(): Promise<McpTokenDto[]>;
-  createToken(input: CreateMcpTokenInput): Promise<{ token: McpTokenDto; rawToken: string }>;
-  revokeToken(id: string): Promise<McpTokenDto>;
-  deleteToken(id: string): Promise<{ ok: true }>;
+  listTokens(orgId: string): Promise<McpTokenDto[]>;
+  createToken(orgId: string, input: CreateMcpTokenInput): Promise<{ token: McpTokenDto; rawToken: string }>;
+  revokeToken(orgId: string, id: string): Promise<McpTokenDto>;
+  deleteToken(orgId: string, id: string): Promise<{ ok: true }>;
   authenticate(rawToken: string): Promise<AuthenticatedMcpToken | null>;
 }
 
@@ -77,6 +82,7 @@ export function assertUnrestrictedAdmin(token: AuthenticatedMcpToken): void {
 export function toMcpTokenDto(row: McpTokenRow): McpTokenDto {
   return {
     id: row.id,
+    orgId: row.orgId,
     name: row.name,
     tokenPrefix: row.tokenPrefix,
     role: row.role,
@@ -108,70 +114,95 @@ export function isTokenActive(
 }
 
 export class DbMcpTokenStore implements McpTokenStore {
-  constructor(private readonly db: Db) {}
+  constructor(private readonly dbScope: DbScope) {}
 
-  async listTokens(): Promise<McpTokenDto[]> {
-    const rows = await this.db.select().from(mcpTokens).orderBy(desc(mcpTokens.createdAt));
+  async listTokens(orgId: string): Promise<McpTokenDto[]> {
+    const rows = await this.dbScope.forOrg(orgId).query((tx) =>
+      tx
+        .select()
+        .from(mcpTokens)
+        .where(eq(mcpTokens.orgId, orgId))
+        .orderBy(desc(mcpTokens.createdAt)),
+    );
     return rows.map(toMcpTokenDto);
   }
 
-  async createToken(input: CreateMcpTokenInput): Promise<{ token: McpTokenDto; rawToken: string }> {
+  async createToken(
+    orgId: string,
+    input: CreateMcpTokenInput,
+  ): Promise<{ token: McpTokenDto; rawToken: string }> {
     const projectIds = normalizeProjectIds(input.projectIds);
-    if (projectIds !== null) {
-      const existing = await this.db
-        .select({ id: projects.id })
-        .from(projects)
-        .where(inArray(projects.id, projectIds));
-      const existingSet = new Set(existing.map((r) => r.id));
-      const missing = projectIds.filter((id) => !existingSet.has(id));
-      if (missing.length > 0) {
-        throw new HttpError(400, `Unknown project ID(s): ${missing.join(", ")}`);
-      }
-    }
-
     const rawToken = generateRawMcpToken();
     const tokenHash = hashMcpToken(rawToken);
     const tokenPrefix = extractTokenPrefix(rawToken);
     const expiresAt = computeExpiryDate(input.expiresInDays);
     const now = new Date();
 
-    const [created] = await this.db
-      .insert(mcpTokens)
-      .values({
-        name: input.name,
-        tokenPrefix,
-        tokenHash,
-        role: input.role,
-        projectIds,
-        expiresAt,
-        createdAt: now,
-      })
-      .returning();
+    const created = await this.dbScope.forOrg(orgId).transaction(async (tx) => {
+      if (projectIds !== null) {
+        const existing = await tx
+          .select({ id: projects.id })
+          .from(projects)
+          .where(and(eq(projects.orgId, orgId), inArray(projects.id, projectIds)));
+        const existingSet = new Set(existing.map((r) => r.id));
+        const missing = projectIds.filter((id) => !existingSet.has(id));
+        if (missing.length > 0) {
+          throw new HttpError(400, `Unknown project ID(s): ${missing.join(", ")}`);
+        }
+      }
 
-    return { token: toMcpTokenDto(created!), rawToken };
+      const [row] = await tx
+        .insert(mcpTokens)
+        .values({
+          orgId,
+          name: input.name,
+          tokenPrefix,
+          tokenHash,
+          role: input.role,
+          projectIds,
+          expiresAt,
+          createdAt: now,
+        })
+        .returning();
+
+      return row!;
+    });
+
+    return { token: toMcpTokenDto(created), rawToken };
   }
 
-  async revokeToken(id: string): Promise<McpTokenDto> {
+  async revokeToken(orgId: string, id: string): Promise<McpTokenDto> {
     if (!isUuid(id)) throw new HttpError(404, "MCP token not found");
-    const [existing] = await this.db.select().from(mcpTokens).where(eq(mcpTokens.id, id)).limit(1);
-    if (!existing) throw new HttpError(404, "MCP token not found");
-    if (existing.revokedAt) return toMcpTokenDto(existing);
 
-    const [updated] = await this.db
-      .update(mcpTokens)
-      .set({ revokedAt: new Date() })
-      .where(eq(mcpTokens.id, id))
-      .returning();
+    const row = await this.dbScope.forOrg(orgId).transaction(async (tx) => {
+      const [existing] = await tx
+        .select()
+        .from(mcpTokens)
+        .where(and(eq(mcpTokens.id, id), eq(mcpTokens.orgId, orgId)))
+        .limit(1);
+      if (!existing) throw new HttpError(404, "MCP token not found");
+      if (existing.revokedAt) return existing;
 
-    return toMcpTokenDto(updated!);
+      const [updated] = await tx
+        .update(mcpTokens)
+        .set({ revokedAt: new Date() })
+        .where(and(eq(mcpTokens.id, id), eq(mcpTokens.orgId, orgId)))
+        .returning();
+
+      return updated!;
+    });
+
+    return toMcpTokenDto(row);
   }
 
-  async deleteToken(id: string): Promise<{ ok: true }> {
+  async deleteToken(orgId: string, id: string): Promise<{ ok: true }> {
     if (!isUuid(id)) throw new HttpError(404, "MCP token not found");
-    const [deleted] = await this.db
-      .delete(mcpTokens)
-      .where(eq(mcpTokens.id, id))
-      .returning({ id: mcpTokens.id });
+    const [deleted] = await this.dbScope.forOrg(orgId).query((tx) =>
+      tx
+        .delete(mcpTokens)
+        .where(and(eq(mcpTokens.id, id), eq(mcpTokens.orgId, orgId)))
+        .returning({ id: mcpTokens.id }),
+    );
     if (!deleted) throw new HttpError(404, "MCP token not found");
     return { ok: true };
   }
@@ -183,22 +214,29 @@ export class DbMcpTokenStore implements McpTokenStore {
     }
 
     const tokenHash = hashMcpToken(trimmed);
-    const [row] = await this.db.select().from(mcpTokens).where(eq(mcpTokens.tokenHash, tokenHash)).limit(1);
+    const [row] = await this.dbScope.system().query((tx) =>
+      tx.select().from(mcpTokens).where(eq(mcpTokens.tokenHash, tokenHash)).limit(1),
+    );
     if (!row) return null;
 
     const nowMs = Date.now();
     if (!isTokenActive(row, nowMs)) return null;
 
     if (!row.lastUsedAt || nowMs - row.lastUsedAt.getTime() > LAST_USED_TOUCH_INTERVAL_MS) {
-      void this.db
-        .update(mcpTokens)
-        .set({ lastUsedAt: new Date(nowMs) })
-        .where(eq(mcpTokens.id, row.id))
+      void this.dbScope
+        .system()
+        .query((tx) =>
+          tx
+            .update(mcpTokens)
+            .set({ lastUsedAt: new Date(nowMs) })
+            .where(eq(mcpTokens.id, row.id)),
+        )
         .catch(() => undefined);
     }
 
     return {
       id: row.id,
+      orgId: row.orgId,
       name: row.name,
       tokenPrefix: row.tokenPrefix,
       role: row.role,

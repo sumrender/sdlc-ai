@@ -3,8 +3,10 @@ import { createHash } from "node:crypto";
 import { describe, it } from "node:test";
 import {
   DEFAULT_RUNTIME_IMAGE,
+  OrgSlugSchema,
   ProjectConfigV3Schema,
   ProjectSlugSchema,
+  RESERVED_ORG_SLUGS,
   RequiredBinSchema,
   ToolchainNameSchema,
   ToolchainVersionSchema,
@@ -12,6 +14,7 @@ import {
   hashProjectConfig,
   matchesCheckFilter,
   matchesCheckPattern,
+  slugifyOrg,
   slugifyProject,
   type ProjectConfigV3,
 } from "./config.js";
@@ -58,6 +61,37 @@ describe("ProjectSlugSchema & slugifyProject", () => {
     assert.equal(ProjectSlugSchema.safeParse("new").success, false);
     assert.equal(ProjectSlugSchema.safeParse("Upper").success, false);
     assert.equal(ProjectSlugSchema.safeParse("my-project-1").success, true);
+  });
+});
+
+describe("OrgSlugSchema & slugifyOrg", () => {
+  it("normalizes arbitrary org names into valid non-reserved 2-48 char kebab-case slugs", () => {
+    assert.equal(slugifyOrg("Acme Corp!"), "acme-corp");
+    assert.equal(slugifyOrg("___"), "org");
+    assert.equal(slugifyOrg("A"), "org-a");
+    assert.equal(slugifyOrg("1"), "org-1");
+    assert.equal(slugifyOrg("a".repeat(60)), "a".repeat(48));
+    assert.equal(slugifyOrg(`${"a".repeat(47)}-b`), "a".repeat(47));
+
+    for (const reserved of RESERVED_ORG_SLUGS) {
+      const slug = slugifyOrg(reserved);
+      assert.notEqual(slug, reserved);
+      assert.equal(OrgSlugSchema.safeParse(slug).success, true);
+    }
+  });
+
+  it("enforces length bounds, kebab-case format, and reserved org slugs", () => {
+    assert.equal(OrgSlugSchema.safeParse("a").success, false);
+    assert.equal(OrgSlugSchema.safeParse("a".repeat(49)).success, false);
+    assert.equal(OrgSlugSchema.safeParse("a".repeat(48)).success, true);
+    assert.equal(OrgSlugSchema.safeParse("ab").success, true);
+    assert.equal(OrgSlugSchema.safeParse("Acme").success, false);
+    assert.equal(OrgSlugSchema.safeParse("-acme").success, false);
+    assert.equal(OrgSlugSchema.safeParse("acme-").success, false);
+
+    for (const reserved of RESERVED_ORG_SLUGS) {
+      assert.equal(OrgSlugSchema.safeParse(reserved).success, false);
+    }
   });
 });
 
@@ -1004,15 +1038,29 @@ describe("CreateProjectSchema & UpdateProjectSchema", () => {
     assert.equal(withPreview.preview?.ttlMinutes, 30);
     assert.equal(withPreview.preview?.autoStartOnHumanReview, false);
 
+    for (const badPath of ["no-leading-slash", "//evil.com", "/\\evil.com", "/app\r\nInjected: 1", "/app\0"]) {
+      assert.equal(
+        ProjectConfigV3Schema.safeParse({
+          ...base,
+          preview: {
+            processes: [{ name: "web", command: "pnpm dev", readyUrl: "http://127.0.0.1:5173" }],
+            expose: { port: 5173, path: badPath },
+          },
+        }).success,
+        false,
+        `Expected preview.expose.path "${badPath}" to be rejected`,
+      );
+    }
+
     assert.equal(
       ProjectConfigV3Schema.safeParse({
         ...base,
         preview: {
           processes: [{ name: "web", command: "pnpm dev", readyUrl: "http://127.0.0.1:5173" }],
-          expose: { port: 5173, path: "no-leading-slash" },
+          expose: { port: 5173, path: "/app/sub?tab=1" },
         },
       }).success,
-      false,
+      true,
     );
 
     assert.equal(

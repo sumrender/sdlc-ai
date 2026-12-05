@@ -1,7 +1,9 @@
 import {
   API_PATHS,
+  AcceptInvitationResponseSchema,
   ApiErrorSchema,
   ArtifactDtoSchema,
+  AuthMeResponseSchema,
   AvailableModelsResponseSchema,
   BoardTaskListSchema,
   BoardTaskSchema,
@@ -9,10 +11,18 @@ import {
   DeleteProjectResultSchema,
   DeleteTaskResultSchema,
   GitHubConnectionSchema,
+  GitHubInstallationDtoSchema,
+  GitHubInstallationReposResponseSchema,
   GitHubWorkflowsResponseSchema,
+  InstallUrlResponseSchema,
   McpServerTestResultSchema,
   McpTokenDtoSchema,
   McpTokensListResponseSchema,
+  OrgInvitationDtoSchema,
+  OrgMemberDtoSchema,
+  OrgSecretsListResponseSchema,
+  OrganizationDetailSchema,
+  OrganizationSummarySchema,
   PreviewSessionResponseSchema,
   ProjectConfigV3Schema,
   ProjectMainPreviewSchema,
@@ -22,12 +32,16 @@ import {
   SecretMetaSchema,
   TaskDetailSchema,
   TaskPreviewDtoSchema,
+  type AcceptInvitationResponse,
   type AnswerQuestionInput,
   type ArtifactDto,
+  type AuthMeResponse,
   type AvailableModelsResponse,
   type BoardTask,
   type CreateMcpTokenInputRaw,
   type CreateMcpTokenResponse,
+  type CreateOrgInvitationInputRaw,
+  type CreateOrganizationInputRaw,
   type CreatePreviewSessionInput,
   type CreateProjectInputRaw,
   type CreateTaskInput,
@@ -35,13 +49,22 @@ import {
   type DeleteProjectResult,
   type DeleteTaskInput,
   type DeleteTaskResult,
+  type DevLoginInput,
   type ExtendPreviewInput,
   type GitHubConnection,
+  type GitHubInstallationDto,
+  type GitHubInstallationReposResponse,
   type GitHubWorkflowsResponse,
   type HumanReviewInput,
+  type InstallUrlResponse,
   type McpServerTestResult,
   type McpTokenDto,
   type McpTokensListResponse,
+  type OrgInvitationDto,
+  type OrgMemberDto,
+  type OrgSecretsListResponse,
+  type OrganizationDetail,
+  type OrganizationSummary,
   type PauseTaskInput,
   type PreviewSessionResponse,
   type ProjectMainPreview,
@@ -53,9 +76,12 @@ import {
   type SendReviewBackInput,
   type StartPreviewInput,
   type SteerTaskInput,
+  type SwitchOrgInput,
   type TaskDetail,
   type TaskPreviewDto,
   type TestConnectionInput,
+  type UpdateOrgMemberRoleInput,
+  type UpdateOrganizationInput,
   type UpdateProjectInputRaw,
   type UpdateProjectSettingsInput,
   type UpdateReviewInput,
@@ -63,7 +89,8 @@ import {
 } from "@sdlc-ai/shared";
 import { z, type ZodType, type ZodTypeDef } from "zod";
 
-const DeleteSecretResponseSchema = z.object({ ok: z.literal(true) });
+const OkResponseSchema = z.object({ ok: z.literal(true) });
+const DeleteOrgResponseSchema = z.object({ ok: z.literal(true), id: z.string().optional() });
 
 export const ProjectConfigResponseSchema = z.object({
   config: ProjectConfigV3Schema,
@@ -84,6 +111,29 @@ export class ApiRequestError extends Error {
 }
 
 export interface ApiClient {
+  getAuthMe(): Promise<AuthMeResponse>;
+  logout(): Promise<void>;
+  switchOrg(input: SwitchOrgInput): Promise<AuthMeResponse>;
+  devLogin(input: DevLoginInput): Promise<AuthMeResponse>;
+  listOrgs(): Promise<OrganizationSummary[]>;
+  createOrg(input: CreateOrganizationInputRaw): Promise<OrganizationDetail>;
+  getOrg(orgId: string): Promise<OrganizationDetail>;
+  updateOrg(orgId: string, input: UpdateOrganizationInput): Promise<OrganizationDetail>;
+  deleteOrg(orgId: string): Promise<void>;
+  listOrgMembers(orgId: string): Promise<OrgMemberDto[]>;
+  updateOrgMemberRole(orgId: string, userId: string, input: UpdateOrgMemberRoleInput): Promise<OrgMemberDto>;
+  removeOrgMember(orgId: string, userId: string): Promise<void>;
+  listOrgInvitations(orgId: string): Promise<OrgInvitationDto[]>;
+  createOrgInvitation(orgId: string, input: CreateOrgInvitationInputRaw): Promise<OrgInvitationDto>;
+  deleteOrgInvitation(orgId: string, invitationId: string): Promise<void>;
+  acceptInvitation(token: string): Promise<AcceptInvitationResponse>;
+  listOrgSecrets(orgId: string): Promise<OrgSecretsListResponse>;
+  upsertOrgSecret(orgId: string, name: string, input: UpsertSecretInput): Promise<SecretMeta>;
+  deleteOrgSecret(orgId: string, name: string): Promise<void>;
+  getGitHubAppInstallUrl(orgId: string, returnTo?: string): Promise<InstallUrlResponse>;
+  listGitHubInstallations(orgId: string): Promise<GitHubInstallationDto[]>;
+  listGitHubInstallationRepos(orgId: string, installationId: string): Promise<GitHubInstallationReposResponse>;
+  deleteGitHubInstallation(orgId: string, installationId: string): Promise<void>;
   listProjects(): Promise<ProjectSummary[]>;
   testProjectConnection(input: TestConnectionInput): Promise<GitHubConnection>;
   createProject(input: CreateProjectInputRaw): Promise<ProjectSettings>;
@@ -177,6 +227,7 @@ export function createApiClient({ origin, fetch = globalThis.fetch }: ApiClientO
   async function request<T>(path: string, schema: ZodType<T, ZodTypeDef, unknown>, init?: RequestInit): Promise<T> {
     const res = await fetch(`${baseOrigin}${path}`, {
       ...init,
+      credentials: init?.credentials ?? "include",
       headers: { "content-type": "application/json", ...init?.headers },
     });
     if (!res.ok) throw await toRequestError(res, path);
@@ -191,6 +242,52 @@ export function createApiClient({ origin, fetch = globalThis.fetch }: ApiClientO
     request(path, schema, { method: "POST", body: body === undefined ? undefined : JSON.stringify(body) });
 
   return {
+    getAuthMe: () => request(API_PATHS.authMe, AuthMeResponseSchema),
+    logout: async () => {
+      await post(API_PATHS.authLogout, OkResponseSchema);
+    },
+    switchOrg: (input) => post(API_PATHS.authSwitchOrg, AuthMeResponseSchema, input),
+    devLogin: (input) => post(API_PATHS.authDevLogin, AuthMeResponseSchema, input),
+    listOrgs: () => request(API_PATHS.orgs, z.array(OrganizationSummarySchema)),
+    createOrg: (input) => post(API_PATHS.orgs, OrganizationDetailSchema, input),
+    getOrg: (orgId) => request(API_PATHS.org(orgId), OrganizationDetailSchema),
+    updateOrg: (orgId, input) =>
+      request(API_PATHS.org(orgId), OrganizationDetailSchema, { method: "PATCH", body: JSON.stringify(input) }),
+    deleteOrg: async (orgId) => {
+      await request(API_PATHS.org(orgId), DeleteOrgResponseSchema, { method: "DELETE" });
+    },
+    listOrgMembers: (orgId) => request(API_PATHS.orgMembers(orgId), z.array(OrgMemberDtoSchema)),
+    updateOrgMemberRole: (orgId, userId, input) =>
+      request(API_PATHS.orgMember(orgId, userId), OrgMemberDtoSchema, {
+        method: "PATCH",
+        body: JSON.stringify(input),
+      }),
+    removeOrgMember: async (orgId, userId) => {
+      await request(API_PATHS.orgMember(orgId, userId), OkResponseSchema, { method: "DELETE" });
+    },
+    listOrgInvitations: (orgId) => request(API_PATHS.orgInvitations(orgId), z.array(OrgInvitationDtoSchema)),
+    createOrgInvitation: (orgId, input) => post(API_PATHS.orgInvitations(orgId), OrgInvitationDtoSchema, input),
+    deleteOrgInvitation: async (orgId, invitationId) => {
+      await request(API_PATHS.orgInvitation(orgId, invitationId), OkResponseSchema, { method: "DELETE" });
+    },
+    acceptInvitation: (token) => post(API_PATHS.acceptInvitation(token), AcceptInvitationResponseSchema),
+    listOrgSecrets: (orgId) => request(API_PATHS.orgSecrets(orgId), OrgSecretsListResponseSchema),
+    upsertOrgSecret: (orgId, name, input) =>
+      request(API_PATHS.orgSecret(orgId, name), SecretMetaSchema, { method: "PUT", body: JSON.stringify(input) }),
+    deleteOrgSecret: async (orgId, name) => {
+      await request(API_PATHS.orgSecret(orgId, name), OkResponseSchema, { method: "DELETE" });
+    },
+    getGitHubAppInstallUrl: (orgId, returnTo) => {
+      const qs = returnTo ? `?returnTo=${encodeURIComponent(returnTo)}` : "";
+      return request(`${API_PATHS.orgGitHubAppInstallUrl(orgId)}${qs}`, InstallUrlResponseSchema);
+    },
+    listGitHubInstallations: (orgId) =>
+      request(API_PATHS.orgGitHubInstallations(orgId), z.array(GitHubInstallationDtoSchema)),
+    listGitHubInstallationRepos: (orgId, installationId) =>
+      request(API_PATHS.orgGitHubInstallationRepos(orgId, installationId), GitHubInstallationReposResponseSchema),
+    deleteGitHubInstallation: async (orgId, installationId) => {
+      await request(API_PATHS.orgGitHubInstallation(orgId, installationId), OkResponseSchema, { method: "DELETE" });
+    },
     listProjects: () => request(API_PATHS.projects, ProjectSummaryListSchema),
     testProjectConnection: (input) => post(API_PATHS.testProjectConnection, GitHubConnectionSchema, input),
     createProject: (input) => post(API_PATHS.projects, ProjectSettingsSchema, input),
@@ -208,7 +305,7 @@ export function createApiClient({ origin, fetch = globalThis.fetch }: ApiClientO
     upsertProjectSecret: (projectId, name, input) =>
       request(API_PATHS.upsertProjectSecret(projectId, name), SecretMetaSchema, { method: "PUT", body: JSON.stringify(input) }),
     deleteProjectSecret: async (projectId, name) => {
-      await request(API_PATHS.deleteProjectSecret(projectId, name), DeleteSecretResponseSchema, { method: "DELETE" });
+      await request(API_PATHS.deleteProjectSecret(projectId, name), OkResponseSchema, { method: "DELETE" });
     },
     listTasks: (projectId) => request(`${API_PATHS.tasks}?projectId=${encodeURIComponent(projectId)}`, BoardTaskListSchema),
     createTask: (input) => post(API_PATHS.tasks, BoardTaskSchema, input),
@@ -243,7 +340,7 @@ export function createApiClient({ origin, fetch = globalThis.fetch }: ApiClientO
     listArtifacts: (taskId) => request(API_PATHS.artifacts(taskId), z.array(ArtifactDtoSchema)),
     fetchArtifactText: async (taskId, artifactId) => {
       const path = API_PATHS.artifactContent(taskId, artifactId);
-      const res = await fetch(`${baseOrigin}${path}`);
+      const res = await fetch(`${baseOrigin}${path}`, { credentials: "include" });
       if (!res.ok) throw await toRequestError(res, path);
       return res.text();
     },
@@ -276,7 +373,7 @@ export function createApiClient({ origin, fetch = globalThis.fetch }: ApiClientO
     createMcpToken: (input) => post(API_PATHS.mcpTokens, CreateMcpTokenResponseSchema, input),
     revokeMcpToken: (tokenId) => post(API_PATHS.revokeMcpToken(tokenId), McpTokenDtoSchema),
     deleteMcpToken: async (tokenId) => {
-      await request(API_PATHS.mcpToken(tokenId), DeleteSecretResponseSchema, { method: "DELETE" });
+      await request(API_PATHS.mcpToken(tokenId), OkResponseSchema, { method: "DELETE" });
     },
   };
 }
@@ -302,4 +399,4 @@ async function toRequestError(res: Response, path: string): Promise<ApiRequestEr
   return new ApiRequestError(res.status, `${res.status} ${path}`);
 }
 
-export const BE_ORIGIN = import.meta.env.VITE_BE_ORIGIN ?? "http://localhost:3998";
+export const BE_ORIGIN = import.meta.env.VITE_BE_ORIGIN ?? "/api";

@@ -15,6 +15,7 @@ import {
 } from "@sdlc-ai/shared";
 import {
   agentRuns,
+  organizations,
   taskPreviews,
   taskSandboxes,
   tasks,
@@ -23,7 +24,7 @@ import {
   type TaskRow,
   type TaskSandboxRow,
 } from "../db/schema.js";
-import type { Db } from "../db/index.js";
+import type { DbScope } from "../db/tenant.js";
 import { env } from "../env.js";
 import { errorMessage } from "../errors.js";
 import type { EventBus } from "../events/bus.js";
@@ -112,6 +113,30 @@ export function buildSandboxSidecarSecrets(
   return resolved;
 }
 
+/**
+ * Syncs live project agent models and provider overrides into a sandbox config snapshot
+ * so changing project models/providers after task creation updates opencode serve config.
+ */
+export function mergeLiveAgentBootstrapConfig(
+  baseConfig: ProjectConfigV3,
+  runtime: Pick<ProjectRuntime, "models" | "config">,
+): ProjectConfigV3 {
+  return {
+    ...baseConfig,
+    agent: {
+      ...baseConfig.agent,
+      models: {
+        developer: runtime.models.developer,
+        fast: runtime.models.fast,
+      },
+      providers: {
+        ...baseConfig.agent.providers,
+        ...runtime.config.agent.providers,
+      },
+    },
+  };
+}
+
 export function computeSandboxConfigHash(
   config: ProjectConfigV3,
   project: Pick<ProjectRow, "owner" | "repo" | "defaultBranch">,
@@ -120,6 +145,9 @@ export function computeSandboxConfigHash(
   const sortedSecrets = Object.keys(sidecarSecrets)
     .sort()
     .map((k) => [k, sidecarSecrets[k]]);
+  const sortedProviders = Object.entries(config.agent.providers)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([k, v]) => [k, v.baseUrl ?? null, v.apiKeySecret ?? null]);
   const payload = JSON.stringify({
     owner: project.owner,
     repo: project.repo,
@@ -129,6 +157,8 @@ export function computeSandboxConfigHash(
     sidecars: config.runtime.sidecars,
     sidecarSecrets: sortedSecrets,
     previewEnabled: Boolean(config.preview?.enabled),
+    agentModels: config.agent.models,
+    agentProviders: sortedProviders,
   });
   return createHash("sha256").update(payload).digest("hex");
 }
@@ -139,7 +169,7 @@ export interface SandboxStreamSink {
 }
 
 export interface TaskSandboxManagerDeps {
-  db: Db;
+  dbScope: DbScope;
   executionPlane: ExecutionPlane;
   bus: EventBus;
   registry: ProjectRegistry;
@@ -217,17 +247,27 @@ export class TaskSandboxManager {
 
   async getSandbox(sandboxId: string): Promise<TaskSandboxRow | null> {
     if (!isUuid(sandboxId)) return null;
-    const [row] = await this.deps.db.select().from(taskSandboxes).where(eq(taskSandboxes.id, sandboxId)).limit(1);
+    const [row] = await this.deps.dbScope.system().query((tx) =>
+      tx.select().from(taskSandboxes).where(eq(taskSandboxes.id, sandboxId)).limit(1),
+    );
     return row ?? null;
   }
 
-  async getActiveSandboxForTask(taskId: string): Promise<TaskSandboxRow | null> {
+  async getActiveSandboxForTask(orgId: string, taskId: string): Promise<TaskSandboxRow | null> {
     if (!isUuid(taskId)) return null;
-    const [row] = await this.deps.db
-      .select()
-      .from(taskSandboxes)
-      .where(and(eq(taskSandboxes.taskId, taskId), inArray(taskSandboxes.status, [...SANDBOX_ACTIVE_STATUSES])))
-      .limit(1);
+    const [row] = await this.deps.dbScope.forOrg(orgId).query((tx) =>
+      tx
+        .select()
+        .from(taskSandboxes)
+        .where(
+          and(
+            eq(taskSandboxes.orgId, orgId),
+            eq(taskSandboxes.taskId, taskId),
+            inArray(taskSandboxes.status, [...SANDBOX_ACTIVE_STATUSES]),
+          ),
+        )
+        .limit(1),
+    );
     return row ?? null;
   }
 
@@ -245,22 +285,43 @@ export class TaskSandboxManager {
       return null;
     }
 
-    const [task] = await this.deps.db.select().from(tasks).where(eq(tasks.id, row.taskId)).limit(1);
+    const { task, activeAgents, activeTests } = await this.deps.dbScope.forOrg(row.orgId).query(async (tx) => {
+      const [foundTask] = await tx
+        .select()
+        .from(tasks)
+        .where(and(eq(tasks.orgId, row.orgId), eq(tasks.id, row.taskId)))
+        .limit(1);
+      if (!foundTask) {
+        return { task: null, activeAgents: [] as Array<{ id: string }>, activeTests: [] as Array<{ id: string }> };
+      }
+      const [agents, tests] = await Promise.all([
+        tx
+          .select({ id: agentRuns.id })
+          .from(agentRuns)
+          .where(
+            and(
+              eq(agentRuns.orgId, row.orgId),
+              eq(agentRuns.sandboxId, sandboxId),
+              inArray(agentRuns.status, ["QUEUED", "RUNNING", "PAUSED"]),
+            ),
+          ),
+        tx
+          .select({ id: testRuns.id })
+          .from(testRuns)
+          .where(
+            and(
+              eq(testRuns.orgId, row.orgId),
+              eq(testRuns.sandboxId, sandboxId),
+              inArray(testRuns.status, ["QUEUED", "RUNNING"]),
+            ),
+          ),
+      ]);
+      return { task: foundTask, activeAgents: agents, activeTests: tests };
+    });
     if (!task) return null;
 
-    const runtime = await this.deps.registry.forProject(task.projectId);
-    const config = parseSnapshotConfig(task.configSnapshot) ?? runtime.config;
-
-    const [activeAgents, activeTests] = await Promise.all([
-      this.deps.db
-        .select({ id: agentRuns.id })
-        .from(agentRuns)
-        .where(and(eq(agentRuns.sandboxId, sandboxId), inArray(agentRuns.status, ["QUEUED", "RUNNING", "PAUSED"]))),
-      this.deps.db
-        .select({ id: testRuns.id })
-        .from(testRuns)
-        .where(and(eq(testRuns.sandboxId, sandboxId), inArray(testRuns.status, ["QUEUED", "RUNNING"]))),
-    ]);
+    const runtime = await this.deps.registry.forProject(row.orgId, task.projectId);
+    const config = mergeLiveAgentBootstrapConfig(parseSnapshotConfig(task.configSnapshot) ?? runtime.config, runtime);
 
     const runIds = [...activeAgents.map((r) => r.id), ...activeTests.map((r) => r.id)];
     const resolvedSpecs = await Promise.all(runIds.map((id) => this.deps.getRunSpec(id).catch(() => null)));
@@ -279,11 +340,17 @@ export class TaskSandboxManager {
       return null;
     }
 
-    const [task] = await this.deps.db.select().from(tasks).where(eq(tasks.id, row.taskId)).limit(1);
+    const [task] = await this.deps.dbScope.forOrg(row.orgId).query((tx) =>
+      tx
+        .select()
+        .from(tasks)
+        .where(and(eq(tasks.orgId, row.orgId), eq(tasks.id, row.taskId)))
+        .limit(1),
+    );
     if (!task) return null;
 
-    const runtime = await this.deps.registry.forProject(task.projectId);
-    const config = parseSnapshotConfig(task.configSnapshot) ?? runtime.config;
+    const runtime = await this.deps.registry.forProject(row.orgId, task.projectId);
+    const config = mergeLiveAgentBootstrapConfig(parseSnapshotConfig(task.configSnapshot) ?? runtime.config, runtime);
     const sidecarSecrets = buildSandboxSidecarSecrets(config, runtime.secrets);
     const base = this.deps.workerControlPlaneUrl.replace(/\/+$/, "");
     const owner = runtime.project.owner;
@@ -324,20 +391,26 @@ export class TaskSandboxManager {
     config: ProjectConfigV3,
     headSha?: string | null,
   ): Promise<TaskSandboxRow> {
+    const orgId = runtime.project.orgId;
+    const eventScope = { orgId, projectId: task.projectId };
+
     return this.withEnsureChain(task.id, async () => {
-      const sidecarSecrets = buildSandboxSidecarSecrets(config, runtime.secrets);
-      const configHash = computeSandboxConfigHash(config, runtime.project, sidecarSecrets);
-      const existing = await this.getActiveSandboxForTask(task.id);
+      const effectiveConfig = mergeLiveAgentBootstrapConfig(config, runtime);
+      const sidecarSecrets = buildSandboxSidecarSecrets(effectiveConfig, runtime.secrets);
+      const configHash = computeSandboxConfigHash(effectiveConfig, runtime.project, sidecarSecrets);
+      const existing = await this.getActiveSandboxForTask(orgId, task.id);
 
       if (existing) {
         if (existing.configHash === configHash && existing.executionRef) {
           const status = await this.deps.executionPlane.inspect(existing.executionRef).catch(() => null);
           if (status?.state === "RUNNING") {
-            const [touched] = await this.deps.db
-              .update(taskSandboxes)
-              .set({ lastActivityAt: new Date() })
-              .where(eq(taskSandboxes.id, existing.id))
-              .returning();
+            const [touched] = await this.deps.dbScope.forOrg(orgId).query((tx) =>
+              tx
+                .update(taskSandboxes)
+                .set({ lastActivityAt: new Date() })
+                .where(and(eq(taskSandboxes.orgId, orgId), eq(taskSandboxes.id, existing.id)))
+                .returning(),
+            );
             return touched ?? existing;
           }
           await this.stopSandboxRow(existing, `Sandbox exited (${status?.state ?? "UNREACHABLE"})`, false, true);
@@ -349,17 +422,30 @@ export class TaskSandboxManager {
 
       const sandboxId = randomUUID();
       const now = new Date();
-      const inserted = await this.deps.db.transaction(async (tx) => {
+      const { inserted, efsAccessPointId } = await this.deps.dbScope.forOrg(orgId).transaction(async (tx) => {
         await acquireTaskLock(tx, task.id);
         await tx
           .update(taskSandboxes)
           .set({ status: "STOPPED", stoppedAt: now })
-          .where(and(eq(taskSandboxes.taskId, task.id), inArray(taskSandboxes.status, [...SANDBOX_ACTIVE_STATUSES])));
+          .where(
+            and(
+              eq(taskSandboxes.orgId, orgId),
+              eq(taskSandboxes.taskId, task.id),
+              inArray(taskSandboxes.status, [...SANDBOX_ACTIVE_STATUSES]),
+            ),
+          );
+
+        const [orgRow] = await tx
+          .select({ efsAccessPointId: organizations.efsAccessPointId })
+          .from(organizations)
+          .where(eq(organizations.id, orgId))
+          .limit(1);
 
         const [row] = await tx
           .insert(taskSandboxes)
           .values({
             id: sandboxId,
+            orgId,
             taskId: task.id,
             projectId: task.projectId,
             status: "STARTING",
@@ -370,18 +456,20 @@ export class TaskSandboxManager {
             startedAt: now,
           })
           .returning();
-        return row!;
+        return { inserted: row!, efsAccessPointId: orgRow?.efsAccessPointId ?? undefined };
       });
 
       const base = this.deps.workerControlPlaneUrl.replace(/\/+$/, "");
       const sandboxSpecUrl = `${base}/internal/sandboxes/${sandboxId}/spec`;
       const sandboxToken = signSandboxToken(
-        { sandboxId, taskId: task.id, projectId: task.projectId, ttlSec: this.tokenTtlSec },
+        { orgId, sandboxId, taskId: task.id, projectId: task.projectId, ttlSec: this.tokenTtlSec },
         this.deps.runTokenSecret,
       );
 
       try {
         const handle = await this.deps.executionPlane.launch({
+          orgId,
+          ...(efsAccessPointId ? { efsAccessPointId } : {}),
           runId: sandboxId,
           taskId: task.id,
           projectId: task.projectId,
@@ -403,11 +491,13 @@ export class TaskSandboxManager {
           },
         });
 
-        const [updated] = await this.deps.db
-          .update(taskSandboxes)
-          .set({ executionRef: handle.executionRef, lastActivityAt: new Date() })
-          .where(eq(taskSandboxes.id, sandboxId))
-          .returning();
+        const [updated] = await this.deps.dbScope.forOrg(orgId).query((tx) =>
+          tx
+            .update(taskSandboxes)
+            .set({ executionRef: handle.executionRef, lastActivityAt: new Date() })
+            .where(and(eq(taskSandboxes.orgId, orgId), eq(taskSandboxes.id, sandboxId)))
+            .returning(),
+        );
 
         await this.deps.bus.emit(
           task.id,
@@ -418,22 +508,19 @@ export class TaskSandboxManager {
             image: config.runtime.image,
             idleTimeoutSec: this.idleTimeoutSec,
           },
-          task.projectId,
+          eventScope,
         );
 
         return updated ?? inserted;
       } catch (err) {
         const msg = errorMessage(err);
-        await this.deps.db
-          .update(taskSandboxes)
-          .set({ status: "FAILED", stoppedAt: new Date(), error: `Sandbox launch failed: ${msg}` })
-          .where(eq(taskSandboxes.id, sandboxId));
-        await this.deps.bus.emit(
-          task.id,
-          "SANDBOX_FAILED",
-          { sandboxId, error: msg },
-          task.projectId,
+        await this.deps.dbScope.forOrg(orgId).query((tx) =>
+          tx
+            .update(taskSandboxes)
+            .set({ status: "FAILED", stoppedAt: new Date(), error: `Sandbox launch failed: ${msg}` })
+            .where(and(eq(taskSandboxes.orgId, orgId), eq(taskSandboxes.id, sandboxId))),
         );
+        await this.deps.bus.emit(task.id, "SANDBOX_FAILED", { sandboxId, error: msg }, eventScope);
         throw err;
       }
     });
@@ -460,13 +547,21 @@ export class TaskSandboxManager {
   ): Promise<void> {
     const now = new Date();
     const nextStatus = sandbox.status === "IDLE" ? "ACTIVE" : sandbox.status;
-    await this.deps.db
-      .update(taskSandboxes)
-      .set({
-        ...(nextStatus !== sandbox.status ? { status: nextStatus } : {}),
-        lastActivityAt: now,
-      })
-      .where(and(eq(taskSandboxes.id, sandbox.id), inArray(taskSandboxes.status, [...SANDBOX_ACTIVE_STATUSES])));
+    await this.deps.dbScope.forOrg(sandbox.orgId).query((tx) =>
+      tx
+        .update(taskSandboxes)
+        .set({
+          ...(nextStatus !== sandbox.status ? { status: nextStatus } : {}),
+          lastActivityAt: now,
+        })
+        .where(
+          and(
+            eq(taskSandboxes.orgId, sandbox.orgId),
+            eq(taskSandboxes.id, sandbox.id),
+            inArray(taskSandboxes.status, [...SANDBOX_ACTIVE_STATUSES]),
+          ),
+        ),
+    );
 
     await this.enqueueOrSend(sandbox.id, {
       type: "START_RUN",
@@ -479,35 +574,67 @@ export class TaskSandboxManager {
   async sendRunControl(
     sandboxId: string,
     command: Extract<SandboxCommand, { type: "RUN_CONTROL" }>,
+    orgId?: string,
   ): Promise<void> {
-    await this.deps.db
-      .update(taskSandboxes)
-      .set({ lastActivityAt: new Date() })
-      .where(and(eq(taskSandboxes.id, sandboxId), inArray(taskSandboxes.status, [...SANDBOX_ACTIVE_STATUSES])));
+    const resolvedOrgId = orgId ?? (await this.getSandbox(sandboxId))?.orgId;
+    if (resolvedOrgId) {
+      await this.deps.dbScope.forOrg(resolvedOrgId).query((tx) =>
+        tx
+          .update(taskSandboxes)
+          .set({ lastActivityAt: new Date() })
+          .where(
+            and(
+              eq(taskSandboxes.orgId, resolvedOrgId),
+              eq(taskSandboxes.id, sandboxId),
+              inArray(taskSandboxes.status, [...SANDBOX_ACTIVE_STATUSES]),
+            ),
+          ),
+      );
+    }
     await this.enqueueOrSend(sandboxId, command);
   }
 
-  private async countActiveRunsOnSandbox(sandboxId: string): Promise<number> {
-    const [agentRes, testRes, previewRes] = await Promise.all([
-      this.deps.db
-        .select({ count: count() })
-        .from(agentRuns)
-        .where(and(eq(agentRuns.sandboxId, sandboxId), inArray(agentRuns.status, ["QUEUED", "RUNNING", "PAUSED"]))),
-      this.deps.db
-        .select({ count: count() })
-        .from(testRuns)
-        .where(and(eq(testRuns.sandboxId, sandboxId), inArray(testRuns.status, ["QUEUED", "RUNNING"]))),
-      this.deps.db
-        .select({ count: count() })
-        .from(taskPreviews)
-        .where(and(eq(taskPreviews.sandboxId, sandboxId), inArray(taskPreviews.status, ["STARTING", "RUNNING"]))),
-    ]);
+  private async countActiveRunsOnSandbox(orgId: string, sandboxId: string): Promise<number> {
+    return this.deps.dbScope.forOrg(orgId).query(async (tx) => {
+      const [agentRes, testRes, previewRes] = await Promise.all([
+        tx
+          .select({ count: count() })
+          .from(agentRuns)
+          .where(
+            and(
+              eq(agentRuns.orgId, orgId),
+              eq(agentRuns.sandboxId, sandboxId),
+              inArray(agentRuns.status, ["QUEUED", "RUNNING", "PAUSED"]),
+            ),
+          ),
+        tx
+          .select({ count: count() })
+          .from(testRuns)
+          .where(
+            and(
+              eq(testRuns.orgId, orgId),
+              eq(testRuns.sandboxId, sandboxId),
+              inArray(testRuns.status, ["QUEUED", "RUNNING"]),
+            ),
+          ),
+        tx
+          .select({ count: count() })
+          .from(taskPreviews)
+          .where(
+            and(
+              eq(taskPreviews.orgId, orgId),
+              eq(taskPreviews.sandboxId, sandboxId),
+              inArray(taskPreviews.status, ["STARTING", "RUNNING"]),
+            ),
+          ),
+      ]);
 
-    return (
-      Number(agentRes[0]?.count ?? 0) +
-      Number(testRes[0]?.count ?? 0) +
-      Number(previewRes[0]?.count ?? 0)
-    );
+      return (
+        Number(agentRes[0]?.count ?? 0) +
+        Number(testRes[0]?.count ?? 0) +
+        Number(previewRes[0]?.count ?? 0)
+      );
+    });
   }
 
   async onRunCompleted(sandboxId: string | null | undefined, _runId: string): Promise<void> {
@@ -517,22 +644,37 @@ export class TaskSandboxManager {
       return;
     }
 
-    const activeCount = await this.countActiveRunsOnSandbox(sandboxId);
+    const activeCount = await this.countActiveRunsOnSandbox(row.orgId, sandboxId);
     const now = new Date();
     if (activeCount === 0) {
-      const [updated] = await this.deps.db
-        .update(taskSandboxes)
-        .set({ status: "IDLE", lastActivityAt: now })
-        .where(and(eq(taskSandboxes.id, sandboxId), inArray(taskSandboxes.status, ["STARTING", "ACTIVE"])))
-        .returning();
+      const [updated] = await this.deps.dbScope.forOrg(row.orgId).query((tx) =>
+        tx
+          .update(taskSandboxes)
+          .set({ status: "IDLE", lastActivityAt: now })
+          .where(
+            and(
+              eq(taskSandboxes.orgId, row.orgId),
+              eq(taskSandboxes.id, sandboxId),
+              inArray(taskSandboxes.status, ["STARTING", "ACTIVE"]),
+            ),
+          )
+          .returning(),
+      );
       if (updated) {
-        await this.deps.bus.emit(row.taskId, "SANDBOX_IDLE", { sandboxId }, row.projectId);
+        await this.deps.bus.emit(
+          row.taskId,
+          "SANDBOX_IDLE",
+          { sandboxId },
+          { orgId: row.orgId, projectId: row.projectId },
+        );
       }
     } else {
-      await this.deps.db
-        .update(taskSandboxes)
-        .set({ lastActivityAt: now })
-        .where(eq(taskSandboxes.id, sandboxId));
+      await this.deps.dbScope.forOrg(row.orgId).query((tx) =>
+        tx
+          .update(taskSandboxes)
+          .set({ lastActivityAt: now })
+          .where(and(eq(taskSandboxes.orgId, row.orgId), eq(taskSandboxes.id, sandboxId))),
+      );
     }
   }
 
@@ -542,22 +684,35 @@ export class TaskSandboxManager {
       return false;
     }
 
-    const activeCount = await this.countActiveRunsOnSandbox(sandboxId);
+    const activeCount = await this.countActiveRunsOnSandbox(row.orgId, sandboxId);
     const nextStatus = activeCount > 0 ? "ACTIVE" : "IDLE";
     const now = new Date();
-    const [updated] = await this.deps.db
-      .update(taskSandboxes)
-      .set({
-        status: nextStatus,
-        ...(payload.workspaceHeadSha !== undefined ? { workspaceHeadSha: payload.workspaceHeadSha } : {}),
-        setupComponentIds: payload.setupComponentIds,
-        lastActivityAt: now,
-      })
-      .where(and(eq(taskSandboxes.id, sandboxId), inArray(taskSandboxes.status, [...SANDBOX_ACTIVE_STATUSES])))
-      .returning();
+    const [updated] = await this.deps.dbScope.forOrg(row.orgId).query((tx) =>
+      tx
+        .update(taskSandboxes)
+        .set({
+          status: nextStatus,
+          ...(payload.workspaceHeadSha !== undefined ? { workspaceHeadSha: payload.workspaceHeadSha } : {}),
+          setupComponentIds: payload.setupComponentIds,
+          lastActivityAt: now,
+        })
+        .where(
+          and(
+            eq(taskSandboxes.orgId, row.orgId),
+            eq(taskSandboxes.id, sandboxId),
+            inArray(taskSandboxes.status, [...SANDBOX_ACTIVE_STATUSES]),
+          ),
+        )
+        .returning(),
+    );
 
     if (updated && nextStatus === "IDLE" && row.status !== "IDLE") {
-      await this.deps.bus.emit(row.taskId, "SANDBOX_IDLE", { sandboxId }, row.projectId);
+      await this.deps.bus.emit(
+        row.taskId,
+        "SANDBOX_IDLE",
+        { sandboxId },
+        { orgId: row.orgId, projectId: row.projectId },
+      );
     }
     return Boolean(updated);
   }
@@ -568,20 +723,29 @@ export class TaskSandboxManager {
       return false;
     }
 
-    const activeDbCount = payload.activeRunIds.length > 0 ? payload.activeRunIds.length : await this.countActiveRunsOnSandbox(sandboxId);
+    const activeDbCount =
+      payload.activeRunIds.length > 0 ? payload.activeRunIds.length : await this.countActiveRunsOnSandbox(row.orgId, sandboxId);
     const nextStatus = payload.activeRunIds.length > 0 || activeDbCount > 0 ? "ACTIVE" : "IDLE";
     const now = new Date();
 
-    const [updated] = await this.deps.db
-      .update(taskSandboxes)
-      .set({
-        ...(row.status !== "STARTING" || nextStatus === "ACTIVE" ? { status: nextStatus } : {}),
-        ...(payload.workspaceHeadSha !== undefined ? { workspaceHeadSha: payload.workspaceHeadSha } : {}),
-        ...(payload.setupComponentIds.length > 0 ? { setupComponentIds: payload.setupComponentIds } : {}),
-        lastActivityAt: now,
-      })
-      .where(and(eq(taskSandboxes.id, sandboxId), inArray(taskSandboxes.status, [...SANDBOX_ACTIVE_STATUSES])))
-      .returning();
+    const [updated] = await this.deps.dbScope.forOrg(row.orgId).query((tx) =>
+      tx
+        .update(taskSandboxes)
+        .set({
+          ...(row.status !== "STARTING" || nextStatus === "ACTIVE" ? { status: nextStatus } : {}),
+          ...(payload.workspaceHeadSha !== undefined ? { workspaceHeadSha: payload.workspaceHeadSha } : {}),
+          ...(payload.setupComponentIds.length > 0 ? { setupComponentIds: payload.setupComponentIds } : {}),
+          lastActivityAt: now,
+        })
+        .where(
+          and(
+            eq(taskSandboxes.orgId, row.orgId),
+            eq(taskSandboxes.id, sandboxId),
+            inArray(taskSandboxes.status, [...SANDBOX_ACTIVE_STATUSES]),
+          ),
+        )
+        .returning(),
+    );
 
     return Boolean(updated);
   }
@@ -638,6 +802,7 @@ export class TaskSandboxManager {
     const exp = iat + this.tokenTtlSec;
     const token = signSandboxToken(
       {
+        orgId: row.orgId,
         sandboxId: row.id,
         taskId: row.taskId,
         projectId: row.projectId,
@@ -658,23 +823,69 @@ export class TaskSandboxManager {
 
     const iat = Math.floor(Date.now() / 1000);
     const exp = iat + this.tokenTtlSec;
+    const orgId = sandbox.orgId;
 
-    const [agentRun] = await this.deps.db
-      .select()
-      .from(agentRuns)
-      .where(
-        and(
-          eq(agentRuns.id, runId),
-          eq(agentRuns.sandboxId, sandboxId),
-          inArray(agentRuns.status, ["QUEUED", "RUNNING", "PAUSED"]),
-        ),
-      )
-      .limit(1);
+    const { agentRun, testRun, previewRow, task } = await this.deps.dbScope.forOrg(orgId).query(async (tx) => {
+      const [foundAgent] = await tx
+        .select()
+        .from(agentRuns)
+        .where(
+          and(
+            eq(agentRuns.orgId, orgId),
+            eq(agentRuns.id, runId),
+            eq(agentRuns.sandboxId, sandboxId),
+            inArray(agentRuns.status, ["QUEUED", "RUNNING", "PAUSED"]),
+          ),
+        )
+        .limit(1);
+      if (foundAgent) {
+        const [foundTask] = await tx
+          .select()
+          .from(tasks)
+          .where(and(eq(tasks.orgId, orgId), eq(tasks.id, foundAgent.taskId)))
+          .limit(1);
+        return { agentRun: foundAgent, testRun: null, previewRow: null, task: foundTask ?? null };
+      }
+
+      const [foundTest] = await tx
+        .select()
+        .from(testRuns)
+        .where(
+          and(
+            eq(testRuns.orgId, orgId),
+            eq(testRuns.id, runId),
+            eq(testRuns.sandboxId, sandboxId),
+            inArray(testRuns.status, ["QUEUED", "RUNNING"]),
+          ),
+        )
+        .limit(1);
+      if (foundTest) {
+        const [foundTask] = await tx
+          .select()
+          .from(tasks)
+          .where(and(eq(tasks.orgId, orgId), eq(tasks.id, foundTest.taskId)))
+          .limit(1);
+        return { agentRun: null, testRun: foundTest, previewRow: null, task: foundTask ?? null };
+      }
+
+      const [foundPreview] = await tx
+        .select()
+        .from(taskPreviews)
+        .where(
+          and(
+            eq(taskPreviews.orgId, orgId),
+            eq(taskPreviews.id, runId),
+            eq(taskPreviews.sandboxId, sandboxId),
+            inArray(taskPreviews.status, ["STARTING", "RUNNING"]),
+          ),
+        )
+        .limit(1);
+      return { agentRun: null, testRun: null, previewRow: foundPreview ?? null, task: null };
+    });
 
     if (agentRun) {
-      const [task] = await this.deps.db.select().from(tasks).where(eq(tasks.id, agentRun.taskId)).limit(1);
       if (!task) return null;
-      const runtime = await this.deps.registry.forProject(task.projectId);
+      const runtime = await this.deps.registry.forProject(orgId, task.projectId);
       const config = parseSnapshotConfig(task.configSnapshot) ?? runtime.config;
       const stage = config.pipeline.find((s) => s.id === agentRun.stageId);
       if (!stage) return null;
@@ -683,6 +894,7 @@ export class TaskSandboxManager {
       const runKind = RunKindSchema.parse(agentRun.agent);
       const token = mintRunTokenForStage(
         {
+          orgId,
           runId: agentRun.id,
           taskId: task.id,
           projectId: task.projectId,
@@ -698,22 +910,9 @@ export class TaskSandboxManager {
       return { token, expiresAt: new Date(exp * 1000).toISOString() };
     }
 
-    const [testRun] = await this.deps.db
-      .select()
-      .from(testRuns)
-      .where(
-        and(
-          eq(testRuns.id, runId),
-          eq(testRuns.sandboxId, sandboxId),
-          inArray(testRuns.status, ["QUEUED", "RUNNING"]),
-        ),
-      )
-      .limit(1);
-
     if (testRun) {
-      const [task] = await this.deps.db.select().from(tasks).where(eq(tasks.id, testRun.taskId)).limit(1);
       if (!task) return null;
-      const runtime = await this.deps.registry.forProject(task.projectId);
+      const runtime = await this.deps.registry.forProject(orgId, task.projectId);
       const config = parseSnapshotConfig(task.configSnapshot) ?? runtime.config;
       const stage = config.pipeline.find((s) => s.id === testRun.stageId);
       if (!stage) return null;
@@ -721,6 +920,7 @@ export class TaskSandboxManager {
       const stageKind = StageKindSchema.parse(stage.kind);
       const token = mintRunTokenForStage(
         {
+          orgId,
           runId: testRun.id,
           taskId: task.id,
           projectId: task.projectId,
@@ -736,21 +936,10 @@ export class TaskSandboxManager {
       return { token, expiresAt: new Date(exp * 1000).toISOString() };
     }
 
-    const [previewRow] = await this.deps.db
-      .select()
-      .from(taskPreviews)
-      .where(
-        and(
-          eq(taskPreviews.id, runId),
-          eq(taskPreviews.sandboxId, sandboxId),
-          inArray(taskPreviews.status, ["STARTING", "RUNNING"]),
-        ),
-      )
-      .limit(1);
-
     if (previewRow) {
       const token = mintRunTokenForStage(
         {
+          orgId,
           runId: previewRow.id,
           taskId: previewRow.taskId,
           projectId: previewRow.projectId,
@@ -769,16 +958,32 @@ export class TaskSandboxManager {
     return null;
   }
 
+  async stopSandboxesForTask(orgId: string, taskId: string, reason = "Task stopped"): Promise<void> {
+    await this.stopSandboxForTask(orgId, taskId, reason, {
+      saveHandoff: false,
+      forceImmediateStop: true,
+    });
+  }
+
   async stopSandboxForTask(
+    orgId: string,
     taskId: string,
     reason: string,
     options?: { saveHandoff?: boolean; forceImmediateStop?: boolean },
   ): Promise<void> {
     if (!isUuid(taskId)) return;
-    const rows = await this.deps.db
-      .select()
-      .from(taskSandboxes)
-      .where(and(eq(taskSandboxes.taskId, taskId), inArray(taskSandboxes.status, [...SANDBOX_ACTIVE_STATUSES])));
+    const rows = await this.deps.dbScope.forOrg(orgId).query((tx) =>
+      tx
+        .select()
+        .from(taskSandboxes)
+        .where(
+          and(
+            eq(taskSandboxes.orgId, orgId),
+            eq(taskSandboxes.taskId, taskId),
+            inArray(taskSandboxes.status, [...SANDBOX_ACTIVE_STATUSES]),
+          ),
+        ),
+    );
 
     for (const row of rows) {
       await this.stopSandboxRow(
@@ -829,14 +1034,27 @@ export class TaskSandboxManager {
       this.missingSince.delete(row.id);
 
       const now = new Date();
-      const [updated] = await this.deps.db
-        .update(taskSandboxes)
-        .set({ status: "STOPPED", stoppedAt: now })
-        .where(and(eq(taskSandboxes.id, row.id), inArray(taskSandboxes.status, [...SANDBOX_ACTIVE_STATUSES])))
-        .returning();
+      const [updated] = await this.deps.dbScope.forOrg(row.orgId).query((tx) =>
+        tx
+          .update(taskSandboxes)
+          .set({ status: "STOPPED", stoppedAt: now })
+          .where(
+            and(
+              eq(taskSandboxes.orgId, row.orgId),
+              eq(taskSandboxes.id, row.id),
+              inArray(taskSandboxes.status, [...SANDBOX_ACTIVE_STATUSES]),
+            ),
+          )
+          .returning(),
+      );
 
       if (updated) {
-        await this.deps.bus.emit(row.taskId, "SANDBOX_STOPPED", { sandboxId: row.id, reason }, row.projectId);
+        await this.deps.bus.emit(
+          row.taskId,
+          "SANDBOX_STOPPED",
+          { sandboxId: row.id, reason },
+          { orgId: row.orgId, projectId: row.projectId },
+        );
       }
     })().finally(() => {
       if (this.stopChains.get(row.id) === work) {
@@ -849,10 +1067,12 @@ export class TaskSandboxManager {
   }
 
   async reconcileSandboxes(): Promise<void> {
-    const rows = await this.deps.db
-      .select()
-      .from(taskSandboxes)
-      .where(inArray(taskSandboxes.status, [...SANDBOX_ACTIVE_STATUSES]));
+    const rows = await this.deps.dbScope.system().query((tx) =>
+      tx
+        .select()
+        .from(taskSandboxes)
+        .where(inArray(taskSandboxes.status, [...SANDBOX_ACTIVE_STATUSES])),
+    );
 
     for (const row of rows) {
       if (this.stopChains.has(row.id)) continue;
@@ -880,7 +1100,7 @@ export class TaskSandboxManager {
 
       this.missingSince.delete(row.id);
 
-      const activeCount = await this.countActiveRunsOnSandbox(row.id);
+      const activeCount = await this.countActiveRunsOnSandbox(row.orgId, row.id);
       if (activeCount === 0) {
         const idleElapsedMs = Date.now() - row.lastActivityAt.getTime();
         if (idleElapsedMs >= row.idleTimeoutSec * 1000) {
@@ -898,14 +1118,27 @@ export class TaskSandboxManager {
     }
     this.pendingCommands.delete(row.id);
 
-    const [updated] = await this.deps.db
-      .update(taskSandboxes)
-      .set({ status: "FAILED", stoppedAt: new Date(), error: reason })
-      .where(and(eq(taskSandboxes.id, row.id), inArray(taskSandboxes.status, [...SANDBOX_ACTIVE_STATUSES])))
-      .returning();
+    const [updated] = await this.deps.dbScope.forOrg(row.orgId).query((tx) =>
+      tx
+        .update(taskSandboxes)
+        .set({ status: "FAILED", stoppedAt: new Date(), error: reason })
+        .where(
+          and(
+            eq(taskSandboxes.orgId, row.orgId),
+            eq(taskSandboxes.id, row.id),
+            inArray(taskSandboxes.status, [...SANDBOX_ACTIVE_STATUSES]),
+          ),
+        )
+        .returning(),
+    );
 
     if (updated) {
-      await this.deps.bus.emit(row.taskId, "SANDBOX_FAILED", { sandboxId: row.id, error: reason }, row.projectId);
+      await this.deps.bus.emit(
+        row.taskId,
+        "SANDBOX_FAILED",
+        { sandboxId: row.id, error: reason },
+        { orgId: row.orgId, projectId: row.projectId },
+      );
       await this.deps.onSandboxDied?.(row.id, reason);
     }
   }

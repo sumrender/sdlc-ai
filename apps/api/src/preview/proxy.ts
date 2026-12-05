@@ -16,11 +16,12 @@ import {
 } from "./tokens.js";
 
 export type ResolvedPreviewTarget =
-  | { kind: "task"; hostSlug: string; preview: TaskPreviewRow }
+  | { kind: "task"; orgId: string; hostSlug: string; preview: TaskPreviewRow }
   | {
       kind: "project_main";
+      orgId: string;
       hostSlug: string;
-      project: { id: string; slug: string; name: string };
+      project: { id: string; orgId: string; slug: string; previewSlug: string; name: string };
       preview: TaskPreviewRow | null;
     };
 
@@ -94,6 +95,12 @@ function parseCookies(cookieHeader: string | string[] | undefined): Map<string, 
   return map;
 }
 
+const STRIPPED_PREVIEW_COOKIE_NAMES = new Set([
+  PREVIEW_COOKIE_NAME.toLowerCase(),
+  "sdlc_session",
+  "__host-sdlc_session",
+]);
+
 export function stripPreviewCookieHeader(cookieHeader: string | string[] | undefined): string | undefined {
   const raw = Array.isArray(cookieHeader) ? cookieHeader.join("; ") : cookieHeader;
   if (!raw) return undefined;
@@ -102,7 +109,7 @@ export function stripPreviewCookieHeader(cookieHeader: string | string[] | undef
     const eqIdx = part.indexOf("=");
     if (eqIdx <= 0) continue;
     const key = part.slice(0, eqIdx).trim();
-    if (key && key !== PREVIEW_COOKIE_NAME) {
+    if (key && !STRIPPED_PREVIEW_COOKIE_NAMES.has(key.toLowerCase())) {
       kept.push(part.trim());
     }
   }
@@ -116,6 +123,14 @@ function rewriteLocationHeader(
 ): string {
   const localhostRe = new RegExp(`^https?://(?:localhost|127\\.0\\.0\\.1):${targetPort}(?=/|$|\\?|#)`, "i");
   return locationValue.replace(localhostRe, publicOrigin);
+}
+
+function sanitizeExposePath(raw: string | null | undefined): string {
+  if (!raw) return "/";
+  if (!raw.startsWith("/") || raw.startsWith("//") || raw.includes("\\") || /[\x00-\x1f\x7f]/.test(raw)) {
+    return "/";
+  }
+  return raw;
 }
 
 function isRequestHttps(req: IncomingMessage, scheme: "http" | "https" | undefined): boolean {
@@ -191,10 +206,6 @@ export class PreviewProxy {
     return taskId ? `${this.controlPlaneUrl}/tasks/${encodeURIComponent(taskId)}` : this.controlPlaneUrl;
   }
 
-  private projectUrl(projectSlug: string): string {
-    return `${this.controlPlaneUrl}/projects/${encodeURIComponent(projectSlug)}`;
-  }
-
   async handleHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {
     req.pause();
     const slug = this.extractSlug(req.headers.host);
@@ -221,13 +232,21 @@ export class PreviewProxy {
       req.resume();
       const ticketRaw = reqUrl.searchParams.get("ticket") ?? "";
       const ticket = verifyPreviewTicket(this.signingKey, ticketRaw);
-      if (!ticket || !target || !preview || preview.id !== ticket.previewId || target.hostSlug !== ticket.slug) {
+      if (
+        !ticket ||
+        !target ||
+        !preview ||
+        preview.id !== ticket.previewId ||
+        target.hostSlug !== ticket.slug ||
+        ticket.orgId !== target.orgId ||
+        preview.orgId !== target.orgId
+      ) {
         sendHtml(
           res,
           403,
           "Invalid or Expired Preview Link",
           "This preview launch link has expired or no longer matches a live preview. Re-open it from SDLC-AI.",
-          { backUrl: this.taskUrl(ticket?.taskId ?? preview?.taskId) },
+          { backUrl: this.controlPlaneUrl },
         );
         return;
       }
@@ -255,6 +274,7 @@ export class PreviewProxy {
       const remainingSec = Math.max(60, Math.floor((preview.expiresAt.getTime() - Date.now()) / 1000));
       const expSec = Math.floor(Date.now() / 1000) + remainingSec;
       const cookieVal = signPreviewCookie(this.signingKey, {
+        orgId: target.orgId,
         previewId: preview.id,
         slug: target.hostSlug,
         taskId: preview.taskId,
@@ -271,7 +291,7 @@ export class PreviewProxy {
 
       res.writeHead(302, {
         "Set-Cookie": cookieParts.join("; "),
-        Location: preview.exposePath || "/",
+        Location: sanitizeExposePath(preview.exposePath),
         "Cache-Control": "no-store",
       });
       res.end();
@@ -292,13 +312,12 @@ export class PreviewProxy {
 
     if (target.kind === "project_main" && !preview) {
       req.resume();
-      const hostDisplay = req.headers.host ?? slug;
       sendHtml(
         res,
         404,
-        "No Main Preview Pinned",
-        `No task preview is currently promoted to ${hostDisplay}. Start a task preview and promote it to Main Preview from SDLC-AI.`,
-        { backUrl: this.projectUrl(target.project.slug), backLabel: "Open Project Board →" },
+        "Preview Not Active",
+        "No preview is currently active for this URL. Start and promote a preview from SDLC-AI.",
+        { backUrl: this.controlPlaneUrl },
       );
       return;
     }
@@ -340,9 +359,21 @@ export class PreviewProxy {
     const cookies = parseCookies(req.headers.cookie);
     const cookieToken = cookies.get(PREVIEW_COOKIE_NAME) ?? "";
     const session = verifyPreviewCookie(this.signingKey, cookieToken);
-    if (!session || session.previewId !== preview.id || session.slug !== target.hostSlug) {
+    if (
+      !session ||
+      session.previewId !== preview.id ||
+      session.slug !== target.hostSlug ||
+      session.orgId !== target.orgId ||
+      preview.orgId !== target.orgId
+    ) {
       req.resume();
-      if (target.kind === "project_main" && session && session.slug === target.hostSlug && session.previewId !== preview.id) {
+      if (
+        target.kind === "project_main" &&
+        session &&
+        session.slug === target.hostSlug &&
+        session.orgId === target.orgId &&
+        session.previewId !== preview.id
+      ) {
         sendHtml(
           res,
           401,
@@ -476,7 +507,13 @@ export class PreviewProxy {
 
     const cookies = parseCookies(req.headers.cookie);
     const session = verifyPreviewCookie(this.signingKey, cookies.get(PREVIEW_COOKIE_NAME) ?? "");
-    if (!session || session.previewId !== preview.id || session.slug !== target.hostSlug) {
+    if (
+      !session ||
+      session.previewId !== preview.id ||
+      session.slug !== target.hostSlug ||
+      session.orgId !== target.orgId ||
+      preview.orgId !== target.orgId
+    ) {
       rejectSocket("401 Unauthorized");
       return true;
     }

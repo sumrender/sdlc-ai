@@ -1,0 +1,582 @@
+import { createHmac, createSign, timingSafeEqual } from "node:crypto";
+import { and, eq } from "drizzle-orm";
+import { z } from "zod";
+import type { GitHubRepoOption } from "@sdlc-ai/shared";
+import { exchangeCodeForToken } from "../auth/github-oauth.js";
+import { sanitizeReturnTo, signStateToken, verifyStateToken } from "../auth/session.js";
+import { githubInstallations, orgMembers, type GitHubInstallationRow } from "../db/schema.js";
+import type { DbScope } from "../db/tenant.js";
+import { HttpError } from "../errors.js";
+
+const GITHUB_API_URL = "https://api.github.com";
+const TOKEN_SAFETY_MARGIN_MS = 10 * 60 * 1000;
+const DEFAULT_TOKEN_CACHE_TTL_MS = 50 * 60 * 1000;
+
+const InstallStateSchema = z.object({
+  orgId: z.string().uuid(),
+  userId: z.string().uuid(),
+  returnTo: z.string().optional(),
+});
+
+const UserInstallationsResponseSchema = z.object({
+  total_count: z.number().int().nonnegative().optional(),
+  installations: z.array(
+    z.object({
+      id: z.union([z.number().int(), z.string()]),
+    }),
+  ),
+});
+
+const AppInstallationDetailSchema = z.object({
+  id: z.union([z.number().int(), z.string()]),
+  account: z
+    .object({
+      login: z.string().min(1),
+      type: z.string().min(1).default("Organization"),
+      avatar_url: z.string().nullable().optional(),
+    })
+    .nullable()
+    .optional(),
+  repository_selection: z.string().default("selected"),
+  suspended_at: z.string().nullable().optional(),
+});
+
+const InstallationAccessTokenResponseSchema = z.object({
+  token: z.string().min(1),
+  expires_at: z.string().optional(),
+});
+
+const InstallationRepositoriesResponseSchema = z.object({
+  total_count: z.number().int().nonnegative().optional(),
+  repositories: z.array(
+    z.object({
+      id: z.number().int(),
+      name: z.string().min(1),
+      full_name: z.string().min(1),
+      default_branch: z.string().default("main"),
+      private: z.boolean().default(false),
+      owner: z.object({
+        login: z.string().min(1),
+      }),
+    }),
+  ),
+});
+
+const InstallationWebhookSchema = z.object({
+  action: z.string(),
+  installation: z.object({
+    id: z.union([z.number().int(), z.string()]),
+    repository_selection: z.string().optional(),
+    suspended_at: z.string().nullable().optional(),
+  }),
+});
+
+const InstallationRepositoriesWebhookSchema = z.object({
+  action: z.string(),
+  repository_selection: z.string().optional(),
+  installation: z.object({
+    id: z.union([z.number().int(), z.string()]),
+    repository_selection: z.string().optional(),
+  }),
+});
+
+export function normalizePrivateKeyPem(raw: string): string {
+  const unescaped = raw.trim().replace(/\\n/g, "\n");
+  if (unescaped.includes("-----BEGIN")) {
+    return unescaped;
+  }
+  const decoded = Buffer.from(unescaped, "base64").toString("utf8").trim().replace(/\\n/g, "\n");
+  if (decoded.includes("-----BEGIN")) {
+    return decoded;
+  }
+  return unescaped;
+}
+
+export function signGitHubAppJwt(
+  appId: string,
+  privateKeyPem: string,
+  nowSec = Math.floor(Date.now() / 1000),
+): string {
+  const pem = normalizePrivateKeyPem(privateKeyPem);
+  const headerB64 = Buffer.from(JSON.stringify({ alg: "RS256", typ: "JWT" }), "utf8").toString("base64url");
+  const payloadB64 = Buffer.from(
+    JSON.stringify({
+      iat: nowSec - 60,
+      exp: nowSec + 9 * 60,
+      iss: appId,
+    }),
+    "utf8",
+  ).toString("base64url");
+
+  const signingInput = `${headerB64}.${payloadB64}`;
+  const signer = createSign("RSA-SHA256");
+  signer.update(signingInput, "utf8");
+  signer.end();
+  const sigB64 = signer.sign(pem).toString("base64url");
+  return `${signingInput}.${sigB64}`;
+}
+
+export type VerifyUserInstallationHook = (args: {
+  installationId: string;
+  code?: string;
+  oauthClientId?: string;
+  oauthClientSecret?: string;
+  fetchFn: typeof fetch;
+}) => Promise<boolean>;
+
+export interface GitHubAppServiceOptions {
+  appId?: string;
+  appSlug?: string;
+  privateKey?: string;
+  webhookSecret?: string;
+  stateSecret: string | Buffer;
+  dbScope: DbScope;
+  fetchFn?: typeof fetch;
+  nowMs?: () => number;
+  onOrgInvalidated?: (orgId: string) => void;
+  verifyUserInstallation?: VerifyUserInstallationHook;
+}
+
+interface CachedTokenEntry {
+  token: string;
+  expiresAtMs: number;
+}
+
+export class GitHubAppService {
+  private readonly appId?: string;
+  private readonly appSlug?: string;
+  private readonly privateKey?: string;
+  private readonly webhookSecret?: string;
+  private readonly stateSecret: string | Buffer;
+  private readonly dbScope: DbScope;
+  private readonly fetchFn: typeof fetch;
+  private readonly nowMs: () => number;
+  private readonly onOrgInvalidated?: (orgId: string) => void;
+  private readonly verifyUserInstallation?: VerifyUserInstallationHook;
+  private readonly tokenCache = new Map<string, CachedTokenEntry>();
+
+  constructor(options: GitHubAppServiceOptions) {
+    this.appId = options.appId?.trim() || undefined;
+    this.appSlug = options.appSlug?.trim() || undefined;
+    this.privateKey = options.privateKey?.trim() || undefined;
+    this.webhookSecret = options.webhookSecret?.trim() || undefined;
+    this.stateSecret = options.stateSecret;
+    this.dbScope = options.dbScope;
+    this.fetchFn = options.fetchFn ?? fetch;
+    this.nowMs = options.nowMs ?? Date.now;
+    this.onOrgInvalidated = options.onOrgInvalidated;
+    this.verifyUserInstallation = options.verifyUserInstallation;
+  }
+
+  isEnabled(): boolean {
+    return Boolean(this.appId && this.appSlug && this.privateKey);
+  }
+
+  private assertEnabled(): { appId: string; appSlug: string; privateKey: string } {
+    if (!this.appId || !this.appSlug || !this.privateKey) {
+      throw new HttpError(503, "GitHub App is not configured");
+    }
+    return { appId: this.appId, appSlug: this.appSlug, privateKey: this.privateKey };
+  }
+
+  buildInstallUrl(orgId: string, userId: string, returnTo?: string): string {
+    const { appSlug } = this.assertEnabled();
+    const state = signStateToken(
+      {
+        orgId,
+        userId,
+        returnTo: sanitizeReturnTo(returnTo),
+      },
+      this.stateSecret,
+      600,
+      Math.floor(this.nowMs() / 1000),
+    );
+    return `https://github.com/apps/${encodeURIComponent(appSlug)}/installations/new?state=${encodeURIComponent(state)}`;
+  }
+
+  async completeInstallation(input: {
+    installationId: string;
+    code?: string;
+    state: string;
+    sessionUserId: string;
+    oauthClientId?: string;
+    oauthClientSecret?: string;
+    fetchFn?: typeof fetch;
+    verifyUserInstallation?: VerifyUserInstallationHook;
+  }): Promise<{ installation: GitHubInstallationRow; orgId: string; returnTo: string }> {
+    const { appId, privateKey } = this.assertEnabled();
+    const fetchImpl = input.fetchFn ?? this.fetchFn;
+
+    const rawState = verifyStateToken(input.state, this.stateSecret, Math.floor(this.nowMs() / 1000));
+    const parsedState = InstallStateSchema.safeParse(rawState);
+    if (!parsedState.success || parsedState.data.userId !== input.sessionUserId) {
+      throw new HttpError(403, "Invalid or expired GitHub App installation state");
+    }
+    const { orgId, returnTo } = parsedState.data;
+
+    const memberRole = await this.dbScope.forOrg(orgId).query(async (tx) => {
+      const [row] = await tx
+        .select({ role: orgMembers.role })
+        .from(orgMembers)
+        .where(and(eq(orgMembers.orgId, orgId), eq(orgMembers.userId, input.sessionUserId)))
+        .limit(1);
+      return row?.role ?? null;
+    });
+    if (memberRole !== "owner" && memberRole !== "admin") {
+      throw new HttpError(403, "Requires admin role or higher");
+    }
+
+    const verifier = input.verifyUserInstallation ?? this.verifyUserInstallation;
+    let verifiedOwnership = false;
+    if (verifier) {
+      verifiedOwnership = await verifier({
+        installationId: input.installationId,
+        code: input.code,
+        oauthClientId: input.oauthClientId,
+        oauthClientSecret: input.oauthClientSecret,
+        fetchFn: fetchImpl,
+      });
+    } else if (input.code && input.oauthClientId && input.oauthClientSecret) {
+      const userAccessToken = await exchangeCodeForToken({
+        clientId: input.oauthClientId,
+        clientSecret: input.oauthClientSecret,
+        code: input.code,
+        fetchFn: fetchImpl,
+      });
+      verifiedOwnership = await this.checkUserHasInstallation(userAccessToken, input.installationId, fetchImpl);
+    }
+
+    if (!verifiedOwnership) {
+      throw new HttpError(403, "You do not have permission to link this GitHub App installation");
+    }
+
+    const appJwt = signGitHubAppJwt(appId, privateKey, Math.floor(this.nowMs() / 1000));
+    const detailRes = await fetchImpl(
+      `${GITHUB_API_URL}/app/installations/${encodeURIComponent(input.installationId)}`,
+      {
+        headers: {
+          Authorization: `Bearer ${appJwt}`,
+          Accept: "application/vnd.github+json",
+          "User-Agent": "sdlc-ai",
+        },
+      },
+    );
+    if (!detailRes.ok) {
+      throw new HttpError(502, `Failed to load GitHub App installation (${detailRes.status})`);
+    }
+    const parsedDetail = AppInstallationDetailSchema.safeParse((await detailRes.json()) as unknown);
+    if (!parsedDetail.success || !parsedDetail.data.account) {
+      throw new HttpError(502, "Invalid GitHub App installation metadata");
+    }
+
+    const detail = parsedDetail.data;
+    const now = new Date(this.nowMs());
+    const suspendedAt = detail.suspended_at ? new Date(detail.suspended_at) : null;
+    const installationIdStr = String(input.installationId);
+
+    const installation = await this.dbScope.system().transaction(async (tx) => {
+      const [existing] = await tx
+        .select()
+        .from(githubInstallations)
+        .where(eq(githubInstallations.installationId, installationIdStr))
+        .limit(1);
+
+      if (existing && existing.orgId !== orgId) {
+        throw new HttpError(409, "This GitHub App installation is already connected to another organization");
+      }
+
+      const [upserted] = await tx
+        .insert(githubInstallations)
+        .values({
+          orgId,
+          installationId: installationIdStr,
+          accountLogin: detail.account!.login,
+          accountType: detail.account!.type,
+          accountAvatarUrl: detail.account!.avatar_url ?? null,
+          repositorySelection: detail.repository_selection,
+          suspendedAt,
+          installedByUserId: input.sessionUserId,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .onConflictDoUpdate({
+          target: githubInstallations.installationId,
+          set: {
+            accountLogin: detail.account!.login,
+            accountType: detail.account!.type,
+            accountAvatarUrl: detail.account!.avatar_url ?? null,
+            repositorySelection: detail.repository_selection,
+            suspendedAt,
+            installedByUserId: input.sessionUserId,
+            updatedAt: now,
+          },
+        })
+        .returning();
+
+      if (!upserted) {
+        throw new Error("Failed to upsert GitHub installation");
+      }
+      return upserted;
+    });
+
+    this.invalidateInstallationCache(installationIdStr);
+    this.onOrgInvalidated?.(orgId);
+
+    return {
+      installation,
+      orgId,
+      returnTo: sanitizeReturnTo(returnTo),
+    };
+  }
+
+  private async checkUserHasInstallation(
+    userAccessToken: string,
+    installationId: string,
+    fetchImpl: typeof fetch,
+  ): Promise<boolean> {
+    const targetId = String(installationId);
+    for (let page = 1; page <= 20; page++) {
+      const res = await fetchImpl(`${GITHUB_API_URL}/user/installations?per_page=100&page=${page}`, {
+        headers: {
+          Authorization: `Bearer ${userAccessToken}`,
+          Accept: "application/vnd.github+json",
+          "User-Agent": "sdlc-ai",
+        },
+      });
+      if (!res.ok) {
+        throw new HttpError(502, `Failed to verify user GitHub installations (${res.status})`);
+      }
+      const parsed = UserInstallationsResponseSchema.safeParse((await res.json()) as unknown);
+      if (!parsed.success) {
+        throw new HttpError(502, "Unexpected response from GitHub /user/installations");
+      }
+      if (parsed.data.installations.some((inst) => String(inst.id) === targetId)) {
+        return true;
+      }
+      if (parsed.data.installations.length < 100) {
+        break;
+      }
+    }
+    return false;
+  }
+
+  async getInstallationToken(
+    installationId: string,
+    repoName?: string,
+    fetchFn?: typeof fetch,
+  ): Promise<string> {
+    const { appId, privateKey } = this.assertEnabled();
+    const fetchImpl = fetchFn ?? this.fetchFn;
+    const cacheKey = `${installationId}:${repoName ?? "*"}`;
+    const now = this.nowMs();
+
+    const cached = this.tokenCache.get(cacheKey);
+    if (cached && cached.expiresAtMs > now) {
+      return cached.token;
+    }
+
+    const appJwt = signGitHubAppJwt(appId, privateKey, Math.floor(now / 1000));
+    const res = await fetchImpl(
+      `${GITHUB_API_URL}/app/installations/${encodeURIComponent(installationId)}/access_tokens`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${appJwt}`,
+          Accept: "application/vnd.github+json",
+          "Content-Type": "application/json",
+          "User-Agent": "sdlc-ai",
+        },
+        body: repoName ? JSON.stringify({ repositories: [repoName] }) : undefined,
+      },
+    );
+
+    if (!res.ok) {
+      throw new HttpError(502, `Failed to mint GitHub App installation token (${res.status})`);
+    }
+
+    const parsed = InstallationAccessTokenResponseSchema.safeParse((await res.json()) as unknown);
+    if (!parsed.success) {
+      throw new HttpError(502, "Invalid response from GitHub App access_tokens endpoint");
+    }
+
+    const expiresAtMs = parsed.data.expires_at
+      ? new Date(parsed.data.expires_at).getTime() - TOKEN_SAFETY_MARGIN_MS
+      : now + DEFAULT_TOKEN_CACHE_TTL_MS;
+
+    if (Number.isFinite(expiresAtMs) && expiresAtMs > now) {
+      this.tokenCache.set(cacheKey, {
+        token: parsed.data.token,
+        expiresAtMs,
+      });
+    }
+
+    return parsed.data.token;
+  }
+
+  async listInstallationRepos(installationId: string, fetchFn?: typeof fetch): Promise<GitHubRepoOption[]> {
+    const fetchImpl = fetchFn ?? this.fetchFn;
+    const token = await this.getInstallationToken(installationId, undefined, fetchImpl);
+    const repos: GitHubRepoOption[] = [];
+
+    for (let page = 1; page <= 20; page++) {
+      const res = await fetchImpl(`${GITHUB_API_URL}/installation/repositories?per_page=100&page=${page}`, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: "application/vnd.github+json",
+          "User-Agent": "sdlc-ai",
+        },
+      });
+      if (!res.ok) {
+        throw new HttpError(502, `Failed to list GitHub App repositories (${res.status})`);
+      }
+
+      const parsed = InstallationRepositoriesResponseSchema.safeParse((await res.json()) as unknown);
+      if (!parsed.success) {
+        throw new HttpError(502, "Unexpected response from GitHub /installation/repositories");
+      }
+
+      for (const r of parsed.data.repositories) {
+        repos.push({
+          id: r.id,
+          owner: r.owner.login,
+          repo: r.name,
+          fullName: r.full_name,
+          defaultBranch: r.default_branch,
+          private: r.private,
+        });
+      }
+
+      if (
+        parsed.data.repositories.length < 100 ||
+        (parsed.data.total_count !== undefined && repos.length >= parsed.data.total_count)
+      ) {
+        break;
+      }
+    }
+
+    return repos;
+  }
+
+  invalidateInstallationCache(installationId: string): void {
+    const prefix = `${installationId}:`;
+    for (const key of this.tokenCache.keys()) {
+      if (key.startsWith(prefix)) {
+        this.tokenCache.delete(key);
+      }
+    }
+  }
+
+  verifyWebhookSignature(rawBody: Buffer, signatureHeader: string | undefined): boolean {
+    if (!this.webhookSecret || !signatureHeader) {
+      return false;
+    }
+    const match = /^sha256=([0-9a-f]{64})$/i.exec(signatureHeader.trim());
+    if (!match?.[1]) {
+      return false;
+    }
+    const expectedHex = createHmac("sha256", this.webhookSecret).update(rawBody).digest("hex");
+    const expectedBuf = Buffer.from(expectedHex, "hex");
+    const actualBuf = Buffer.from(match[1], "hex");
+    if (expectedBuf.length !== actualBuf.length) {
+      return false;
+    }
+    return timingSafeEqual(expectedBuf, actualBuf);
+  }
+
+  async handleWebhook(event: string, payload: unknown): Promise<void> {
+    if (event === "installation") {
+      const parsed = InstallationWebhookSchema.safeParse(payload);
+      if (!parsed.success) return;
+
+      const installationIdStr = String(parsed.data.installation.id);
+      const action = parsed.data.action;
+      const now = new Date(this.nowMs());
+
+      const affectedOrgId = await this.dbScope.system().transaction(async (tx) => {
+        const [existing] = await tx
+          .select()
+          .from(githubInstallations)
+          .where(eq(githubInstallations.installationId, installationIdStr))
+          .limit(1);
+        if (!existing) return null;
+
+        if (action === "deleted") {
+          await tx
+            .delete(githubInstallations)
+            .where(eq(githubInstallations.id, existing.id));
+          return existing.orgId;
+        }
+
+        if (action === "suspend") {
+          const suspendedAt = parsed.data.installation.suspended_at
+            ? new Date(parsed.data.installation.suspended_at)
+            : now;
+          await tx
+            .update(githubInstallations)
+            .set({ suspendedAt, updatedAt: now })
+            .where(eq(githubInstallations.id, existing.id));
+          return existing.orgId;
+        }
+
+        if (action === "unsuspend") {
+          await tx
+            .update(githubInstallations)
+            .set({ suspendedAt: null, updatedAt: now })
+            .where(eq(githubInstallations.id, existing.id));
+          return existing.orgId;
+        }
+
+        if (parsed.data.installation.repository_selection) {
+          await tx
+            .update(githubInstallations)
+            .set({
+              repositorySelection: parsed.data.installation.repository_selection,
+              updatedAt: now,
+            })
+            .where(eq(githubInstallations.id, existing.id));
+          return existing.orgId;
+        }
+
+        return existing.orgId;
+      });
+
+      this.invalidateInstallationCache(installationIdStr);
+      if (affectedOrgId) {
+        this.onOrgInvalidated?.(affectedOrgId);
+      }
+      return;
+    }
+
+    if (event === "installation_repositories") {
+      const parsed = InstallationRepositoriesWebhookSchema.safeParse(payload);
+      if (!parsed.success) return;
+
+      const installationIdStr = String(parsed.data.installation.id);
+      const selection =
+        parsed.data.repository_selection ?? parsed.data.installation.repository_selection;
+      const now = new Date(this.nowMs());
+
+      const affectedOrgId = await this.dbScope.system().transaction(async (tx) => {
+        const [existing] = await tx
+          .select()
+          .from(githubInstallations)
+          .where(eq(githubInstallations.installationId, installationIdStr))
+          .limit(1);
+        if (!existing) return null;
+
+        if (selection) {
+          await tx
+            .update(githubInstallations)
+            .set({ repositorySelection: selection, updatedAt: now })
+            .where(eq(githubInstallations.id, existing.id));
+        }
+        return existing.orgId;
+      });
+
+      this.invalidateInstallationCache(installationIdStr);
+      if (affectedOrgId) {
+        this.onOrgInvalidated?.(affectedOrgId);
+      }
+    }
+  }
+}

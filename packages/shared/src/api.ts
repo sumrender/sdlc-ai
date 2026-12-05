@@ -5,6 +5,7 @@ import {
   MAX_PREVIEW_TTL_MINUTES,
   MIN_PREVIEW_TTL_MINUTES,
   MaxConcurrentTasksSchema,
+  OrgSlugSchema,
   ProjectConfigV3Schema,
   ProjectSlugSchema,
   RepositorySchema,
@@ -13,18 +14,101 @@ import {
 } from "./config";
 import {
   FindingSchema,
+  GitHubInstallationDtoSchema,
+  GitHubRepoOptionSchema,
   GitHubWorkflowSummarySchema,
   HumanReviewDecisionSchema,
+  OrgMemberRoleSchema,
+  OrganizationSummarySchema,
   ProjectDetailSchema,
   ProjectMainPreviewSchema,
   TaskStageKindSchema,
+  UserSummarySchema,
   VerdictSchema,
 } from "./domain";
+
+export const AuthModeSchema = z.enum(["required", "dev"]);
+export type AuthMode = z.infer<typeof AuthModeSchema>;
+
+export const AuthMeResponseSchema = z.object({
+  user: UserSummarySchema,
+  activeOrg: OrganizationSummarySchema,
+  orgs: z.array(OrganizationSummarySchema),
+  authMode: AuthModeSchema,
+  githubOAuthEnabled: z.boolean(),
+  githubAppEnabled: z.boolean(),
+});
+export type AuthMeResponse = z.infer<typeof AuthMeResponseSchema>;
+
+export const CreateOrganizationSchema = z.object({
+  name: z.string().trim().min(1).max(100),
+  slug: OrgSlugSchema.optional(),
+});
+export type CreateOrganizationInput = z.output<typeof CreateOrganizationSchema>;
+export type CreateOrganizationInputRaw = z.input<typeof CreateOrganizationSchema>;
+
+export const UpdateOrganizationSchema = z
+  .object({
+    name: z.string().trim().min(1).max(100).optional(),
+    maxConcurrentTasks: MaxConcurrentTasksSchema.optional(),
+  })
+  .refine((v) => v.name !== undefined || v.maxConcurrentTasks !== undefined, {
+    message: "name or maxConcurrentTasks is required",
+  });
+export type UpdateOrganizationInput = z.infer<typeof UpdateOrganizationSchema>;
+
+export const SwitchOrgSchema = z.object({
+  orgId: z.string().uuid(),
+});
+export type SwitchOrgInput = z.infer<typeof SwitchOrgSchema>;
+
+export const DevLoginSchema = z.object({
+  githubLogin: z.string().trim().min(1).max(80),
+  name: z.string().trim().min(1).max(120).optional(),
+  orgSlug: OrgSlugSchema.optional(),
+  orgName: z.string().trim().min(1).max(100).optional(),
+});
+export type DevLoginInput = z.infer<typeof DevLoginSchema>;
+
+export const CreateOrgInvitationSchema = z.object({
+  email: z.string().trim().email().nullable().optional(),
+  role: OrgMemberRoleSchema.default("member"),
+  expiresInDays: z.number().int().min(1).max(30).default(7),
+});
+export type CreateOrgInvitationInput = z.output<typeof CreateOrgInvitationSchema>;
+export type CreateOrgInvitationInputRaw = z.input<typeof CreateOrgInvitationSchema>;
+
+export const UpdateOrgMemberRoleSchema = z.object({
+  role: OrgMemberRoleSchema,
+});
+export type UpdateOrgMemberRoleInput = z.infer<typeof UpdateOrgMemberRoleSchema>;
+
+export const AcceptInvitationResponseSchema = z.object({
+  org: OrganizationSummarySchema,
+});
+export type AcceptInvitationResponse = z.infer<typeof AcceptInvitationResponseSchema>;
+
+export const OrgSecretsListResponseSchema = z.object({
+  secrets: z.array(SecretMetaSchema),
+  dekVersion: z.number().int().nonnegative(),
+});
+export type OrgSecretsListResponse = z.infer<typeof OrgSecretsListResponseSchema>;
+
+export const InstallUrlResponseSchema = z.object({
+  url: z.string().url(),
+});
+export type InstallUrlResponse = z.infer<typeof InstallUrlResponseSchema>;
+
+export const GitHubInstallationReposResponseSchema = z.object({
+  repos: z.array(GitHubRepoOptionSchema),
+});
+export type GitHubInstallationReposResponse = z.infer<typeof GitHubInstallationReposResponseSchema>;
 
 export const CreateProjectSchema = z.object({
   slug: ProjectSlugSchema.optional(),
   name: z.string().trim().min(1).max(120).optional(),
   repository: RepositorySchema,
+  githubInstallationId: z.string().uuid().nullable().optional(),
   config: ProjectConfigV3Schema,
   maxConcurrentTasks: MaxConcurrentTasksSchema.default(DEFAULT_MAX_CONCURRENT_TASKS),
   secrets: SecretsWriteMapSchema.optional(),
@@ -35,6 +119,7 @@ export type CreateProjectInputRaw = z.input<typeof CreateProjectSchema>;
 export const UpdateProjectSchema = z.object({
   name: z.string().trim().min(1).max(120).optional(),
   repository: RepositorySchema.optional(),
+  githubInstallationId: z.string().uuid().nullable().optional(),
   config: ProjectConfigV3Schema.optional(),
   maxConcurrentTasks: MaxConcurrentTasksSchema.optional(),
   secrets: SecretsWriteMapSchema.optional(),
@@ -275,6 +360,7 @@ export const TestConnectionSchema = z.object({
   repo: z.string().trim().min(1),
   token: z.string().trim().min(1).optional(),
   projectId: z.string().trim().min(1).optional(),
+  githubInstallationId: z.string().uuid().optional(),
 });
 export type TestConnectionInput = z.infer<typeof TestConnectionSchema>;
 
@@ -294,6 +380,29 @@ export type DeleteProjectResult = z.infer<typeof DeleteProjectResultSchema>;
 /** REST and SSE paths, relative to the API origin. Shared so client and server never drift. */
 export const API_PATHS = {
   health: "/health",
+  authMe: "/auth/me",
+  authGithub: "/auth/github",
+  authLogout: "/auth/logout",
+  authSwitchOrg: "/auth/switch-org",
+  authDevLogin: "/auth/dev-login",
+  orgs: "/orgs",
+  org: (orgId: string) => `/orgs/${encodeURIComponent(orgId)}`,
+  orgMembers: (orgId: string) => `/orgs/${encodeURIComponent(orgId)}/members`,
+  orgMember: (orgId: string, userId: string) =>
+    `/orgs/${encodeURIComponent(orgId)}/members/${encodeURIComponent(userId)}`,
+  orgInvitations: (orgId: string) => `/orgs/${encodeURIComponent(orgId)}/invitations`,
+  orgInvitation: (orgId: string, invitationId: string) =>
+    `/orgs/${encodeURIComponent(orgId)}/invitations/${encodeURIComponent(invitationId)}`,
+  acceptInvitation: (token: string) => `/invitations/${encodeURIComponent(token)}/accept`,
+  orgSecrets: (orgId: string) => `/orgs/${encodeURIComponent(orgId)}/secrets`,
+  orgSecret: (orgId: string, name: string) =>
+    `/orgs/${encodeURIComponent(orgId)}/secrets/${encodeURIComponent(name)}`,
+  orgGitHubAppInstallUrl: (orgId: string) => `/orgs/${encodeURIComponent(orgId)}/github-app/install-url`,
+  orgGitHubInstallations: (orgId: string) => `/orgs/${encodeURIComponent(orgId)}/github-installations`,
+  orgGitHubInstallation: (orgId: string, id: string) =>
+    `/orgs/${encodeURIComponent(orgId)}/github-installations/${encodeURIComponent(id)}`,
+  orgGitHubInstallationRepos: (orgId: string, id: string) =>
+    `/orgs/${encodeURIComponent(orgId)}/github-installations/${encodeURIComponent(id)}/repos`,
   models: "/models",
   modelsForProject: (projectId?: string, refresh?: boolean) => {
     const params = new URLSearchParams();
@@ -394,7 +503,9 @@ export type McpServerTestResult = z.infer<typeof McpServerTestResultSchema>;
 export const ProjectSettingsSchema = z.object({
   project: ProjectDetailSchema,
   github: GitHubConnectionSchema,
+  githubInstallation: GitHubInstallationDtoSchema.nullable().default(null),
   secrets: z.array(SecretMetaSchema).default([]),
+  orgSecrets: z.array(SecretMetaSchema).default([]),
   sandboxImageStatus: SandboxImageStatusSchema.default({ ok: true, warning: null }),
   fakes: z.boolean(),
   activeTasks: z
@@ -402,8 +513,8 @@ export const ProjectSettingsSchema = z.object({
     .default([]),
   activeTaskCount: z.number().int().default(0),
   maxConcurrentTasks: MaxConcurrentTasksSchema.default(DEFAULT_MAX_CONCURRENT_TASKS),
-  globalActiveTaskCount: z.number().int().default(0),
-  maxGlobalConcurrentTasks: z.number().int().default(4),
+  orgActiveTaskCount: z.number().int().default(0),
+  maxOrgConcurrentTasks: MaxConcurrentTasksSchema.default(4),
   mainPreview: ProjectMainPreviewSchema.nullable().default(null),
 });
 export type ProjectSettings = z.infer<typeof ProjectSettingsSchema>;
@@ -414,6 +525,7 @@ export type McpTokenRole = z.infer<typeof McpTokenRoleSchema>;
 
 export const McpTokenDtoSchema = z.object({
   id: z.string(),
+  orgId: z.string(),
   name: z.string(),
   tokenPrefix: z.string(),
   role: McpTokenRoleSchema,

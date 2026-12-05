@@ -1,18 +1,32 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
-import { eq, inArray } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import {
   ProjectConfigV3Schema,
   hashProjectConfig,
-  type McpTokensListResponse,
   type CreateMcpTokenResponse,
+  type McpTokensListResponse,
+  type OrgMemberRole,
 } from "@sdlc-ai/shared";
 import { LocalFsArtifactStore } from "../artifacts/store.js";
-import { secretCrypto } from "../crypto/secrets.js";
+import { createSession, sessionCookieName } from "../auth/session.js";
+import { defaultTenantVault } from "../crypto/vault.js";
 import { closeDb, db, runMigrations } from "../db/index.js";
-import { mcpTokens, projectSecrets, projects, questions, tasks } from "../db/schema.js";
+import {
+  mcpTokens,
+  orgMembers,
+  organizations,
+  projectSecrets,
+  projects,
+  questions,
+  tasks,
+  users,
+} from "../db/schema.js";
+import { createDbScope } from "../db/tenant.js";
 import { EventBus } from "../events/bus.js";
 import { FakeExecutionPlane } from "../fakes/index.js";
 import { ProjectRegistry } from "../integrations/project-registry.js";
@@ -54,44 +68,111 @@ function parseToolJson<T>(res: McpToolCallResult): T {
 }
 
 describe("Hosted Inbound MCP Server (/mcp) and Token Management", () => {
-  const createdProjectIds: string[] = [];
-  const createdTokenIds: string[] = [];
+  const controlPlaneUrl = "https://sdlc.sumrender.in";
+  const cookieName = sessionCookieName(controlPlaneUrl);
+  const dbScope = createDbScope(db);
+  const createdOrgIds: string[] = [];
+  const createdUserIds: string[] = [];
+  const tempDirs: string[] = [];
 
   before(async () => {
     await runMigrations();
   });
 
   after(async () => {
-    if (createdProjectIds.length > 0) {
-      await db.delete(projects).where(inArray(projects.id, createdProjectIds)).catch(() => undefined);
-    }
-    if (createdTokenIds.length > 0) {
-      await db.delete(mcpTokens).where(inArray(mcpTokens.id, createdTokenIds)).catch(() => undefined);
+    await dbScope.system().transaction(async (tx) => {
+      for (const orgId of createdOrgIds) {
+        await tx.delete(organizations).where(eq(organizations.id, orgId)).catch(() => undefined);
+      }
+      for (const userId of createdUserIds) {
+        await tx.delete(users).where(eq(users.id, userId)).catch(() => undefined);
+      }
+    });
+    for (const dir of tempDirs) {
+      fs.rmSync(dir, { recursive: true, force: true });
     }
     await closeDb();
   });
 
+  async function seedOrgAndUser(label: string, role: OrgMemberRole = "owner") {
+    const orgId = randomUUID();
+    const userId = randomUUID();
+    const slug = `${label}-${orgId.slice(0, 8)}`;
+    const dek = await defaultTenantVault.generateWrappedDek();
+
+    await dbScope.system().transaction(async (tx) => {
+      await tx.insert(users).values({
+        id: userId,
+        githubId: `gh-${userId}`,
+        githubLogin: `user-${userId.slice(0, 6)}`,
+        name: `User ${label}`,
+        email: `${slug}@example.com`,
+      });
+      await tx.insert(organizations).values({
+        id: orgId,
+        slug,
+        name: `Org ${label}`,
+        encryptedDek: dek.encryptedDek,
+        dekVersion: dek.dekVersion,
+        maxConcurrentTasks: 10,
+      });
+      await tx.insert(orgMembers).values({
+        orgId,
+        userId,
+        role,
+      });
+    });
+
+    createdOrgIds.push(orgId);
+    createdUserIds.push(userId);
+
+    const { rawToken } = await createSession(dbScope, {
+      userId,
+      activeOrgId: orgId,
+      ttlDays: 7,
+    });
+
+    return {
+      orgId,
+      orgSlug: slug,
+      userId,
+      sessionCookie: `${cookieName}=${encodeURIComponent(rawToken)}`,
+    };
+  }
+
   function setupHarness() {
-    const bus = new EventBus();
+    const bus = new EventBus(dbScope);
     const executionPlane = new FakeExecutionPlane({ stepDelayMs: 25 });
-    const artifacts = new LocalFsArtifactStore(path.join(os.tmpdir(), `sdlc-mcp-test-${Date.now()}`));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sdlc-mcp-test-"));
+    tempDirs.push(dir);
+    const artifacts = new LocalFsArtifactStore(dir);
     const registry = new ProjectRegistry({
       fakes: true,
+      env: {
+        SANDBOX_IMAGE: "mcr.microsoft.com/playwright:v1.62.1-noble",
+        MODEL_DEVELOPER: "opencode/deepseek-v4.1-flash-free",
+        MODEL_FAST: "opencode/deepseek-v4.1-flash-free",
+      },
+      dbScope,
+      vault: defaultTenantVault,
       onFakeVcs: (projectId, vcs) => executionPlane.registerVcs(projectId, vcs),
     });
     const deps = createDeps({
       db,
+      dbScope,
+      vault: defaultTenantVault,
       bus,
       executionPlane,
       artifacts,
       registry,
       runTokenSecret: "mcp-server-test-secret",
     });
-    const workflow = new WorkflowService(deps, { controlPlanePublicUrl: "https://sdlc.sumrender.in" });
-    const tokenStore = new DbMcpTokenStore(db);
+    const workflow = new WorkflowService(deps, { controlPlanePublicUrl: controlPlaneUrl });
+    const tokenStore = new DbMcpTokenStore(dbScope);
     const app = createApp(workflow, {
-      controlPlaneUrl: "https://sdlc.sumrender.in",
+      controlPlaneUrl,
       mcpTokenStore: tokenStore,
+      authMode: "required",
     });
 
     async function mcpRpc<T>(
@@ -140,7 +221,7 @@ describe("Hosted Inbound MCP Server (/mcp) and Token Management", () => {
     return { bus, executionPlane, deps, workflow, tokenStore, app, mcpRpc, callTool };
   }
 
-  async function seedProject(slugSuffix: string, opts?: { withPreview?: boolean }) {
+  async function seedProject(orgId: string, slugSuffix: string, opts?: { withPreview?: boolean }) {
     const config = ProjectConfigV3Schema.parse({
       version: 3,
       components: [{ id: "web", name: "Web" }],
@@ -162,24 +243,29 @@ describe("Hosted Inbound MCP Server (/mcp) and Token Management", () => {
         : {}),
     });
 
-    const slug = `mcp-test-${slugSuffix}-${Date.now().toString(36)}`;
-    const [proj] = await db
-      .insert(projects)
-      .values({
-        slug,
-        name: `Project ${slugSuffix}`,
-        owner: "org",
-        repo: slug,
-        config,
-        configHash: hashProjectConfig(config),
-      })
-      .returning();
-    createdProjectIds.push(proj!.id);
-    return { project: proj!, config };
+    const slug = `mcp-test-${slugSuffix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    const proj = await dbScope.forOrg(orgId).transaction(async (tx) => {
+      const [row] = await tx
+        .insert(projects)
+        .values({
+          orgId,
+          slug,
+          previewSlug: slug,
+          name: `Project ${slugSuffix}`,
+          owner: "org",
+          repo: slug,
+          config,
+          configHash: hashProjectConfig(config),
+        })
+        .returning();
+      return row!;
+    });
+    return { project: proj, config };
   }
 
   it("enforces Bearer auth, stateless 405 on GET/DELETE, and open CORS on /mcp while keeping REST CORS strict", async () => {
     const { app, tokenStore, mcpRpc } = setupHarness();
+    const { orgId } = await seedOrgAndUser("cors");
 
     // Missing Bearer token -> 401 + WWW-Authenticate
     const unauthRes = await app.request("/mcp", {
@@ -202,11 +288,10 @@ describe("Hosted Inbound MCP Server (/mcp) and Token Management", () => {
     });
     assert.equal(badRes.status, 401);
 
-    const { token, rawToken } = await tokenStore.createToken({
+    const { rawToken } = await tokenStore.createToken(orgId, {
       name: "cors-test",
       role: "read",
     });
-    createdTokenIds.push(token.id);
 
     // Non-POST returns 405 Allow: POST
     const getRes = await app.request("/mcp", {
@@ -257,24 +342,44 @@ describe("Hosted Inbound MCP Server (/mcp) and Token Management", () => {
     assert.equal(restCorsBlocked.status, 403);
   });
 
-  it("supports REST token CRUD, revocation, expiration, tools/list, and resources/read", async () => {
+  it("supports REST token CRUD, role gating, revocation, expiration, tools/list, and resources/read", async () => {
     const { app, mcpRpc, tokenStore } = setupHarness();
+    const { orgId, sessionCookie } = await seedOrgAndUser("crud", "owner");
+    const { sessionCookie: memberCookie } = await seedOrgAndUser("member-check", "member");
 
-    // Create via REST
+    // Member cannot create an unrestricted/admin token (403)
+    const memberForbidden = await app.request("/api/mcp-tokens", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        cookie: memberCookie,
+        origin: controlPlaneUrl,
+      },
+      body: JSON.stringify({ name: "unrestricted-by-member", role: "write" }),
+    });
+    assert.equal(memberForbidden.status, 403);
+
+    // Create via REST as owner
     const createRes = await app.request("/api/mcp-tokens", {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        cookie: sessionCookie,
+        origin: controlPlaneUrl,
+      },
       body: JSON.stringify({ name: "rest-created", role: "write", expiresInDays: 30 }),
     });
     assert.equal(createRes.status, 201);
     const created = (await createRes.json()) as CreateMcpTokenResponse;
-    createdTokenIds.push(created.token.id);
     assert.ok(created.rawToken.startsWith("sdlc_mcp_"));
+    assert.equal(created.token.orgId, orgId);
     assert.equal(created.token.role, "write");
     assert.ok(created.token.expiresAt !== null);
 
     // List via REST (never exposes rawToken)
-    const listRes = await app.request("/api/mcp-tokens");
+    const listRes = await app.request("/api/mcp-tokens", {
+      headers: { cookie: sessionCookie },
+    });
     assert.equal(listRes.status, 200);
     const listed = (await listRes.json()) as McpTokensListResponse;
     assert.equal(listed.mcpEndpointPath, "/mcp");
@@ -319,46 +424,63 @@ describe("Hosted Inbound MCP Server (/mcp) and Token Management", () => {
     assert.equal(schemaDoc.schemaVersion, 3);
 
     // Revoke via REST -> token immediately rejected
-    const revokeRes = await app.request(`/api/mcp-tokens/${created.token.id}/revoke`, { method: "POST" });
+    const revokeRes = await app.request(`/api/mcp-tokens/${created.token.id}/revoke`, {
+      method: "POST",
+      headers: { cookie: sessionCookie, origin: controlPlaneUrl },
+    });
     assert.equal(revokeRes.status, 200);
     const afterRevoke = await mcpRpc(created.rawToken, "tools/list", {});
     assert.equal(afterRevoke.status, 401);
 
     // Expired token -> 401
-    const expiredCreated = await tokenStore.createToken({ name: "expired-tok", role: "read" });
-    createdTokenIds.push(expiredCreated.token.id);
-    await db
-      .update(mcpTokens)
-      .set({ expiresAt: new Date(Date.now() - 60_000) })
-      .where(eq(mcpTokens.id, expiredCreated.token.id));
+    const expiredCreated = await tokenStore.createToken(orgId, { name: "expired-tok", role: "read" });
+    await dbScope.forOrg(orgId).transaction(async (tx) => {
+      await tx
+        .update(mcpTokens)
+        .set({ expiresAt: new Date(Date.now() - 60_000) })
+        .where(eq(mcpTokens.id, expiredCreated.token.id));
+    });
     const afterExpire = await mcpRpc(expiredCreated.rawToken, "tools/list", {});
     assert.equal(afterExpire.status, 401);
 
     // Delete via REST
-    const delRes = await app.request(`/api/mcp-tokens/${created.token.id}`, { method: "DELETE" });
+    const delRes = await app.request(`/api/mcp-tokens/${created.token.id}`, {
+      method: "DELETE",
+      headers: { cookie: sessionCookie, origin: controlPlaneUrl },
+    });
     assert.equal(delRes.status, 200);
   });
 
   it("enforces role permissions and project allowlist scoping across tools", async () => {
     const { tokenStore, callTool } = setupHarness();
-    const { project: p1 } = await seedProject("scope-one");
-    const { project: p2 } = await seedProject("scope-two");
+    const { orgId } = await seedOrgAndUser("scope");
+    const { project: p1 } = await seedProject(orgId, "scope-one");
+    const { project: p2 } = await seedProject(orgId, "scope-two");
 
     const secretPlain = "ghp_super_secret_token_value_123";
-    const encrypted = secretCrypto.encrypt(secretPlain);
-    await db.insert(projectSecrets).values({
-      projectId: p1.id,
-      name: "GITHUB_TOKEN",
-      ciphertext: encrypted.ciphertext,
-      hint: encrypted.hint,
+    await dbScope.forOrg(orgId).transaction(async (tx) => {
+      const encrypted = await defaultTenantVault.encryptSecret(
+        orgId,
+        `project:${p1.id}`,
+        "GITHUB_TOKEN",
+        secretPlain,
+        tx,
+      );
+      await tx.insert(projectSecrets).values({
+        orgId,
+        projectId: p1.id,
+        name: "GITHUB_TOKEN",
+        ciphertext: encrypted.ciphertext,
+        hint: encrypted.hint,
+        dekVersion: encrypted.dekVersion,
+      });
     });
 
-    const readP1 = await tokenStore.createToken({
+    const readP1 = await tokenStore.createToken(orgId, {
       name: "read-p1",
       role: "read",
       projectIds: [p1.id],
     });
-    createdTokenIds.push(readP1.token.id);
 
     // list_projects only shows p1
     const listed = parseToolJson<{ projects: Array<{ id: string }> }>(await callTool(readP1.rawToken, "list_projects"));
@@ -387,12 +509,11 @@ describe("Hosted Inbound MCP Server (/mcp) and Token Management", () => {
     assert.match(writeAttempt.content[0]?.text ?? "", /write/i);
 
     // scoped admin token cannot call register_project
-    const scopedAdmin = await tokenStore.createToken({
+    const scopedAdmin = await tokenStore.createToken(orgId, {
       name: "scoped-admin",
       role: "admin",
       projectIds: [p1.id],
     });
-    createdTokenIds.push(scopedAdmin.token.id);
     const scopedReg = await callTool(scopedAdmin.rawToken, "register_project", {
       owner: "org",
       repo: "blocked-reg",
@@ -403,8 +524,8 @@ describe("Hosted Inbound MCP Server (/mcp) and Token Management", () => {
 
   it("allows unrestricted admin to register_project without secrets and rejects secrets payloads", async () => {
     const { tokenStore, callTool } = setupHarness();
-    const admin = await tokenStore.createToken({ name: "unrestricted-admin", role: "admin" });
-    createdTokenIds.push(admin.token.id);
+    const { orgId } = await seedOrgAndUser("reg");
+    const admin = await tokenStore.createToken(orgId, { name: "unrestricted-admin", role: "admin" });
 
     // Reject if caller attempts to pass secrets
     const withSecrets = await callTool(admin.rawToken, "register_project", {
@@ -426,30 +547,39 @@ describe("Hosted Inbound MCP Server (/mcp) and Token Management", () => {
       project: { id: string; slug: string; owner: string; repo: string };
       settingsUrl: string;
     }>(regRes);
-    createdProjectIds.push(registered.project.id);
     assert.equal(registered.project.owner, "sumrender");
     assert.equal(registered.project.repo, repoName);
-    assert.equal(registered.settingsUrl, `https://sdlc.sumrender.in/projects/${registered.project.slug}/settings`);
+    assert.equal(registered.settingsUrl, `${controlPlaneUrl}/projects/${registered.project.slug}/settings`);
   });
 
   it("creates, starts, inspects, steers (question + active run), stops, and retries tasks, plus run_ephemeral_e2e stub", async () => {
     const { tokenStore, callTool, workflow } = setupHarness();
-    const { project } = await seedProject("tasks");
+    const { orgId } = await seedOrgAndUser("tasks");
+    const { project } = await seedProject(orgId, "tasks");
 
-    const ghToken = secretCrypto.encrypt("ghp_fake_tasks_token");
-    await db.insert(projectSecrets).values({
-      projectId: project.id,
-      name: "GITHUB_TOKEN",
-      ciphertext: ghToken.ciphertext,
-      hint: ghToken.hint,
+    await dbScope.forOrg(orgId).transaction(async (tx) => {
+      const ghToken = await defaultTenantVault.encryptSecret(
+        orgId,
+        `project:${project.id}`,
+        "GITHUB_TOKEN",
+        "ghp_fake_tasks_token",
+        tx,
+      );
+      await tx.insert(projectSecrets).values({
+        orgId,
+        projectId: project.id,
+        name: "GITHUB_TOKEN",
+        ciphertext: ghToken.ciphertext,
+        hint: ghToken.hint,
+        dekVersion: ghToken.dekVersion,
+      });
     });
 
-    const writer = await tokenStore.createToken({
+    const writer = await tokenStore.createToken(orgId, {
       name: "writer",
       role: "write",
       projectIds: [project.id],
     });
-    createdTokenIds.push(writer.token.id);
 
     // create_task with autoStart: false -> stays in TODO
     const queuedRes = parseToolJson<{
@@ -475,61 +605,67 @@ describe("Hosted Inbound MCP Server (/mcp) and Token Management", () => {
 
     // Wait for task to reach RUNNING (or settle), then stop it before creating the next task
     await waitFor(async () => {
-      const d = await workflow.taskDetail(queuedRes.task.id);
+      const d = await workflow.taskDetail(orgId, queuedRes.task.id);
       return d.agentRuns.length > 0 ? d : null;
     });
     await callTool(writer.rawToken, "stop_task", { taskId: queuedRes.task.id }).catch(() => undefined);
 
     // Inject a synthetic PENDING Planner question on a second task to verify steer_task question routing
-    const [waitingTask] = await db
-      .insert(tasks)
-      .values({
-        projectId: project.id,
-        title: "Clarify question routing",
-        stageId: "planning",
-        stageKind: "PLANNING",
-        status: "WAITING",
-        configHash: project.configHash,
-        configSnapshot: project.config,
-      })
-      .returning();
+    const { waitingTask, pendingQ } = await dbScope.forOrg(orgId).transaction(async (tx) => {
+      const [wt] = await tx
+        .insert(tasks)
+        .values({
+          orgId,
+          projectId: project.id,
+          title: "Clarify question routing",
+          stageId: "planning",
+          stageKind: "PLANNING",
+          status: "WAITING",
+          configHash: project.configHash,
+          configSnapshot: project.config,
+        })
+        .returning();
 
-    const [agentRun] = await db.query.agentRuns.findMany({ limit: 1 });
-    assert.ok(agentRun, "Expected an agent run row for FK");
+      const [agentRun] = await tx.query.agentRuns.findMany({ limit: 1 });
+      assert.ok(agentRun, "Expected an agent run row for FK");
 
-    const [pendingQ] = await db
-      .insert(questions)
-      .values({
-        taskId: waitingTask!.id,
-        stageId: "planning",
-        stageVisit: 1,
-        agentRunId: agentRun.id,
-        text: "Which auth mode?",
-        options: ["Bearer", "OAuth"],
-        status: "PENDING",
-      })
-      .returning();
+      const [pq] = await tx
+        .insert(questions)
+        .values({
+          orgId,
+          taskId: wt!.id,
+          stageId: "planning",
+          stageVisit: 1,
+          agentRunId: agentRun.id,
+          text: "Which auth mode?",
+          options: ["Bearer", "OAuth"],
+          status: "PENDING",
+        })
+        .returning();
+
+      return { waitingTask: wt!, pendingQ: pq! };
+    });
 
     const statusBefore = parseToolJson<{
       pendingQuestion: { id: string; text: string } | null;
       nextActionHint: string;
-    }>(await callTool(writer.rawToken, "get_task_status", { taskId: waitingTask!.id }));
-    assert.equal(statusBefore.pendingQuestion?.id, pendingQ!.id);
+    }>(await callTool(writer.rawToken, "get_task_status", { taskId: waitingTask.id }));
+    assert.equal(statusBefore.pendingQuestion?.id, pendingQ.id);
     assert.match(statusBefore.nextActionHint, /steer_task/);
 
     const steeredQ = parseToolJson<{ mode: string; questionId: string }>(
       await callTool(writer.rawToken, "steer_task", {
-        taskId: waitingTask!.id,
+        taskId: waitingTask.id,
         message: "Use Bearer tokens",
       }),
     );
     assert.equal(steeredQ.mode, "answered_question");
-    assert.equal(steeredQ.questionId, pendingQ!.id);
+    assert.equal(steeredQ.questionId, pendingQ.id);
 
     // After answering, task transitions to RUNNING; test active-run steering, stop, and retry
     const steeredRun = parseToolJson<{ mode: string; task: { id: string } }>(
       await callTool(writer.rawToken, "steer_task", {
-        taskId: waitingTask!.id,
+        taskId: waitingTask.id,
         message: "Keep token validation strict",
       }),
     );
@@ -537,17 +673,17 @@ describe("Hosted Inbound MCP Server (/mcp) and Token Management", () => {
 
     // Stop and retry
     const stopped = parseToolJson<{ task: { status: string } }>(
-      await callTool(writer.rawToken, "stop_task", { taskId: waitingTask!.id }),
+      await callTool(writer.rawToken, "stop_task", { taskId: waitingTask.id }),
     );
     assert.equal(stopped.task.status, "FAILED");
 
     const retried = parseToolJson<{ task: { status: string } }>(
-      await callTool(writer.rawToken, "retry_task", { taskId: waitingTask!.id }),
+      await callTool(writer.rawToken, "retry_task", { taskId: waitingTask.id }),
     );
     assert.equal(retried.task.status, "RUNNING");
 
     // Wait briefly for fake run to settle before cleanup
-    await callTool(writer.rawToken, "stop_task", { taskId: waitingTask!.id });
+    await callTool(writer.rawToken, "stop_task", { taskId: waitingTask.id });
 
     // run_ephemeral_e2e stub returns NOT_IMPLEMENTED
     const e2eStub = parseToolJson<{ implemented: boolean; status: string; message: string }>(
@@ -559,73 +695,86 @@ describe("Hosted Inbound MCP Server (/mcp) and Token Management", () => {
 
   it("manages previews, mints signed openUrl, promotes, and tails redacted logs", async () => {
     const { tokenStore, callTool, workflow } = setupHarness();
-    const { project, config } = await seedProject("previews", { withPreview: true });
+    const { orgId } = await seedOrgAndUser("previews");
+    const { project, config } = await seedProject(orgId, "previews", { withPreview: true });
 
     const secretVal = "super_secret_preview_key_999";
-    const encrypted = secretCrypto.encrypt(secretVal);
-    await db.insert(projectSecrets).values({
-      projectId: project.id,
-      name: "API_SECRET",
-      ciphertext: encrypted.ciphertext,
-      hint: encrypted.hint,
+    const task = await dbScope.forOrg(orgId).transaction(async (tx) => {
+      const encrypted = await defaultTenantVault.encryptSecret(
+        orgId,
+        `project:${project.id}`,
+        "API_SECRET",
+        secretVal,
+        tx,
+      );
+      await tx.insert(projectSecrets).values({
+        orgId,
+        projectId: project.id,
+        name: "API_SECRET",
+        ciphertext: encrypted.ciphertext,
+        hint: encrypted.hint,
+        dekVersion: encrypted.dekVersion,
+      });
+
+      const [t] = await tx
+        .insert(tasks)
+        .values({
+          orgId,
+          projectId: project.id,
+          title: "Preview feature",
+          stageId: "human-review",
+          stageKind: "HUMAN_REVIEW",
+          status: "WAITING",
+          branchName: "task/1-preview-feature",
+          configHash: project.configHash,
+          configSnapshot: config,
+        })
+        .returning();
+      return t!;
     });
 
-    const [task] = await db
-      .insert(tasks)
-      .values({
-        projectId: project.id,
-        title: "Preview feature",
-        stageId: "human-review",
-        stageKind: "HUMAN_REVIEW",
-        status: "WAITING",
-        branchName: "task/1-preview-feature",
-        configHash: project.configHash,
-        configSnapshot: config,
-      })
-      .returning();
-
-    const writer = await tokenStore.createToken({
+    const writer = await tokenStore.createToken(orgId, {
       name: "preview-writer",
       role: "write",
       projectIds: [project.id],
     });
-    createdTokenIds.push(writer.token.id);
 
     const started = parseToolJson<{ preview: { id: string; status: string } }>(
-      await callTool(writer.rawToken, "start_preview", { taskId: task!.id }),
+      await callTool(writer.rawToken, "start_preview", { taskId: task.id }),
     );
     assert.equal(started.preview.status, "STARTING");
 
     // Wait for FakeExecutionPlane to emit preview ready
     await waitFor(async () => {
-      const d = await workflow.taskDetail(task!.id);
+      const d = await workflow.taskDetail(orgId, task.id);
       return d.preview?.status === "RUNNING" ? d.preview : null;
     });
 
     // Inject buffered logs containing a secret to verify redaction + service filtering
     await workflow.preview.onPreviewLogs(started.preview.id, {
+      runId: started.preview.id,
       entries: [
-        { source: "web", stream: "stdout", line: `Server boot with ${secretVal}`, ts: new Date().toISOString() },
-        { source: "worker", stream: "stderr", line: "Worker warning line", ts: new Date().toISOString() },
+        { seq: 0, source: "web", stream: "stdout", line: `Server boot with ${secretVal}`, at: new Date().toISOString() },
+        { seq: 1, source: "worker", stream: "stderr", line: "Worker warning line", at: new Date().toISOString() },
       ],
     });
 
     const gotPreview = parseToolJson<{
       preview: { status: string; expiresAt: string };
       openUrl: string | null;
-    }>(await callTool(writer.rawToken, "get_preview", { taskId: task!.id }));
+    }>(await callTool(writer.rawToken, "get_preview", { taskId: task.id }));
     assert.equal(gotPreview.preview.status, "RUNNING");
     assert.ok(gotPreview.openUrl && gotPreview.openUrl.includes("?ticket="));
 
     const promoted = parseToolJson<{
       preview: { isMain: boolean };
       mainOpenUrl: string | null;
-    }>(await callTool(writer.rawToken, "promote_preview", { taskId: task!.id }));
+    }>(await callTool(writer.rawToken, "promote_preview", { taskId: task.id }));
     assert.equal(promoted.preview.isMain, true);
     assert.ok(promoted.mainOpenUrl && promoted.mainOpenUrl.includes("?ticket="));
 
     const extended = parseToolJson<{ preview: { expiresAt: string } }>(
-      await callTool(writer.rawToken, "extend_preview", { taskId: task!.id, minutes: 45 }),
+      await callTool(writer.rawToken, "extend_preview", { taskId: task.id, minutes: 45 }),
     );
     assert.ok(
       new Date(extended.preview.expiresAt).getTime() > new Date(gotPreview.preview.expiresAt).getTime(),
@@ -634,7 +783,7 @@ describe("Hosted Inbound MCP Server (/mcp) and Token Management", () => {
     const tailed = parseToolJson<{
       lines: Array<{ service: string; line: string }>;
       totalReturned: number;
-    }>(await callTool(writer.rawToken, "tail_preview_logs", { taskId: task!.id, service: "web", lines: 10 }));
+    }>(await callTool(writer.rawToken, "tail_preview_logs", { taskId: task.id, service: "web", lines: 10 }));
     assert.ok(tailed.totalReturned >= 1);
     assert.equal(
       tailed.lines.every((l) => l.service === "web"),
@@ -650,7 +799,7 @@ describe("Hosted Inbound MCP Server (/mcp) and Token Management", () => {
     );
 
     const stopped = parseToolJson<{ preview: { status: string } }>(
-      await callTool(writer.rawToken, "stop_preview", { taskId: task!.id }),
+      await callTool(writer.rawToken, "stop_preview", { taskId: task.id }),
     );
     assert.equal(stopped.preview.status, "STOPPED");
   });

@@ -13,27 +13,33 @@ export const isTerminalDeployment = (d: DeploymentRow): boolean =>
 
 export async function pollDeploymentsForStage(
   deps: Deps,
+  orgId: string,
   task: TaskRow,
   runtime?: ProjectRuntime,
   options?: { ignorePollInterval?: boolean },
 ): Promise<DeploymentRow[]> {
-  const rows = await deps.db
-    .select()
-    .from(deployments)
-    .where(
-      and(
-        eq(deployments.taskId, task.id),
-        eq(deployments.stageId, task.stageId),
-        eq(deployments.stageVisit, task.stageVisit),
+  const rows = await deps.dbScope.forOrg(orgId).query((tx) =>
+    tx
+      .select()
+      .from(deployments)
+      .where(
+        and(
+          eq(deployments.orgId, orgId),
+          eq(deployments.taskId, task.id),
+          eq(deployments.stageId, task.stageId),
+          eq(deployments.stageVisit, task.stageVisit),
+        ),
       ),
-    );
+  );
 
   const pending = rows.filter((d) => !isTerminalDeployment(d));
   if (pending.length === 0) return rows;
 
-  const rt = runtime ?? (await deps.registry.forProject(task.projectId));
+  const rt = runtime ?? (await deps.registry.forProject(orgId, task.projectId));
   const config = parseSnapshotConfig(task.configSnapshot) ?? rt.config;
+  const vcsToken = await rt.resolveVcsToken();
   const now = new Date();
+  const eventScope = { orgId, projectId: task.projectId };
 
   for (const d of pending) {
     if (
@@ -49,10 +55,12 @@ export async function pollDeploymentsForStage(
 
     if (!targetConfig || !provider) {
       const error = `Deploy target "${d.targetId}" (${d.provider}) is not configured`;
-      await deps.db
-        .update(deployments)
-        .set({ status: "FAILED", error, lastPolledAt: now })
-        .where(eq(deployments.id, d.id));
+      await deps.dbScope.forOrg(orgId).query((tx) =>
+        tx
+          .update(deployments)
+          .set({ status: "FAILED", error, lastPolledAt: now })
+          .where(and(eq(deployments.orgId, orgId), eq(deployments.id, d.id))),
+      );
       await deps.bus.emit(
         task.id,
         "DEPLOYMENT_UPDATED",
@@ -64,7 +72,7 @@ export async function pollDeploymentsForStage(
           to: "FAILED",
           error,
         },
-        task.projectId,
+        eventScope,
       );
       continue;
     }
@@ -74,20 +82,23 @@ export async function pollDeploymentsForStage(
         owner: rt.project.owner,
         repo: rt.project.repo,
         secrets: rt.secrets,
+        vcsToken,
       });
 
       const nextUrl = result.url ?? d.url;
-      const [updated] = await deps.db
-        .update(deployments)
-        .set({
-          status: result.status,
-          url: nextUrl,
-          providerRef: result.providerRef ?? d.providerRef,
-          error: result.error ?? null,
-          lastPolledAt: now,
-        })
-        .where(and(eq(deployments.id, d.id), eq(deployments.status, d.status)))
-        .returning();
+      const [updated] = await deps.dbScope.forOrg(orgId).query((tx) =>
+        tx
+          .update(deployments)
+          .set({
+            status: result.status,
+            url: nextUrl,
+            providerRef: result.providerRef ?? d.providerRef,
+            error: result.error ?? null,
+            lastPolledAt: now,
+          })
+          .where(and(eq(deployments.orgId, orgId), eq(deployments.id, d.id), eq(deployments.status, d.status)))
+          .returning(),
+      );
 
       if (updated && result.status !== d.status) {
         await deps.bus.emit(
@@ -101,25 +112,30 @@ export async function pollDeploymentsForStage(
             to: result.status,
             url: nextUrl,
           },
-          task.projectId,
+          eventScope,
         );
       }
     } catch (err) {
-      await deps.db
-        .update(deployments)
-        .set({ error: errorMessage(err), lastPolledAt: now })
-        .where(eq(deployments.id, d.id));
+      await deps.dbScope.forOrg(orgId).query((tx) =>
+        tx
+          .update(deployments)
+          .set({ error: errorMessage(err), lastPolledAt: now })
+          .where(and(eq(deployments.orgId, orgId), eq(deployments.id, d.id))),
+      );
     }
   }
 
-  return deps.db
-    .select()
-    .from(deployments)
-    .where(
-      and(
-        eq(deployments.taskId, task.id),
-        eq(deployments.stageId, task.stageId),
-        eq(deployments.stageVisit, task.stageVisit),
+  return deps.dbScope.forOrg(orgId).query((tx) =>
+    tx
+      .select()
+      .from(deployments)
+      .where(
+        and(
+          eq(deployments.orgId, orgId),
+          eq(deployments.taskId, task.id),
+          eq(deployments.stageId, task.stageId),
+          eq(deployments.stageVisit, task.stageVisit),
+        ),
       ),
-    );
+  );
 }

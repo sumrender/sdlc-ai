@@ -235,6 +235,7 @@ export class OpenCodeServerManager {
       ...process.env,
       OPENCODE_SERVER_PASSWORD: this.password,
       OPENCODE_DISABLE_MODELS_FETCH: "1",
+      OPENCODE_DISABLE_AUTOUPDATE: "1",
       ...(cfgPath ? { OPENCODE_CONFIG: cfgPath } : {}),
       ...(this.configSpec ? { OPENCODE_API_KEY: this.configSpec.localApiKey } : {}),
     };
@@ -384,9 +385,17 @@ export class OpenCodeServerManager {
     };
   }
 
-  async requestJson<T = unknown>(method: string, apiPath: string, body?: unknown, timeoutMs = 15_000): Promise<T> {
+  async requestJson<T = unknown>(
+    method: string,
+    apiPath: string,
+    body?: unknown,
+    timeoutMs = 15_000,
+    externalSignal?: AbortSignal,
+  ): Promise<T> {
     await this.ensureStarted();
     const url = `${this.serverUrl}${apiPath}`;
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    const signal = externalSignal ? AbortSignal.any([timeoutSignal, externalSignal]) : timeoutSignal;
     const res = await this.fetchImpl(url, {
       method,
       headers: {
@@ -395,7 +404,7 @@ export class OpenCodeServerManager {
         ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
       },
       body: body !== undefined ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(timeoutMs),
+      signal,
     });
     if (!res.ok) {
       const text = await res.text().catch(() => "");
@@ -922,10 +931,17 @@ export class OpenCodeServerHarness implements AgentHarness {
                   .requestJson(
                     "POST",
                     `/api/session/${encodeURIComponent(sessionId)}/permission/${encodeURIComponent(reqId)}/reply`,
-                    { reply: "reject" },
+                    { decision: "reject", message: "Permission denied in headless SDLC worker" },
                     5000,
                   )
-                  .catch(() => undefined);
+                  .catch((err) => {
+                    options.onLine(
+                      scrub(
+                        `[stderr] Failed to reject permission ${reqId}: ${err instanceof Error ? err.message : String(err)}`,
+                      ),
+                      "stderr",
+                    );
+                  });
               }
               return;
             }
@@ -980,10 +996,17 @@ export class OpenCodeServerHarness implements AgentHarness {
         }, 15_000);
         reconcilePollTimer.unref?.();
 
+        const promptTimeoutMs = Math.min(Math.max(timeoutMs, 15_000), 300_000);
         void this.server
-          .requestJson("POST", `/api/session/${encodeURIComponent(sessionId)}/prompt`, {
-            text: promptText,
-          })
+          .requestJson(
+            "POST",
+            `/api/session/${encodeURIComponent(sessionId)}/prompt`,
+            {
+              text: promptText,
+            },
+            promptTimeoutMs,
+            signal,
+          )
           .catch((err) => {
             if (settled) return;
             options.onLine(scrub(`[stderr] ${err instanceof Error ? err.message : String(err)}`), "stderr");
@@ -995,6 +1018,8 @@ export class OpenCodeServerHarness implements AgentHarness {
 
     try {
       let remainingTimeoutMs = options.timeoutMs;
+      let serverCrashRetries = 0;
+      const MAX_SERVER_CRASH_RETRIES = 1;
       let currentSessionId = options.sessionId ?? null;
       let currentPrompt = options.prompt;
       let accumulatedProse = "";
@@ -1161,7 +1186,8 @@ export class OpenCodeServerHarness implements AgentHarness {
           continue;
         }
 
-        if (turnResult.serverFailed && !turnResult.timedOut) {
+        if (turnResult.serverFailed && !turnResult.timedOut && serverCrashRetries < MAX_SERVER_CRASH_RETRIES) {
+          serverCrashRetries += 1;
           // If server crashed mid-turn, try creating a fresh session once if time remains.
           const freshId = await createSession().catch(() => null);
           if (freshId && freshId !== currentSessionId && remainingTimeoutMs > 5000) {

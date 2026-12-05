@@ -13,8 +13,11 @@ import {
   type SandboxImageStatus,
 } from "@sdlc-ai/shared";
 import { LocalFsArtifactStore } from "../artifacts/store.js";
+import { defaultTenantVault } from "../crypto/vault.js";
 import { closeDb, db, runMigrations } from "../db/index.js";
-import { agentRuns, projects, taskPreviews, taskSandboxes } from "../db/schema.js";
+import { agentRuns, organizations, projects, taskPreviews, taskSandboxes } from "../db/schema.js";
+import { createDbScope } from "../db/tenant.js";
+import { env } from "../env.js";
 import { EventBus } from "../events/bus.js";
 import { FakeVcsProvider } from "../fakes/index.js";
 import { ProjectRegistry } from "../integrations/project-registry.js";
@@ -76,20 +79,33 @@ class PersistentStubPlane implements ExecutionPlane {
 }
 
 describe("WorkflowService persistent 1-container-per-task lifecycle", () => {
-  const createdProjectIds: string[] = [];
+  const createdOrgIds: string[] = [];
+  const dbScope = createDbScope(db);
 
   before(async () => {
     await runMigrations();
   });
 
   after(async () => {
-    for (const id of createdProjectIds) {
-      await db.delete(projects).where(eq(projects.id, id)).catch(() => undefined);
+    for (const orgId of createdOrgIds) {
+      await db.delete(organizations).where(eq(organizations.id, orgId)).catch(() => undefined);
     }
     await closeDb();
   });
 
   it("reuses one sandbox container across PLANNING, DEVELOPMENT, parallel AGENT_REVIEW, and PREVIEW", async (t) => {
+    const orgId = randomUUID();
+    const orgSlug = `pwf-org-${orgId.slice(0, 6)}`;
+    const dek = await defaultTenantVault.generateWrappedDek();
+    await db.insert(organizations).values({
+      id: orgId,
+      slug: orgSlug,
+      name: `Org ${orgSlug}`,
+      encryptedDek: dek.encryptedDek,
+      dekVersion: dek.dekVersion,
+    });
+    createdOrgIds.push(orgId);
+
     const projectId = randomUUID();
     const slug = `pwf-${projectId.slice(0, 8)}`;
     const config = ProjectConfigV3Schema.parse({
@@ -124,7 +140,9 @@ describe("WorkflowService persistent 1-container-per-task lifecycle", () => {
 
     await db.insert(projects).values({
       id: projectId,
+      orgId,
       slug,
+      previewSlug: `${slug}-pv`,
       name: "Persistent Workflow Test",
       owner: "acme",
       repo: "widget",
@@ -132,9 +150,8 @@ describe("WorkflowService persistent 1-container-per-task lifecycle", () => {
       config,
       configHash: hashProjectConfig(config),
     });
-    createdProjectIds.push(projectId);
     t.after(async () => {
-      await db.delete(projects).where(eq(projects.id, projectId)).catch(() => undefined);
+      await db.delete(organizations).where(eq(organizations.id, orgId)).catch(() => undefined);
     });
 
     const plane = new PersistentStubPlane();
@@ -143,11 +160,16 @@ describe("WorkflowService persistent 1-container-per-task lifecycle", () => {
     const vcs = new FakeVcsProvider();
     const registry = new ProjectRegistry({
       fakes: true,
+      env,
+      dbScope,
+      vault: defaultTenantVault,
       vcsProvider: vcs,
       loadSecrets: async () => ({ GITHUB_TOKEN: "ghp_fake" }),
     });
     const deps = createDeps({
       db,
+      dbScope,
+      vault: defaultTenantVault,
       bus,
       executionPlane: plane,
       artifacts,
@@ -161,15 +183,15 @@ describe("WorkflowService persistent 1-container-per-task lifecycle", () => {
       sandboxIdleTimeoutSec: 1200,
     });
 
-    const task = await workflow.createTask({
+    const task = await workflow.createTask(orgId, {
       projectId,
       title: "Build widget",
       description: "Implement persistent sandbox widget",
     });
-    await workflow.start(task.id);
+    await workflow.start(orgId, task.id);
 
     const streamCommands: SandboxCommand[] = [];
-    const sandbox = await workflow.sandboxManager.getActiveSandboxForTask(task.id);
+    const sandbox = await workflow.sandboxManager.getActiveSandboxForTask(orgId, task.id);
     assert.ok(sandbox, "sandbox row must exist after PLANNING launch");
     assert.equal(plane.launches.length, 1);
     assert.equal(plane.launches[0]!.publishPort, PREVIEW_BRIDGE_PORT);
@@ -283,7 +305,7 @@ describe("WorkflowService persistent 1-container-per-task lifecycle", () => {
     assert.equal(plane.stops.length, 0);
 
     // Start Preview inside the same sandbox
-    const previewDto = await workflow.preview.startPreview(task.id);
+    const previewDto = await workflow.preview.startPreview(orgId, task.id);
     assert.equal(plane.launches.length, 1);
     const [previewRow] = await db.select().from(taskPreviews).where(eq(taskPreviews.id, previewDto.id));
     assert.equal(previewRow?.sandboxId, sandbox.id);
@@ -294,7 +316,7 @@ describe("WorkflowService persistent 1-container-per-task lifecycle", () => {
     assert.equal(activeAfterPreview?.status, "ACTIVE");
 
     // Stop Preview -> sends RUN_CONTROL CANCEL & returns sandbox to IDLE without stopping container
-    await workflow.preview.stopPreview(task.id, "Done inspecting");
+    await workflow.preview.stopPreview(orgId, task.id, "Done inspecting");
     assert.equal(plane.stops.length, 0);
     const idleAfterPreview = await workflow.sandboxManager.getSandbox(sandbox.id);
     assert.equal(idleAfterPreview?.status, "IDLE");
@@ -307,7 +329,7 @@ describe("WorkflowService persistent 1-container-per-task lifecycle", () => {
     assert.equal(cancels.length, 1);
 
     // Stop/delete task -> finally stops the single sandbox container
-    await workflow.deleteTask(task.id, { closeIssue: false, closePullRequest: false });
+    await workflow.deleteTask(orgId, task.id, { closeIssue: false, closePullRequest: false });
     assert.equal(plane.stops.length, 1);
     const deletedSandboxes = await db.select().from(taskSandboxes).where(eq(taskSandboxes.id, sandbox.id));
     assert.equal(deletedSandboxes.length, 0); // cascaded with task delete

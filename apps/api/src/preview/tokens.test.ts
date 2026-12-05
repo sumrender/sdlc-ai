@@ -17,6 +17,7 @@ describe("preview tokens and host parsing", () => {
   it("signs and verifies short-lived tickets and session cookies, enforcing kind and expiry", () => {
     const now = 1_750_000_000_000;
     const ticket = signPreviewTicket(key, {
+      orgId: "org-1",
       previewId: "prev-1",
       slug: "abcd1234",
       taskId: "task-1",
@@ -25,6 +26,7 @@ describe("preview tokens and host parsing", () => {
     });
 
     const okTicket = verifyPreviewTicket(key, ticket, now + 30_000);
+    assert.equal(okTicket?.orgId, "org-1");
     assert.equal(okTicket?.previewId, "prev-1");
     assert.equal(okTicket?.slug, "abcd1234");
     assert.equal(verifyPreviewTicket(key, ticket, now + 61_000), null);
@@ -32,12 +34,14 @@ describe("preview tokens and host parsing", () => {
     assert.equal(verifyPreviewCookie(key, ticket, now + 10_000), null);
 
     const cookie = signPreviewCookie(key, {
+      orgId: "org-1",
       previewId: "prev-1",
       slug: "abcd1234",
       taskId: "task-1",
       expSec: Math.floor(now / 1000) + 1800,
     });
     const okCookie = verifyPreviewCookie(key, cookie, now + 60_000);
+    assert.equal(okCookie?.orgId, "org-1");
     assert.equal(okCookie?.taskId, "task-1");
     assert.equal(verifyPreviewTicket(key, cookie, now + 60_000), null);
     assert.equal(verifyPreviewCookie(key, `${cookie}tamper`, now + 60_000), null);
@@ -71,6 +75,7 @@ describe("preview tokens and host parsing", () => {
     const now = 1_750_000_000_000;
     for (const slug of ["mr", "meme", "read-punjabi"]) {
       const ticket = signPreviewTicket(key, {
+        orgId: "org-main",
         previewId: "prev-main",
         slug,
         taskId: "task-main",
@@ -79,8 +84,10 @@ describe("preview tokens and host parsing", () => {
       });
       const parsedTicket = verifyPreviewTicket(key, ticket, now + 10_000);
       assert.equal(parsedTicket?.slug, slug);
+      assert.equal(parsedTicket?.orgId, "org-main");
 
       const cookie = signPreviewCookie(key, {
+        orgId: "org-main",
         previewId: "prev-main",
         slug,
         taskId: "task-main",
@@ -88,6 +95,7 @@ describe("preview tokens and host parsing", () => {
       });
       const parsedCookie = verifyPreviewCookie(key, cookie, now + 10_000);
       assert.equal(parsedCookie?.slug, slug);
+      assert.equal(parsedCookie?.orgId, "org-main");
     }
   });
 

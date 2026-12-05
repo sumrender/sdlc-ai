@@ -1,3 +1,4 @@
+import { eq } from "drizzle-orm";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { Hono } from "hono";
@@ -17,6 +18,7 @@ import {
   type ProjectConfigV3Input,
   type TaskDetail,
 } from "@sdlc-ai/shared";
+import { organizations } from "../db/schema.js";
 import { HttpError } from "../errors.js";
 import type { Deps } from "../pipeline/deps.js";
 import { createProjectRecord } from "../pipeline/projects-service.js";
@@ -211,8 +213,8 @@ function createConfiguredMcpServer(auth: AuthenticatedMcpToken, opts: InboundMcp
       runMcpTool(async () => {
         assertMcpRole(auth, "read");
         const [allProjects, activeAll] = await Promise.all([
-          listProjects(deps.db),
-          workflow.activeTasks(),
+          deps.dbScope.forOrg(auth.orgId).query((tx) => listProjects(auth.orgId, tx)),
+          workflow.activeTasks(auth.orgId),
         ]);
         const activeCounts = new Map<string, number>();
         for (const t of activeAll) {
@@ -223,6 +225,7 @@ function createConfiguredMcpServer(auth: AuthenticatedMcpToken, opts: InboundMcp
           .filter((p) => canAccessProject(auth, p.id))
           .map((p) => ({
             id: p.id,
+            orgId: p.orgId,
             slug: p.slug,
             name: p.name,
             owner: p.owner,
@@ -250,16 +253,17 @@ function createConfiguredMcpServer(auth: AuthenticatedMcpToken, opts: InboundMcp
     async ({ projectId }) =>
       runMcpTool(async () => {
         assertMcpRole(auth, "read");
-        const runtime = await deps.registry.forProject(projectId);
+        const runtime = await deps.registry.forProject(auth.orgId, projectId);
         assertProjectAccess(auth, runtime.project.id);
         const [secretsMeta, activeTasks, mainPreview] = await Promise.all([
-          listProjectSecretsMeta(runtime.project.id, deps.db),
-          workflow.activeTasks(runtime.project.id),
-          workflow.preview.getProjectMainPreview(runtime.project.id),
+          deps.dbScope.forOrg(auth.orgId).query((tx) => listProjectSecretsMeta(auth.orgId, runtime.project.id, tx)),
+          workflow.activeTasks(auth.orgId, runtime.project.id),
+          workflow.preview.getProjectMainPreview(auth.orgId, runtime.project.id),
         ]);
         return {
           project: {
             id: runtime.project.id,
+            orgId: runtime.project.orgId,
             slug: runtime.project.slug,
             name: runtime.project.name,
             owner: runtime.project.owner,
@@ -336,8 +340,19 @@ function createConfiguredMcpServer(auth: AuthenticatedMcpToken, opts: InboundMcp
           repo,
           defaultBranch: defaultBranch ?? "main",
         });
+        const org = await deps.dbScope.forOrg(auth.orgId).query(async (tx) => {
+          const [row] = await tx
+            .select({ id: organizations.id, slug: organizations.slug })
+            .from(organizations)
+            .where(eq(organizations.id, auth.orgId))
+            .limit(1);
+          return row ?? null;
+        });
+        if (!org) {
+          throw new HttpError(404, "Organization not found");
+        }
         const parsedConfig: ProjectConfigV3 = ProjectConfigV3Schema.parse(config ?? STARTER_PROJECT_CONFIG_V3);
-        const created = await createProjectRecord(deps, {
+        const created = await createProjectRecord(deps, auth.orgId, org.slug, {
           slug,
           name,
           repository,
@@ -379,10 +394,10 @@ function createConfiguredMcpServer(auth: AuthenticatedMcpToken, opts: InboundMcp
       runMcpTool(async () => {
         assertMcpRole(auth, "read");
         if (projectId) {
-          const project = await requireProject(projectId, deps.db);
+          const project = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireProject(auth.orgId, projectId, tx));
           assertProjectAccess(auth, project.id);
         }
-        const all = await workflow.listTasks(projectId);
+        const all = await workflow.listTasks(auth.orgId, projectId);
         const max = limit ?? 50;
         const filtered = all
           .filter((t) => canAccessProject(auth, t.projectId))
@@ -426,7 +441,7 @@ function createConfiguredMcpServer(auth: AuthenticatedMcpToken, opts: InboundMcp
     async ({ projectId, title, description, issueRef, pullRef, force, autoStart }) =>
       runMcpTool(async () => {
         assertMcpRole(auth, "write");
-        const project = await requireProject(projectId, deps.db);
+        const project = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireProject(auth.orgId, projectId, tx));
         assertProjectAccess(auth, project.id);
 
         const parsed = CreateTaskSchema.parse({
@@ -438,18 +453,18 @@ function createConfiguredMcpServer(auth: AuthenticatedMcpToken, opts: InboundMcp
           force,
         });
 
-        const created = await workflow.createTask(parsed);
+        const created = await workflow.createTask(auth.orgId, parsed);
         let started = false;
         let startError: string | null = null;
         if (autoStart !== false) {
           try {
-            await workflow.start(created.id);
+            await workflow.start(auth.orgId, created.id);
             started = true;
           } catch (err) {
             startError = formatToolError(err);
           }
         }
-        const task = await workflow.boardTask(created.id);
+        const task = await workflow.boardTask(auth.orgId, created.id);
         return {
           task,
           started,
@@ -471,10 +486,10 @@ function createConfiguredMcpServer(auth: AuthenticatedMcpToken, opts: InboundMcp
     async ({ taskId }) =>
       runMcpTool(async () => {
         assertMcpRole(auth, "write");
-        const existing = await requireTask(taskId, deps.db, deps.bus);
+        const existing = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireTask(auth.orgId, taskId, tx, deps.bus));
         assertProjectAccess(auth, existing.projectId);
-        await workflow.start(existing.id);
-        const task = await workflow.boardTask(existing.id);
+        await workflow.start(auth.orgId, existing.id);
+        const task = await workflow.boardTask(auth.orgId, existing.id);
         return {
           task,
           taskUrl: taskUiUrl(controlPlaneUrl, existing.id),
@@ -496,7 +511,7 @@ function createConfiguredMcpServer(auth: AuthenticatedMcpToken, opts: InboundMcp
     async ({ taskId, includePlan }) =>
       runMcpTool(async () => {
         assertMcpRole(auth, "read");
-        const detail = await workflow.taskDetail(taskId);
+        const detail = await workflow.taskDetail(auth.orgId, taskId);
         assertProjectAccess(auth, detail.projectId);
 
         const url = taskUiUrl(controlPlaneUrl, detail.id);
@@ -536,7 +551,7 @@ function createConfiguredMcpServer(auth: AuthenticatedMcpToken, opts: InboundMcp
           error: tr.error,
         }));
 
-        const preview = detail.preview ?? (await workflow.preview.getLatestForTask(detail.id));
+        const preview = detail.preview ?? (await workflow.preview.getLatestForTask(auth.orgId, detail.id));
 
         return {
           id: detail.id,
@@ -587,13 +602,13 @@ function createConfiguredMcpServer(auth: AuthenticatedMcpToken, opts: InboundMcp
     async ({ taskId, message, pauseFirst }) =>
       runMcpTool(async () => {
         assertMcpRole(auth, "write");
-        const detail = await workflow.taskDetail(taskId);
+        const detail = await workflow.taskDetail(auth.orgId, taskId);
         assertProjectAccess(auth, detail.projectId);
 
         const pendingQuestion = detail.questions.find((q) => q.status === "PENDING");
         if (pendingQuestion) {
-          await workflow.answerQuestion(detail.id, pendingQuestion.id, message);
-          const task = await workflow.boardTask(detail.id);
+          await workflow.answerQuestion(auth.orgId, detail.id, pendingQuestion.id, message);
+          const task = await workflow.boardTask(auth.orgId, detail.id);
           return {
             mode: "answered_question",
             questionId: pendingQuestion.id,
@@ -602,8 +617,8 @@ function createConfiguredMcpServer(auth: AuthenticatedMcpToken, opts: InboundMcp
           };
         }
 
-        await workflow.steerTask(detail.id, { message, pauseFirst });
-        const task = await workflow.boardTask(detail.id);
+        await workflow.steerTask(auth.orgId, detail.id, { message, pauseFirst });
+        const task = await workflow.boardTask(auth.orgId, detail.id);
         return {
           mode: "steered_run",
           task,
@@ -625,14 +640,14 @@ function createConfiguredMcpServer(auth: AuthenticatedMcpToken, opts: InboundMcp
     async ({ taskId, newBranch }) =>
       runMcpTool(async () => {
         assertMcpRole(auth, "write");
-        const existing = await requireTask(taskId, deps.db, deps.bus);
+        const existing = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireTask(auth.orgId, taskId, tx, deps.bus));
         assertProjectAccess(auth, existing.projectId);
         if (newBranch) {
-          await workflow.retryWithNewBranch(existing.id);
+          await workflow.retryWithNewBranch(auth.orgId, existing.id);
         } else {
-          await workflow.retry(existing.id);
+          await workflow.retry(auth.orgId, existing.id);
         }
-        const task = await workflow.boardTask(existing.id);
+        const task = await workflow.boardTask(auth.orgId, existing.id);
         return {
           task,
           taskUrl: taskUiUrl(controlPlaneUrl, existing.id),
@@ -652,10 +667,10 @@ function createConfiguredMcpServer(auth: AuthenticatedMcpToken, opts: InboundMcp
     async ({ taskId }) =>
       runMcpTool(async () => {
         assertMcpRole(auth, "write");
-        const existing = await requireTask(taskId, deps.db, deps.bus);
+        const existing = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireTask(auth.orgId, taskId, tx, deps.bus));
         assertProjectAccess(auth, existing.projectId);
-        await workflow.stop(existing.id);
-        const task = await workflow.boardTask(existing.id);
+        await workflow.stop(auth.orgId, existing.id);
+        const task = await workflow.boardTask(auth.orgId, existing.id);
         return {
           task,
           taskUrl: taskUiUrl(controlPlaneUrl, existing.id),
@@ -684,9 +699,9 @@ function createConfiguredMcpServer(auth: AuthenticatedMcpToken, opts: InboundMcp
     async ({ taskId, ttlMinutes }) =>
       runMcpTool(async () => {
         assertMcpRole(auth, "write");
-        const existing = await requireTask(taskId, deps.db, deps.bus);
+        const existing = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireTask(auth.orgId, taskId, tx, deps.bus));
         assertProjectAccess(auth, existing.projectId);
-        const preview = await workflow.preview.startPreview(existing.id, { ttlMinutes });
+        const preview = await workflow.preview.startPreview(auth.orgId, existing.id, { ttlMinutes });
         return {
           preview,
           taskUrl: taskUiUrl(controlPlaneUrl, existing.id),
@@ -708,21 +723,21 @@ function createConfiguredMcpServer(auth: AuthenticatedMcpToken, opts: InboundMcp
     async ({ taskId }) =>
       runMcpTool(async () => {
         assertMcpRole(auth, "read");
-        const existing = await requireTask(taskId, deps.db, deps.bus);
+        const existing = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireTask(auth.orgId, taskId, tx, deps.bus));
         assertProjectAccess(auth, existing.projectId);
-        const preview = await workflow.preview.getLatestForTask(existing.id);
+        const preview = await workflow.preview.getLatestForTask(auth.orgId, existing.id);
         let openUrl: string | null = null;
         let openUrlExpiresAt: string | null = null;
         let mainOpenUrl: string | null = null;
 
         if (preview && (preview.status === "STARTING" || preview.status === "RUNNING")) {
-          const taskSession = await workflow.preview.createOpenSession(existing.id, "task").catch(() => null);
+          const taskSession = await workflow.preview.createOpenSession(auth.orgId, existing.id, "task").catch(() => null);
           if (taskSession) {
             openUrl = taskSession.url;
             openUrlExpiresAt = taskSession.expiresAt;
           }
           if (preview.isMain) {
-            const mainSession = await workflow.preview.createOpenSession(existing.id, "main").catch(() => null);
+            const mainSession = await workflow.preview.createOpenSession(auth.orgId, existing.id, "main").catch(() => null);
             if (mainSession) {
               mainOpenUrl = mainSession.url;
             }
@@ -751,9 +766,9 @@ function createConfiguredMcpServer(auth: AuthenticatedMcpToken, opts: InboundMcp
     async ({ taskId }) =>
       runMcpTool(async () => {
         assertMcpRole(auth, "write");
-        const existing = await requireTask(taskId, deps.db, deps.bus);
+        const existing = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireTask(auth.orgId, taskId, tx, deps.bus));
         assertProjectAccess(auth, existing.projectId);
-        const preview = await workflow.preview.stopPreview(existing.id);
+        const preview = await workflow.preview.stopPreview(auth.orgId, existing.id);
         return {
           preview,
           taskUrl: taskUiUrl(controlPlaneUrl, existing.id),
@@ -774,10 +789,10 @@ function createConfiguredMcpServer(auth: AuthenticatedMcpToken, opts: InboundMcp
     async ({ taskId, minutes }) =>
       runMcpTool(async () => {
         assertMcpRole(auth, "write");
-        const existing = await requireTask(taskId, deps.db, deps.bus);
+        const existing = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireTask(auth.orgId, taskId, tx, deps.bus));
         assertProjectAccess(auth, existing.projectId);
         const parsed = ExtendPreviewSchema.parse({ minutes });
-        const preview = await workflow.preview.extendPreview(existing.id, parsed.minutes);
+        const preview = await workflow.preview.extendPreview(auth.orgId, existing.id, parsed.minutes);
         return {
           preview,
           taskUrl: taskUiUrl(controlPlaneUrl, existing.id),
@@ -797,10 +812,10 @@ function createConfiguredMcpServer(auth: AuthenticatedMcpToken, opts: InboundMcp
     async ({ taskId }) =>
       runMcpTool(async () => {
         assertMcpRole(auth, "write");
-        const existing = await requireTask(taskId, deps.db, deps.bus);
+        const existing = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireTask(auth.orgId, taskId, tx, deps.bus));
         assertProjectAccess(auth, existing.projectId);
-        const preview = await workflow.preview.promotePreview(existing.id);
-        const mainSession = await workflow.preview.createOpenSession(existing.id, "main").catch(() => null);
+        const preview = await workflow.preview.promotePreview(auth.orgId, existing.id);
+        const mainSession = await workflow.preview.createOpenSession(auth.orgId, existing.id, "main").catch(() => null);
         return {
           preview,
           mainOpenUrl: mainSession?.url ?? null,
@@ -825,7 +840,7 @@ function createConfiguredMcpServer(auth: AuthenticatedMcpToken, opts: InboundMcp
     async ({ taskId, lines, service }) =>
       runMcpTool(async () => {
         assertMcpRole(auth, "read");
-        const ctx = await workflow.preview.getPreviewLogsContext(taskId);
+        const ctx = await workflow.preview.getPreviewLogsContext(auth.orgId, taskId);
         if (!ctx.preview) {
           throw new HttpError(404, "No preview found for this task");
         }
@@ -900,7 +915,7 @@ function createConfiguredMcpServer(auth: AuthenticatedMcpToken, opts: InboundMcp
     async ({ projectId }) =>
       runMcpTool(async () => {
         assertMcpRole(auth, "write");
-        const project = await requireProject(projectId, deps.db);
+        const project = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireProject(auth.orgId, projectId, tx));
         assertProjectAccess(auth, project.id);
         return {
           implemented: false,

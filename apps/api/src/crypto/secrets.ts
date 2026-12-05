@@ -4,10 +4,11 @@ import { HttpError } from "../errors.js";
 
 const ALGORITHM = "aes-256-gcm";
 const IV_BYTES = 12;
+const AUTH_TAG_BYTES = 16;
 const KEY_BYTES = 32;
-const FORMAT_PREFIX = "v1";
+const KEK_FORMAT_PREFIX = "kek_v1";
 
-// Deterministic dev-only key used only when SDLC_FAKES=true and SECRETS_ENCRYPTION_KEY is unset.
+// Deterministic dev-only key used only when fake fallback is explicitly enabled and SECRETS_ENCRYPTION_KEY is unset.
 const FAKE_DEV_KEY = createHash("sha256").update("sdlc-ai-fakes-dev-key").digest();
 let warnedFakeKey = false;
 
@@ -27,29 +28,42 @@ export function formatSecretHint(plaintext: string): string {
   return plaintext.length >= 6 ? `••••${plaintext.slice(-4)}` : "••••";
 }
 
-export interface SecretCryptoOptions {
+/** Key Encryption Key provider used by `TenantVault` to wrap/unwrap per-organization DEKs. */
+export interface KekProvider {
+  wrapDek(dek: Buffer): Promise<string>;
+  unwrapDek(wrappedDek: string): Promise<Buffer>;
+  validateConfigured(): void;
+}
+
+export interface EnvKekProviderOptions {
   key?: string;
   previousKey?: string;
   allowFakeFallback?: boolean;
 }
 
-export class SecretCrypto {
+/**
+ * Environment-backed KEK provider using AES-256-GCM (`kek_v1:<iv>:<tag>:<ct>`).
+ * Supports zero-downtime KEK rotation via `previousKey`.
+ */
+export class EnvKekProvider implements KekProvider {
   private readonly rawKey?: string;
   private readonly rawPreviousKey?: string;
   private readonly allowFakeFallback: boolean;
 
-  constructor(options: SecretCryptoOptions = {}) {
+  constructor(options: EnvKekProviderOptions = {}) {
     this.rawKey = options.key;
     this.rawPreviousKey = options.previousKey;
     this.allowFakeFallback = options.allowFakeFallback ?? false;
   }
 
   private primaryKey(): Buffer {
-    if (this.rawKey) return parseEncryptionKey(this.rawKey);
+    if (this.rawKey !== undefined && this.rawKey.trim() !== "") {
+      return parseEncryptionKey(this.rawKey);
+    }
     if (this.allowFakeFallback) {
       if (!warnedFakeKey) {
         warnedFakeKey = true;
-        console.warn("[secrets] SECRETS_ENCRYPTION_KEY not set; using ephemeral fake-mode key");
+        console.warn("[secrets] SECRETS_ENCRYPTION_KEY not set; using ephemeral fake-mode KEK");
       }
       return FAKE_DEV_KEY;
     }
@@ -60,29 +74,40 @@ export class SecretCrypto {
   }
 
   private previousKey(): Buffer | null {
-    return this.rawPreviousKey ? parseEncryptionKey(this.rawPreviousKey) : null;
+    if (this.rawPreviousKey === undefined || this.rawPreviousKey.trim() === "") {
+      return null;
+    }
+    return parseEncryptionKey(this.rawPreviousKey);
   }
 
-  encrypt(plaintext: string): { ciphertext: string; hint: string } {
+  validateConfigured(): void {
+    this.primaryKey();
+    this.previousKey();
+  }
+
+  async wrapDek(dek: Buffer): Promise<string> {
+    if (dek.length !== KEY_BYTES) {
+      throw new Error(`DEK must be ${KEY_BYTES} bytes, received ${dek.length}`);
+    }
     const key = this.primaryKey();
     const iv = randomBytes(IV_BYTES);
     const cipher = createCipheriv(ALGORITHM, key, iv);
-    const encrypted = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
+    const encrypted = Buffer.concat([cipher.update(dek), cipher.final()]);
     const tag = cipher.getAuthTag();
-    return {
-      ciphertext: `${FORMAT_PREFIX}:${iv.toString("base64")}:${tag.toString("base64")}:${encrypted.toString("base64")}`,
-      hint: formatSecretHint(plaintext),
-    };
+    return `${KEK_FORMAT_PREFIX}:${iv.toString("base64")}:${tag.toString("base64")}:${encrypted.toString("base64")}`;
   }
 
-  decrypt(ciphertext: string): string {
-    const parts = ciphertext.split(":");
-    if (parts.length !== 4 || parts[0] !== FORMAT_PREFIX) {
-      throw new Error("Malformed encrypted secret payload");
+  async unwrapDek(wrappedDek: string): Promise<Buffer> {
+    const parts = wrappedDek.split(":");
+    if (parts.length !== 4 || parts[0] !== KEK_FORMAT_PREFIX) {
+      throw new Error("Malformed wrapped DEK payload");
     }
     const iv = Buffer.from(parts[1]!, "base64");
     const tag = Buffer.from(parts[2]!, "base64");
     const data = Buffer.from(parts[3]!, "base64");
+    if (iv.length !== IV_BYTES || tag.length !== AUTH_TAG_BYTES) {
+      throw new Error("Malformed wrapped DEK payload");
+    }
 
     const keys = [this.primaryKey()];
     const prev = this.previousKey();
@@ -93,17 +118,21 @@ export class SecretCrypto {
       try {
         const decipher = createDecipheriv(ALGORITHM, key, iv);
         decipher.setAuthTag(tag);
-        return Buffer.concat([decipher.update(data), decipher.final()]).toString("utf8");
-      } catch (e) {
-        lastErr = e;
+        const dek = Buffer.concat([decipher.update(data), decipher.final()]);
+        if (dek.length !== KEY_BYTES) {
+          throw new Error(`Unwrapped DEK must be ${KEY_BYTES} bytes, received ${dek.length}`);
+        }
+        return dek;
+      } catch (err) {
+        lastErr = err;
       }
     }
-    throw new Error(`Could not decrypt secret: ${lastErr instanceof Error ? lastErr.message : String(lastErr)}`);
+    throw new Error(`Could not unwrap DEK: ${lastErr instanceof Error ? lastErr.message : String(lastErr)}`);
   }
 }
 
-export const secretCrypto = new SecretCrypto({
+export const defaultKekProvider = new EnvKekProvider({
   key: env.SECRETS_ENCRYPTION_KEY,
   previousKey: env.SECRETS_ENCRYPTION_KEY_PREVIOUS,
-  allowFakeFallback: env.SDLC_FAKES,
+  allowFakeFallback: env.SDLC_FAKES && env.AUTH_MODE === "dev",
 });

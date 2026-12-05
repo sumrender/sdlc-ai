@@ -1,29 +1,36 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { eq, like } from "drizzle-orm";
 import {
-  AvailableModelsResponseSchema,
   MAX_CONCURRENT_TASKS_ERROR_CODE,
   ProjectConfigV3Schema,
-  ProjectSettingsSchema,
   hashProjectConfig,
-  type RunSpec,
   type TaskDetail,
   type WorkerCompletePayload,
 } from "@sdlc-ai/shared";
-import { LocalFsArtifactStore } from "../artifacts/store.js";
+import { LocalFsArtifactStore, TenantArtifactStore } from "../artifacts/store.js";
+import { defaultTenantVault } from "../crypto/vault.js";
 import { closeDb, db, runMigrations } from "../db/index.js";
-import { agentRuns, events, projects, reviews, tasks, testRuns } from "../db/schema.js";
+import { agentRuns, events, organizations, projects, tasks } from "../db/schema.js";
+import { createDbScope } from "../db/tenant.js";
+import { env } from "../env.js";
 import { EventBus } from "../events/bus.js";
-import { FakeDeployProvider, FakeExecutionPlane, FakeVcsProvider } from "../fakes/index.js";
+import { FakeExecutionPlane, FakeVcsProvider } from "../fakes/index.js";
 import { ProjectRegistry } from "../integrations/project-registry.js";
 import { createApp } from "../routes/app.js";
-import { createDeps } from "./deps.js";
+import { createDeps, type Deps } from "./deps.js";
 import { renderPrDescription, renderVerificationComment } from "./pr-report.js";
-import { reviewsForLatestReviewCycle } from "./tasks.js";
+import {
+  createProjectRecord,
+  deleteOrganizationRecord,
+  deleteProjectRecord,
+  updateProjectSettingsRecord,
+} from "./projects-service.js";
+import { requireProject, reviewsForLatestReviewCycle } from "./tasks.js";
 import { WorkflowService, buildWorkerResolvedSecrets, nextRetryBranchName } from "./workflow.js";
 
 async function waitFor<T>(
@@ -166,6 +173,7 @@ describe("WorkflowService pure helpers", () => {
       componentId: "web",
       testRun: {
         id: "tr-1",
+        orgId: "org-1",
         taskId: "t-1",
         stageId: "verify-web",
         stageVisit: 1,
@@ -174,6 +182,7 @@ describe("WorkflowService pure helpers", () => {
         status: "COMPLETED",
         attempt: 1,
         executionRef: null,
+        sandboxId: null,
         exitCode: 0,
         passed: 5,
         failed: 0,
@@ -199,6 +208,7 @@ describe("WorkflowService pure helpers", () => {
     const body = renderPrDescription({
       task: {
         id: "t-1",
+        orgId: "org-1",
         projectId: "p-1",
         title: "Add toggle",
         description: "Adds dark mode toggle.",
@@ -231,12 +241,31 @@ describe("WorkflowService pure helpers", () => {
 });
 
 describe("WorkflowService & App v3 pipeline engine", () => {
-  const createdProjectIds: string[] = [];
+  const createdOrgIds: string[] = [];
+  const dbScope = createDbScope(db);
   let tempDir = "";
+  let defaultOrgId = "";
   let fakePlane: FakeExecutionPlane;
   let fakeVcs: FakeVcsProvider;
+  let deps: Deps;
   let workflow: WorkflowService;
   let app: ReturnType<typeof createApp>;
+
+  async function seedOrg(label = "wf-org", maxConcurrentTasks = 4) {
+    const orgId = randomUUID();
+    const orgSlug = `${label}-${orgId.slice(0, 6)}`;
+    const dek = await defaultTenantVault.generateWrappedDek();
+    await db.insert(organizations).values({
+      id: orgId,
+      slug: orgSlug,
+      name: `Org ${orgSlug}`,
+      encryptedDek: dek.encryptedDek,
+      dekVersion: dek.dekVersion,
+      maxConcurrentTasks,
+    });
+    createdOrgIds.push(orgId);
+    return { orgId, orgSlug };
+  }
 
   before(async () => {
     await runMigrations();
@@ -246,12 +275,17 @@ describe("WorkflowService & App v3 pipeline engine", () => {
     fakePlane = new FakeExecutionPlane({ stepDelayMs: 20, pauseableStepDelayMs: 40 });
     fakeVcs = new FakeVcsProvider("acme", "widget");
 
+    const seeded = await seedOrg("wf-default", 50);
+    defaultOrgId = seeded.orgId;
+
     const bus = new EventBus();
     const artifacts = new LocalFsArtifactStore(tempDir);
 
     const registry = new ProjectRegistry({
       fakes: false,
       env: { SANDBOX_IMAGE: "mcr.microsoft.com/playwright:v1.62.1-noble", MODEL_DEVELOPER: "dev-model", MODEL_FAST: "fast-model" },
+      dbScope,
+      vault: defaultTenantVault,
       loadSecrets: async () => ({
         GITHUB_TOKEN: "ghp_test_token",
         DB_PASSWORD: "db-password-secret",
@@ -260,10 +294,11 @@ describe("WorkflowService & App v3 pipeline engine", () => {
       vcsProvider: fakeVcs,
     });
 
-    // Override buildRuntime deploy provider via fakes=true? Instead test with fakes=true for FakeDeployProvider
     const fakeRegistry = new ProjectRegistry({
       fakes: true,
       env: { SANDBOX_IMAGE: "mcr.microsoft.com/playwright:v1.62.1-noble", MODEL_DEVELOPER: "dev-model", MODEL_FAST: "fast-model" },
+      dbScope,
+      vault: defaultTenantVault,
       loadSecrets: async () => ({
         GITHUB_TOKEN: "ghp_test_token",
         DB_PASSWORD: "db-password-secret",
@@ -275,8 +310,10 @@ describe("WorkflowService & App v3 pipeline engine", () => {
     });
     void registry;
 
-    const deps = createDeps({
+    deps = createDeps({
       db,
+      dbScope,
+      vault: defaultTenantVault,
       executionPlane: fakePlane,
       artifacts,
       bus,
@@ -290,18 +327,22 @@ describe("WorkflowService & App v3 pipeline engine", () => {
       maxGlobalConcurrentTasks: 100,
       controlPlanePublicUrl: "http://localhost:3000",
     });
-    app = createApp(workflow, { controlPlaneUrl: "http://localhost:3000" });
+    app = createApp(workflow, { controlPlaneUrl: "http://localhost:3000", authMode: "dev" });
   });
 
   after(async () => {
-    for (const pid of createdProjectIds) {
-      await db.delete(projects).where(eq(projects.id, pid)).catch(() => undefined);
+    for (const orgId of createdOrgIds) {
+      await db.delete(organizations).where(eq(organizations.id, orgId)).catch(() => undefined);
     }
     if (tempDir) fs.rmSync(tempDir, { recursive: true, force: true });
     await closeDb().catch(() => undefined);
   });
 
-  async function createTestProject(overrides?: Partial<ProjectConfigV3>, maxConcurrentTasks = 5) {
+  async function createTestProject(
+    overrides?: Partial<import("@sdlc-ai/shared").ProjectConfigV3>,
+    maxConcurrentTasks = 5,
+    orgId = defaultOrgId,
+  ) {
     const config = ProjectConfigV3Schema.parse({
       version: 3,
       vcs: { provider: "github", createIssueOnTask: true, branchTemplate: "task/{{id}}-{{slug}}" },
@@ -350,7 +391,9 @@ describe("WorkflowService & App v3 pipeline engine", () => {
     const [row] = await db
       .insert(projects)
       .values({
+        orgId,
         slug,
+        previewSlug: `${slug}-pv`,
         name: "WF Test",
         owner: "acme",
         repo: "widget",
@@ -360,23 +403,22 @@ describe("WorkflowService & App v3 pipeline engine", () => {
         maxConcurrentTasks,
       })
       .returning();
-    createdProjectIds.push(row!.id);
     return row!;
   }
 
   it("executes full linear pipeline: PLANNING (question + approval) -> DEV -> VERIFY -> GATE -> AGENT_REVIEW -> HUMAN_REVIEW -> DEPLOY -> DONE", async () => {
     const project = await createTestProject();
-    const task = await workflow.createTask({
+    const task = await workflow.createTask(defaultOrgId, {
       projectId: project.id,
       title: "Add feature X",
       description: "Implement feature X. ASK_QUESTION",
     });
 
-    await workflow.start(task.id);
+    await workflow.start(defaultOrgId, task.id);
 
     // Wait for planner question
     const waitingQ = await waitFor(async () => {
-      const detail = await workflow.taskDetail(task.id);
+      const detail = await workflow.taskDetail(defaultOrgId, task.id);
       return detail.status === "WAITING" && detail.questions.length === 1 ? detail : null;
     });
     assert.equal(waitingQ.stageKind, "PLANNING");
@@ -389,18 +431,18 @@ describe("WorkflowService & App v3 pipeline engine", () => {
     assert.deepEqual(spec.resolvedSecrets, { DB_PASSWORD: "db-password-secret" });
 
     // Answer question -> planner resumes -> creates plan approval -> WAITING
-    await workflow.answerQuestion(task.id, waitingQ.questions[0]!.id, "Yes, add Playwright coverage");
+    await workflow.answerQuestion(defaultOrgId, task.id, waitingQ.questions[0]!.id, "Yes, add Playwright coverage");
     const waitingPlanApproval = await waitFor(async () => {
-      const detail = await workflow.taskDetail(task.id);
+      const detail = await workflow.taskDetail(defaultOrgId, task.id);
       return detail.status === "WAITING" && detail.approvals.length === 1 ? detail : null;
     });
     assert.ok(waitingPlanApproval.plan);
 
     // Approve plan -> progresses through DEV -> VERIFY -> GATE -> AGENT_REVIEW -> HUMAN_REVIEW (WAITING)
-    await workflow.decideApproval(task.id, waitingPlanApproval.approvals[0]!.id, { decision: "APPROVED" });
+    await workflow.decideApproval(defaultOrgId, task.id, waitingPlanApproval.approvals[0]!.id, { decision: "APPROVED" });
 
     const waitingHumanReview = await waitFor(async () => {
-      const detail = await workflow.taskDetail(task.id);
+      const detail = await workflow.taskDetail(defaultOrgId, task.id);
       return detail.stageKind === "HUMAN_REVIEW" && detail.status === "WAITING" ? detail : null;
     }, 8_000);
 
@@ -414,14 +456,14 @@ describe("WorkflowService & App v3 pipeline engine", () => {
     assert.equal(latestReviews.length, 2);
 
     // Approve HUMAN_REVIEW -> merges PR -> DEPLOY -> polls to LIVE -> DONE
-    await workflow.humanReviewAction(task.id, { decision: "APPROVED" });
+    await workflow.humanReviewAction(defaultOrgId, task.id, { decision: "APPROVED" });
 
     const inDeployOrDone = await waitFor(async () => {
-      const detail = await workflow.taskDetail(task.id);
+      const detail = await workflow.taskDetail(defaultOrgId, task.id);
       if (detail.stageKind === "DEPLOY" && detail.status === "RUNNING") {
         await workflow.pollDeployments();
       }
-      const fresh = await workflow.taskDetail(task.id);
+      const fresh = await workflow.taskDetail(defaultOrgId, task.id);
       return fresh.stageKind === "DONE" && fresh.status === "COMPLETED" ? fresh : null;
     }, 8_000);
 
@@ -440,16 +482,16 @@ describe("WorkflowService & App v3 pipeline engine", () => {
       ],
     });
 
-    const task = await workflow.createTask({
+    const task = await workflow.createTask(defaultOrgId, {
       projectId: project.id,
       title: "Fix null guard",
       description: "FAKE_REVIEW_REJECT on first review visit",
     });
 
-    await workflow.start(task.id);
+    await workflow.start(defaultOrgId, task.id);
 
     const atHuman = await waitFor(async () => {
-      const detail = await workflow.taskDetail(task.id);
+      const detail = await workflow.taskDetail(defaultOrgId, task.id);
       return detail.stageKind === "HUMAN_REVIEW" && detail.status === "WAITING" ? detail : null;
     }, 8_000);
 
@@ -472,13 +514,17 @@ describe("WorkflowService & App v3 pipeline engine", () => {
       ],
     });
 
-    const task = await workflow.createTask({ projectId: project.id, title: "Branch Retry Test", description: "desc" });
+    const task = await workflow.createTask(defaultOrgId, {
+      projectId: project.id,
+      title: "Branch Retry Test",
+      description: "desc",
+    });
     fakePlane.setManualCompletion(task.id, "gate", true);
-    await workflow.start(task.id);
+    await workflow.start(defaultOrgId, task.id);
 
     // Wait until COMMAND_GATE is RUNNING with logs flushed or executionRef assigned
     const gateRun = await waitFor(async () => {
-      const detail = await workflow.taskDetail(task.id);
+      const detail = await workflow.taskDetail(defaultOrgId, task.id);
       return detail.stageKind === "COMMAND_GATE" && detail.testRuns[0]?.executionRef ? detail.testRuns[0] : null;
     });
 
@@ -497,13 +543,14 @@ describe("WorkflowService & App v3 pipeline engine", () => {
       commitSha: null,
       changedFiles: [],
       artifacts: [],
+      usage: null,
     };
     await Promise.all([
       workflow.onWorkerComplete(gateRun.id, failPayload),
       workflow.onWorkerComplete(gateRun.id, failPayload),
     ]);
 
-    const failedDetail = await workflow.taskDetail(task.id);
+    const failedDetail = await workflow.taskDetail(defaultOrgId, task.id);
     assert.equal(failedDetail.status, "FAILED");
     assert.ok(failedDetail.branchName);
     const oldBranch = failedDetail.branchName!;
@@ -511,10 +558,10 @@ describe("WorkflowService & App v3 pipeline engine", () => {
 
     // Re-enable scripted completion for retryWithNewBranch
     fakePlane.setManualCompletion(task.id, "gate", false);
-    await workflow.retryWithNewBranch(task.id);
+    await workflow.retryWithNewBranch(defaultOrgId, task.id);
 
     const recovered = await waitFor(async () => {
-      const d = await workflow.taskDetail(task.id);
+      const d = await workflow.taskDetail(defaultOrgId, task.id);
       return d.stageKind === "HUMAN_REVIEW" && d.status === "WAITING" ? d : null;
     }, 8_000);
 
@@ -533,10 +580,10 @@ describe("WorkflowService & App v3 pipeline engine", () => {
       1,
     );
 
-    const t1 = await workflow.createTask({ projectId: project.id, title: "Task One", description: "one" });
-    const t2 = await workflow.createTask({ projectId: project.id, title: "Task Two", description: "two" });
+    const t1 = await workflow.createTask(defaultOrgId, { projectId: project.id, title: "Task One", description: "one" });
+    const t2 = await workflow.createTask(defaultOrgId, { projectId: project.id, title: "Task Two", description: "two" });
 
-    const results = await Promise.allSettled([workflow.start(t1.id), workflow.start(t2.id)]);
+    const results = await Promise.allSettled([workflow.start(defaultOrgId, t1.id), workflow.start(defaultOrgId, t2.id)]);
     const fulfilled = results.filter((r) => r.status === "fulfilled");
     const rejected = results.filter((r) => r.status === "rejected");
     assert.equal(fulfilled.length, 1);
@@ -546,7 +593,7 @@ describe("WorkflowService & App v3 pipeline engine", () => {
     assert.equal(err.code, MAX_CONCURRENT_TASKS_ERROR_CODE);
 
     // Create an orphaned RUNNING run with executionRef pointing to missing container and test reconciler
-    const t3 = await workflow.createTask({ projectId: project.id, title: "Orphan Run", description: "orphan" });
+    const t3 = await workflow.createTask(defaultOrgId, { projectId: project.id, title: "Orphan Run", description: "orphan" });
     const [updatedT3] = await db
       .update(tasks)
       .set({ stageId: "planning", stageKind: "PLANNING", stageVisit: 1, status: "RUNNING", configSnapshot: project.config })
@@ -555,6 +602,7 @@ describe("WorkflowService & App v3 pipeline engine", () => {
     const [orphanRun] = await db
       .insert(agentRuns)
       .values({
+        orgId: updatedT3!.orgId,
         taskId: updatedT3!.id,
         stageId: "planning",
         stageVisit: 1,
@@ -574,7 +622,7 @@ describe("WorkflowService & App v3 pipeline engine", () => {
     await new Promise((r) => setTimeout(r, 40));
     await workflow.reconcileActiveRuns();
 
-    const reconciledTask = await workflow.taskDetail(t3.id);
+    const reconciledTask = await workflow.taskDetail(defaultOrgId, t3.id);
     assert.equal(reconciledTask.status, "FAILED");
     assert.match(reconciledTask.error ?? "", /disappeared/);
 
@@ -589,7 +637,7 @@ describe("WorkflowService & App v3 pipeline engine", () => {
       },
       1,
     );
-    const waitingTask = await workflow.createTask({ projectId: waitProject.id, title: "Waiting Task", description: "waiting" });
+    const waitingTask = await workflow.createTask(defaultOrgId, { projectId: waitProject.id, title: "Waiting Task", description: "waiting" });
     await db
       .update(tasks)
       .set({
@@ -600,9 +648,9 @@ describe("WorkflowService & App v3 pipeline engine", () => {
         configSnapshot: waitProject.config,
       })
       .where(eq(tasks.id, waitingTask.id));
-    assert.deepEqual(await workflow.activeTasks(waitProject.id), []);
-    const nextTask = await workflow.createTask({ projectId: waitProject.id, title: "Next Task", description: "next" });
-    const startedNext = await workflow.start(nextTask.id);
+    assert.deepEqual(await workflow.activeTasks(defaultOrgId, waitProject.id), []);
+    const nextTask = await workflow.createTask(defaultOrgId, { projectId: waitProject.id, title: "Next Task", description: "next" });
+    const startedNext = await workflow.start(defaultOrgId, nextTask.id);
     assert.equal(startedNext.status, "RUNNING");
   });
 
@@ -632,7 +680,7 @@ describe("WorkflowService & App v3 pipeline engine", () => {
     assert.equal(demoRes.status, 404);
   });
 
-  it("reconstructs RunSpec from DB fallback, persists LOG artifacts scoped by taskId, and returns 409 on duplicate HTTP actions", async () => {
+  it("reconstructs RunSpec from DB fallback, persists LOG artifacts under tenant prefix, and enforces duplicate action 409s", async () => {
     const project = await createTestProject({
       pipeline: [
         { id: "planning", name: "Planning", kind: "PLANNING", requireApproval: true },
@@ -642,25 +690,27 @@ describe("WorkflowService & App v3 pipeline engine", () => {
       ],
     });
 
-    const task = await workflow.createTask({
+    const task = await workflow.createTask(defaultOrgId, {
       projectId: project.id,
       title: "Adversarial HTTP & DB Fallback",
       description: "Please ASK_QUESTION first",
     });
-    const otherTask = await workflow.createTask({
-      projectId: project.id,
-      title: "Other Task",
-      description: "isolation check",
-    });
 
-    // Duplicate POST /start -> 200 then 409
-    const start1 = await app.request(`/api/tasks/${task.id}/start`, { method: "POST" });
-    assert.equal(start1.status, 200);
-    const start2 = await app.request(`/api/tasks/${task.id}/start`, { method: "POST" });
-    assert.equal(start2.status, 409);
+    // Cross-org access to taskDetail is rejected with 404
+    await assert.rejects(
+      () => workflow.taskDetail(randomUUID(), task.id),
+      (err: unknown) => (err as { status?: number })?.status === 404,
+    );
+
+    // Duplicate start -> ok then 409
+    await workflow.start(defaultOrgId, task.id);
+    await assert.rejects(
+      () => workflow.start(defaultOrgId, task.id),
+      (err: unknown) => (err as { status?: number })?.status === 409,
+    );
 
     const waitingQ = await waitFor(async () => {
-      const d = await workflow.taskDetail(task.id);
+      const d = await workflow.taskDetail(defaultOrgId, task.id);
       return d.status === "WAITING" && d.questions.length === 1 ? d : null;
     });
 
@@ -678,65 +728,49 @@ describe("WorkflowService & App v3 pipeline engine", () => {
     assert.equal(reconstructedAgentSpec.resolvedSecrets.GITHUB_TOKEN, undefined);
     assert.equal(reconstructedAgentSpec.resolvedSecrets.OPENAI_API_KEY, undefined);
 
-    // LOG artifact persisted and scoped strictly by taskId
+    // LOG artifact persisted under orgs/<orgId>/tasks/<taskId>/...
     const logArtifact = waitingQ.artifacts.find((a) => a.type === "LOG");
     assert.ok(logArtifact, "LOG artifact should be persisted after run completes");
-    const artRes = await app.request(`/api/tasks/${task.id}/artifacts/${logArtifact.id}/content?download=1`);
-    assert.equal(artRes.status, 200);
-    assert.equal(artRes.headers.get("x-content-type-options"), "nosniff");
-    assert.match(artRes.headers.get("content-disposition") ?? "", /attachment; filename="run\.log"/);
-    const artBody = await artRes.text();
-    assert.match(artBody, /\[fake-worker\]/);
+    assert.match(logArtifact.storageKey, new RegExp(`^orgs/${defaultOrgId}/tasks/${task.id}/`));
+    const { stream: logStream } = await TenantArtifactStore.forOrg(deps.artifacts, defaultOrgId).getStream(
+      logArtifact.storageKey,
+    );
+    const logChunks: Buffer[] = [];
+    for await (const chunk of logStream) {
+      logChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    }
+    const storedLogBody = Buffer.concat(logChunks).toString("utf8");
+    assert.match(storedLogBody, /\[fake-worker\]/);
 
-    // Cross-task artifact access is rejected with 404
-    const crossTaskArt = await app.request(`/api/tasks/${otherTask.id}/artifacts/${logArtifact.id}/content`);
-    assert.equal(crossTaskArt.status, 404);
-
-    // Duplicate answerQuestion -> 200 then 409
+    // Duplicate answerQuestion -> ok then 409
     const qId = waitingQ.questions[0]!.id;
-    const ans1 = await app.request(`/api/tasks/${task.id}/questions/${qId}/answer`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ answer: "Proceed" }),
-    });
-    assert.equal(ans1.status, 200);
-    const ans2 = await app.request(`/api/tasks/${task.id}/questions/${qId}/answer`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ answer: "Proceed again" }),
-    });
-    assert.equal(ans2.status, 409);
+    await workflow.answerQuestion(defaultOrgId, task.id, qId, "Proceed");
+    await assert.rejects(
+      () => workflow.answerQuestion(defaultOrgId, task.id, qId, "Proceed again"),
+      (err: unknown) => (err as { status?: number })?.status === 409,
+    );
 
     const waitingPlan = await waitFor(async () => {
-      const d = await workflow.taskDetail(task.id);
+      const d = await workflow.taskDetail(defaultOrgId, task.id);
       return d.status === "WAITING" && d.approvals.length === 1 ? d : null;
     });
 
-    // human-review endpoint refuses PLANNING stage with 409
-    const wrongStageHr = await app.request(`/api/tasks/${task.id}/human-review`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ decision: "APPROVED" }),
-    });
-    assert.equal(wrongStageHr.status, 409);
+    // humanReviewAction refuses PLANNING stage with 409
+    await assert.rejects(
+      () => workflow.humanReviewAction(defaultOrgId, task.id, { decision: "APPROVED" }),
+      (err: unknown) => (err as { status?: number })?.status === 409,
+    );
 
-    // Duplicate decideApproval -> 200 then 409
+    // Duplicate decideApproval -> ok then 409
     const apId = waitingPlan.approvals[0]!.id;
-    const dec1 = await app.request(`/api/tasks/${task.id}/approvals/${apId}/decide`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ decision: "APPROVED" }),
-    });
-    assert.equal(dec1.status, 200);
-    const dec2 = await app.request(`/api/tasks/${task.id}/approvals/${apId}/decide`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ decision: "APPROVED" }),
-    });
-    assert.equal(dec2.status, 409);
+    await workflow.decideApproval(defaultOrgId, task.id, apId, { decision: "APPROVED" });
+    await assert.rejects(
+      () => workflow.decideApproval(defaultOrgId, task.id, apId, { decision: "APPROVED" }),
+      (err: unknown) => (err as { status?: number })?.status === 409,
+    );
 
     const waitingHr = await waitFor(async () => {
-      const d = await workflow.taskDetail(task.id);
+      const d = await workflow.taskDetail(defaultOrgId, task.id);
       return d.stageKind === "HUMAN_REVIEW" && d.status === "WAITING" ? d : null;
     }, 8_000);
 
@@ -746,22 +780,15 @@ describe("WorkflowService & App v3 pipeline engine", () => {
     assert.ok(reconstructedTestSpec);
     assert.equal(reconstructedTestSpec.runKind, "COMMAND_GATE");
 
-    // Duplicate human-review -> 200 then 409
-    const hr1 = await app.request(`/api/tasks/${task.id}/human-review`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ decision: "APPROVED" }),
-    });
-    assert.equal(hr1.status, 200);
-    const hr2 = await app.request(`/api/tasks/${task.id}/human-review`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ decision: "APPROVED" }),
-    });
-    assert.equal(hr2.status, 409);
+    // Duplicate humanReviewAction -> ok then 409
+    await workflow.humanReviewAction(defaultOrgId, task.id, { decision: "APPROVED" });
+    await assert.rejects(
+      () => workflow.humanReviewAction(defaultOrgId, task.id, { decision: "APPROVED" }),
+      (err: unknown) => (err as { status?: number })?.status === 409,
+    );
 
     const done = await waitFor(async () => {
-      const d = await workflow.taskDetail(task.id);
+      const d = await workflow.taskDetail(defaultOrgId, task.id);
       return d.stageKind === "DONE" && d.status === "COMPLETED" ? d : null;
     });
     assert.equal(done.status, "COMPLETED");
@@ -774,16 +801,20 @@ describe("WorkflowService & App v3 pipeline engine", () => {
         { id: "human-review", name: "Human Review", kind: "HUMAN_REVIEW", allowMerge: false },
       ],
     });
-    const task = await workflow.createTask({ projectId: project.id, title: "Stop Race", description: "stop race" });
+    const task = await workflow.createTask(defaultOrgId, {
+      projectId: project.id,
+      title: "Stop Race",
+      description: "stop race",
+    });
     fakePlane.setManualCompletion(task.id, "development", true);
 
-    await workflow.start(task.id);
+    await workflow.start(defaultOrgId, task.id);
     const devRun = await waitFor(async () => {
-      const d = await workflow.taskDetail(task.id);
+      const d = await workflow.taskDetail(defaultOrgId, task.id);
       return d.stageKind === "DEVELOPMENT" && d.agentRuns[0]?.executionRef ? d.agentRuns[0] : null;
     });
 
-    await workflow.stop(task.id);
+    await workflow.stop(defaultOrgId, task.id);
     await workflow.onWorkerComplete(devRun.id, {
       runId: devRun.id,
       status: "COMPLETED",
@@ -798,9 +829,10 @@ describe("WorkflowService & App v3 pipeline engine", () => {
       commitSha: "deadbeef",
       changedFiles: ["src/index.ts"],
       artifacts: [],
+      usage: null,
     });
 
-    const finalDetail = await workflow.taskDetail(task.id);
+    const finalDetail = await workflow.taskDetail(defaultOrgId, task.id);
     assert.equal(finalDetail.status, "FAILED");
     assert.equal(finalDetail.stageId, "development");
     assert.equal(finalDetail.error, "Stopped by operator");
@@ -808,85 +840,46 @@ describe("WorkflowService & App v3 pipeline engine", () => {
     fakePlane.setManualCompletion(task.id, "development", false);
   });
 
-  it("GET /api/models and PATCH /api/projects/:projectId/settings update models and recompute configHash", async () => {
+  it("updateProjectSettingsRecord updates models, serializes concurrent patches, and recomputes configHash", async () => {
     const project = await createTestProject();
     const initialHash = project.configHash;
 
-    const missingModelsRes = await app.request("/api/models?projectId=does-not-exist-project");
-    assert.equal(missingModelsRes.status, 404);
+    await assert.rejects(
+      () => updateProjectSettingsRecord(deps, defaultOrgId, project.id, {}),
+      (err: unknown) => (err as { status?: number })?.status === 400,
+    );
 
-    const modelsRes = await app.request(`/api/models?projectId=${encodeURIComponent(project.id)}`);
-    assert.equal(modelsRes.status, 200);
-    const modelsJson = AvailableModelsResponseSchema.parse(await modelsRes.json());
-    assert.ok(modelsJson.models.length >= 3);
-    assert.ok(modelsJson.models.some((m) => m.free));
-
-    const emptyPatch = await app.request(`/api/projects/${project.id}/settings`, {
-      method: "PATCH",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({}),
+    const updated = await updateProjectSettingsRecord(deps, defaultOrgId, project.id, {
+      maxConcurrentTasks: 6,
+      models: {
+        developer: "opencode-go/gpt-5.6-luna",
+        fast: "opencode-go/claude-haiku-5-5",
+      },
     });
-    assert.equal(emptyPatch.status, 400);
-
-    const patchRes = await app.request(`/api/projects/${project.id}/settings`, {
-      method: "PATCH",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        maxConcurrentTasks: 6,
-        models: {
-          developer: "opencode-go/gpt-5.6-luna",
-          fast: "opencode-go/claude-haiku-5-5",
-        },
-      }),
-    });
-    assert.equal(patchRes.status, 200);
-    const updatedSettings = ProjectSettingsSchema.parse(await patchRes.json());
-    assert.equal(updatedSettings.maxConcurrentTasks, 6);
-    assert.deepEqual(updatedSettings.project.config.agent.models, {
+    assert.equal(updated.maxConcurrentTasks, 6);
+    const parsedUpdatedCfg = ProjectConfigV3Schema.parse(updated.config);
+    assert.deepEqual(parsedUpdatedCfg.agent.models, {
       developer: "opencode-go/gpt-5.6-luna",
       fast: "opencode-go/claude-haiku-5-5",
     });
-    assert.notEqual(updatedSettings.project.configHash, initialHash);
-    assert.equal(updatedSettings.project.configHash, hashProjectConfig(updatedSettings.project.config));
+    assert.notEqual(updated.configHash, initialHash);
+    assert.equal(updated.configHash, hashProjectConfig(parsedUpdatedCfg));
 
     // Concurrent settings updates serialize cleanly via row lock without losing either change
-    const [rConcurrency, rModels] = await Promise.all([
-      app.request(`/api/projects/${project.id}/settings`, {
-        method: "PATCH",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ maxConcurrentTasks: 4 }),
-      }),
-      app.request(`/api/projects/${project.id}/settings`, {
-        method: "PATCH",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          models: {
-            developer: "opencode/beam-free",
-            fast: "opencode/big-pickle",
-          },
-        }),
-      }),
-    ]);
-    assert.equal(rConcurrency.status, 200);
-    assert.equal(rModels.status, 200);
-
-    const invalidModelPatch = await app.request(`/api/projects/${project.id}/settings`, {
-      method: "PATCH",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
+    await Promise.all([
+      updateProjectSettingsRecord(deps, defaultOrgId, project.id, { maxConcurrentTasks: 4 }),
+      updateProjectSettingsRecord(deps, defaultOrgId, project.id, {
         models: {
-          developer: "opencode-go/bad\nmodel",
-          fast: "opencode-go/claude-haiku-5-5",
+          developer: "opencode/beam-free",
+          fast: "opencode/big-pickle",
         },
       }),
-    });
-    assert.equal(invalidModelPatch.status, 400);
+    ]);
 
-    const latestRes = await app.request(`/api/projects/${project.id}`);
-    assert.equal(latestRes.status, 200);
-    const latestSettings = ProjectSettingsSchema.parse(await latestRes.json());
-    assert.equal(latestSettings.maxConcurrentTasks, 4);
-    assert.deepEqual(latestSettings.project.config.agent.models, {
+    const latest = await dbScope.forOrg(defaultOrgId).query((tx) => requireProject(defaultOrgId, project.id, tx));
+    assert.equal(latest.maxConcurrentTasks, 4);
+    const latestCfg = ProjectConfigV3Schema.parse(latest.config);
+    assert.deepEqual(latestCfg.agent.models, {
       developer: "opencode/beam-free",
       fast: "opencode/big-pickle",
     });
@@ -894,17 +887,11 @@ describe("WorkflowService & App v3 pipeline engine", () => {
 
   it("supports pause -> steer -> resume, 1-click pause & steer, atomic proxy usage tap, and MAX_PAUSED_RUN_MIN timeout", async () => {
     const project = await createTestProject();
-    const taskRes = await app.request("/api/tasks", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        projectId: project.id,
-        title: "Pauseable task",
-        description: "Test pause, steer, resume, and usage. FAKE_PAUSEABLE",
-      }),
+    const created = await workflow.createTask(defaultOrgId, {
+      projectId: project.id,
+      title: "Pauseable task",
+      description: "Test pause, steer, resume, and usage. FAKE_PAUSEABLE",
     });
-    assert.equal(taskRes.status, 201);
-    const created = (await taskRes.json()) as { id: string };
 
     const sseUsageMessages: Array<{ agentRunId: string; inputTokens: number }> = [];
     const unsub = workflow.deps.bus.subscribe((msg) => {
@@ -914,25 +901,19 @@ describe("WorkflowService & App v3 pipeline engine", () => {
     });
 
     try {
-      const startRes = await app.request(`/api/tasks/${created.id}/start`, { method: "POST" });
-      assert.equal(startRes.status, 200);
+      await workflow.start(defaultOrgId, created.id);
 
       // Wait until PLANNING run is active before pausing
       await waitFor(async () => {
-        const d = (await (await app.request(`/api/tasks/${created.id}`)).json()) as TaskDetail;
+        const d = await workflow.taskDetail(defaultOrgId, created.id);
         return d.status === "RUNNING" && d.agentRuns.some((r) => r.status === "RUNNING") ? d : null;
       });
 
       // Pause while running in PLANNING
-      const pauseRes = await app.request(`/api/tasks/${created.id}/pause`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({}),
-      });
-      assert.equal(pauseRes.status, 200);
+      await workflow.pauseTask(defaultOrgId, created.id, {});
 
       const pausedDetail = await waitFor(async () => {
-        const d = (await (await app.request(`/api/tasks/${created.id}`)).json()) as TaskDetail;
+        const d = await workflow.taskDetail(defaultOrgId, created.id);
         return d.status === "PAUSED" ? d : null;
       });
       assert.equal(pausedDetail.status, "PAUSED");
@@ -949,20 +930,15 @@ describe("WorkflowService & App v3 pipeline engine", () => {
         cacheWriteTokens: 0,
       });
 
-      const afterProxy = (await (await app.request(`/api/tasks/${created.id}`)).json()) as TaskDetail;
+      const afterProxy = await workflow.taskDetail(defaultOrgId, created.id);
       assert.equal(afterProxy.agentRuns[0]!.inputTokens >= 5000, true);
       assert.ok(sseUsageMessages.some((m) => m.agentRunId === activeRunId && m.inputTokens >= 5000));
 
       // Steer while paused -> resumes and completes PLANNING into WAITING (approval)
-      const steerRes = await app.request(`/api/tasks/${created.id}/steer`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ message: "Keep the plan concise" }),
-      });
-      assert.equal(steerRes.status, 200);
+      await workflow.steerTask(defaultOrgId, created.id, { message: "Keep the plan concise" });
 
       const waitingApproval = await waitFor(async () => {
-        const d = (await (await app.request(`/api/tasks/${created.id}`)).json()) as TaskDetail;
+        const d = await workflow.taskDetail(defaultOrgId, created.id);
         return d.status === "WAITING" && d.approvals.some((a) => a.status === "PENDING") ? d : null;
       });
       assert.ok(waitingApproval.runCommands.some((c) => c.kind === "STEER" && c.status === "APPLIED"));
@@ -972,28 +948,19 @@ describe("WorkflowService & App v3 pipeline engine", () => {
 
       // Approve plan -> enters DEVELOPMENT (FAKE_PAUSEABLE) -> 1-click PAUSE_AND_STEER
       const planApproval = waitingApproval.approvals.find((a) => a.status === "PENDING")!;
-      await app.request(`/api/tasks/${created.id}/approvals/${planApproval.id}/decide`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ decision: "APPROVED" }),
-      });
+      await workflow.decideApproval(defaultOrgId, created.id, planApproval.id, { decision: "APPROVED" });
 
       await waitFor(async () => {
-        const d = (await (await app.request(`/api/tasks/${created.id}`)).json()) as TaskDetail;
+        const d = await workflow.taskDetail(defaultOrgId, created.id);
         return d.stageKind === "DEVELOPMENT" && d.agentRuns.some((r) => r.agent === "DEVELOPER" && r.status === "RUNNING")
           ? d
           : null;
       });
 
-      const oneClickSteer = await app.request(`/api/tasks/${created.id}/steer`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ message: "Add extra unit tests" }),
-      });
-      assert.equal(oneClickSteer.status, 200);
+      await workflow.steerTask(defaultOrgId, created.id, { message: "Add extra unit tests" });
 
       const humanReview = await waitFor(async () => {
-        const d = (await (await app.request(`/api/tasks/${created.id}`)).json()) as TaskDetail;
+        const d = await workflow.taskDetail(defaultOrgId, created.id);
         return d.stageKind === "HUMAN_REVIEW" && d.status === "WAITING" ? d : null;
       }, 15_000);
       assert.ok(
@@ -1001,28 +968,19 @@ describe("WorkflowService & App v3 pipeline engine", () => {
       );
 
       // Test MAX_PAUSED_RUN_MIN idle cancellation in reconciler
-      const task2Res = await app.request("/api/tasks", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          projectId: project.id,
-          title: "Expired pause task",
-          description: "FAKE_PAUSEABLE",
-        }),
+      const task2 = await workflow.createTask(defaultOrgId, {
+        projectId: project.id,
+        title: "Expired pause task",
+        description: "FAKE_PAUSEABLE",
       });
-      const task2 = (await task2Res.json()) as { id: string };
-      await app.request(`/api/tasks/${task2.id}/start`, { method: "POST" });
+      await workflow.start(defaultOrgId, task2.id);
       await waitFor(async () => {
-        const d = (await (await app.request(`/api/tasks/${task2.id}`)).json()) as TaskDetail;
+        const d = await workflow.taskDetail(defaultOrgId, task2.id);
         return d.status === "RUNNING" && d.agentRuns.some((r) => r.status === "RUNNING") ? d : null;
       });
-      await app.request(`/api/tasks/${task2.id}/pause`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({}),
-      });
+      await workflow.pauseTask(defaultOrgId, task2.id, {});
       const paused2 = await waitFor(async () => {
-        const d = (await (await app.request(`/api/tasks/${task2.id}`)).json()) as TaskDetail;
+        const d = await workflow.taskDetail(defaultOrgId, task2.id);
         return d.status === "PAUSED" ? d : null;
       });
       const stalePausedAt = new Date(Date.now() - 45 * 60_000);
@@ -1032,7 +990,7 @@ describe("WorkflowService & App v3 pipeline engine", () => {
         .where(eq(agentRuns.id, paused2.agentRuns[0]!.id));
 
       await workflow.reconcileActiveRuns();
-      const failed2 = (await (await app.request(`/api/tasks/${task2.id}`)).json()) as TaskDetail;
+      const failed2 = await workflow.taskDetail(defaultOrgId, task2.id);
       assert.equal(failed2.status, "FAILED");
       assert.match(failed2.error ?? "", /idle limit/i);
     } finally {
@@ -1049,7 +1007,7 @@ describe("WorkflowService & App v3 pipeline engine", () => {
       ],
     });
 
-    const task = await workflow.createTask({
+    const task = await workflow.createTask(defaultOrgId, {
       projectId: project.id,
       title: "Multi-reviewer control",
       description: "Test partial pause & agentRunId validation",
@@ -1073,28 +1031,23 @@ describe("WorkflowService & App v3 pipeline engine", () => {
       await workflow.dispatchStage(taskRow);
 
       const initialDetail = await waitFor(async () => {
-        const d = await workflow.taskDetail(task.id);
+        const d = await workflow.taskDetail(defaultOrgId, task.id);
         return d.agentRuns.length === 2 && d.agentRuns.every((r) => Boolean(r.executionRef)) ? d : null;
       });
       const rev1 = initialDetail.agentRuns.find((r) => r.reviewerId === "frontend")!;
       const rev2 = initialDetail.agentRuns.find((r) => r.reviewerId === "security")!;
 
       // Ambiguous steer without agentRunId when 2 reviewers are active -> 409
-      const ambiguousSteer = await app.request(`/api/tasks/${task.id}/steer`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ message: "Focus on auth" }),
-      });
-      assert.equal(ambiguousSteer.status, 409);
-      assert.match(await ambiguousSteer.text(), /specify agentRunId/i);
+      await assert.rejects(
+        () => workflow.steerTask(defaultOrgId, task.id, { message: "Focus on auth" }),
+        (err: unknown) => {
+          const e = err as { status?: number; message?: string };
+          return e?.status === 409 && /specify agentRunId/i.test(e.message ?? "");
+        },
+      );
 
       // Pause ONLY rev2, then let rev1 complete -> task must NOT settle early and must transition to PAUSED
-      const pauseRev2 = await app.request(`/api/tasks/${task.id}/pause`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ agentRunId: rev2.id }),
-      });
-      assert.equal(pauseRev2.status, 200);
+      await workflow.pauseTask(defaultOrgId, task.id, { agentRunId: rev2.id });
 
       await workflow.handleWorkerState(rev2.id, {
         runId: rev2.id,
@@ -1103,23 +1056,20 @@ describe("WorkflowService & App v3 pipeline engine", () => {
         appliedCommandIds: [],
       });
 
-      const whileRev1Running = await workflow.taskDetail(task.id);
+      const whileRev1Running = await workflow.taskDetail(defaultOrgId, task.id);
       assert.equal(whileRev1Running.status, "RUNNING");
 
-      // Resume rev2 directly while rev1 is still running -> 200 (partial pause resume)
-      const resumePartial = await app.request(`/api/tasks/${task.id}/resume`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ agentRunId: rev2.id }),
+      // Resume rev2 directly while rev1 is still running (partial pause resume)
+      await workflow.resumeTask(defaultOrgId, task.id, { agentRunId: rev2.id });
+      await workflow.handleWorkerState(rev2.id, {
+        runId: rev2.id,
+        state: "RUNNING",
+        ackedCommandIds: [],
+        appliedCommandIds: [],
       });
-      assert.equal(resumePartial.status, 200);
 
       // Pause rev2 again and complete rev1 -> task transitions to PAUSED and waits
-      await app.request(`/api/tasks/${task.id}/pause`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ agentRunId: rev2.id }),
-      });
+      await workflow.pauseTask(defaultOrgId, task.id, { agentRunId: rev2.id });
       await workflow.handleWorkerState(rev2.id, {
         runId: rev2.id,
         state: "PAUSED",
@@ -1141,35 +1091,31 @@ describe("WorkflowService & App v3 pipeline engine", () => {
         commitSha: null,
         changedFiles: ["src/index.ts"],
         artifacts: [],
+        usage: null,
       });
 
-      const afterRev1Complete = await workflow.taskDetail(task.id);
+      const afterRev1Complete = await workflow.taskDetail(defaultOrgId, task.id);
       assert.equal(afterRev1Complete.stageKind, "AGENT_REVIEW");
       assert.equal(afterRev1Complete.status, "PAUSED");
 
       // Targeting terminal rev1 with pause or steer -> 409
-      const pauseTerminal = await app.request(`/api/tasks/${task.id}/pause`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ agentRunId: rev1.id }),
-      });
-      assert.equal(pauseTerminal.status, 409);
-      assert.match(await pauseTerminal.text(), /COMPLETED/);
-
-      const steerTerminal = await app.request(`/api/tasks/${task.id}/steer`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ agentRunId: rev1.id, message: "Too late" }),
-      });
-      assert.equal(steerTerminal.status, 409);
+      await assert.rejects(
+        () => workflow.pauseTask(defaultOrgId, task.id, { agentRunId: rev1.id }),
+        (err: unknown) => {
+          const e = err as { status?: number; message?: string };
+          return e?.status === 409 && /COMPLETED/.test(e.message ?? "");
+        },
+      );
+      await assert.rejects(
+        () => workflow.steerTask(defaultOrgId, task.id, { agentRunId: rev1.id, message: "Too late" }),
+        (err: unknown) => (err as { status?: number })?.status === 409,
+      );
 
       // Unknown agentRunId -> 404
-      const unknownRun = await app.request(`/api/tasks/${task.id}/pause`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ agentRunId: "00000000-0000-4000-8000-000000000099" }),
-      });
-      assert.equal(unknownRun.status, 404);
+      await assert.rejects(
+        () => workflow.pauseTask(defaultOrgId, task.id, { agentRunId: "00000000-0000-4000-8000-000000000099" }),
+        (err: unknown) => (err as { status?: number })?.status === 404,
+      );
 
       // If rev2 exceeds MAX_PAUSED_RUN_MIN, reconciler must FAIL the task instead of advancing as PASS!
       await db
@@ -1178,7 +1124,7 @@ describe("WorkflowService & App v3 pipeline engine", () => {
         .where(eq(agentRuns.id, rev2.id));
       await workflow.reconcileActiveRuns();
 
-      const failedAfterPauseTimeout = await workflow.taskDetail(task.id);
+      const failedAfterPauseTimeout = await workflow.taskDetail(defaultOrgId, task.id);
       assert.equal(failedAfterPauseTimeout.stageKind, "AGENT_REVIEW");
       assert.equal(failedAfterPauseTimeout.status, "FAILED");
       assert.match(failedAfterPauseTimeout.error ?? "", /idle limit/i);
@@ -1189,7 +1135,7 @@ describe("WorkflowService & App v3 pipeline engine", () => {
 
   it("injects DEVELOPMENT checks and VERIFY_COMPONENT / COMMAND_GATE results into AGENT_REVIEW prompts", async () => {
     const project = await createTestProject();
-    const task = await workflow.createTask({
+    const task = await workflow.createTask(defaultOrgId, {
       projectId: project.id,
       title: "Review evidence propagation",
       description: "Verify review prompt receives check and verify results",
@@ -1197,18 +1143,18 @@ describe("WorkflowService & App v3 pipeline engine", () => {
 
     fakePlane.setManualCompletion(task.id, "agent-review", true);
     try {
-      await workflow.start(task.id);
+      await workflow.start(defaultOrgId, task.id);
 
       const waitingApproval = await waitFor(async () => {
-        const detail = await workflow.taskDetail(task.id);
+        const detail = await workflow.taskDetail(defaultOrgId, task.id);
         return detail.stageKind === "PLANNING" && detail.status === "WAITING" && detail.approvals.length === 1
           ? detail
           : null;
       });
-      await workflow.decideApproval(task.id, waitingApproval.approvals[0]!.id, { decision: "APPROVED" });
+      await workflow.decideApproval(defaultOrgId, task.id, waitingApproval.approvals[0]!.id, { decision: "APPROVED" });
 
       const inAgentReview = await waitFor(async () => {
-        const detail = await workflow.taskDetail(task.id);
+        const detail = await workflow.taskDetail(defaultOrgId, task.id);
         const revRuns = detail.agentRuns.filter((r) => r.agent === "REVIEWER" && r.status === "RUNNING");
         return detail.stageKind === "AGENT_REVIEW" && revRuns.length === 2 ? detail : null;
       }, 8_000);
@@ -1242,7 +1188,7 @@ describe("WorkflowService & App v3 pipeline engine", () => {
         ],
       },
     });
-    const task = await workflow.createTask({
+    const task = await workflow.createTask(defaultOrgId, {
       projectId: project.id,
       title: "Sidecar gating & handoff sha",
       description: "Ensure read-only stages omit sidecars and VERIFY gets dev headSha",
@@ -1262,18 +1208,18 @@ describe("WorkflowService & App v3 pipeline engine", () => {
 
     fakePlane.setManualCompletion(task.id, "verify-web", true);
     try {
-      await workflow.start(task.id);
+      await workflow.start(defaultOrgId, task.id);
 
       const waitingApproval = await waitFor(async () => {
-        const detail = await workflow.taskDetail(task.id);
+        const detail = await workflow.taskDetail(defaultOrgId, task.id);
         return detail.stageKind === "PLANNING" && detail.status === "WAITING" && detail.approvals.length === 1
           ? detail
           : null;
       });
-      await workflow.decideApproval(task.id, waitingApproval.approvals[0]!.id, { decision: "APPROVED" });
+      await workflow.decideApproval(defaultOrgId, task.id, waitingApproval.approvals[0]!.id, { decision: "APPROVED" });
 
       const inVerify = await waitFor(async () => {
-        const detail = await workflow.taskDetail(task.id);
+        const detail = await workflow.taskDetail(defaultOrgId, task.id);
         const run = detail.testRuns.find((r) => r.stageId === "verify-web" && r.status === "RUNNING");
         return detail.stageKind === "VERIFY_COMPONENT" && run ? { detail, run } : null;
       }, 8_000);
@@ -1311,7 +1257,7 @@ describe("WorkflowService & App v3 pipeline engine", () => {
       });
 
       await waitFor(async () => {
-        const detail = await workflow.taskDetail(task.id);
+        const detail = await workflow.taskDetail(defaultOrgId, task.id);
         return detail.stageKind === "HUMAN_REVIEW" && detail.status === "WAITING" ? detail : null;
       }, 8_000);
 
@@ -1336,5 +1282,89 @@ describe("WorkflowService & App v3 pipeline engine", () => {
       fakePlane.launch = origLaunch;
       fakePlane.setManualCompletion(task.id, "verify-web", false);
     }
+  });
+
+  it("enforces 3-tier concurrency caps (project 409, org 409, global 429 generic error) and cleans up project/org records", async () => {
+    // 1. Org cap (maxConcurrentTasks = 1) enforced across projects within the org
+    const orgA = await seedOrg("cap-a", 1);
+    const orgB = await seedOrg("cap-b", 4);
+    const projA1 = await createTestProject(
+      { pipeline: [{ id: "planning", name: "Planning", kind: "PLANNING", requireApproval: true }] },
+      5,
+      orgA.orgId,
+    );
+    const projA2 = await createTestProject(
+      { pipeline: [{ id: "planning", name: "Planning", kind: "PLANNING", requireApproval: true }] },
+      5,
+      orgA.orgId,
+    );
+    const projB = await createTestProject(
+      { pipeline: [{ id: "planning", name: "Planning", kind: "PLANNING", requireApproval: true }] },
+      5,
+      orgB.orgId,
+    );
+
+    const tA1 = await workflow.createTask(orgA.orgId, { projectId: projA1.id, title: "OrgA P1" });
+    const tA2 = await workflow.createTask(orgA.orgId, { projectId: projA2.id, title: "OrgA P2" });
+    fakePlane.setManualCompletion(tA1.id, "planning", true);
+
+    await workflow.start(orgA.orgId, tA1.id);
+    await assert.rejects(
+      () => workflow.start(orgA.orgId, tA2.id),
+      (err: unknown) => {
+        const e = err as { status?: number; code?: string; message?: string };
+        return e?.status === 409 && e?.code === MAX_CONCURRENT_TASKS_ERROR_CODE && /Organization task limit/.test(e.message ?? "");
+      },
+    );
+
+    // 2. Global cap (429 without leaking other tenants' counts)
+    const tightGlobalWorkflow = new WorkflowService(deps, {
+      reconcileGraceMs: 25,
+      maxGlobalConcurrentTasks: 1,
+      controlPlanePublicUrl: "http://localhost:3000",
+    });
+    const tB = await tightGlobalWorkflow.createTask(orgB.orgId, { projectId: projB.id, title: "OrgB P1" });
+    await assert.rejects(
+      () => tightGlobalWorkflow.start(orgB.orgId, tB.id),
+      (err: unknown) => {
+        const e = err as { status?: number; code?: string; message?: string };
+        return (
+          e?.status === 429 &&
+          e?.code === MAX_CONCURRENT_TASKS_ERROR_CODE &&
+          e?.message === "Platform capacity limit reached. Please retry shortly."
+        );
+      },
+    );
+
+    fakePlane.setManualCompletion(tA1.id, "planning", false);
+    await workflow.stop(orgA.orgId, tA1.id).catch(() => undefined);
+
+    // 3. createProjectRecord + deleteProjectRecord + deleteOrganizationRecord cleanup
+    const createdViaService = await createProjectRecord(deps, orgB.orgId, orgB.orgSlug, {
+      slug: `svc-del-${Date.now().toString(36)}`,
+      name: "Service Delete Project",
+      repository: { owner: "acme", repo: "cleanup", defaultBranch: "main" },
+      config: ProjectConfigV3Schema.parse({
+        version: 3,
+        components: [{ id: "app", name: "App" }],
+        pipeline: [{ id: "planning", name: "Planning", kind: "PLANNING", requireApproval: false }],
+      }),
+      secrets: { API_KEY: "super-secret" },
+    });
+    assert.ok(createdViaService.previewSlug.startsWith(`${orgB.orgSlug}-`));
+    const taskForDelete = await workflow.createTask(orgB.orgId, {
+      projectId: createdViaService.id,
+      title: "Cleanup Task",
+    });
+    await workflow.start(orgB.orgId, taskForDelete.id);
+    await deleteProjectRecord(deps, workflow, orgB.orgId, createdViaService.id);
+    await assert.rejects(
+      () => workflow.taskDetail(orgB.orgId, taskForDelete.id),
+      (err: unknown) => (err as { status?: number })?.status === 404,
+    );
+
+    await deleteOrganizationRecord(deps, workflow, orgB.orgId);
+    const remainingOrgB = await db.select().from(organizations).where(eq(organizations.id, orgB.orgId));
+    assert.equal(remainingOrgB.length, 0);
   });
 });

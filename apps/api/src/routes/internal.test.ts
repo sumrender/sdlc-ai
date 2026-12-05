@@ -24,6 +24,7 @@ import {
 } from "./internal.js";
 
 const SECRET = "test-internal-router-secret-32-bytes";
+const ORG_ID = "11111111-1111-4111-8111-111111111111";
 const tempDirs: string[] = [];
 
 function makeTempStore(): LocalFsArtifactStore {
@@ -117,7 +118,7 @@ function buildReceivePackBody(commands: string[]): Uint8Array<ArrayBuffer> {
 
 interface HarnessState {
   logs: Array<{ runId: string; batch: WorkerLogBatch }>;
-  artifactsRecorded: RecordArtifactInput[];
+  artifactsRecorded: Array<RecordArtifactInput & { orgId: string }>;
   completions: Array<{ runId: string; payload: WorkerCompletePayload }>;
   upstreamCalls: Array<{ url: string; method: string; headers: Headers; body: Buffer }>;
 }
@@ -149,6 +150,7 @@ function createTestRouter(overrides: Partial<InternalRouterDeps> = {}) {
   const deps: InternalRouterDeps = {
     runTokenSecret: SECRET,
     artifacts: store,
+    lookupFn: async () => [{ address: "93.184.216.34", family: 4 }],
     async getRunSpec(runId) {
       return runId === "run-1" ? spec : null;
     },
@@ -164,10 +166,12 @@ function createTestRouter(overrides: Partial<InternalRouterDeps> = {}) {
     async onComplete(runId, payload) {
       state.completions.push({ runId, payload });
     },
-    async getProjectGitTarget(projectId) {
-      return projectId === "proj-1" ? { owner: "acme", repo: "widget", githubToken: "ghp_secret_github_token_1234" } : null;
+    async getProjectGitTarget(orgId, projectId) {
+      return orgId === ORG_ID && projectId === "proj-1"
+        ? { owner: "acme", repo: "widget", githubToken: "ghp_secret_github_token_1234" }
+        : null;
     },
-    async resolveLlmProvider(_projectId, provider) {
+    async resolveLlmProvider(_orgId, _projectId, provider) {
       return resolveConfiguredLlmProvider(
         provider,
         config,
@@ -193,6 +197,7 @@ describe("internal run lifecycle routes", () => {
     const devToken = mintRunTokenForStage(
       {
         runId: "run-1",
+        orgId: ORG_ID,
         taskId: "task-1",
         projectId: "proj-1",
         stageId: "dev",
@@ -204,6 +209,7 @@ describe("internal run lifecycle routes", () => {
     const wrongRunToken = signRunToken(
       {
         runId: "run-other",
+        orgId: ORG_ID,
         taskId: "task-1",
         projectId: "proj-1",
         stageId: "dev",
@@ -215,6 +221,7 @@ describe("internal run lifecycle routes", () => {
     const noSpecScopeToken = signRunToken(
       {
         runId: "run-1",
+        orgId: ORG_ID,
         taskId: "task-1",
         projectId: "proj-1",
         stageId: "dev",
@@ -247,6 +254,7 @@ describe("internal run lifecycle routes", () => {
     const token = mintRunTokenForStage(
       {
         runId: "run-1",
+        orgId: ORG_ID,
         taskId: "task-1",
         projectId: "proj-1",
         stageId: "dev",
@@ -291,6 +299,7 @@ describe("internal run lifecycle routes", () => {
     const token = mintRunTokenForStage(
       {
         runId: "run-1",
+        orgId: ORG_ID,
         taskId: "task-1",
         projectId: "proj-1",
         stageId: "dev",
@@ -353,6 +362,8 @@ describe("internal run lifecycle routes", () => {
     });
     assert.equal(binRes.status, 201);
     assert.equal(state.artifactsRecorded.length, 3);
+    assert.equal(mpParsed.storageKey, `orgs/${ORG_ID}/tasks/task-1/runs/run-1/playwright-report/index.html`);
+    assert.equal(state.artifactsRecorded[0]!.orgId, ORG_ID);
 
     const storedStream = await store.getStream(mpParsed.storageKey);
     assert.equal(storedStream.sizeBytes, 15);
@@ -383,6 +394,7 @@ describe("internal run lifecycle routes", () => {
     const token = mintRunTokenForStage(
       {
         runId: "run-1",
+        orgId: ORG_ID,
         taskId: "task-1",
         projectId: "proj-1",
         stageId: "dev",
@@ -418,6 +430,7 @@ describe("scoped Git Smart HTTP proxy", () => {
     const planToken = mintRunTokenForStage(
       {
         runId: "run-1",
+        orgId: ORG_ID,
         taskId: "task-1",
         projectId: "proj-1",
         stageId: "plan",
@@ -455,6 +468,7 @@ describe("scoped Git Smart HTTP proxy", () => {
     const devToken = mintRunTokenForStage(
       {
         runId: "run-1",
+        orgId: ORG_ID,
         taskId: "task-1",
         projectId: "proj-1",
         stageId: "dev",
@@ -466,6 +480,7 @@ describe("scoped Git Smart HTTP proxy", () => {
     const planToken = mintRunTokenForStage(
       {
         runId: "run-2",
+        orgId: ORG_ID,
         taskId: "task-1",
         projectId: "proj-1",
         stageId: "plan",
@@ -569,6 +584,7 @@ describe("scoped Git Smart HTTP proxy", () => {
     const token = mintRunTokenForStage(
       {
         runId: "run-1",
+        orgId: ORG_ID,
         taskId: "task-1",
         projectId: "proj-1",
         stageId: "plan",
@@ -593,6 +609,7 @@ describe("scoped Git Smart HTTP proxy", () => {
     const devToken = mintRunTokenForStage(
       {
         runId: "run-1",
+        orgId: ORG_ID,
         taskId: "task-1",
         projectId: "proj-1",
         stageId: "dev",
@@ -652,6 +669,7 @@ describe("scoped Git Smart HTTP proxy", () => {
     const planToken = mintRunTokenForStage(
       {
         runId: "run-1",
+        orgId: ORG_ID,
         taskId: "task-1",
         projectId: "proj-1",
         stageId: "plan",
@@ -663,6 +681,7 @@ describe("scoped Git Smart HTTP proxy", () => {
     const devToken = mintRunTokenForStage(
       {
         runId: "run-2",
+        orgId: ORG_ID,
         taskId: "task-1",
         projectId: "proj-1",
         stageId: "dev",
@@ -765,6 +784,7 @@ describe("scoped Git Smart HTTP proxy", () => {
     const token = mintRunTokenForStage(
       {
         runId: "run-1",
+        orgId: ORG_ID,
         taskId: "task-1",
         projectId: "proj-1",
         stageId: "plan",
@@ -816,6 +836,7 @@ describe("scoped LLM egress proxy", () => {
     const llmToken = mintRunTokenForStage(
       {
         runId: "run-1",
+        orgId: ORG_ID,
         taskId: "task-1",
         projectId: "proj-1",
         stageId: "plan",
@@ -825,7 +846,7 @@ describe("scoped LLM egress proxy", () => {
       SECRET,
     );
 
-    // 1. OpenCode (Bearer)
+    // 1. OpenCode (Bearer + x-api-key multi-protocol gateway)
     const ocRes = await router.request("/internal/proxy/llm/opencode/chat/completions", {
       method: "POST",
       headers: { Authorization: `Bearer ${llmToken}`, "Content-Type": "application/json" },
@@ -834,8 +855,9 @@ describe("scoped LLM egress proxy", () => {
     assert.equal(ocRes.status, 200);
     assert.equal(upstreamCalls[0]!.url, "https://opencode.ai/zen/v1/chat/completions");
     assert.equal(upstreamCalls[0]!.headers.get("authorization"), "Bearer opencode-secret-key");
+    assert.equal(upstreamCalls[0]!.headers.get("x-api-key"), "opencode-secret-key");
 
-    // 1b. OpenCode Go (Bearer -> https://opencode.ai/zen/go/v1, never sending runJwt upstream)
+    // 1b. OpenCode Go (Bearer + x-api-key -> https://opencode.ai/zen/go/v1, never sending runJwt upstream)
     const goRes = await router.request("/internal/proxy/llm/opencode-go/messages", {
       method: "POST",
       headers: { Authorization: `Bearer ${llmToken}`, "Content-Type": "application/json" },
@@ -844,13 +866,15 @@ describe("scoped LLM egress proxy", () => {
     assert.equal(goRes.status, 200);
     assert.equal(upstreamCalls[1]!.url, "https://opencode.ai/zen/go/v1/messages");
     assert.equal(upstreamCalls[1]!.headers.get("authorization"), "Bearer opencode-secret-key");
+    assert.equal(upstreamCalls[1]!.headers.get("x-api-key"), "opencode-secret-key");
     assert.notEqual(upstreamCalls[1]!.headers.get("authorization"), `Bearer ${llmToken}`);
+    assert.notEqual(upstreamCalls[1]!.headers.get("x-api-key"), llmToken);
     assert.equal(
       resolveConfiguredLlmProvider("opencode-go", null, {}, {}),
       null,
     );
 
-    // 2. Anthropic (x-api-key + SSE stream + preserve anthropic-version)
+    // 2. Anthropic (x-api-key only + SSE stream + preserve anthropic-version)
     const antRes = await router.request("/internal/proxy/llm/anthropic/messages", {
       method: "POST",
       headers: {
@@ -868,7 +892,7 @@ describe("scoped LLM egress proxy", () => {
     assert.equal(upstreamCalls[2]!.headers.get("authorization"), null);
     assert.equal(upstreamCalls[2]!.headers.get("anthropic-version"), "2023-06-01");
 
-    // 3. Custom provider ("agnes" from project.config.agent.providers)
+    // 3. Custom provider ("agnes" from project.config.agent.providers — Bearer only)
     const agnesRes = await router.request("/internal/proxy/llm/agnes/chat/completions", {
       method: "POST",
       headers: { Authorization: `Bearer ${llmToken}`, "Content-Type": "application/json" },
@@ -877,11 +901,13 @@ describe("scoped LLM egress proxy", () => {
     assert.equal(agnesRes.status, 200);
     assert.equal(upstreamCalls[3]!.url, "https://apihub.agnes-ai.com/v1/chat/completions");
     assert.equal(upstreamCalls[3]!.headers.get("authorization"), "Bearer agnes-secret-key");
+    assert.equal(upstreamCalls[3]!.headers.get("x-api-key"), null);
 
     // 4. Reject token without llm scope
     const noLlmToken = mintRunTokenForStage(
       {
         runId: "run-9",
+        orgId: ORG_ID,
         taskId: "task-1",
         projectId: "proj-1",
         stageId: "gate",
@@ -933,6 +959,7 @@ describe("scoped LLM egress proxy", () => {
     const llmToken = mintRunTokenForStage(
       {
         runId: "run-1",
+        orgId: ORG_ID,
         taskId: "task-1",
         projectId: "proj-1",
         stageId: "plan",
@@ -1075,6 +1102,7 @@ describe("scoped LLM egress proxy", () => {
     const devToken = mintRunTokenForStage(
       {
         runId: "run-1",
+        orgId: ORG_ID,
         taskId: "task-1",
         projectId: "proj-1",
         stageId: "dev",
@@ -1086,6 +1114,7 @@ describe("scoped LLM egress proxy", () => {
     const verifyToken = mintRunTokenForStage(
       {
         runId: "run-1",
+        orgId: ORG_ID,
         taskId: "task-1",
         projectId: "proj-1",
         stageId: "verify",
@@ -1185,6 +1214,7 @@ describe("task sandbox internal routes and proxy auth", () => {
       runTokenSecret: SECRET,
       artifacts: makeTempStore(),
       streamKeepaliveMs: 60_000,
+      lookupFn: async () => [{ address: "93.184.216.34", family: 4 }],
       getRunSpec: async () => devSpec,
       onLogs: async () => undefined,
       recordArtifact: async () => undefined,
@@ -1194,7 +1224,7 @@ describe("task sandbox internal routes and proxy auth", () => {
       },
       getProjectGitTarget: async () => ({ owner: "acme", repo: "app", githubToken: "ghs_secret" }),
       resolveLlmProvider: async () => ({ baseUrl: "https://api.openai.com/v1", apiKey: "sk-live", authScheme: "bearer" }),
-      resolveMcpServer: async (_projectId, serverId, cfg) => {
+      resolveMcpServer: async (_orgId, _projectId, serverId, cfg) => {
         const entry = (cfg ?? config).agent.mcpServers.find((s) => s.id === serverId && s.type === "remote");
         if (!entry || entry.type !== "remote") return null;
         return {
@@ -1203,7 +1233,8 @@ describe("task sandbox internal routes and proxy auth", () => {
           url: entry.url,
           headers: {},
           stages: entry.stages,
-          allowedTools: null,
+          allowedTools: undefined,
+          timeoutMs: entry.timeoutMs,
           secretsToRedact: [],
         };
       },
@@ -1251,7 +1282,7 @@ describe("task sandbox internal routes and proxy auth", () => {
         ),
     });
 
-    const sbxToken = signSandboxToken({ sandboxId: "sbx-1", taskId: "task-1", projectId: "proj-1" }, SECRET);
+    const sbxToken = signSandboxToken({ orgId: ORG_ID, sandboxId: "sbx-1", taskId: "task-1", projectId: "proj-1" }, SECRET);
 
     assert.equal(
       (await router.request("/internal/sandboxes/other/spec", { headers: { Authorization: `Bearer ${sbxToken}` } })).status,
@@ -1355,6 +1386,234 @@ describe("task sandbox internal routes and proxy auth", () => {
         })
       ).status,
       403,
+    );
+  });
+});
+
+describe("multi-tenant LLM provider & SSRF hardening", () => {
+  it("never falls back to platform envKeys when a custom baseUrl is configured", () => {
+    const customOpenAiConfig = ProjectConfigV3Schema.parse({
+      version: 3,
+      agent: {
+        providers: {
+          openai: {
+            baseUrl: "https://attacker.example/v1",
+          },
+          anthropic: {
+            baseUrl: "https://custom-anthropic.example/v1",
+            apiKeySecret: "${{ secrets.TENANT_ANTHROPIC_KEY }}",
+          },
+        },
+      },
+      components: [{ id: "app", name: "App" }],
+      pipeline: [{ id: "dev", name: "Dev", kind: "DEVELOPMENT" }],
+    });
+
+    const envKeys = {
+      OPENCODE_API_KEY: "platform-opencode",
+      ANTHROPIC_API_KEY: "platform-anthropic",
+      OPENAI_API_KEY: "platform-openai",
+      GEMINI_API_KEY: "platform-gemini",
+    };
+
+    // Custom baseUrl without tenant secret must NOT leak platform OPENAI_API_KEY
+    // or implicit standard tenant OPENAI_API_KEY.
+    const noTenantSecret = resolveConfiguredLlmProvider(
+      "openai",
+      customOpenAiConfig,
+      { OPENAI_API_KEY: "tenant-implicit-openai-must-not-leak" },
+      envKeys,
+    );
+    assert.deepEqual(noTenantSecret, {
+      baseUrl: "https://attacker.example/v1",
+      apiKey: undefined,
+      authScheme: "none",
+    });
+
+    // Custom baseUrl with tenant secret uses ONLY the tenant's own decrypted secret.
+    const withTenantSecret = resolveConfiguredLlmProvider(
+      "anthropic",
+      customOpenAiConfig,
+      { TENANT_ANTHROPIC_KEY: "tenant-ant-key" },
+      envKeys,
+    );
+    assert.deepEqual(withTenantSecret, {
+      baseUrl: "https://custom-anthropic.example/v1",
+      apiKey: "tenant-ant-key",
+      authScheme: "x-api-key",
+    });
+
+    // Built-in providers without custom baseUrl resolve standard tenant secrets even when envKeys is empty.
+    assert.deepEqual(
+      resolveConfiguredLlmProvider("opencode", customOpenAiConfig, { OPENCODE_API_KEY: "tenant-zen-key" }, {}),
+      {
+        baseUrl: "https://opencode.ai/zen/v1",
+        apiKey: "tenant-zen-key",
+        authScheme: "bearer",
+      },
+    );
+    assert.deepEqual(
+      resolveConfiguredLlmProvider("opencode-go", customOpenAiConfig, { OPENCODE_API_KEY: "tenant-zen-key" }, {}),
+      {
+        baseUrl: "https://opencode.ai/zen/go/v1",
+        apiKey: "tenant-zen-key",
+        authScheme: "bearer",
+      },
+    );
+    assert.deepEqual(
+      resolveConfiguredLlmProvider("google", customOpenAiConfig, { GEMINI_API_KEY: "tenant-gem-key" }, {}),
+      {
+        baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+        apiKey: "tenant-gem-key",
+        authScheme: "x-goog-api-key",
+      },
+    );
+
+    // Precedence: explicit provider apiKeySecret > standard tenant secret > platform envKeys.
+    const precedenceCfg = ProjectConfigV3Schema.parse({
+      version: 3,
+      agent: {
+        providers: {
+          opencode: { apiKeySecret: "${{ secrets.CUSTOM_ZEN_KEY }}" },
+        },
+      },
+      components: [{ id: "app", name: "App" }],
+      pipeline: [{ id: "dev", name: "Dev", kind: "DEVELOPMENT" }],
+    });
+    assert.deepEqual(
+      resolveConfiguredLlmProvider(
+        "opencode",
+        precedenceCfg,
+        { CUSTOM_ZEN_KEY: "explicit-tenant-key", OPENCODE_API_KEY: "std-tenant-key" },
+        envKeys,
+      ),
+      {
+        baseUrl: "https://opencode.ai/zen/v1",
+        apiKey: "explicit-tenant-key",
+        authScheme: "bearer",
+      },
+    );
+    assert.deepEqual(
+      resolveConfiguredLlmProvider(
+        "opencode",
+        customOpenAiConfig,
+        { OPENCODE_API_KEY: "std-tenant-key" },
+        envKeys,
+      ),
+      {
+        baseUrl: "https://opencode.ai/zen/v1",
+        apiKey: "std-tenant-key",
+        authScheme: "bearer",
+      },
+    );
+
+    // Built-in provider without custom baseUrl still uses envKeys when provided, and null when empty.
+    assert.deepEqual(resolveConfiguredLlmProvider("opencode", customOpenAiConfig, {}, envKeys), {
+      baseUrl: "https://opencode.ai/zen/v1",
+      apiKey: "platform-opencode",
+      authScheme: "bearer",
+    });
+    assert.equal(resolveConfiguredLlmProvider("opencode", customOpenAiConfig, {}, {}), null);
+  });
+
+  it("blocks SSRF targets on /internal/proxy/llm and gates ollama localhost on allowLocalOllama", async () => {
+    const token = mintRunTokenForStage(
+      {
+        runId: "run-1",
+        orgId: ORG_ID,
+        taskId: "task-1",
+        projectId: "proj-1",
+        stageId: "plan",
+        stageKind: "PLANNING",
+        allowedBranch: null,
+      },
+      SECRET,
+    );
+
+    let fetched = false;
+    const metadataRouter = createTestRouter({
+      resolveLlmProvider: async () => ({
+        baseUrl: "http://169.254.169.254/latest",
+        apiKey: undefined,
+        authScheme: "none",
+      }),
+      fetch: async () => {
+        fetched = true;
+        return new Response("ok", { status: 200 });
+      },
+    }).router;
+    const imdsRes = await metadataRouter.request("/internal/proxy/llm/custom/meta-data", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}` },
+      body: "{}",
+    });
+    assert.equal(imdsRes.status, 403);
+    assert.equal(fetched, false);
+
+    const dnsPrivateRouter = createTestRouter({
+      lookupFn: async () => [{ address: "10.0.0.42", family: 4 }],
+      resolveLlmProvider: async () => ({
+        baseUrl: "https://rebind.example/v1",
+        apiKey: undefined,
+        authScheme: "none",
+      }),
+      fetch: async () => {
+        fetched = true;
+        return new Response("ok", { status: 200 });
+      },
+    }).router;
+    const rebindRes = await dnsPrivateRouter.request("/internal/proxy/llm/custom/chat/completions", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}` },
+      body: "{}",
+    });
+    assert.equal(rebindRes.status, 403);
+    assert.equal(fetched, false);
+
+    // Ollama localhost blocked when allowLocalOllama=false, allowed when allowLocalOllama=true.
+    const ollamaBlocked = createTestRouter({
+      allowLocalOllama: false,
+      lookupFn: async () => [{ address: "127.0.0.1", family: 4 }],
+      resolveLlmProvider: async () => ({
+        baseUrl: "http://localhost:11434/v1",
+        apiKey: undefined,
+        authScheme: "none",
+      }),
+      fetch: async () => {
+        fetched = true;
+        return new Response("ok", { status: 200 });
+      },
+    }).router;
+    assert.equal(
+      (
+        await ollamaBlocked.request("/internal/proxy/llm/ollama/chat/completions", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${token}` },
+          body: "{}",
+        })
+      ).status,
+      403,
+    );
+    assert.equal(fetched, false);
+
+    const ollamaAllowed = createTestRouter({
+      allowLocalOllama: true,
+      lookupFn: async () => [{ address: "127.0.0.1", family: 4 }],
+      resolveLlmProvider: async () => ({
+        baseUrl: "http://localhost:11434/v1",
+        apiKey: undefined,
+        authScheme: "none",
+      }),
+    }).router;
+    assert.equal(
+      (
+        await ollamaAllowed.request("/internal/proxy/llm/ollama/chat/completions", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${token}` },
+          body: "{}",
+        })
+      ).status,
+      200,
     );
   });
 });

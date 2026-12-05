@@ -10,8 +10,11 @@ import {
   type SandboxCommand,
   type SandboxImageStatus,
 } from "@sdlc-ai/shared";
+import { defaultTenantVault } from "../crypto/vault.js";
 import { closeDb, db, runMigrations } from "../db/index.js";
-import { agentRuns, projects, taskSandboxes, tasks } from "../db/schema.js";
+import { agentRuns, organizations, projects, taskSandboxes, tasks } from "../db/schema.js";
+import { createDbScope } from "../db/tenant.js";
+import { env } from "../env.js";
 import { EventBus } from "../events/bus.js";
 import { ProjectRegistry } from "../integrations/project-registry.js";
 import type {
@@ -22,7 +25,12 @@ import type {
   PreviewEndpoint,
 } from "../ports.js";
 import { verifyRunToken, verifySandboxToken } from "./run-tokens.js";
-import { TaskSandboxManager, buildSandboxSidecarSecrets } from "./sandbox-manager.js";
+import {
+  TaskSandboxManager,
+  buildSandboxSidecarSecrets,
+  computeSandboxConfigHash,
+  mergeLiveAgentBootstrapConfig,
+} from "./sandbox-manager.js";
 
 class StubExecutionPlane implements ExecutionPlane {
   readonly kind = "local-docker" as const;
@@ -76,24 +84,37 @@ class StubExecutionPlane implements ExecutionPlane {
 }
 
 describe("TaskSandboxManager", () => {
-  const createdProjectIds: string[] = [];
+  const createdOrgIds: string[] = [];
   const secret = "sandbox-manager-test-secret";
+  const dbScope = createDbScope(db);
 
   before(async () => {
     await runMigrations();
   });
 
   after(async () => {
-    for (const id of createdProjectIds) {
-      await db.delete(projects).where(eq(projects.id, id)).catch(() => undefined);
+    for (const orgId of createdOrgIds) {
+      await db.delete(organizations).where(eq(organizations.id, orgId)).catch(() => undefined);
     }
     await closeDb();
   });
 
   async function seedProjectAndTask(opts?: { previewEnabled?: boolean }) {
+    const orgId = randomUUID();
     const projectId = randomUUID();
     const taskId = randomUUID();
+    const orgSlug = `sbx-org-${orgId.slice(0, 8)}`;
     const slug = `sbx-proj-${projectId.slice(0, 8)}`;
+    const dek = await defaultTenantVault.generateWrappedDek();
+
+    await db.insert(organizations).values({
+      id: orgId,
+      slug: orgSlug,
+      name: `Sandbox Org ${orgSlug}`,
+      encryptedDek: dek.encryptedDek,
+      dekVersion: dek.dekVersion,
+    });
+    createdOrgIds.push(orgId);
 
     const config = ProjectConfigV3Schema.parse({
       version: 3,
@@ -136,7 +157,9 @@ describe("TaskSandboxManager", () => {
       .insert(projects)
       .values({
         id: projectId,
+        orgId,
         slug,
+        previewSlug: `${slug}-pv`,
         name: "Sandbox Test",
         owner: "acme",
         repo: "app",
@@ -145,12 +168,12 @@ describe("TaskSandboxManager", () => {
         configHash: hashProjectConfig(config),
       })
       .returning();
-    createdProjectIds.push(projectId);
 
     const [task] = await db
       .insert(tasks)
       .values({
         id: taskId,
+        orgId,
         projectId,
         title: "Test task",
         description: "Test description",
@@ -165,15 +188,17 @@ describe("TaskSandboxManager", () => {
 
     const registry = new ProjectRegistry({
       fakes: true,
+      env,
+      dbScope,
       loadSecrets: async () => ({
         APP_SECRET: "should-not-be-in-bootstrap",
         PG_PASS: "pg-sidecar-secret",
         GITHUB_TOKEN: "gh-forbidden",
       }),
     });
-    const runtime = await registry.forProject(projectId);
+    const runtime = await registry.forProject(orgId, projectId);
 
-    return { project: project!, task: task!, config, runtime, registry };
+    return { orgId, project: project!, task: task!, config, runtime, registry };
   }
 
   it("buildSandboxSidecarSecrets includes only sidecar-referenced non-forbidden secrets", async () => {
@@ -188,16 +213,17 @@ describe("TaskSandboxManager", () => {
   });
 
   it("serializes concurrent ensureSandbox calls so parallel reviewers share one container", async (t) => {
-    const { project, task, runtime, config, registry } = await seedProjectAndTask({ previewEnabled: true });
+    const { orgId, task, runtime, config, registry } = await seedProjectAndTask({ previewEnabled: true });
     t.after(async () => {
-      await db.delete(projects).where(eq(projects.id, project.id)).catch(() => undefined);
+      await db.delete(organizations).where(eq(organizations.id, orgId)).catch(() => undefined);
     });
     const plane = new StubExecutionPlane();
     plane.launchDelayMs = 40;
     const bus = new EventBus();
+    bus.setDbScope(dbScope);
     const manager = new TaskSandboxManager(
       {
-        db,
+        dbScope,
         executionPlane: plane,
         bus,
         registry,
@@ -218,9 +244,11 @@ describe("TaskSandboxManager", () => {
     assert.equal(plane.launches.length, 1);
     assert.equal(s1.id, s2.id);
     assert.equal(s2.id, s3.id);
+    assert.equal(plane.launches[0]!.orgId, orgId);
     assert.equal(plane.launches[0]!.publishPort, PREVIEW_BRIDGE_PORT);
     assert.ok(plane.launches[0]!.sandbox);
     const sbxClaims = verifySandboxToken(plane.launches[0]!.sandbox!.sandboxToken, secret);
+    assert.equal(sbxClaims.orgId, orgId);
     assert.equal(sbxClaims.sandboxId, s1.id);
     assert.equal(sbxClaims.taskId, task.id);
 
@@ -231,15 +259,16 @@ describe("TaskSandboxManager", () => {
   });
 
   it("queues commands before stream attaches, flushes in order on attach, and handles config drift", async (t) => {
-    const { project, task, runtime, config, registry } = await seedProjectAndTask();
+    const { orgId, task, runtime, config, registry } = await seedProjectAndTask();
     t.after(async () => {
-      await db.delete(projects).where(eq(projects.id, project.id)).catch(() => undefined);
+      await db.delete(organizations).where(eq(organizations.id, orgId)).catch(() => undefined);
     });
     const plane = new StubExecutionPlane();
     const bus = new EventBus();
+    bus.setDbScope(dbScope);
     const manager = new TaskSandboxManager(
       {
-        db,
+        dbScope,
         executionPlane: plane,
         bus,
         registry,
@@ -297,15 +326,16 @@ describe("TaskSandboxManager", () => {
   });
 
   it("transitions ACTIVE -> IDLE on run completion and reaps idle sandboxes during reconcile", async (t) => {
-    const { project, task, runtime, config, registry } = await seedProjectAndTask();
+    const { orgId, task, runtime, config, registry } = await seedProjectAndTask();
     t.after(async () => {
-      await db.delete(projects).where(eq(projects.id, project.id)).catch(() => undefined);
+      await db.delete(organizations).where(eq(organizations.id, orgId)).catch(() => undefined);
     });
     const plane = new StubExecutionPlane();
     const bus = new EventBus();
+    bus.setDbScope(dbScope);
     const manager = new TaskSandboxManager(
       {
-        db,
+        dbScope,
         executionPlane: plane,
         bus,
         registry,
@@ -320,6 +350,7 @@ describe("TaskSandboxManager", () => {
     const runId = randomUUID();
     await db.insert(agentRuns).values({
       id: runId,
+      orgId,
       taskId: task.id,
       stageId: "development",
       stageVisit: 1,
@@ -345,15 +376,20 @@ describe("TaskSandboxManager", () => {
     const refreshed = await manager.refreshRunToken(sandbox.id, runId);
     assert.ok(refreshed);
     const runClaims = verifyRunToken(refreshed.token, secret);
+    assert.equal(runClaims.orgId, orgId);
     assert.equal(runClaims.runId, runId);
     assert.ok(runClaims.scopes.includes("git:push"));
 
     // Mark run finished and call onRunCompleted -> sandbox moves ACTIVE -> IDLE
-    await db.update(agentRuns).set({ status: "COMPLETED", finishedAt: new Date() }).where(eq(agentRuns.id, runId));
+    await db.update(agentRuns).set({ status: "COMPLETED", completedAt: new Date() }).where(eq(agentRuns.id, runId));
     await manager.onRunCompleted(sandbox.id, runId);
 
     const idleRow = await manager.getSandbox(sandbox.id);
     assert.equal(idleRow?.status, "IDLE");
+
+    // Cross-org stop must not stop another org's sandbox
+    await manager.stopSandboxesForTask(randomUUID(), task.id, "wrong org");
+    assert.equal((await manager.getSandbox(sandbox.id))?.status, "IDLE");
 
     // Backdate lastActivityAt past idleTimeoutSec and reconcile
     await db
@@ -369,16 +405,17 @@ describe("TaskSandboxManager", () => {
   });
 
   it("marks sandbox FAILED and invokes onSandboxDied if container exits unexpectedly", async (t) => {
-    const { project, task, runtime, config, registry } = await seedProjectAndTask();
+    const { orgId, task, runtime, config, registry } = await seedProjectAndTask();
     t.after(async () => {
-      await db.delete(projects).where(eq(projects.id, project.id)).catch(() => undefined);
+      await db.delete(organizations).where(eq(organizations.id, orgId)).catch(() => undefined);
     });
     const plane = new StubExecutionPlane();
     const bus = new EventBus();
+    bus.setDbScope(dbScope);
     const diedCalls: Array<{ sandboxId: string; reason: string }> = [];
     const manager = new TaskSandboxManager(
       {
-        db,
+        dbScope,
         executionPlane: plane,
         bus,
         registry,
@@ -402,5 +439,80 @@ describe("TaskSandboxManager", () => {
     assert.match(row?.error ?? "", /OOM killed/);
     assert.equal(diedCalls.length, 1);
     assert.equal(diedCalls[0]!.sandboxId, sandbox.id);
+  });
+
+  it("syncs live runtime agent models/providers over stale task configSnapshot and updates sandbox configHash", async (t) => {
+    const { orgId, project, task, registry } = await seedProjectAndTask();
+    t.after(async () => {
+      await db.delete(organizations).where(eq(organizations.id, orgId)).catch(() => undefined);
+    });
+
+    const staleSnapshot = ProjectConfigV3Schema.parse({
+      ...(task.configSnapshot as Record<string, unknown>),
+      agent: {
+        models: {
+          developer: "opencode/deepseek-v4.1-flash-free",
+          fast: "opencode/deepseek-v4.1-flash-free",
+        },
+        providers: {},
+      },
+    });
+    const [staleTask] = await db
+      .update(tasks)
+      .set({ configSnapshot: staleSnapshot })
+      .where(eq(tasks.id, task.id))
+      .returning();
+
+    const updatedConfig = ProjectConfigV3Schema.parse({
+      ...(project.config as Record<string, unknown>),
+      agent: {
+        models: {
+          developer: "opencode-go/deepseek-v4-pro",
+          fast: "opencode-go/deepseek-v4-pro",
+        },
+        providers: {
+          customllm: { baseUrl: "https://llm.example/v1", apiKeySecret: "CUSTOM_KEY" },
+        },
+      },
+    });
+    await db
+      .update(projects)
+      .set({ config: updatedConfig, configHash: hashProjectConfig(updatedConfig) })
+      .where(eq(projects.id, project.id));
+    registry.invalidateProject(project.id);
+
+    const liveRuntime = await registry.forProject(orgId, project.id);
+    const merged = mergeLiveAgentBootstrapConfig(staleSnapshot, liveRuntime);
+    assert.equal(merged.agent.models.developer, "opencode-go/deepseek-v4-pro");
+    assert.equal(merged.agent.models.fast, "opencode-go/deepseek-v4-pro");
+    assert.equal(merged.agent.providers.customllm?.baseUrl, "https://llm.example/v1");
+    assert.deepEqual(merged.pipeline, staleSnapshot.pipeline);
+
+    assert.notEqual(
+      computeSandboxConfigHash(staleSnapshot, project, {}),
+      computeSandboxConfigHash(merged, project, {}),
+    );
+
+    const plane = new StubExecutionPlane();
+    const bus = new EventBus();
+    bus.setDbScope(dbScope);
+    const manager = new TaskSandboxManager(
+      {
+        dbScope,
+        executionPlane: plane,
+        bus,
+        registry,
+        runTokenSecret: secret,
+        workerControlPlaneUrl: "http://127.0.0.1:4100",
+        getRunSpec: async () => null,
+      },
+      { mode: "persistent", idleTimeoutSec: 1200 },
+    );
+
+    const sandbox = await manager.ensureSandbox(staleTask!, liveRuntime, staleSnapshot);
+    const bootstrap = await manager.getBootstrapSpec(sandbox.id);
+    assert.equal(bootstrap?.config.agent.models.developer, "opencode-go/deepseek-v4-pro");
+    assert.equal(bootstrap?.config.agent.models.fast, "opencode-go/deepseek-v4-pro");
+    assert.equal(bootstrap?.config.agent.providers.customllm?.baseUrl, "https://llm.example/v1");
   });
 });

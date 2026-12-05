@@ -10,8 +10,11 @@
 
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
+import { Route as LoginRouteImport } from './routes/login'
+import { Route as InviteTokenRouteImport } from './routes/invite.$token'
 import { Route as ProjectsNewRouteImport } from './routes/projects.new'
 import { Route as SettingsMcpRouteImport } from './routes/settings.mcp'
+import { Route as SettingsOrgRouteImport } from './routes/settings.org'
 import { Route as TasksIdRouteImport } from './routes/tasks.$id'
 import { Route as ProjectsSlugIndexRouteImport } from './routes/projects.$slug.index'
 import { Route as ProjectsSlugSettingsRouteImport } from './routes/projects.$slug.settings'
@@ -19,6 +22,16 @@ import { Route as ProjectsSlugSettingsRouteImport } from './routes/projects.$slu
 const IndexRoute = IndexRouteImport.update({
   id: '/',
   path: '/',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const LoginRoute = LoginRouteImport.update({
+  id: '/login',
+  path: '/login',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const InviteTokenRoute = InviteTokenRouteImport.update({
+  id: '/invite/$token',
+  path: '/invite/$token',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ProjectsNewRoute = ProjectsNewRouteImport.update({
@@ -29,6 +42,11 @@ const ProjectsNewRoute = ProjectsNewRouteImport.update({
 const SettingsMcpRoute = SettingsMcpRouteImport.update({
   id: '/settings/mcp',
   path: '/settings/mcp',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const SettingsOrgRoute = SettingsOrgRouteImport.update({
+  id: '/settings/org',
+  path: '/settings/org',
   getParentRoute: () => rootRouteImport,
 } as any)
 const TasksIdRoute = TasksIdRouteImport.update({
@@ -49,16 +67,22 @@ const ProjectsSlugSettingsRoute = ProjectsSlugSettingsRouteImport.update({
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
+  '/login': typeof LoginRoute
+  '/invite/$token': typeof InviteTokenRoute
   '/projects/new': typeof ProjectsNewRoute
   '/settings/mcp': typeof SettingsMcpRoute
+  '/settings/org': typeof SettingsOrgRoute
   '/tasks/$id': typeof TasksIdRoute
   '/projects/$slug/settings': typeof ProjectsSlugSettingsRoute
   '/projects/$slug/': typeof ProjectsSlugIndexRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
+  '/login': typeof LoginRoute
+  '/invite/$token': typeof InviteTokenRoute
   '/projects/new': typeof ProjectsNewRoute
   '/settings/mcp': typeof SettingsMcpRoute
+  '/settings/org': typeof SettingsOrgRoute
   '/tasks/$id': typeof TasksIdRoute
   '/projects/$slug/settings': typeof ProjectsSlugSettingsRoute
   '/projects/$slug': typeof ProjectsSlugIndexRoute
@@ -66,8 +90,11 @@ export interface FileRoutesByTo {
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
+  '/login': typeof LoginRoute
+  '/invite/$token': typeof InviteTokenRoute
   '/projects/new': typeof ProjectsNewRoute
   '/settings/mcp': typeof SettingsMcpRoute
+  '/settings/org': typeof SettingsOrgRoute
   '/tasks/$id': typeof TasksIdRoute
   '/projects/$slug/settings': typeof ProjectsSlugSettingsRoute
   '/projects/$slug/': typeof ProjectsSlugIndexRoute
@@ -76,24 +103,33 @@ export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
   fullPaths:
     | '/'
+    | '/login'
+    | '/invite/$token'
     | '/projects/new'
     | '/settings/mcp'
+    | '/settings/org'
     | '/tasks/$id'
     | '/projects/$slug/settings'
     | '/projects/$slug/'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
+    | '/login'
+    | '/invite/$token'
     | '/projects/new'
     | '/settings/mcp'
+    | '/settings/org'
     | '/tasks/$id'
     | '/projects/$slug/settings'
     | '/projects/$slug'
   id:
     | '__root__'
     | '/'
+    | '/login'
+    | '/invite/$token'
     | '/projects/new'
     | '/settings/mcp'
+    | '/settings/org'
     | '/tasks/$id'
     | '/projects/$slug/settings'
     | '/projects/$slug/'
@@ -101,8 +137,11 @@ export interface FileRouteTypes {
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
+  LoginRoute: typeof LoginRoute
+  InviteTokenRoute: typeof InviteTokenRoute
   ProjectsNewRoute: typeof ProjectsNewRoute
   SettingsMcpRoute: typeof SettingsMcpRoute
+  SettingsOrgRoute: typeof SettingsOrgRoute
   TasksIdRoute: typeof TasksIdRoute
   ProjectsSlugSettingsRoute: typeof ProjectsSlugSettingsRoute
   ProjectsSlugIndexRoute: typeof ProjectsSlugIndexRoute
@@ -117,6 +156,20 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof IndexRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/login': {
+      id: '/login'
+      path: '/login'
+      fullPath: '/login'
+      preLoaderRoute: typeof LoginRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/invite/$token': {
+      id: '/invite/$token'
+      path: '/invite/$token'
+      fullPath: '/invite/$token'
+      preLoaderRoute: typeof InviteTokenRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/projects/new': {
       id: '/projects/new'
       path: '/projects/new'
@@ -129,6 +182,13 @@ declare module '@tanstack/react-router' {
       path: '/settings/mcp'
       fullPath: '/settings/mcp'
       preLoaderRoute: typeof SettingsMcpRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/settings/org': {
+      id: '/settings/org'
+      path: '/settings/org'
+      fullPath: '/settings/org'
+      preLoaderRoute: typeof SettingsOrgRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/tasks/$id': {
@@ -157,8 +217,11 @@ declare module '@tanstack/react-router' {
 
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
+  LoginRoute: LoginRoute,
+  InviteTokenRoute: InviteTokenRoute,
   ProjectsNewRoute: ProjectsNewRoute,
   SettingsMcpRoute: SettingsMcpRoute,
+  SettingsOrgRoute: SettingsOrgRoute,
   TasksIdRoute: TasksIdRoute,
   ProjectsSlugSettingsRoute: ProjectsSlugSettingsRoute,
   ProjectsSlugIndexRoute: ProjectsSlugIndexRoute,

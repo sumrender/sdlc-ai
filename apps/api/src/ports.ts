@@ -25,6 +25,8 @@ export interface SandboxLaunchParams {
 }
 
 export interface LaunchRunRequest {
+  orgId: string;
+  efsAccessPointId?: string;
   runId: string;
   taskId: string;
   projectId: string;
@@ -252,6 +254,7 @@ export interface DeployPollContext {
   owner: string;
   repo: string;
   secrets: Record<string, string>;
+  vcsToken?: string;
   fetch?: typeof fetch;
 }
 

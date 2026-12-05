@@ -127,16 +127,21 @@ export async function prepareE2eDatabase(): Promise<void> {
   fs.rmSync(resolvedArtifactsDir, { recursive: true, force: true });
   fs.mkdirSync(resolvedArtifactsDir, { recursive: true });
 
-  const [{ closeDb, db, runMigrations }, { projects }, { seedDatabase }, { createArtifactStore }] = await Promise.all([
-    import("./index.js"),
-    import("./schema.js"),
-    import("../seed.js"),
-    import("../artifacts/store.js"),
-  ]);
+  const [{ closeDb, db, runMigrations }, { createDbScope }, { projects }, { seedDatabase }, { createArtifactStore }] =
+    await Promise.all([
+      import("./index.js"),
+      import("./tenant.js"),
+      import("./schema.js"),
+      import("../seed.js"),
+      import("../artifacts/store.js"),
+    ]);
 
   try {
     await runMigrations();
-    await db.delete(projects).where(like(projects.slug, "e2e-proj-%"));
+    const dbScope = createDbScope(db);
+    await dbScope.system().transaction(async (tx) => {
+      await tx.delete(projects).where(like(projects.slug, "e2e-proj-%"));
+    });
     const store = createArtifactStore({ kind: "fs", dir: resolvedArtifactsDir });
     await seedDatabase({ dbInstance: db, store, reset: true });
     console.log(`[e2e] Prepared isolated database "${dbName}" and artifacts at "${resolvedArtifactsDir}".`);

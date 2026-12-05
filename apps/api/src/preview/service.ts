@@ -18,6 +18,7 @@ import {
 } from "@sdlc-ai/shared";
 import {
   agentRuns,
+  organizations,
   projects,
   taskPreviews,
   tasks,
@@ -49,6 +50,7 @@ const SLUG_CACHE_TTL_MS = 2_000;
 const STARTUP_TIMEOUT_MS = 10 * 60_000;
 const MAX_PREVIEW_LOG_LINES = 1_000;
 const MAX_PREVIEW_LOG_BUFFERS = 20;
+const PREVIEW_START_LOCK_KEY = 424_243;
 
 function generatePreviewSlug(): string {
   const bytes = randomBytes(8);
@@ -57,6 +59,17 @@ function generatePreviewSlug(): string {
     out += SLUG_ALPHABET[bytes[i]! % SLUG_ALPHABET.length];
   }
   return out;
+}
+
+function isPgUniqueViolation(err: unknown): boolean {
+  let current: unknown = err;
+  for (let i = 0; i < 5 && current && typeof current === "object"; i += 1) {
+    if ("code" in current && (current as { code?: unknown }).code === "23505") {
+      return true;
+    }
+    current = "cause" in current ? (current as { cause?: unknown }).cause : undefined;
+  }
+  return false;
 }
 
 export interface PreviewServiceOptions {
@@ -70,15 +83,16 @@ export interface PreviewServiceOptions {
 export function toTaskPreviewDto(
   row: TaskPreviewRow,
   hostConfig: PreviewHostConfig,
-  projectSlug?: string | null,
+  previewSlug?: string | null,
 ): TaskPreviewDto {
   const mainUrl =
-    projectSlug && isValidPreviewHostSlug(projectSlug, hostConfig.hostPrefix)
-      ? buildPreviewUrl(projectSlug, row.exposePath, hostConfig)
+    previewSlug && isValidPreviewHostSlug(previewSlug, hostConfig.hostPrefix)
+      ? buildPreviewUrl(previewSlug, row.exposePath, hostConfig)
       : null;
 
   return {
     id: row.id,
+    orgId: row.orgId,
     taskId: row.taskId,
     projectId: row.projectId,
     slug: row.slug,
@@ -111,7 +125,10 @@ export class PreviewService {
   private readonly sandboxManager?: TaskSandboxManager;
   private readonly signingKey: Buffer;
   private readonly activeRunSpecs = new Map<string, RunSpec>();
-  private readonly metaCache = new Map<string, { taskId: string; projectId: string; projectSlug?: string }>();
+  private readonly metaCache = new Map<
+    string,
+    { orgId: string; taskId: string; projectId: string; previewSlug?: string }
+  >();
   private readonly hostCache = new Map<string, { target: ResolvedPreviewTarget | null; expiresAtMs: number }>();
   private readonly serviceLogs = new Map<string, { taskId: string; lines: PreviewLogLine[] }>();
   private readonly logEmitter = new EventEmitter();
@@ -136,50 +153,55 @@ export class PreviewService {
     }
   }
 
-  private async resolveProjectSlug(projectId: string): Promise<string | null> {
+  private async resolveProjectPreviewSlug(orgId: string, projectId: string): Promise<string | null> {
     for (const meta of this.metaCache.values()) {
-      if (meta.projectId === projectId && meta.projectSlug) {
-        return meta.projectSlug;
+      if (meta.orgId === orgId && meta.projectId === projectId && meta.previewSlug) {
+        return meta.previewSlug;
       }
     }
     try {
-      const runtime = await this.deps.registry.forProject(projectId);
-      return runtime.project.slug;
+      const runtime = await this.deps.registry.forProject(orgId, projectId);
+      return runtime.project.previewSlug;
     } catch {
-      const [row] = await this.deps.db
-        .select({ slug: projects.slug })
-        .from(projects)
-        .where(eq(projects.id, projectId))
-        .limit(1);
-      return row?.slug ?? null;
+      const [row] = await this.deps.dbScope.forOrg(orgId).query((tx) =>
+        tx
+          .select({ previewSlug: projects.previewSlug })
+          .from(projects)
+          .where(and(eq(projects.orgId, orgId), eq(projects.id, projectId)))
+          .limit(1),
+      );
+      return row?.previewSlug ?? null;
     }
   }
 
   private async invalidatePreviewAndProject(
+    orgId: string,
     row: { slug: string; projectId: string },
-    projectSlug?: string | null,
+    previewSlug?: string | null,
   ): Promise<void> {
-    const resolvedSlug = projectSlug ?? (await this.resolveProjectSlug(row.projectId));
+    const resolvedSlug = previewSlug ?? (await this.resolveProjectPreviewSlug(orgId, row.projectId));
     this.invalidateHostKeys(row.slug, resolvedSlug);
   }
 
-  toDto(row: TaskPreviewRow, projectSlug?: string | null): TaskPreviewDto {
-    return toTaskPreviewDto(row, this.hostConfig, projectSlug);
+  toDto(row: TaskPreviewRow, previewSlug?: string | null): TaskPreviewDto {
+    return toTaskPreviewDto(row, this.hostConfig, previewSlug);
   }
 
-  async toDtoAsync(row: TaskPreviewRow, projectSlug?: string | null): Promise<TaskPreviewDto> {
-    const slug = projectSlug ?? (await this.resolveProjectSlug(row.projectId));
+  async toDtoAsync(row: TaskPreviewRow, previewSlug?: string | null): Promise<TaskPreviewDto> {
+    const slug = previewSlug ?? (await this.resolveProjectPreviewSlug(row.orgId, row.projectId));
     return toTaskPreviewDto(row, this.hostConfig, slug);
   }
 
-  async getLatestForTask(taskId: string): Promise<TaskPreviewDto | null> {
+  async getLatestForTask(orgId: string, taskId: string): Promise<TaskPreviewDto | null> {
     if (!isUuid(taskId)) return null;
-    const [row] = await this.deps.db
-      .select()
-      .from(taskPreviews)
-      .where(eq(taskPreviews.taskId, taskId))
-      .orderBy(desc(taskPreviews.createdAt))
-      .limit(1);
+    const [row] = await this.deps.dbScope.forOrg(orgId).query((tx) =>
+      tx
+        .select()
+        .from(taskPreviews)
+        .where(and(eq(taskPreviews.orgId, orgId), eq(taskPreviews.taskId, taskId)))
+        .orderBy(desc(taskPreviews.createdAt))
+        .limit(1),
+    );
     return row ? this.toDtoAsync(row) : null;
   }
 
@@ -193,36 +215,55 @@ export class PreviewService {
       return cached.target;
     }
 
-    const [proj] = await this.deps.db
-      .select({ id: projects.id, slug: projects.slug, name: projects.name })
-      .from(projects)
-      .where(eq(projects.slug, clean))
-      .limit(1);
+    const [proj] = await this.deps.dbScope.system().query((tx) =>
+      tx
+        .select({
+          id: projects.id,
+          orgId: projects.orgId,
+          slug: projects.slug,
+          previewSlug: projects.previewSlug,
+          name: projects.name,
+        })
+        .from(projects)
+        .where(eq(projects.previewSlug, clean))
+        .limit(1),
+    );
 
     let resolved: ResolvedPreviewTarget | null = null;
     if (proj) {
-      const [mainRow] = await this.deps.db
-        .select()
-        .from(taskPreviews)
-        .where(and(eq(taskPreviews.projectId, proj.id), eq(taskPreviews.isMain, true)))
-        .orderBy(desc(taskPreviews.promotedAt), desc(taskPreviews.createdAt))
-        .limit(1);
+      const [mainRow] = await this.deps.dbScope.forOrg(proj.orgId).query((tx) =>
+        tx
+          .select()
+          .from(taskPreviews)
+          .where(
+            and(
+              eq(taskPreviews.orgId, proj.orgId),
+              eq(taskPreviews.projectId, proj.id),
+              eq(taskPreviews.isMain, true),
+            ),
+          )
+          .orderBy(desc(taskPreviews.promotedAt), desc(taskPreviews.createdAt))
+          .limit(1),
+      );
 
       resolved = {
         kind: "project_main",
-        hostSlug: proj.slug,
+        orgId: proj.orgId,
+        hostSlug: proj.previewSlug,
         project: proj,
         preview: mainRow ?? null,
       };
     } else if (PREVIEW_TASK_SLUG_RE.test(clean)) {
-      const [row] = await this.deps.db
-        .select()
-        .from(taskPreviews)
-        .where(eq(taskPreviews.slug, clean))
-        .orderBy(desc(taskPreviews.createdAt))
-        .limit(1);
+      const [row] = await this.deps.dbScope.system().query((tx) =>
+        tx
+          .select()
+          .from(taskPreviews)
+          .where(eq(taskPreviews.slug, clean))
+          .orderBy(desc(taskPreviews.createdAt))
+          .limit(1),
+      );
 
-      resolved = row ? { kind: "task", hostSlug: row.slug, preview: row } : null;
+      resolved = row ? { kind: "task", orgId: row.orgId, hostSlug: row.slug, preview: row } : null;
     }
 
     this.hostCache.set(clean, { target: resolved, expiresAtMs: now + SLUG_CACHE_TTL_MS });
@@ -232,21 +273,23 @@ export class PreviewService {
   async isPreviewRun(runId: string): Promise<boolean> {
     if (this.activeRunSpecs.has(runId)) return true;
     if (!isUuid(runId)) return false;
-    const [row] = await this.deps.db
-      .select({ id: taskPreviews.id })
-      .from(taskPreviews)
-      .where(eq(taskPreviews.id, runId))
-      .limit(1);
+    const [row] = await this.deps.dbScope.system().query((tx) =>
+      tx
+        .select({ id: taskPreviews.id })
+        .from(taskPreviews)
+        .where(eq(taskPreviews.id, runId))
+        .limit(1),
+    );
     return Boolean(row);
   }
 
-  async startPreview(taskId: string, opts: { ttlMinutes?: number } = {}): Promise<TaskPreviewDto> {
-    const task = await requireTask(taskId, this.deps.db, this.deps.bus);
+  async startPreview(orgId: string, taskId: string, opts: { ttlMinutes?: number } = {}): Promise<TaskPreviewDto> {
+    const task = await this.deps.dbScope.forOrg(orgId).query((tx) => requireTask(orgId, taskId, tx, this.deps.bus));
     if (!task.branchName) {
       throw new HttpError(409, "Task does not have a feature branch yet. Complete Development first.");
     }
 
-    const runtime = await this.deps.registry.forProject(task.projectId);
+    const runtime = await this.deps.registry.forProject(orgId, task.projectId);
     const baseConfig = parseSnapshotConfig(task.configSnapshot) ?? runtime.config;
     const previewCfg = baseConfig.preview ?? runtime.config.preview;
     if (!previewCfg || !previewCfg.enabled) {
@@ -256,16 +299,25 @@ export class PreviewService {
 
     const ttlMinutes = opts.ttlMinutes ?? previewCfg.ttlMinutes;
 
-    const [latestDev] = await this.deps.db
-      .select({ id: agentRuns.id })
-      .from(agentRuns)
-      .where(and(eq(agentRuns.taskId, taskId), eq(agentRuns.agent, "DEVELOPER"), eq(agentRuns.status, "COMPLETED")))
-      .orderBy(desc(agentRuns.createdAt))
-      .limit(1);
+    const [latestDev] = await this.deps.dbScope.forOrg(orgId).query((tx) =>
+      tx
+        .select({ id: agentRuns.id })
+        .from(agentRuns)
+        .where(
+          and(
+            eq(agentRuns.orgId, orgId),
+            eq(agentRuns.taskId, taskId),
+            eq(agentRuns.agent, "DEVELOPER"),
+            eq(agentRuns.status, "COMPLETED"),
+          ),
+        )
+        .orderBy(desc(agentRuns.createdAt))
+        .limit(1),
+    );
 
     let headSha: string | undefined;
     if (latestDev) {
-      const token = runtime.secrets.GITHUB_TOKEN ?? (env.SDLC_FAKES ? "fake-token" : "");
+      const token = await runtime.resolveVcsToken();
       if (token) {
         const fetched = await runtime.vcs
           .getBranchHeadSha({ owner: runtime.project.owner, repo: runtime.project.repo, branch: task.branchName }, token)
@@ -274,96 +326,130 @@ export class PreviewService {
       }
     }
 
-    const txResult = await this.deps.db.transaction(async (tx) => {
-      await acquireTaskLock(tx, taskId);
+    type StartTxResult =
+      | { kind: "existing"; row: TaskPreviewRow; efsAccessPointId?: string }
+      | { kind: "created"; row: TaskPreviewRow; efsAccessPointId?: string };
 
-      const [existing] = await tx
-        .select()
-        .from(taskPreviews)
-        .where(
-          and(
-            eq(taskPreviews.taskId, taskId),
-            inArray(taskPreviews.status, ["STARTING", "RUNNING"]),
-          ),
-        )
-        .orderBy(desc(taskPreviews.createdAt))
-        .limit(1);
+    let txResult: StartTxResult | null = null;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        txResult = await this.deps.dbScope.system().transaction(async (tx) => {
+          await tx.execute(sql`SELECT pg_advisory_xact_lock(${PREVIEW_START_LOCK_KEY})`);
+          await acquireTaskLock(tx, taskId);
 
-      if (existing) {
-        return { kind: "existing" as const, row: existing };
-      }
+          const [existing] = await tx
+            .select()
+            .from(taskPreviews)
+            .where(
+              and(
+                eq(taskPreviews.orgId, orgId),
+                eq(taskPreviews.taskId, taskId),
+                inArray(taskPreviews.status, ["STARTING", "RUNNING"]),
+              ),
+            )
+            .orderBy(desc(taskPreviews.createdAt))
+            .limit(1);
 
-      const [countRow] = await tx
-        .select({ count: sql<number>`count(*)::int` })
-        .from(taskPreviews)
-        .where(inArray(taskPreviews.status, ["STARTING", "RUNNING"]));
+          if (existing) {
+            return { kind: "existing" as const, row: existing };
+          }
 
-      const activeCount = countRow?.count ?? 0;
-      if (activeCount >= this.maxConcurrentPreviews) {
-        throw new HttpError(
-          409,
-          `Maximum concurrent previews (${this.maxConcurrentPreviews}) reached. Stop another preview first.`,
-          MAX_CONCURRENT_PREVIEWS_ERROR_CODE,
-        );
-      }
+          const [countRow] = await tx
+            .select({ count: sql<number>`count(*)::int` })
+            .from(taskPreviews)
+            .where(inArray(taskPreviews.status, ["STARTING", "RUNNING"]));
 
-      const now = new Date();
-      const expiresAt = new Date(now.getTime() + ttlMinutes * 60_000);
+          const activeCount = countRow?.count ?? 0;
+          if (activeCount >= this.maxConcurrentPreviews) {
+            throw new HttpError(
+              429,
+              "Platform preview capacity limit reached. Please retry shortly.",
+              MAX_CONCURRENT_PREVIEWS_ERROR_CODE,
+            );
+          }
 
-      let slug = "";
-      for (let attempt = 0; attempt < 5; attempt += 1) {
-        const candidate = generatePreviewSlug();
-        const [projClash] = await tx
-          .select({ id: projects.id })
-          .from(projects)
-          .where(eq(projects.slug, candidate))
-          .limit(1);
-        if (projClash) continue;
-        const [prevClash] = await tx
-          .select({ id: taskPreviews.id })
-          .from(taskPreviews)
-          .where(eq(taskPreviews.slug, candidate))
-          .limit(1);
-        if (!prevClash) {
-          slug = candidate;
-          break;
+          const now = new Date();
+          const expiresAt = new Date(now.getTime() + ttlMinutes * 60_000);
+
+          let slug = "";
+          for (let slugAttempt = 0; slugAttempt < 5; slugAttempt += 1) {
+            const candidate = generatePreviewSlug();
+            const [projClash] = await tx
+              .select({ id: projects.id })
+              .from(projects)
+              .where(eq(projects.previewSlug, candidate))
+              .limit(1);
+            if (projClash) continue;
+            const [prevClash] = await tx
+              .select({ id: taskPreviews.id })
+              .from(taskPreviews)
+              .where(eq(taskPreviews.slug, candidate))
+              .limit(1);
+            if (!prevClash) {
+              slug = candidate;
+              break;
+            }
+          }
+          if (!slug) {
+            throw new HttpError(500, "Failed to allocate a unique preview slug.");
+          }
+
+          const [orgRow] = await tx
+            .select({ efsAccessPointId: organizations.efsAccessPointId })
+            .from(organizations)
+            .where(eq(organizations.id, orgId))
+            .limit(1);
+
+          const [inserted] = await tx
+            .insert(taskPreviews)
+            .values({
+              orgId,
+              taskId,
+              projectId: task.projectId,
+              slug,
+              status: "STARTING",
+              branchName: task.branchName!,
+              commitSha: headSha ?? null,
+              targetPort: previewCfg.expose.port,
+              exposePath: previewCfg.expose.path,
+              rewriteHost: previewCfg.expose.rewriteHost,
+              ttlMinutes,
+              expiresAt,
+              startedAt: now,
+            })
+            .returning();
+
+          return {
+            kind: "created" as const,
+            row: inserted!,
+            efsAccessPointId: orgRow?.efsAccessPointId ?? undefined,
+          };
+        });
+        break;
+      } catch (err) {
+        if (isPgUniqueViolation(err) && attempt < 2) {
+          continue;
         }
+        throw err;
       }
-      if (!slug) {
-        throw new HttpError(500, "Failed to allocate a unique preview slug.");
-      }
+    }
 
-      const [inserted] = await tx
-        .insert(taskPreviews)
-        .values({
-          taskId,
-          projectId: task.projectId,
-          slug,
-          status: "STARTING",
-          branchName: task.branchName!,
-          commitSha: headSha ?? null,
-          targetPort: previewCfg.expose.port,
-          exposePath: previewCfg.expose.path,
-          rewriteHost: previewCfg.expose.rewriteHost,
-          ttlMinutes,
-          expiresAt,
-          startedAt: now,
-        })
-        .returning();
-
-      return { kind: "created" as const, row: inserted! };
-    });
+    if (!txResult) {
+      throw new HttpError(500, "Failed to start preview");
+    }
 
     if (txResult.kind === "existing") {
-      return this.toDto(txResult.row, runtime.project.slug);
+      return this.toDto(txResult.row, runtime.project.previewSlug);
     }
 
     const created = txResult.row;
-    await this.invalidatePreviewAndProject(created, runtime.project.slug);
+    const eventScope = { orgId, projectId: task.projectId };
+    await this.invalidatePreviewAndProject(orgId, created, runtime.project.previewSlug);
     this.metaCache.set(created.id, {
+      orgId,
       taskId: created.taskId,
       projectId: created.projectId,
-      projectSlug: runtime.project.slug,
+      previewSlug: runtime.project.previewSlug,
     });
 
     const base = this.deps.workerControlPlaneUrl;
@@ -418,6 +504,7 @@ export class PreviewService {
 
     const runToken = mintRunTokenForStage(
       {
+        orgId,
         runId: created.id,
         taskId: task.id,
         projectId: task.projectId,
@@ -435,11 +522,13 @@ export class PreviewService {
       let finalRow: TaskPreviewRow;
       if (this.sandboxManager?.isEnabled()) {
         const sandbox = await this.sandboxManager.ensureSandbox(task, runtime, config, created.commitSha ?? null);
-        const [updated] = await this.deps.db
-          .update(taskPreviews)
-          .set({ executionRef: sandbox.executionRef, sandboxId: sandbox.id })
-          .where(eq(taskPreviews.id, created.id))
-          .returning();
+        const [updated] = await this.deps.dbScope.forOrg(orgId).query((tx) =>
+          tx
+            .update(taskPreviews)
+            .set({ executionRef: sandbox.executionRef, sandboxId: sandbox.id })
+            .where(and(eq(taskPreviews.orgId, orgId), eq(taskPreviews.id, created.id)))
+            .returning(),
+        );
         await this.sandboxManager.dispatchRun(sandbox, {
           runId: created.id,
           runSpecUrl,
@@ -448,6 +537,8 @@ export class PreviewService {
         finalRow = updated ?? { ...created, executionRef: sandbox.executionRef, sandboxId: sandbox.id };
       } else {
         const handle = await this.deps.executionPlane.launch({
+          orgId,
+          ...(txResult.efsAccessPointId ? { efsAccessPointId: txResult.efsAccessPointId } : {}),
           runId: created.id,
           taskId: task.id,
           projectId: task.projectId,
@@ -464,15 +555,17 @@ export class PreviewService {
           publishPort: PREVIEW_BRIDGE_PORT,
         });
 
-        const [updated] = await this.deps.db
-          .update(taskPreviews)
-          .set({ executionRef: handle.executionRef })
-          .where(eq(taskPreviews.id, created.id))
-          .returning();
+        const [updated] = await this.deps.dbScope.forOrg(orgId).query((tx) =>
+          tx
+            .update(taskPreviews)
+            .set({ executionRef: handle.executionRef })
+            .where(and(eq(taskPreviews.orgId, orgId), eq(taskPreviews.id, created.id)))
+            .returning(),
+        );
 
         finalRow = updated ?? created;
       }
-      await this.invalidatePreviewAndProject(finalRow, runtime.project.slug);
+      await this.invalidatePreviewAndProject(orgId, finalRow, runtime.project.previewSlug);
 
       await this.deps.bus.emit(
         task.id,
@@ -483,23 +576,27 @@ export class PreviewService {
           branchName: finalRow.branchName,
           ttlMinutes: finalRow.ttlMinutes,
         },
-        task.projectId,
+        eventScope,
       );
 
-      return this.toDto(finalRow, runtime.project.slug);
+      return this.toDto(finalRow, runtime.project.previewSlug);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       this.activeRunSpecs.delete(created.id);
-      await this.invalidatePreviewAndProject(created, runtime.project.slug).catch(() => undefined);
-      await this.deps.db
-        .update(taskPreviews)
-        .set({
-          status: "FAILED",
-          isMain: false,
-          stoppedAt: new Date(),
-          error: `Failed to launch preview: ${msg}`,
-        })
-        .where(eq(taskPreviews.id, created.id))
+      await this.invalidatePreviewAndProject(orgId, created, runtime.project.previewSlug).catch(() => undefined);
+      await this.deps.dbScope
+        .forOrg(orgId)
+        .query((tx) =>
+          tx
+            .update(taskPreviews)
+            .set({
+              status: "FAILED",
+              isMain: false,
+              stoppedAt: new Date(),
+              error: `Failed to launch preview: ${msg}`,
+            })
+            .where(and(eq(taskPreviews.orgId, orgId), eq(taskPreviews.id, created.id))),
+        )
         .catch(() => undefined);
 
       await this.deps.bus
@@ -507,7 +604,7 @@ export class PreviewService {
           task.id,
           "PREVIEW_FAILED",
           { previewId: created.id, slug: created.slug, error: msg },
-          task.projectId,
+          eventScope,
         )
         .catch(() => undefined);
 
@@ -520,21 +617,21 @@ export class PreviewService {
     if (cached) return cached;
     if (!isUuid(previewId)) return null;
 
-    const [row] = await this.deps.db
-      .select()
-      .from(taskPreviews)
-      .where(eq(taskPreviews.id, previewId))
-      .limit(1);
+    const [row] = await this.deps.dbScope.system().query((tx) =>
+      tx.select().from(taskPreviews).where(eq(taskPreviews.id, previewId)).limit(1),
+    );
     if (!row) return null;
 
-    const [task] = await this.deps.db
-      .select()
-      .from(tasks)
-      .where(eq(tasks.id, row.taskId))
-      .limit(1);
+    const [task] = await this.deps.dbScope.forOrg(row.orgId).query((tx) =>
+      tx
+        .select()
+        .from(tasks)
+        .where(and(eq(tasks.orgId, row.orgId), eq(tasks.id, row.taskId)))
+        .limit(1),
+    );
     if (!task) return null;
 
-    const runtime = await this.deps.registry.forProject(task.projectId);
+    const runtime = await this.deps.registry.forProject(row.orgId, task.projectId);
     const baseConfig = parseSnapshotConfig(task.configSnapshot) ?? runtime.config;
     const previewCfg = baseConfig.preview ?? runtime.config.preview;
     if (!previewCfg) return null;
@@ -591,9 +688,10 @@ export class PreviewService {
     if (row.status === "STARTING" || row.status === "RUNNING") {
       this.activeRunSpecs.set(row.id, spec);
       this.metaCache.set(row.id, {
+        orgId: row.orgId,
         taskId: row.taskId,
         projectId: row.projectId,
-        projectSlug: runtime.project.slug,
+        previewSlug: runtime.project.previewSlug,
       });
     }
     return spec;
@@ -620,37 +718,43 @@ export class PreviewService {
     payload: { targetPort: number; bridgePort: number },
   ): Promise<void> {
     if (!isUuid(previewId)) return;
-    const [row] = await this.deps.db
-      .select()
-      .from(taskPreviews)
-      .where(eq(taskPreviews.id, previewId))
-      .limit(1);
+    const [row] = await this.deps.dbScope.system().query((tx) =>
+      tx.select().from(taskPreviews).where(eq(taskPreviews.id, previewId)).limit(1),
+    );
 
     if (!row || row.status === "STOPPED" || row.status === "FAILED" || row.status === "STOPPING") {
       return;
     }
 
+    const orgId = row.orgId;
+    const eventScope = { orgId, projectId: row.projectId };
     const upstream = row.executionRef
       ? await this.resolveEndpointWithRetry(row.executionRef, payload.bridgePort)
       : null;
 
     if (!upstream) {
       const errorMsg = "Could not resolve private endpoint for running preview container";
-      const [failed] = await this.deps.db
-        .update(taskPreviews)
-        .set({ status: "FAILED", isMain: false, stoppedAt: new Date(), error: errorMsg })
-        .where(eq(taskPreviews.id, previewId))
-        .returning();
-      await this.invalidatePreviewAndProject(row);
+      const [failed] = await this.deps.dbScope.forOrg(orgId).query((tx) =>
+        tx
+          .update(taskPreviews)
+          .set({ status: "FAILED", isMain: false, stoppedAt: new Date(), error: errorMsg })
+          .where(and(eq(taskPreviews.orgId, orgId), eq(taskPreviews.id, previewId)))
+          .returning(),
+      );
+      await this.invalidatePreviewAndProject(orgId, row);
       this.activeRunSpecs.delete(previewId);
       if (row.sandboxId && this.sandboxManager) {
         await this.sandboxManager
-          .sendRunControl(row.sandboxId, {
-            type: "RUN_CONTROL",
-            runId: previewId,
-            kind: "CANCEL",
-            message: errorMsg,
-          })
+          .sendRunControl(
+            row.sandboxId,
+            {
+              type: "RUN_CONTROL",
+              runId: previewId,
+              kind: "CANCEL",
+              message: errorMsg,
+            },
+            orgId,
+          )
           .catch(() => undefined);
         await this.sandboxManager.onRunCompleted(row.sandboxId, previewId).catch(() => undefined);
       } else if (row.executionRef) {
@@ -661,26 +765,34 @@ export class PreviewService {
           failed.taskId,
           "PREVIEW_FAILED",
           { previewId: failed.id, slug: failed.slug, error: errorMsg },
-          failed.projectId,
+          eventScope,
         );
       }
       return;
     }
 
-    const [updated] = await this.deps.db
-      .update(taskPreviews)
-      .set({
-        status: "RUNNING",
-        upstreamHost: upstream.host,
-        upstreamPort: upstream.port,
-        targetPort: payload.targetPort,
-        readyAt: new Date(),
-      })
-      .where(and(eq(taskPreviews.id, previewId), inArray(taskPreviews.status, ["STARTING", "RUNNING"])))
-      .returning();
+    const [updated] = await this.deps.dbScope.forOrg(orgId).query((tx) =>
+      tx
+        .update(taskPreviews)
+        .set({
+          status: "RUNNING",
+          upstreamHost: upstream.host,
+          upstreamPort: upstream.port,
+          targetPort: payload.targetPort,
+          readyAt: new Date(),
+        })
+        .where(
+          and(
+            eq(taskPreviews.orgId, orgId),
+            eq(taskPreviews.id, previewId),
+            inArray(taskPreviews.status, ["STARTING", "RUNNING"]),
+          ),
+        )
+        .returning(),
+    );
 
     if (!updated) return;
-    await this.invalidatePreviewAndProject(updated);
+    await this.invalidatePreviewAndProject(orgId, updated);
     await this.deps.bus.emit(
       updated.taskId,
       "PREVIEW_READY",
@@ -689,7 +801,7 @@ export class PreviewService {
         slug: updated.slug,
         url: buildPreviewUrl(updated.slug, updated.exposePath, this.hostConfig),
       },
-      updated.projectId,
+      eventScope,
     );
   }
 
@@ -703,17 +815,19 @@ export class PreviewService {
     let meta = this.metaCache.get(previewId);
     if (!meta) {
       if (!isUuid(previewId)) return;
-      const [row] = await this.deps.db
-        .select({ taskId: taskPreviews.taskId, projectId: taskPreviews.projectId })
-        .from(taskPreviews)
-        .where(eq(taskPreviews.id, previewId))
-        .limit(1);
+      const [row] = await this.deps.dbScope.system().query((tx) =>
+        tx
+          .select({ orgId: taskPreviews.orgId, taskId: taskPreviews.taskId, projectId: taskPreviews.projectId })
+          .from(taskPreviews)
+          .where(eq(taskPreviews.id, previewId))
+          .limit(1),
+      );
       if (!row) return;
       meta = row;
       this.metaCache.set(previewId, meta);
     }
 
-    const runtime = await this.deps.registry.forProject(meta.projectId).catch(() => null);
+    const runtime = await this.deps.registry.forProject(meta.orgId, meta.projectId).catch(() => null);
     const activeSpec = this.activeRunSpecs.get(previewId);
     const secretValues = [
       ...(runtime ? Object.values(runtime.secrets) : []),
@@ -783,21 +897,27 @@ export class PreviewService {
     }
   }
 
-  async getPreviewLogsContext(taskId: string): Promise<{
+  async getPreviewLogsContext(
+    orgId: string,
+    taskId: string,
+  ): Promise<{
     preview: TaskPreviewRow | null;
     services: string[];
     sidecars: string[];
     secretValues: string[];
   }> {
-    const task = await requireTask(taskId, this.deps.db, this.deps.bus);
-    const [row] = await this.deps.db
-      .select()
-      .from(taskPreviews)
-      .where(eq(taskPreviews.taskId, task.id))
-      .orderBy(desc(taskPreviews.createdAt))
-      .limit(1);
+    const { task, row } = await this.deps.dbScope.forOrg(orgId).query(async (tx) => {
+      const foundTask = await requireTask(orgId, taskId, tx, this.deps.bus);
+      const [foundPreview] = await tx
+        .select()
+        .from(taskPreviews)
+        .where(and(eq(taskPreviews.orgId, orgId), eq(taskPreviews.taskId, foundTask.id)))
+        .orderBy(desc(taskPreviews.createdAt))
+        .limit(1);
+      return { task: foundTask, row: foundPreview ?? null };
+    });
 
-    const runtime = await this.deps.registry.forProject(task.projectId).catch(() => null);
+    const runtime = await this.deps.registry.forProject(orgId, task.projectId).catch(() => null);
     const config = parseSnapshotConfig(task.configSnapshot) ?? runtime?.config ?? null;
     const previewCfg = config?.preview ?? runtime?.config.preview ?? null;
     const services = previewCfg?.processes.map((p) => p.name) ?? [];
@@ -809,7 +929,7 @@ export class PreviewService {
     ];
 
     return {
-      preview: row ?? null,
+      preview: row,
       services,
       sidecars,
       secretValues,
@@ -818,34 +938,35 @@ export class PreviewService {
 
   async onPreviewComplete(previewId: string, payload: WorkerCompletePayload): Promise<void> {
     if (!isUuid(previewId)) return;
-    const [row] = await this.deps.db
-      .select()
-      .from(taskPreviews)
-      .where(eq(taskPreviews.id, previewId))
-      .limit(1);
+    const [row] = await this.deps.dbScope.system().query((tx) =>
+      tx.select().from(taskPreviews).where(eq(taskPreviews.id, previewId)).limit(1),
+    );
 
     if (!row || row.status === "STOPPED" || row.status === "FAILED") {
       this.activeRunSpecs.delete(previewId);
       return;
     }
 
+    const orgId = row.orgId;
     const isStopped = payload.status === "CANCELLED" || row.status === "STOPPING";
     const nextStatus = isStopped ? ("STOPPED" as const) : ("FAILED" as const);
     const errorMsg = nextStatus === "FAILED" ? (payload.error ?? "Preview server exited unexpectedly") : row.error;
 
-    const [updated] = await this.deps.db
-      .update(taskPreviews)
-      .set({
-        status: nextStatus,
-        isMain: false,
-        stoppedAt: new Date(),
-        error: errorMsg,
-      })
-      .where(eq(taskPreviews.id, previewId))
-      .returning();
+    const [updated] = await this.deps.dbScope.forOrg(orgId).query((tx) =>
+      tx
+        .update(taskPreviews)
+        .set({
+          status: nextStatus,
+          isMain: false,
+          stoppedAt: new Date(),
+          error: errorMsg,
+        })
+        .where(and(eq(taskPreviews.orgId, orgId), eq(taskPreviews.id, previewId)))
+        .returning(),
+    );
 
     this.activeRunSpecs.delete(previewId);
-    await this.invalidatePreviewAndProject(row);
+    await this.invalidatePreviewAndProject(orgId, row);
     this.metaCache.delete(previewId);
     this.logEmitter.emit(`end:${previewId}`);
 
@@ -860,17 +981,15 @@ export class PreviewService {
       nextStatus === "STOPPED"
         ? { previewId: updated.id, slug: updated.slug, reason: errorMsg ?? "Stopped" }
         : { previewId: updated.id, slug: updated.slug, error: errorMsg },
-      updated.projectId,
+      { orgId, projectId: updated.projectId },
     );
   }
 
   async getPreviewControl(previewId: string): Promise<WorkerControlResponse | null> {
     if (!isUuid(previewId)) return null;
-    const [row] = await this.deps.db
-      .select()
-      .from(taskPreviews)
-      .where(eq(taskPreviews.id, previewId))
-      .limit(1);
+    const [row] = await this.deps.dbScope.system().query((tx) =>
+      tx.select().from(taskPreviews).where(eq(taskPreviews.id, previewId)).limit(1),
+    );
     if (!row) return null;
 
     if (
@@ -885,40 +1004,55 @@ export class PreviewService {
   }
 
   private async stopPreviewRow(row: TaskPreviewRow, reason: string): Promise<TaskPreviewRow> {
-    const [updated] = await this.deps.db
-      .update(taskPreviews)
-      .set({
-        status: "STOPPED",
-        isMain: false,
-        stoppedAt: new Date(),
-        error: reason === "Stopped by operator" ? null : reason,
-      })
-      .where(and(eq(taskPreviews.id, row.id), inArray(taskPreviews.status, ["STARTING", "RUNNING", "STOPPING"])))
-      .returning();
+    const orgId = row.orgId;
+    const [updated] = await this.deps.dbScope.forOrg(orgId).query((tx) =>
+      tx
+        .update(taskPreviews)
+        .set({
+          status: "STOPPED",
+          isMain: false,
+          stoppedAt: new Date(),
+          error: reason === "Stopped by operator" ? null : reason,
+        })
+        .where(
+          and(
+            eq(taskPreviews.orgId, orgId),
+            eq(taskPreviews.id, row.id),
+            inArray(taskPreviews.status, ["STARTING", "RUNNING", "STOPPING"]),
+          ),
+        )
+        .returning(),
+    );
 
     this.activeRunSpecs.delete(row.id);
-    await this.invalidatePreviewAndProject(row);
+    await this.invalidatePreviewAndProject(orgId, row);
     this.metaCache.delete(row.id);
     this.logEmitter.emit(`end:${row.id}`);
 
     if (row.sandboxId && this.sandboxManager) {
       await this.sandboxManager
-        .sendRunControl(row.sandboxId, {
-          type: "RUN_CONTROL",
-          runId: row.id,
-          kind: "CANCEL",
-          message: reason,
-        })
+        .sendRunControl(
+          row.sandboxId,
+          {
+            type: "RUN_CONTROL",
+            runId: row.id,
+            kind: "CANCEL",
+            message: reason,
+          },
+          orgId,
+        )
         .catch(() => undefined);
       await this.sandboxManager.onRunCompleted(row.sandboxId, row.id).catch(() => undefined);
-      const [taskRow] = await this.deps.db
-        .select({ stageKind: tasks.stageKind })
-        .from(tasks)
-        .where(eq(tasks.id, row.taskId))
-        .limit(1);
+      const [taskRow] = await this.deps.dbScope.forOrg(orgId).query((tx) =>
+        tx
+          .select({ stageKind: tasks.stageKind })
+          .from(tasks)
+          .where(and(eq(tasks.orgId, orgId), eq(tasks.id, row.taskId)))
+          .limit(1),
+      );
       if (taskRow?.stageKind === "DONE") {
         await this.sandboxManager
-          .stopSandboxForTask(row.taskId, reason, { saveHandoff: false })
+          .stopSandboxForTask(orgId, row.taskId, reason, { saveHandoff: false })
           .catch(() => undefined);
       }
     } else if (row.executionRef) {
@@ -930,24 +1064,32 @@ export class PreviewService {
         updated.taskId,
         "PREVIEW_STOPPED",
         { previewId: updated.id, slug: updated.slug, reason },
-        updated.projectId,
+        { orgId, projectId: updated.projectId },
       );
       return updated;
     }
     return row;
   }
 
-  async stopPreview(taskId: string, reason = "Stopped by operator"): Promise<TaskPreviewDto | null> {
+  async stopPreview(orgId: string, taskId: string, reason = "Stopped by operator"): Promise<TaskPreviewDto | null> {
     if (!isUuid(taskId)) throw new HttpError(404, "Task not found");
 
-    const rows = await this.deps.db
-      .select()
-      .from(taskPreviews)
-      .where(and(eq(taskPreviews.taskId, taskId), inArray(taskPreviews.status, ["STARTING", "RUNNING", "STOPPING"])))
-      .orderBy(desc(taskPreviews.createdAt));
+    const rows = await this.deps.dbScope.forOrg(orgId).query((tx) =>
+      tx
+        .select()
+        .from(taskPreviews)
+        .where(
+          and(
+            eq(taskPreviews.orgId, orgId),
+            eq(taskPreviews.taskId, taskId),
+            inArray(taskPreviews.status, ["STARTING", "RUNNING", "STOPPING"]),
+          ),
+        )
+        .orderBy(desc(taskPreviews.createdAt)),
+    );
 
     if (rows.length === 0) {
-      return this.getLatestForTask(taskId);
+      return this.getLatestForTask(orgId, taskId);
     }
 
     let latestStopped: TaskPreviewRow | null = null;
@@ -957,32 +1099,42 @@ export class PreviewService {
     return latestStopped ? this.toDtoAsync(latestStopped) : null;
   }
 
-  async extendPreview(taskId: string, minutes = 30): Promise<TaskPreviewDto> {
+  async extendPreview(orgId: string, taskId: string, minutes = 30): Promise<TaskPreviewDto> {
     if (!isUuid(taskId)) throw new HttpError(404, "Task not found");
-    const [row] = await this.deps.db
-      .select()
-      .from(taskPreviews)
-      .where(and(eq(taskPreviews.taskId, taskId), inArray(taskPreviews.status, ["STARTING", "RUNNING"])))
-      .orderBy(desc(taskPreviews.createdAt))
-      .limit(1);
 
-    if (!row) {
-      throw new HttpError(409, "No active preview found for this task.");
-    }
+    const finalRow = await this.deps.dbScope.forOrg(orgId).transaction(async (tx) => {
+      const [row] = await tx
+        .select()
+        .from(taskPreviews)
+        .where(
+          and(
+            eq(taskPreviews.orgId, orgId),
+            eq(taskPreviews.taskId, taskId),
+            inArray(taskPreviews.status, ["STARTING", "RUNNING"]),
+          ),
+        )
+        .orderBy(desc(taskPreviews.createdAt))
+        .limit(1);
 
-    const nowMs = Date.now();
-    const maxExpiresMs = nowMs + MAX_PREVIEW_TTL_MINUTES * 60_000;
-    const baseMs = Math.max(row.expiresAt.getTime(), nowMs);
-    const nextExpiresAt = new Date(Math.min(maxExpiresMs, baseMs + minutes * 60_000));
+      if (!row) {
+        throw new HttpError(409, "No active preview found for this task.");
+      }
 
-    const [updated] = await this.deps.db
-      .update(taskPreviews)
-      .set({ expiresAt: nextExpiresAt })
-      .where(eq(taskPreviews.id, row.id))
-      .returning();
+      const nowMs = Date.now();
+      const maxExpiresMs = nowMs + MAX_PREVIEW_TTL_MINUTES * 60_000;
+      const baseMs = Math.max(row.expiresAt.getTime(), nowMs);
+      const nextExpiresAt = new Date(Math.min(maxExpiresMs, baseMs + minutes * 60_000));
 
-    const finalRow = updated ?? row;
-    await this.invalidatePreviewAndProject(finalRow);
+      const [updated] = await tx
+        .update(taskPreviews)
+        .set({ expiresAt: nextExpiresAt })
+        .where(and(eq(taskPreviews.orgId, orgId), eq(taskPreviews.id, row.id)))
+        .returning();
+
+      return updated ?? row;
+    });
+
+    await this.invalidatePreviewAndProject(orgId, finalRow);
     await this.deps.bus.emit(
       finalRow.taskId,
       "PREVIEW_EXTENDED",
@@ -991,31 +1143,37 @@ export class PreviewService {
         slug: finalRow.slug,
         expiresAt: finalRow.expiresAt.toISOString(),
       },
-      finalRow.projectId,
+      { orgId, projectId: finalRow.projectId },
     );
 
     return this.toDtoAsync(finalRow);
   }
 
-  async promotePreview(taskId: string): Promise<TaskPreviewDto> {
-    const task = await requireTask(taskId, this.deps.db, this.deps.bus);
-    const runtime = await this.deps.registry.forProject(task.projectId);
-    const projectSlug = runtime.project.slug;
+  async promotePreview(orgId: string, taskId: string): Promise<TaskPreviewDto> {
+    const task = await this.deps.dbScope.forOrg(orgId).query((tx) => requireTask(orgId, taskId, tx, this.deps.bus));
+    const runtime = await this.deps.registry.forProject(orgId, task.projectId);
+    const previewSlug = runtime.project.previewSlug;
 
-    if (!isValidPreviewHostSlug(projectSlug, this.hostConfig.hostPrefix)) {
+    if (!isValidPreviewHostSlug(previewSlug, this.hostConfig.hostPrefix)) {
       throw new HttpError(
         400,
-        `Project slug "${projectSlug}" cannot form a valid preview hostname with prefix "${this.hostConfig.hostPrefix}".`,
+        `Project preview slug "${previewSlug}" cannot form a valid preview hostname with prefix "${this.hostConfig.hostPrefix}".`,
       );
     }
 
-    const txResult = await this.deps.db.transaction(async (tx) => {
+    const txResult = await this.deps.dbScope.forOrg(orgId).transaction(async (tx) => {
       await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`preview-main:${task.projectId}`}))`);
 
       const [row] = await tx
         .select()
         .from(taskPreviews)
-        .where(and(eq(taskPreviews.taskId, taskId), inArray(taskPreviews.status, ["STARTING", "RUNNING"])))
+        .where(
+          and(
+            eq(taskPreviews.orgId, orgId),
+            eq(taskPreviews.taskId, taskId),
+            inArray(taskPreviews.status, ["STARTING", "RUNNING"]),
+          ),
+        )
         .orderBy(desc(taskPreviews.createdAt))
         .limit(1);
 
@@ -1032,20 +1190,26 @@ export class PreviewService {
       const displaced = await tx
         .update(taskPreviews)
         .set({ isMain: false })
-        .where(and(eq(taskPreviews.projectId, task.projectId), eq(taskPreviews.isMain, true)))
+        .where(
+          and(
+            eq(taskPreviews.orgId, orgId),
+            eq(taskPreviews.projectId, task.projectId),
+            eq(taskPreviews.isMain, true),
+          ),
+        )
         .returning();
 
       const [promoted] = await tx
         .update(taskPreviews)
         .set({ isMain: true, promotedAt: new Date() })
-        .where(eq(taskPreviews.id, row.id))
+        .where(and(eq(taskPreviews.orgId, orgId), eq(taskPreviews.id, row.id)))
         .returning();
 
       return { kind: "promoted" as const, row: promoted!, displaced };
     });
 
     this.invalidateHostKeys(
-      projectSlug,
+      previewSlug,
       txResult.row.slug,
       ...txResult.displaced.map((d) => d.slug),
     );
@@ -1062,12 +1226,12 @@ export class PreviewService {
               reason: "Replaced by another task",
               replacedByTaskId: task.id,
             },
-            prevMain.projectId,
+            { orgId, projectId: prevMain.projectId },
           );
         }
       }
 
-      const mainUrl = buildPreviewUrl(projectSlug, txResult.row.exposePath, this.hostConfig);
+      const mainUrl = buildPreviewUrl(previewSlug, txResult.row.exposePath, this.hostConfig);
       await this.deps.bus.emit(
         task.id,
         "PREVIEW_PROMOTED",
@@ -1076,28 +1240,40 @@ export class PreviewService {
           slug: txResult.row.slug,
           mainUrl,
         },
-        task.projectId,
+        { orgId, projectId: task.projectId },
       );
     }
 
-    return this.toDto(txResult.row, projectSlug);
+    return this.toDto(txResult.row, previewSlug);
   }
 
-  async demotePreview(taskId: string, reason = "Unpinned by operator"): Promise<TaskPreviewDto | null> {
+  async demotePreview(
+    orgId: string,
+    taskId: string,
+    reason = "Unpinned by operator",
+  ): Promise<TaskPreviewDto | null> {
     if (!isUuid(taskId)) throw new HttpError(404, "Task not found");
 
-    const rows = await this.deps.db
-      .update(taskPreviews)
-      .set({ isMain: false })
-      .where(and(eq(taskPreviews.taskId, taskId), eq(taskPreviews.isMain, true)))
-      .returning();
+    const rows = await this.deps.dbScope.forOrg(orgId).query((tx) =>
+      tx
+        .update(taskPreviews)
+        .set({ isMain: false })
+        .where(
+          and(
+            eq(taskPreviews.orgId, orgId),
+            eq(taskPreviews.taskId, taskId),
+            eq(taskPreviews.isMain, true),
+          ),
+        )
+        .returning(),
+    );
 
     if (rows.length === 0) {
-      return this.getLatestForTask(taskId);
+      return this.getLatestForTask(orgId, taskId);
     }
 
     for (const row of rows) {
-      await this.invalidatePreviewAndProject(row);
+      await this.invalidatePreviewAndProject(orgId, row);
       await this.deps.bus.emit(
         row.taskId,
         "PREVIEW_DEMOTED",
@@ -1106,7 +1282,7 @@ export class PreviewService {
           slug: row.slug,
           reason,
         },
-        row.projectId,
+        { orgId, projectId: row.projectId },
       );
     }
 
@@ -1114,27 +1290,42 @@ export class PreviewService {
     return this.toDtoAsync(latest);
   }
 
-  async getProjectMainPreview(projectIdOrSlug: string): Promise<ProjectMainPreview> {
-    const project = await requireProject(projectIdOrSlug, this.deps.db);
+  async getProjectMainPreview(orgId: string, projectIdOrSlug: string): Promise<ProjectMainPreview> {
+    const { project, row, taskRow } = await this.deps.dbScope.forOrg(orgId).query(async (tx) => {
+      const proj = await requireProject(orgId, projectIdOrSlug, tx);
+      const [mainRow] = await tx
+        .select()
+        .from(taskPreviews)
+        .where(
+          and(
+            eq(taskPreviews.orgId, orgId),
+            eq(taskPreviews.projectId, proj.id),
+            eq(taskPreviews.isMain, true),
+            inArray(taskPreviews.status, ["STARTING", "RUNNING"]),
+          ),
+        )
+        .orderBy(desc(taskPreviews.promotedAt), desc(taskPreviews.createdAt))
+        .limit(1);
+
+      if (!mainRow || mainRow.expiresAt.getTime() <= Date.now()) {
+        return { project: proj, row: null, taskRow: null };
+      }
+
+      const [foundTask] = await tx
+        .select({ title: tasks.title })
+        .from(tasks)
+        .where(and(eq(tasks.orgId, orgId), eq(tasks.id, mainRow.taskId)))
+        .limit(1);
+
+      return { project: proj, row: mainRow, taskRow: foundTask ?? null };
+    });
+
     const exposePath = project.config?.preview?.expose?.path ?? "/";
-    const defaultMainUrl = isValidPreviewHostSlug(project.slug, this.hostConfig.hostPrefix)
-      ? buildPreviewUrl(project.slug, exposePath, this.hostConfig)
+    const defaultMainUrl = isValidPreviewHostSlug(project.previewSlug, this.hostConfig.hostPrefix)
+      ? buildPreviewUrl(project.previewSlug, exposePath, this.hostConfig)
       : null;
 
-    const [row] = await this.deps.db
-      .select()
-      .from(taskPreviews)
-      .where(
-        and(
-          eq(taskPreviews.projectId, project.id),
-          eq(taskPreviews.isMain, true),
-          inArray(taskPreviews.status, ["STARTING", "RUNNING"]),
-        ),
-      )
-      .orderBy(desc(taskPreviews.promotedAt), desc(taskPreviews.createdAt))
-      .limit(1);
-
-    if (!row || row.expiresAt.getTime() <= Date.now()) {
+    if (!row) {
       return {
         projectId: project.id,
         projectSlug: project.slug,
@@ -1144,13 +1335,7 @@ export class PreviewService {
       };
     }
 
-    const [taskRow] = await this.deps.db
-      .select({ title: tasks.title })
-      .from(tasks)
-      .where(eq(tasks.id, row.taskId))
-      .limit(1);
-
-    const dto = this.toDto(row, project.slug);
+    const dto = this.toDto(row, project.previewSlug);
     return {
       projectId: project.id,
       projectSlug: project.slug,
@@ -1160,15 +1345,24 @@ export class PreviewService {
     };
   }
 
-  async demoteProjectMainPreview(projectIdOrSlug: string): Promise<ProjectMainPreview> {
-    const project = await requireProject(projectIdOrSlug, this.deps.db);
-    const rows = await this.deps.db
-      .update(taskPreviews)
-      .set({ isMain: false })
-      .where(and(eq(taskPreviews.projectId, project.id), eq(taskPreviews.isMain, true)))
-      .returning();
+  async demoteProjectMainPreview(orgId: string, projectIdOrSlug: string): Promise<ProjectMainPreview> {
+    const { project, rows } = await this.deps.dbScope.forOrg(orgId).transaction(async (tx) => {
+      const proj = await requireProject(orgId, projectIdOrSlug, tx);
+      const updated = await tx
+        .update(taskPreviews)
+        .set({ isMain: false })
+        .where(
+          and(
+            eq(taskPreviews.orgId, orgId),
+            eq(taskPreviews.projectId, proj.id),
+            eq(taskPreviews.isMain, true),
+          ),
+        )
+        .returning();
+      return { project: proj, rows: updated };
+    });
 
-    this.invalidateHostKeys(project.slug, ...rows.map((r) => r.slug));
+    this.invalidateHostKeys(project.previewSlug, ...rows.map((r) => r.slug));
 
     for (const row of rows) {
       await this.deps.bus.emit(
@@ -1179,11 +1373,11 @@ export class PreviewService {
           slug: row.slug,
           reason: "Unpinned by operator",
         },
-        row.projectId,
+        { orgId, projectId: row.projectId },
       );
     }
 
-    return this.getProjectMainPreview(project.id);
+    return this.getProjectMainPreview(orgId, project.id);
   }
 
   private buildSessionForRow(row: TaskPreviewRow, hostSlug: string): PreviewSessionResponse {
@@ -1195,6 +1389,7 @@ export class PreviewService {
     }
 
     const ticket = signPreviewTicket(this.signingKey, {
+      orgId: row.orgId,
       previewId: row.id,
       slug: hostSlug,
       taskId: row.taskId,
@@ -1206,14 +1401,26 @@ export class PreviewService {
     };
   }
 
-  async createOpenSession(taskId: string, target: "task" | "main" = "task"): Promise<PreviewSessionResponse> {
+  async createOpenSession(
+    orgId: string,
+    taskId: string,
+    target: "task" | "main" = "task",
+  ): Promise<PreviewSessionResponse> {
     if (!isUuid(taskId)) throw new HttpError(404, "Task not found");
-    const [row] = await this.deps.db
-      .select()
-      .from(taskPreviews)
-      .where(and(eq(taskPreviews.taskId, taskId), inArray(taskPreviews.status, ["STARTING", "RUNNING"])))
-      .orderBy(desc(taskPreviews.createdAt))
-      .limit(1);
+    const [row] = await this.deps.dbScope.forOrg(orgId).query((tx) =>
+      tx
+        .select()
+        .from(taskPreviews)
+        .where(
+          and(
+            eq(taskPreviews.orgId, orgId),
+            eq(taskPreviews.taskId, taskId),
+            inArray(taskPreviews.status, ["STARTING", "RUNNING"]),
+          ),
+        )
+        .orderBy(desc(taskPreviews.createdAt))
+        .limit(1),
+    );
 
     if (!row) {
       throw new HttpError(409, "No active preview found for this task.");
@@ -1223,50 +1430,58 @@ export class PreviewService {
       if (!row.isMain) {
         throw new HttpError(409, "Preview is not promoted to the project's Main Preview.");
       }
-      const projectSlug = await this.resolveProjectSlug(row.projectId);
-      if (!projectSlug || !isValidPreviewHostSlug(projectSlug, this.hostConfig.hostPrefix)) {
-        throw new HttpError(400, "Project slug does not support Main Preview hostnames.");
+      const previewSlug = await this.resolveProjectPreviewSlug(orgId, row.projectId);
+      if (!previewSlug || !isValidPreviewHostSlug(previewSlug, this.hostConfig.hostPrefix)) {
+        throw new HttpError(400, "Project preview slug does not support Main Preview hostnames.");
       }
-      return this.buildSessionForRow(row, projectSlug);
+      return this.buildSessionForRow(row, previewSlug);
     }
 
     return this.buildSessionForRow(row, row.slug);
   }
 
-  async createProjectMainOpenSession(projectIdOrSlug: string): Promise<PreviewSessionResponse> {
-    const project = await requireProject(projectIdOrSlug, this.deps.db);
-    if (!isValidPreviewHostSlug(project.slug, this.hostConfig.hostPrefix)) {
-      throw new HttpError(400, "Project slug does not support Main Preview hostnames.");
-    }
-
-    const [row] = await this.deps.db
-      .select()
-      .from(taskPreviews)
-      .where(
-        and(
-          eq(taskPreviews.projectId, project.id),
-          eq(taskPreviews.isMain, true),
-          inArray(taskPreviews.status, ["STARTING", "RUNNING"]),
-        ),
-      )
-      .orderBy(desc(taskPreviews.promotedAt), desc(taskPreviews.createdAt))
-      .limit(1);
+  async createProjectMainOpenSession(orgId: string, projectIdOrSlug: string): Promise<PreviewSessionResponse> {
+    const { project, row } = await this.deps.dbScope.forOrg(orgId).query(async (tx) => {
+      const proj = await requireProject(orgId, projectIdOrSlug, tx);
+      if (!isValidPreviewHostSlug(proj.previewSlug, this.hostConfig.hostPrefix)) {
+        throw new HttpError(400, "Project preview slug does not support Main Preview hostnames.");
+      }
+      const [mainRow] = await tx
+        .select()
+        .from(taskPreviews)
+        .where(
+          and(
+            eq(taskPreviews.orgId, orgId),
+            eq(taskPreviews.projectId, proj.id),
+            eq(taskPreviews.isMain, true),
+            inArray(taskPreviews.status, ["STARTING", "RUNNING"]),
+          ),
+        )
+        .orderBy(desc(taskPreviews.promotedAt), desc(taskPreviews.createdAt))
+        .limit(1);
+      return { project: proj, row: mainRow ?? null };
+    });
 
     if (!row) {
       throw new HttpError(409, "No Main Preview is currently pinned for this project.");
     }
 
-    return this.buildSessionForRow(row, project.slug);
+    return this.buildSessionForRow(row, project.previewSlug);
   }
 
   async reconcilePreviews(): Promise<void> {
-    const active = await this.deps.db
-      .select()
-      .from(taskPreviews)
-      .where(inArray(taskPreviews.status, ["STARTING", "RUNNING"]));
+    const active = await this.deps.dbScope.system().query((tx) =>
+      tx
+        .select()
+        .from(taskPreviews)
+        .where(inArray(taskPreviews.status, ["STARTING", "RUNNING"])),
+    );
 
     const nowMs = Date.now();
     for (const row of active) {
+      const orgId = row.orgId;
+      const eventScope = { orgId, projectId: row.projectId };
+
       if (row.expiresAt.getTime() <= nowMs) {
         await this.stopPreviewRow(row, "Preview TTL expired").catch(() => undefined);
         continue;
@@ -1275,29 +1490,37 @@ export class PreviewService {
       const startedMs = (row.startedAt ?? row.createdAt).getTime();
       if (row.status === "STARTING" && nowMs - startedMs > STARTUP_TIMEOUT_MS) {
         const msg = "Preview timed out while starting";
-        await this.deps.db
-          .update(taskPreviews)
-          .set({ status: "FAILED", isMain: false, stoppedAt: new Date(), error: msg })
-          .where(eq(taskPreviews.id, row.id))
+        await this.deps.dbScope
+          .forOrg(orgId)
+          .query((tx) =>
+            tx
+              .update(taskPreviews)
+              .set({ status: "FAILED", isMain: false, stoppedAt: new Date(), error: msg })
+              .where(and(eq(taskPreviews.orgId, orgId), eq(taskPreviews.id, row.id))),
+          )
           .catch(() => undefined);
         this.activeRunSpecs.delete(row.id);
-        await this.invalidatePreviewAndProject(row).catch(() => undefined);
+        await this.invalidatePreviewAndProject(orgId, row).catch(() => undefined);
         this.metaCache.delete(row.id);
         if (row.sandboxId && this.sandboxManager) {
           await this.sandboxManager
-            .sendRunControl(row.sandboxId, {
-              type: "RUN_CONTROL",
-              runId: row.id,
-              kind: "CANCEL",
-              message: msg,
-            })
+            .sendRunControl(
+              row.sandboxId,
+              {
+                type: "RUN_CONTROL",
+                runId: row.id,
+                kind: "CANCEL",
+                message: msg,
+              },
+              orgId,
+            )
             .catch(() => undefined);
           await this.sandboxManager.onRunCompleted(row.sandboxId, row.id).catch(() => undefined);
         } else if (row.executionRef) {
           await this.deps.executionPlane.stop(row.executionRef).catch(() => undefined);
         }
         await this.deps.bus
-          .emit(row.taskId, "PREVIEW_FAILED", { previewId: row.id, slug: row.slug, error: msg }, row.projectId)
+          .emit(row.taskId, "PREVIEW_FAILED", { previewId: row.id, slug: row.slug, error: msg }, eventScope)
           .catch(() => undefined);
         continue;
       }
@@ -1305,16 +1528,20 @@ export class PreviewService {
       if (!row.executionRef) {
         if (nowMs - startedMs > this.reconcileGraceMs) {
           const msg = "Preview worker never registered an execution reference";
-          await this.deps.db
-            .update(taskPreviews)
-            .set({ status: "FAILED", isMain: false, stoppedAt: new Date(), error: msg })
-            .where(eq(taskPreviews.id, row.id))
+          await this.deps.dbScope
+            .forOrg(orgId)
+            .query((tx) =>
+              tx
+                .update(taskPreviews)
+                .set({ status: "FAILED", isMain: false, stoppedAt: new Date(), error: msg })
+                .where(and(eq(taskPreviews.orgId, orgId), eq(taskPreviews.id, row.id))),
+            )
             .catch(() => undefined);
           this.activeRunSpecs.delete(row.id);
-          await this.invalidatePreviewAndProject(row).catch(() => undefined);
+          await this.invalidatePreviewAndProject(orgId, row).catch(() => undefined);
           this.metaCache.delete(row.id);
           await this.deps.bus
-            .emit(row.taskId, "PREVIEW_FAILED", { previewId: row.id, slug: row.slug, error: msg }, row.projectId)
+            .emit(row.taskId, "PREVIEW_FAILED", { previewId: row.id, slug: row.slug, error: msg }, eventScope)
             .catch(() => undefined);
         }
         continue;
@@ -1326,20 +1553,25 @@ export class PreviewService {
 
       const failed = execStatus.exitCode !== 0 && execStatus.error !== null;
       const nextStatus = failed ? ("FAILED" as const) : ("STOPPED" as const);
-      const errMsg = execStatus.error ?? (failed ? `Preview exited (${execStatus.exitCode ?? "?"})` : "Preview container stopped");
+      const errMsg =
+        execStatus.error ?? (failed ? `Preview exited (${execStatus.exitCode ?? "?"})` : "Preview container stopped");
 
-      await this.deps.db
-        .update(taskPreviews)
-        .set({
-          status: nextStatus,
-          isMain: false,
-          stoppedAt: new Date(),
-          error: nextStatus === "FAILED" ? errMsg : null,
-        })
-        .where(eq(taskPreviews.id, row.id))
+      await this.deps.dbScope
+        .forOrg(orgId)
+        .query((tx) =>
+          tx
+            .update(taskPreviews)
+            .set({
+              status: nextStatus,
+              isMain: false,
+              stoppedAt: new Date(),
+              error: nextStatus === "FAILED" ? errMsg : null,
+            })
+            .where(and(eq(taskPreviews.orgId, orgId), eq(taskPreviews.id, row.id))),
+        )
         .catch(() => undefined);
       this.activeRunSpecs.delete(row.id);
-      await this.invalidatePreviewAndProject(row).catch(() => undefined);
+      await this.invalidatePreviewAndProject(orgId, row).catch(() => undefined);
       this.metaCache.delete(row.id);
       this.logEmitter.emit(`end:${row.id}`);
 
@@ -1350,7 +1582,7 @@ export class PreviewService {
           nextStatus === "FAILED"
             ? { previewId: row.id, slug: row.slug, error: errMsg }
             : { previewId: row.id, slug: row.slug, reason: errMsg },
-          row.projectId,
+          eventScope,
         )
         .catch(() => undefined);
     }

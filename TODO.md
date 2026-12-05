@@ -3,9 +3,9 @@
 Planned capabilities to evolve SDLC-AI from a single-tenant open-core control plane into a multi-tenant Managed Cloud and agent-callable software factory.
 
 ## 1. Multi-Tenancy & Auth
-- [ ] Multi-tenant workspaces/organizations and strict tenant isolation in PostgreSQL
-- [ ] GitHub OAuth sign-in & GitHub App installation flow
-- [ ] Per-tenant encrypted secret vaults (`project_secrets`) & isolated S3 artifact / EFS cache prefixes
+- [x] Multi-tenant workspaces/organizations and strict tenant isolation in PostgreSQL
+- [x] GitHub OAuth sign-in & GitHub App installation flow
+- [x] Per-tenant encrypted secret vaults (`project_secrets`) & isolated S3 artifact / EFS cache prefixes
 
 ## 2. Hosted Inbound MCP Server (Agent-First Wedge)
 - [ ] Public authenticated Control-Plane MCP endpoint (`/mcp`) with workspace-scoped Bearer tokens

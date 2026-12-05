@@ -1,15 +1,35 @@
-import type { ReactNode } from "react";
+import { useEffect, type ReactNode } from "react";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
-import { createRootRouteWithContext, HeadContent, Link, Outlet, Scripts, useRouterState } from "@tanstack/react-router";
-import { Archive, ChevronRight, FolderGit2, KanbanSquare, Plug, Plus, Settings as SettingsIcon } from "lucide-react";
-import type { BoardTask, ProjectSummary } from "@sdlc-ai/shared";
-import type { ApiClient } from "~/lib/api";
+import {
+  createRootRouteWithContext,
+  HeadContent,
+  Link,
+  Outlet,
+  Scripts,
+  useNavigate,
+  useRouterState,
+} from "@tanstack/react-router";
+import {
+  Archive,
+  Building2,
+  ChevronRight,
+  FolderGit2,
+  KanbanSquare,
+  Plug,
+  Plus,
+  Settings as SettingsIcon,
+} from "lucide-react";
+import type { AuthMeResponse, BoardTask, ProjectSummary } from "@sdlc-ai/shared";
 import { AppHeader } from "~/components/AppHeader";
-import { allTasksQueryKey } from "~/lib/query-keys";
+import { OrgSwitcher, SidebarUserFooter } from "~/components/OrgSwitcher";
+import { Button } from "~/components/ui/button";
+import { ApiRequestError, type ApiClient } from "~/lib/api";
+import { useApi } from "~/lib/api-context";
+import { useAuthMe } from "~/lib/auth-query";
+import { LAST_PROJECT_STORAGE_KEY, allTasksQueryKey } from "~/lib/query-keys";
 import { useProjectsQuery } from "~/lib/settings-query";
 import { useTaskQuery } from "~/lib/task-query";
 import { cn } from "~/lib/utils";
-import { LAST_PROJECT_STORAGE_KEY } from "./index";
 import "../styles.css";
 
 export interface RouterContext {
@@ -52,6 +72,7 @@ function useActiveProject(projects: readonly ProjectSummary[]): {
   onTask: boolean;
   onBoard: boolean;
   onMcpSettings: boolean;
+  onOrgSettings: boolean;
 } {
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const match = pathname.match(/^\/projects\/([^/]+)(\/settings)?\/?$/);
@@ -60,6 +81,7 @@ function useActiveProject(projects: readonly ProjectSummary[]): {
   const onSettings = Boolean(urlSlug && match?.[2]);
   const onTask = pathname.startsWith("/tasks/");
   const onMcpSettings = pathname === "/settings/mcp" || pathname === "/settings/mcp/";
+  const onOrgSettings = pathname === "/settings/org" || pathname === "/settings/org/";
   const onBoard = Boolean(urlSlug && !onSettings);
 
   const taskMatch = pathname.match(/^\/tasks\/([^/]+)\/?$/);
@@ -76,50 +98,140 @@ function useActiveProject(projects: readonly ProjectSummary[]): {
     projects.find((p) => p.archivedAt === null) ??
     null;
 
-  return { activeProject, onSettings, onTask, onBoard, onMcpSettings };
+  return { activeProject, onSettings, onTask, onBoard, onMcpSettings, onOrgSettings };
 }
 
 function RootComponent() {
-  const projectsQuery = useProjectsQuery();
-  const projects = projectsQuery.data ?? [];
-  const { activeProject, onSettings, onTask, onBoard, onMcpSettings } = useActiveProject(projects);
+  const { client } = useApi();
+  const pathname = useRouterState({ select: (s) => s.location.pathname });
+  const searchStr = useRouterState({ select: (s) => s.location.searchStr });
+  const navigate = useNavigate();
+  const isPublicAuthRoute =
+    pathname === "/login" || pathname === "/login/" || pathname.startsWith("/invite/");
+
+  const authMe = useAuthMe();
+  const isUnauthorized =
+    authMe.isError && authMe.error instanceof ApiRequestError && authMe.error.status === 401;
+
+  useEffect(() => {
+    if (isPublicAuthRoute) return;
+    if (isUnauthorized) {
+      const returnTo = `${pathname}${searchStr ?? ""}`;
+      void navigate({
+        to: "/login",
+        search: { returnTo: returnTo.startsWith("/") ? returnTo : "/" },
+        replace: true,
+      });
+    }
+  }, [isPublicAuthRoute, isUnauthorized, navigate, pathname, searchStr]);
+
+  if (isPublicAuthRoute) {
+    return (
+      <RootDocument>
+        <div className="min-h-screen bg-background text-foreground">
+          <Outlet />
+        </div>
+      </RootDocument>
+    );
+  }
+
+  if (authMe.isPending) {
+    return (
+      <RootDocument>
+        <div className="flex min-h-screen items-center justify-center bg-background text-sm text-muted-foreground">
+          Loading control plane…
+        </div>
+      </RootDocument>
+    );
+  }
+
+  if (isUnauthorized) {
+    return (
+      <RootDocument>
+        <div className="flex min-h-screen items-center justify-center bg-background text-sm text-muted-foreground">
+          Redirecting to sign in…
+        </div>
+      </RootDocument>
+    );
+  }
+
+  if (authMe.isError || !authMe.data) {
+    return (
+      <RootDocument>
+        <div className="flex min-h-screen flex-col items-center justify-center gap-3 bg-background p-6 text-center">
+          <p role="alert" className="max-w-md rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
+            Could not load session: {authMe.error instanceof Error ? authMe.error.message : "Unknown error"}
+          </p>
+          <div className="flex items-center gap-2">
+            <Button type="button" variant="outline" size="sm" onClick={() => void authMe.refetch()}>
+              Retry
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={() => void client.logout().then(() => authMe.refetch())}
+            >
+              Sign out
+            </Button>
+          </div>
+        </div>
+      </RootDocument>
+    );
+  }
 
   return (
     <RootDocument>
-      <div className="flex min-h-screen bg-background text-foreground">
-        <Sidebar
-          projects={projects}
-          activeProject={activeProject}
-          onSettings={onSettings}
-          onTask={onTask}
-          onBoard={onBoard}
-          onMcpSettings={onMcpSettings}
-        />
-        <div className="flex min-w-0 flex-1 flex-col">
-          <AppHeader activeProject={activeProject} />
-          <main className="min-w-0 flex-1">
-            <Outlet />
-          </main>
-        </div>
-      </div>
+      <AuthenticatedShell authMe={authMe.data} />
     </RootDocument>
   );
 }
 
+function AuthenticatedShell({ authMe }: { authMe: AuthMeResponse }) {
+  const projectsQuery = useProjectsQuery({ enabled: true });
+  const projects = projectsQuery.data ?? [];
+  const { activeProject, onSettings, onTask, onBoard, onMcpSettings, onOrgSettings } = useActiveProject(projects);
+
+  return (
+    <div className="flex min-h-screen bg-background text-foreground">
+      <Sidebar
+        authMe={authMe}
+        projects={projects}
+        activeProject={activeProject}
+        onSettings={onSettings}
+        onTask={onTask}
+        onBoard={onBoard}
+        onMcpSettings={onMcpSettings}
+        onOrgSettings={onOrgSettings}
+      />
+      <div className="flex min-w-0 flex-1 flex-col">
+        <AppHeader activeProject={activeProject} />
+        <main className="min-w-0 flex-1">
+          <Outlet />
+        </main>
+      </div>
+    </div>
+  );
+}
+
 function Sidebar({
+  authMe,
   projects,
   activeProject,
   onSettings,
   onTask,
   onBoard,
   onMcpSettings,
+  onOrgSettings,
 }: {
+  authMe: AuthMeResponse;
   projects: readonly ProjectSummary[];
   activeProject: ProjectSummary | null;
   onSettings: boolean;
   onTask: boolean;
   onBoard: boolean;
   onMcpSettings: boolean;
+  onOrgSettings: boolean;
 }) {
   const activeProjects = projects.filter((p) => p.archivedAt === null);
   const archivedProjects = projects.filter((p) => p.archivedAt !== null);
@@ -135,6 +247,9 @@ function Sidebar({
           <p className="truncate text-[11px] text-muted-foreground">control plane</p>
         </div>
       </div>
+
+      <OrgSwitcher authMe={authMe} />
+
       <nav className="flex flex-col gap-4 overflow-auto px-3 py-4 text-[13px]">
         <div>
           <div className="flex items-center justify-between px-2 pb-1.5">
@@ -258,6 +373,16 @@ function Sidebar({
           <p className="px-2 pb-1.5 text-[11px] font-medium text-muted-foreground">Control Plane</p>
           <div className="flex flex-col gap-0.5">
             <Link
+              to="/settings/org"
+              className={cn(
+                "flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 transition-colors hover:bg-secondary/70",
+                onOrgSettings ? "bg-secondary font-medium text-foreground" : "text-muted-foreground hover:text-foreground",
+              )}
+            >
+              <Building2 className="h-4 w-4" aria-hidden />
+              Organization
+            </Link>
+            <Link
               to="/settings/mcp"
               className={cn(
                 "flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 transition-colors hover:bg-secondary/70",
@@ -270,11 +395,8 @@ function Sidebar({
           </div>
         </div>
       </nav>
-      <div className="mt-auto border-t border-border px-4 py-3">
-        <p className="text-[11px] leading-relaxed text-muted-foreground">
-          Multi-project · Live over SSE
-        </p>
-      </div>
+
+      <SidebarUserFooter authMe={authMe} />
     </aside>
   );
 }

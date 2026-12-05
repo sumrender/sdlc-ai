@@ -53,9 +53,9 @@ function ProjectBoardPage() {
     );
   }
 
-  const { project, activeTaskCount, maxConcurrentTasks, globalActiveTaskCount, maxGlobalConcurrentTasks, mainPreview } =
+  const { project, activeTaskCount, maxConcurrentTasks, orgActiveTaskCount, maxOrgConcurrentTasks, mainPreview } =
     settings.data;
-  const subtitle = `${project.owner}/${project.repo} (${project.defaultBranch}) · ${activeTaskCount} of ${maxConcurrentTasks} project slots · ${globalActiveTaskCount} of ${maxGlobalConcurrentTasks} host slots · ${project.config.pipeline.length} pipeline stages · live over SSE.`;
+  const subtitle = `${project.owner}/${project.repo} (${project.defaultBranch}) · ${activeTaskCount} of ${maxConcurrentTasks} project slots · ${orgActiveTaskCount} of ${maxOrgConcurrentTasks} org slots · ${project.config.pipeline.length} pipeline stages · live over SSE.`;
 
   const mainUrl = mainPreview?.mainUrl ?? null;
   const pinnedPreview = mainPreview?.preview ?? null;

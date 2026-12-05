@@ -39,6 +39,7 @@ export interface PreparedSidecar {
 }
 
 export interface PreparedLaunchSpec {
+  orgId: string;
   runId: string;
   taskId: string;
   projectSlug: string;
@@ -57,6 +58,7 @@ export function prepareLaunchSpec(
   req: LaunchRunRequest,
   extraWorkerEnv: Record<string, string> = {},
 ): PreparedLaunchSpec {
+  assertValidIdentifier(req.orgId, "orgId", VALID_SLUG_RE);
   assertValidIdentifier(req.runId, "runId");
   assertValidIdentifier(req.taskId, "taskId");
   assertValidIdentifier(req.projectSlug, "projectSlug", VALID_SLUG_RE);
@@ -95,6 +97,7 @@ export function prepareLaunchSpec(
       };
 
   return {
+    orgId: req.orgId,
     runId: req.runId,
     taskId: req.taskId,
     projectSlug: req.projectSlug,

@@ -1,6 +1,8 @@
+import { eq } from "drizzle-orm";
 import { Hono } from "hono";
 import {
   CreateProjectSchema,
+  GitHubInstallationDtoSchema,
   GitHubWorkflowsResponseSchema,
   McpServerTestResultSchema,
   ProjectConfigV3Schema,
@@ -14,6 +16,8 @@ import {
   type ProjectSummary,
   type SandboxImageStatus,
 } from "@sdlc-ai/shared";
+import { getAuth } from "../auth/middleware.js";
+import { organizations } from "../db/schema.js";
 import { env } from "../env.js";
 import { errorMessage, HttpError } from "../errors.js";
 import { probeMcpServer, resolveConfiguredMcpServer } from "./mcp-proxy.js";
@@ -28,17 +32,23 @@ import {
   updateProjectSettingsRecord,
   upsertProjectSecretRecord,
 } from "../pipeline/projects-service.js";
-import { listProjectSecretsMeta, listProjects, requireProject } from "../pipeline/tasks.js";
+import {
+  listOrgSecretsMeta,
+  listProjectSecretsMeta,
+  listProjects,
+  requireProject,
+} from "../pipeline/tasks.js";
 import type { WorkflowService } from "../pipeline/workflow.js";
-import { parseBody } from "./app.js";
+import { parseBody } from "./body.js";
 
 export function projectsRoutes(deps: Deps, workflow: WorkflowService) {
   const r = new Hono();
 
   r.get("/", async (c) => {
+    const auth = getAuth(c);
     const [allProjects, activeAll] = await Promise.all([
-      listProjects(deps.db),
-      workflow.activeTasks(),
+      deps.dbScope.forOrg(auth.orgId).query((tx) => listProjects(auth.orgId, tx)),
+      workflow.activeTasks(auth.orgId),
     ]);
     const counts = new Map<string, number>();
     for (const t of activeAll) {
@@ -46,11 +56,14 @@ export function projectsRoutes(deps: Deps, workflow: WorkflowService) {
     }
     const summaries: ProjectSummary[] = allProjects.map((p) => ({
       id: p.id,
+      orgId: p.orgId,
       slug: p.slug,
+      previewSlug: p.previewSlug,
       name: p.name,
       owner: p.owner,
       repo: p.repo,
       defaultBranch: p.defaultBranch,
+      githubInstallationId: p.githubInstallationId,
       archivedAt: p.archivedAt ? p.archivedAt.toISOString() : null,
       activeTaskCount: counts.get(p.id) ?? 0,
       maxConcurrentTasks: p.maxConcurrentTasks,
@@ -62,59 +75,70 @@ export function projectsRoutes(deps: Deps, workflow: WorkflowService) {
   // TODO: Add an Onboarding Agent endpoint later to inspect a repo and generate ProjectConfigV3 automatically.
 
   r.post("/test-connection", async (c) => {
+    const auth = getAuth(c);
     const input = await parseBody(c.req.raw, TestConnectionSchema);
-    return c.json(await deps.registry.testGitHubConnection(input));
+    return c.json(await deps.registry.testGitHubConnection(auth.orgId, input));
   });
 
   r.post("/", async (c) => {
+    const auth = getAuth(c);
     const input = await parseBody(c.req.raw, CreateProjectSchema);
-    const created = await createProjectRecord(deps, input);
-    return c.json(await readSettings(deps, workflow, created.id), 201);
+    const created = await createProjectRecord(deps, auth.orgId, auth.org.slug, input);
+    return c.json(await readSettings(deps, workflow, auth.orgId, created.id), 201);
   });
 
   r.get("/:projectId", async (c) => {
-    return c.json(await readSettings(deps, workflow, c.req.param("projectId")));
+    const auth = getAuth(c);
+    return c.json(await readSettings(deps, workflow, auth.orgId, c.req.param("projectId")));
   });
 
   r.patch("/:projectId", async (c) => {
+    const auth = getAuth(c);
     const projectId = c.req.param("projectId");
     const input = await parseBody(c.req.raw, UpdateProjectSchema);
-    const updated = await updateProjectRecord(deps, projectId, input);
-    return c.json(await readSettings(deps, workflow, updated.id));
+    const updated = await updateProjectRecord(deps, auth.orgId, projectId, input);
+    return c.json(await readSettings(deps, workflow, auth.orgId, updated.id));
   });
 
   r.put("/:projectId", async (c) => {
+    const auth = getAuth(c);
     const projectId = c.req.param("projectId");
     const input = await parseBody(c.req.raw, UpdateProjectSchema);
-    const updated = await updateProjectRecord(deps, projectId, input);
-    return c.json(await readSettings(deps, workflow, updated.id));
+    const updated = await updateProjectRecord(deps, auth.orgId, projectId, input);
+    return c.json(await readSettings(deps, workflow, auth.orgId, updated.id));
   });
 
   r.patch("/:projectId/settings", async (c) => {
+    const auth = getAuth(c);
     const projectId = c.req.param("projectId");
     const input = await parseBody(c.req.raw, UpdateProjectSettingsSchema);
-    const updated = await updateProjectSettingsRecord(deps, projectId, input);
-    return c.json(await readSettings(deps, workflow, updated.id));
+    const updated = await updateProjectSettingsRecord(deps, auth.orgId, projectId, input);
+    return c.json(await readSettings(deps, workflow, auth.orgId, updated.id));
   });
 
   r.post("/:projectId/archive", async (c) => {
-    const archived = await archiveProjectRecord(deps, c.req.param("projectId"));
-    return c.json(await readSettings(deps, workflow, archived.id));
+    const auth = getAuth(c);
+    const archived = await archiveProjectRecord(deps, auth.orgId, c.req.param("projectId"));
+    return c.json(await readSettings(deps, workflow, auth.orgId, archived.id));
   });
 
   r.post("/:projectId/restore", async (c) => {
-    const restored = await restoreProjectRecord(deps, c.req.param("projectId"));
-    return c.json(await readSettings(deps, workflow, restored.id));
+    const auth = getAuth(c);
+    const restored = await restoreProjectRecord(deps, auth.orgId, c.req.param("projectId"));
+    return c.json(await readSettings(deps, workflow, auth.orgId, restored.id));
   });
 
   r.delete("/:projectId", async (c) => {
-    return c.json(await deleteProjectRecord(deps, workflow, c.req.param("projectId")));
+    const auth = getAuth(c);
+    return c.json(await deleteProjectRecord(deps, workflow, auth.orgId, c.req.param("projectId")));
   });
 
   r.put("/:projectId/secrets/:name", async (c) => {
+    const auth = getAuth(c);
     const input = await parseBody(c.req.raw, UpsertSecretSchema);
     const meta = await upsertProjectSecretRecord(
       deps,
+      auth.orgId,
       c.req.param("projectId"),
       c.req.param("name"),
       input.value,
@@ -123,12 +147,15 @@ export function projectsRoutes(deps: Deps, workflow: WorkflowService) {
   });
 
   r.delete("/:projectId/secrets/:name", async (c) => {
-    await deleteProjectSecretRecord(deps, c.req.param("projectId"), c.req.param("name"));
+    const auth = getAuth(c);
+    await deleteProjectSecretRecord(deps, auth.orgId, c.req.param("projectId"), c.req.param("name"));
     return c.json({ ok: true });
   });
 
   r.get("/:projectId/config", async (c) => {
-    const project = await requireProject(c.req.param("projectId"), deps.db);
+    const auth = getAuth(c);
+    const projectId = c.req.param("projectId");
+    const project = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireProject(auth.orgId, projectId, tx));
     return c.json({
       config: ProjectConfigV3Schema.parse(project.config),
       configHash: project.configHash,
@@ -137,25 +164,30 @@ export function projectsRoutes(deps: Deps, workflow: WorkflowService) {
   });
 
   r.get("/:projectId/preview/main", async (c) => {
-    return c.json(await workflow.preview.getProjectMainPreview(c.req.param("projectId")));
+    const auth = getAuth(c);
+    return c.json(await workflow.preview.getProjectMainPreview(auth.orgId, c.req.param("projectId")));
   });
 
   r.post("/:projectId/preview/main/session", async (c) => {
-    return c.json(await workflow.preview.createProjectMainOpenSession(c.req.param("projectId")));
+    const auth = getAuth(c);
+    return c.json(await workflow.preview.createProjectMainOpenSession(auth.orgId, c.req.param("projectId")));
   });
 
   r.post("/:projectId/preview/main/demote", async (c) => {
-    return c.json(await workflow.preview.demoteProjectMainPreview(c.req.param("projectId")));
+    const auth = getAuth(c);
+    return c.json(await workflow.preview.demoteProjectMainPreview(auth.orgId, c.req.param("projectId")));
   });
 
   r.get("/:projectId/image-status", async (c) => {
-    await deps.registry.forProject(c.req.param("projectId"));
+    const auth = getAuth(c);
+    await deps.registry.forProject(auth.orgId, c.req.param("projectId"));
     return c.json(await readSandboxImageStatus(deps));
   });
 
   r.get("/:projectId/github-workflows", async (c) => {
-    const runtime = await deps.registry.forProject(c.req.param("projectId"));
-    const token = runtime.secrets.GITHUB_TOKEN ?? (env.SDLC_FAKES ? "fake-token" : "");
+    const auth = getAuth(c);
+    const runtime = await deps.registry.forProject(auth.orgId, c.req.param("projectId"));
+    const token = await runtime.resolveVcsToken();
     if (!token) {
       return c.json(
         GitHubWorkflowsResponseSchema.parse({
@@ -185,9 +217,10 @@ export function projectsRoutes(deps: Deps, workflow: WorkflowService) {
   });
 
   r.post("/:projectId/mcp-servers/:serverId/test", async (c) => {
+    const auth = getAuth(c);
     const projectId = c.req.param("projectId");
     const serverId = c.req.param("serverId");
-    const runtime = await deps.registry.forProject(projectId);
+    const runtime = await deps.registry.forProject(auth.orgId, projectId);
     const cfgServer = runtime.config.agent.mcpServers.find((s) => s.id === serverId);
     if (!cfgServer) {
       throw new HttpError(404, `MCP server "${serverId}" not found in project configuration`);
@@ -244,20 +277,30 @@ export function projectsRoutes(deps: Deps, workflow: WorkflowService) {
 async function readSettings(
   deps: Deps,
   workflow: WorkflowService,
+  orgId: string,
   projectIdOrSlug: string,
 ): Promise<ProjectSettings> {
-  const runtime = await deps.registry.forProject(projectIdOrSlug);
+  const runtime = await deps.registry.forProject(orgId, projectIdOrSlug);
   const { project, config } = runtime;
-  const [github, secretsMeta, projectActive, globalActive, sandboxImageStatus, mainPreview] = await Promise.all([
-    runtime.vcs.testConnection(
-      { owner: project.owner, repo: project.repo },
-      runtime.secrets.GITHUB_TOKEN ?? (env.SDLC_FAKES ? "fake-token" : ""),
-    ),
-    listProjectSecretsMeta(project.id, deps.db),
-    workflow.activeTasks(project.id),
-    workflow.activeTasks(),
+  const vcsToken = await runtime.resolveVcsToken();
+  const [github, metaBundle, projectActive, orgActive, sandboxImageStatus, mainPreview] = await Promise.all([
+    runtime.vcs.testConnection({ owner: project.owner, repo: project.repo }, vcsToken),
+    deps.dbScope.forOrg(orgId).query(async (tx) => {
+      const [secretsMeta, orgSecretsMeta, orgRows] = await Promise.all([
+        listProjectSecretsMeta(orgId, project.id, tx),
+        listOrgSecretsMeta(orgId, tx),
+        tx
+          .select({ maxConcurrentTasks: organizations.maxConcurrentTasks })
+          .from(organizations)
+          .where(eq(organizations.id, orgId))
+          .limit(1),
+      ]);
+      return { secretsMeta, orgSecretsMeta, orgRow: orgRows[0] ?? null };
+    }),
+    workflow.activeTasks(orgId, project.id),
+    workflow.activeTasks(orgId),
     readSandboxImageStatus(deps),
-    workflow.preview.getProjectMainPreview(project.id),
+    workflow.preview.getProjectMainPreview(orgId, project.id),
   ]);
 
   const activeTasks = projectActive.map((t) => ({
@@ -267,13 +310,30 @@ async function readSettings(
     stageKind: TaskStageKindSchema.parse(t.stageKind),
   }));
 
+  const githubInstallation = runtime.installation
+    ? GitHubInstallationDtoSchema.parse({
+        id: runtime.installation.id,
+        orgId: runtime.installation.orgId,
+        installationId: runtime.installation.installationId,
+        accountLogin: runtime.installation.accountLogin,
+        accountType: runtime.installation.accountType,
+        accountAvatarUrl: runtime.installation.accountAvatarUrl,
+        repositorySelection: runtime.installation.repositorySelection,
+        suspendedAt: runtime.installation.suspendedAt ? runtime.installation.suspendedAt.toISOString() : null,
+        createdAt: runtime.installation.createdAt.toISOString(),
+      })
+    : null;
+
   const detail: ProjectDetail = {
     id: project.id,
+    orgId: project.orgId,
     slug: project.slug,
+    previewSlug: project.previewSlug,
     name: project.name,
     owner: project.owner,
     repo: project.repo,
     defaultBranch: project.defaultBranch,
+    githubInstallationId: project.githubInstallationId,
     config,
     configHash: project.configHash,
     maxConcurrentTasks: project.maxConcurrentTasks,
@@ -285,14 +345,16 @@ async function readSettings(
   return {
     project: detail,
     github,
-    secrets: secretsMeta,
+    githubInstallation,
+    secrets: metaBundle.secretsMeta,
+    orgSecrets: metaBundle.orgSecretsMeta,
     sandboxImageStatus,
     fakes: env.SDLC_FAKES,
     activeTasks,
     activeTaskCount: activeTasks.length,
     maxConcurrentTasks: project.maxConcurrentTasks,
-    globalActiveTaskCount: globalActive.length,
-    maxGlobalConcurrentTasks: env.MAX_GLOBAL_CONCURRENT_TASKS,
+    orgActiveTaskCount: orgActive.length,
+    maxOrgConcurrentTasks: metaBundle.orgRow?.maxConcurrentTasks ?? 4,
     mainPreview,
   };
 }

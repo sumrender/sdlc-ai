@@ -60,9 +60,13 @@ export function cleanupDeletedProjectCaches(
   }
 }
 
-export function useProjectsQuery() {
+export function useProjectsQuery(options?: { enabled?: boolean }) {
   const { client } = useApi();
-  return useQuery({ queryKey: projectsQueryKey, queryFn: () => client.listProjects() });
+  return useQuery({
+    queryKey: projectsQueryKey,
+    queryFn: () => client.listProjects(),
+    enabled: options?.enabled ?? true,
+  });
 }
 
 /** GET /projects/:projectId: the Project, GitHub connection, Secrets hints, and ProjectConfigV3. */

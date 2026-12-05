@@ -31,9 +31,12 @@ import {
   type RunTokenSecret,
   type SandboxTokenClaims,
 } from "../execution/run-tokens.js";
+import { TenantArtifactStore } from "../artifacts/store.js";
 import type { ArtifactStore } from "../ports.js";
+import { assertSafeOutboundUrl, type OutboundDnsLookupFn } from "../security/outbound-url.js";
 import { tapLlmUsageStream, type ProxyUsageDelta } from "./llm-usage-tap.js";
 import {
+  assertSafeMcpUpstreamAddress,
   filterMcpToolsListPayload,
   inspectMcpJsonRpcBody,
   isMcpToolAllowed,
@@ -91,23 +94,26 @@ export interface InternalRouterDeps {
   artifacts: ArtifactStore;
   sandbox?: InternalSandboxDeps;
   streamKeepaliveMs?: number;
+  allowLocalOllama?: boolean;
   getRunSpec(runId: string): Promise<RunSpec | null>;
-  getSecretsForRun?(projectId: string, runId: string): Promise<readonly string[]>;
+  getSecretsForRun?(orgId: string, projectId: string, runId: string): Promise<readonly string[]>;
   onLogs(runId: string, batch: WorkerLogBatch): Promise<void>;
-  recordArtifact(input: RecordArtifactInput): Promise<void>;
+  recordArtifact(input: RecordArtifactInput & { orgId: string }): Promise<void>;
   onComplete(runId: string, payload: WorkerCompletePayload): Promise<void>;
   getRunControl?(runId: string): Promise<WorkerControlResponse | null>;
   onRunState?(runId: string, report: WorkerStateReport): Promise<void>;
   onProxyUsage?(runId: string, delta: ProxyUsageDelta): Promise<void>;
   onPreviewReady?(runId: string, payload: { targetPort: number; bridgePort: number }): Promise<void>;
-  getProjectGitTarget(projectId: string): Promise<ProjectGitTarget | null>;
-  resolveLlmProvider(projectId: string, provider: string): Promise<ResolvedLlmProvider | null>;
+  getProjectGitTarget(orgId: string, projectId: string): Promise<ProjectGitTarget | null>;
+  resolveLlmProvider(orgId: string, projectId: string, provider: string): Promise<ResolvedLlmProvider | null>;
   resolveMcpServer?(
+    orgId: string,
     projectId: string,
     serverId: string,
     configOverride?: ProjectConfigV3,
   ): Promise<ResolvedMcpServer | null>;
   fetch?: typeof fetch;
+  lookupFn?: OutboundDnsLookupFn;
   maxGitReceivePackBytes?: number;
 }
 
@@ -392,9 +398,50 @@ export interface DefaultLlmEnvKeys {
   GEMINI_API_KEY?: string;
 }
 
+function nonEmpty(value: string | undefined): string | undefined {
+  const trimmed = value?.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+const BUILTIN_LLM_PROVIDERS: Record<
+  string,
+  {
+    baseUrl: string;
+    secretKey: keyof DefaultLlmEnvKeys;
+    authScheme: "bearer" | "x-api-key" | "x-goog-api-key";
+  }
+> = {
+  opencode: {
+    baseUrl: "https://opencode.ai/zen/v1",
+    secretKey: "OPENCODE_API_KEY",
+    authScheme: "bearer",
+  },
+  "opencode-go": {
+    baseUrl: "https://opencode.ai/zen/go/v1",
+    secretKey: "OPENCODE_API_KEY",
+    authScheme: "bearer",
+  },
+  anthropic: {
+    baseUrl: "https://api.anthropic.com/v1",
+    secretKey: "ANTHROPIC_API_KEY",
+    authScheme: "x-api-key",
+  },
+  openai: {
+    baseUrl: "https://api.openai.com/v1",
+    secretKey: "OPENAI_API_KEY",
+    authScheme: "bearer",
+  },
+  google: {
+    baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+    secretKey: "GEMINI_API_KEY",
+    authScheme: "x-goog-api-key",
+  },
+};
+
 /**
- * Resolves built-in and project-configured LLM providers using env fallback keys
- * and decrypted project secrets (without ever exposing raw keys to workers).
+ * Resolves built-in and project-configured LLM providers using explicit provider
+ * secret refs, standard tenant secrets, and env fallback keys (without ever exposing
+ * raw keys to workers).
  */
 export function resolveConfiguredLlmProvider(
   provider: string,
@@ -403,77 +450,49 @@ export function resolveConfiguredLlmProvider(
   envKeys: DefaultLlmEnvKeys,
 ): ResolvedLlmProvider | null {
   const entry = config?.agent.providers[provider];
+  const customBaseUrl = nonEmpty(entry?.baseUrl);
 
-  let apiKey: string | undefined;
+  let explicitApiKey: string | undefined;
   if (entry?.apiKeySecret) {
     const rawRef = entry.apiKeySecret.trim();
     const tplMatch = rawRef.match(/^\$\{\{\s*secrets\.([A-Za-z_][A-Za-z0-9_]{0,63})\s*\}\}$/);
     const secretName = tplMatch?.[1] ?? rawRef;
-    apiKey = decryptedSecrets[secretName];
+    explicitApiKey = nonEmpty(decryptedSecrets[secretName]);
   }
 
-  switch (provider) {
-    case "opencode": {
-      const key = apiKey ?? envKeys.OPENCODE_API_KEY;
-      if (!key) return null;
+  const builtin = BUILTIN_LLM_PROVIDERS[provider];
+  if (builtin) {
+    if (customBaseUrl) {
       return {
-        baseUrl: entry?.baseUrl ?? "https://opencode.ai/zen/v1",
-        apiKey: key,
-        authScheme: "bearer",
+        baseUrl: customBaseUrl,
+        apiKey: explicitApiKey,
+        authScheme: explicitApiKey ? builtin.authScheme : "none",
       };
     }
-    case "opencode-go": {
-      const key = apiKey ?? envKeys.OPENCODE_API_KEY;
-      if (!key) return null;
-      return {
-        baseUrl: entry?.baseUrl ?? "https://opencode.ai/zen/go/v1",
-        apiKey: key,
-        authScheme: "bearer",
-      };
-    }
-    case "anthropic": {
-      const key = apiKey ?? envKeys.ANTHROPIC_API_KEY;
-      if (!key) return null;
-      return {
-        baseUrl: entry?.baseUrl ?? "https://api.anthropic.com/v1",
-        apiKey: key,
-        authScheme: "x-api-key",
-      };
-    }
-    case "openai": {
-      const key = apiKey ?? envKeys.OPENAI_API_KEY;
-      if (!key) return null;
-      return {
-        baseUrl: entry?.baseUrl ?? "https://api.openai.com/v1",
-        apiKey: key,
-        authScheme: "bearer",
-      };
-    }
-    case "google": {
-      const key = apiKey ?? envKeys.GEMINI_API_KEY;
-      if (!key) return null;
-      return {
-        baseUrl: entry?.baseUrl ?? "https://generativelanguage.googleapis.com/v1beta",
-        apiKey: key,
-        authScheme: "x-goog-api-key",
-      };
-    }
-    case "ollama": {
-      return {
-        baseUrl: entry?.baseUrl ?? "http://host.docker.internal:11434/v1",
-        apiKey,
-        authScheme: apiKey ? "bearer" : "none",
-      };
-    }
-    default: {
-      if (!entry?.baseUrl) return null;
-      return {
-        baseUrl: entry.baseUrl,
-        apiKey,
-        authScheme: apiKey ? "bearer" : "none",
-      };
-    }
+    const key =
+      explicitApiKey ?? nonEmpty(decryptedSecrets[builtin.secretKey]) ?? nonEmpty(envKeys[builtin.secretKey]);
+    if (!key) return null;
+    return {
+      baseUrl: builtin.baseUrl,
+      apiKey: key,
+      authScheme: builtin.authScheme,
+    };
   }
+
+  if (provider === "ollama") {
+    return {
+      baseUrl: customBaseUrl ?? "http://host.docker.internal:11434/v1",
+      apiKey: explicitApiKey,
+      authScheme: explicitApiKey ? "bearer" : "none",
+    };
+  }
+
+  if (!customBaseUrl) return null;
+  return {
+    baseUrl: customBaseUrl,
+    apiKey: explicitApiKey,
+    authScheme: explicitApiKey ? "bearer" : "none",
+  };
 }
 
 export function createInternalRouter(deps: InternalRouterDeps): Hono {
@@ -583,7 +602,7 @@ export function createInternalRouter(deps: InternalRouterDeps): Hono {
       return c.json({ error: "Log batch runId mismatch" }, 400);
     }
 
-    const runSecrets = (await deps.getSecretsForRun?.(auth.claims.projectId, runId)) ?? [];
+    const runSecrets = (await deps.getSecretsForRun?.(auth.claims.orgId, auth.claims.projectId, runId)) ?? [];
     const redactList = [auth.token, ...runSecrets];
     const redactedBatch: WorkerLogBatch = {
       runId: parsed.data.runId,
@@ -688,9 +707,14 @@ export function createInternalRouter(deps: InternalRouterDeps): Hono {
     }
 
     const storageKey = `tasks/${auth.claims.taskId}/runs/${runId}/${artifactName}`;
-    const stored = await deps.artifacts.put(storageKey, bodyBuffer, artifactContentType);
+    const stored = await TenantArtifactStore.forOrg(deps.artifacts, auth.claims.orgId).put(
+      storageKey,
+      bodyBuffer,
+      artifactContentType,
+    );
 
     await deps.recordArtifact({
+      orgId: auth.claims.orgId,
       runId,
       taskId: auth.claims.taskId,
       projectId: auth.claims.projectId,
@@ -852,7 +876,7 @@ export function createInternalRouter(deps: InternalRouterDeps): Hono {
       }
     }
 
-    const target = await deps.getProjectGitTarget(projectId);
+    const target = await deps.getProjectGitTarget(authResult.claims.orgId, projectId);
     if (!target) {
       return c.json({ error: "Project git target not found" }, 404);
     }
@@ -1065,8 +1089,11 @@ export function createInternalRouter(deps: InternalRouterDeps): Hono {
       return c.json({ error: "Forbidden LLM proxy path" }, 403);
     }
 
-    const resolved = await deps.resolveLlmProvider(authResult.claims.projectId, provider);
+    const resolved = await deps.resolveLlmProvider(authResult.claims.orgId, authResult.claims.projectId, provider);
     if (!resolved) {
+      console.warn(
+        `[llm-proxy] provider "${provider}" is not configured for org=${authResult.claims.orgId} project=${authResult.claims.projectId}`,
+      );
       return c.json({ error: `LLM provider "${provider}" is not configured` }, 404);
     }
 
@@ -1078,6 +1105,10 @@ export function createInternalRouter(deps: InternalRouterDeps): Hono {
     let upstreamUrl: string;
     try {
       upstreamUrl = joinLlmUpstreamUrl(resolved.baseUrl, segments, searchStr ? `?${searchStr}` : "");
+      await assertSafeOutboundUrl(upstreamUrl, {
+        allowLocalhost: provider === "ollama" && Boolean(deps.allowLocalOllama),
+        ...(deps.lookupFn ? { lookupFn: deps.lookupFn } : {}),
+      });
     } catch (err) {
       if (err instanceof HttpError) {
         return jsonWithStatus({ error: err.message }, err.status);
@@ -1110,6 +1141,14 @@ export function createInternalRouter(deps: InternalRouterDeps): Hono {
 
     if (resolved.authScheme === "bearer" && resolved.apiKey) {
       upstreamHeaders.set("authorization", `Bearer ${resolved.apiKey}`);
+      // OpenCode Zen / Go are multi-protocol gateways: OpenAI routes use Bearer,
+      // Anthropic /messages routes require x-api-key, and Google /models routes accept x-goog-api-key.
+      if (provider === "opencode" || provider === "opencode-go") {
+        upstreamHeaders.set("x-api-key", resolved.apiKey);
+        if (segments[0] === "models") {
+          upstreamHeaders.set("x-goog-api-key", resolved.apiKey);
+        }
+      }
     } else if (resolved.authScheme === "x-api-key" && resolved.apiKey) {
       upstreamHeaders.set("x-api-key", resolved.apiKey);
     } else if (resolved.authScheme === "x-goog-api-key" && resolved.apiKey) {
@@ -1139,6 +1178,11 @@ export function createInternalRouter(deps: InternalRouterDeps): Hono {
         redirect: "error",
         signal: c.req.raw.signal,
       });
+      if (!upstreamRes.ok) {
+        console.warn(
+          `[llm-proxy] upstream error status=${upstreamRes.status} provider=${provider} path=${subPath || "/"} org=${authResult.claims.orgId} project=${authResult.claims.projectId}`,
+        );
+      }
       const respHeaders = buildSafeResponseHeaders(upstreamRes.headers);
       const safeStream = wrapSafeResponseStream(upstreamRes.body, llmSecrets);
       const tappedStream =
@@ -1231,7 +1275,7 @@ export function createInternalRouter(deps: InternalRouterDeps): Hono {
 
     let resolved: ResolvedMcpServer | null;
     try {
-      resolved = await deps.resolveMcpServer(mcpProjectId, serverId, mcpConfigOverride);
+      resolved = await deps.resolveMcpServer(authResult.claims.orgId, mcpProjectId, serverId, mcpConfigOverride);
     } catch (err) {
       if (err instanceof HttpError) {
         return jsonWithStatus({ error: err.message }, err.status);
@@ -1251,6 +1295,10 @@ export function createInternalRouter(deps: InternalRouterDeps): Hono {
     let upstreamUrl: string;
     try {
       upstreamUrl = joinMcpUpstreamUrl(resolved.url, segments, reqUrl.search);
+      await assertSafeMcpUpstreamAddress(
+        upstreamUrl,
+        deps.lookupFn ? { lookupFn: deps.lookupFn } : undefined,
+      );
     } catch (err) {
       if (err instanceof HttpError) {
         return jsonWithStatus({ error: err.message }, err.status);

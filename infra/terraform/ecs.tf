@@ -60,10 +60,15 @@ locals {
       SECRETS_ENCRYPTION_KEY = aws_ssm_parameter.secrets_encryption_key.arn
     },
     { for name, parameter in aws_ssm_parameter.llm_fallback : upper(name) => parameter.arn },
+    { for name, parameter in aws_ssm_parameter.github_auth : upper(name) => parameter.arn },
   )
 
   api_environment = [
+    { name = "NODE_ENV", value = "production" },
     { name = "PORT", value = "3998" },
+    { name = "AUTH_MODE", value = var.auth_mode },
+    { name = "ALLOW_PLATFORM_LLM_FALLBACK", value = tostring(var.allow_platform_llm_fallback) },
+    { name = "GITHUB_APP_SLUG", value = var.github_app_slug },
     { name = "EXECUTION_PLANE", value = "ecs" },
     { name = "CONTROL_PLANE_URL", value = local.app_origin },
     { name = "CORS_ALLOWED_ORIGINS", value = var.domain_name != "" ? local.alb_http_origin : "" },
@@ -79,7 +84,6 @@ locals {
     { name = "ECS_TASK_ROLE_ARN", value = aws_iam_role.worker_task_role.arn },
     { name = "ECS_LOG_GROUP", value = aws_cloudwatch_log_group.workers.name },
     { name = "ECS_EFS_FILE_SYSTEM_ID", value = aws_efs_file_system.cache.id },
-    { name = "ECS_EFS_ACCESS_POINT_ID", value = aws_efs_access_point.projects.id },
     { name = "ECS_TASK_FAMILY_PREFIX", value = "sdlc-worker" },
     { name = "ECS_CPU_ARCHITECTURE", value = var.ecs_cpu_architecture },
     { name = "ECS_WORKER_EPHEMERAL_STORAGE_GIB", value = tostring(var.worker_ephemeral_storage_gib) },

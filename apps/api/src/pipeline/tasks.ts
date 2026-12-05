@@ -27,13 +27,14 @@ import {
   EventTypeSchema,
   DeployProviderSchema,
 } from "@sdlc-ai/shared";
-import { db, type Db } from "../db/index.js";
+import type { Db } from "../db/index.js";
 import {
   agentRuns,
   approvals,
   artifacts,
   deployments,
   events,
+  orgSecrets,
   projectSecrets,
   projects,
   questions,
@@ -52,11 +53,12 @@ import {
   type TaskRow,
   type TestRunRow,
 } from "../db/schema.js";
+import type { DbExecutor } from "../db/tenant.js";
 import { HttpError } from "../errors.js";
-import { bus, type EventBus } from "../events/bus.js";
+import type { EventBus } from "../events/bus.js";
 import { classifyPricingTier, computeCostUsd, getCachedModelPricing } from "../integrations/opencode-models.js";
 
-export type DbExecutor = Pick<Db, "select" | "insert" | "update" | "delete" | "execute">;
+export type { DbExecutor };
 
 export async function acquireTaskLock(tx: Pick<Db, "execute">, taskId: string): Promise<void> {
   await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${taskId}))`);
@@ -68,29 +70,42 @@ export function isUuid(value: string): boolean {
   return UUID_RE.test(value);
 }
 
-export async function findProject(idOrSlug: string, database: DbExecutor = db): Promise<ProjectRow | null> {
+export async function findProject(
+  orgId: string,
+  idOrSlug: string,
+  database: DbExecutor,
+): Promise<ProjectRow | null> {
   const [project] = await database
     .select()
     .from(projects)
-    .where(isUuid(idOrSlug) ? eq(projects.id, idOrSlug) : eq(projects.slug, idOrSlug))
+    .where(and(eq(projects.orgId, orgId), isUuid(idOrSlug) ? eq(projects.id, idOrSlug) : eq(projects.slug, idOrSlug)))
     .limit(1);
   return project ?? null;
 }
 
-export async function requireProject(idOrSlug: string, database: DbExecutor = db): Promise<ProjectRow> {
-  const project = await findProject(idOrSlug, database);
+export async function requireProject(
+  orgId: string,
+  idOrSlug: string,
+  database: DbExecutor,
+): Promise<ProjectRow> {
+  const project = await findProject(orgId, idOrSlug, database);
   if (!project) throw new HttpError(404, `Project not found: ${idOrSlug}`);
   return project;
 }
 
-export async function listProjects(database: DbExecutor = db): Promise<ProjectRow[]> {
+export async function listProjects(orgId: string, database: DbExecutor): Promise<ProjectRow[]> {
   return database
     .select()
     .from(projects)
+    .where(eq(projects.orgId, orgId))
     .orderBy(sql`${projects.archivedAt} is not null`, asc(projects.createdAt));
 }
 
-export async function listProjectSecretsMeta(projectId: string, database: DbExecutor = db): Promise<SecretMeta[]> {
+export async function listProjectSecretsMeta(
+  orgId: string,
+  projectId: string,
+  database: DbExecutor,
+): Promise<SecretMeta[]> {
   const rows = await database
     .select({
       name: projectSecrets.name,
@@ -98,20 +113,47 @@ export async function listProjectSecretsMeta(projectId: string, database: DbExec
       updatedAt: projectSecrets.updatedAt,
     })
     .from(projectSecrets)
-    .where(eq(projectSecrets.projectId, projectId))
+    .where(and(eq(projectSecrets.orgId, orgId), eq(projectSecrets.projectId, projectId)))
     .orderBy(asc(projectSecrets.name));
   return rows.map((r) => ({ name: r.name, hint: r.hint, updatedAt: r.updatedAt.toISOString() }));
 }
 
-export async function getTask(id: string, database: DbExecutor = db, eventBus: EventBus = bus): Promise<TaskRow | null> {
+export async function listOrgSecretsMeta(orgId: string, database: DbExecutor): Promise<SecretMeta[]> {
+  const rows = await database
+    .select({
+      name: orgSecrets.name,
+      hint: orgSecrets.hint,
+      updatedAt: orgSecrets.updatedAt,
+    })
+    .from(orgSecrets)
+    .where(eq(orgSecrets.orgId, orgId))
+    .orderBy(asc(orgSecrets.name));
+  return rows.map((r) => ({ name: r.name, hint: r.hint, updatedAt: r.updatedAt.toISOString() }));
+}
+
+export async function getTask(
+  orgId: string,
+  id: string,
+  database: DbExecutor,
+  eventBus: EventBus,
+): Promise<TaskRow | null> {
   if (!isUuid(id)) return null;
-  const [task] = await database.select().from(tasks).where(eq(tasks.id, id)).limit(1);
-  if (task) eventBus.bindTaskProject(task.id, task.projectId);
+  const [task] = await database
+    .select()
+    .from(tasks)
+    .where(and(eq(tasks.orgId, orgId), eq(tasks.id, id)))
+    .limit(1);
+  if (task) eventBus.bindTaskScope(task.id, task.orgId, task.projectId);
   return task ?? null;
 }
 
-export async function requireTask(id: string, database: DbExecutor = db, eventBus: EventBus = bus): Promise<TaskRow> {
-  const task = await getTask(id, database, eventBus);
+export async function requireTask(
+  orgId: string,
+  id: string,
+  database: DbExecutor,
+  eventBus: EventBus,
+): Promise<TaskRow> {
+  const task = await getTask(orgId, id, database, eventBus);
   if (!task) throw new HttpError(404, "Task not found");
   return task;
 }
@@ -119,7 +161,7 @@ export async function requireTask(id: string, database: DbExecutor = db, eventBu
 export async function updateTask(
   id: string,
   values: Partial<typeof tasks.$inferInsert>,
-  database: DbExecutor = db,
+  database: DbExecutor,
 ): Promise<TaskRow> {
   const [row] = await database
     .update(tasks)
@@ -133,9 +175,9 @@ export async function updateTask(
 export async function setStatus(
   task: TaskRow,
   status: TaskStatus,
-  payload: Record<string, unknown> = {},
-  database: DbExecutor = db,
-  eventBus: EventBus = bus,
+  payload: Record<string, unknown>,
+  database: DbExecutor,
+  eventBus: EventBus,
 ): Promise<TaskRow> {
   if (task.status === status) return task;
   const now = new Date();
@@ -144,6 +186,7 @@ export async function setStatus(
     .set({ status, updatedAt: now })
     .where(
       and(
+        eq(tasks.orgId, task.orgId),
         eq(tasks.id, task.id),
         eq(tasks.stageId, task.stageId),
         eq(tasks.stageVisit, task.stageVisit),
@@ -152,7 +195,7 @@ export async function setStatus(
     )
     .returning();
   if (!row) {
-    return (await getTask(task.id, database, eventBus)) ?? task;
+    return (await getTask(task.orgId, task.id, database, eventBus)) ?? task;
   }
   await eventBus.emit(
     task.id,
@@ -166,7 +209,7 @@ export async function setStatus(
       stageVisit: task.stageVisit,
       ...payload,
     },
-    task.projectId,
+    { orgId: task.orgId, projectId: task.projectId },
   );
   return row;
 }
@@ -216,9 +259,9 @@ export async function transitionStageInTx(
 export async function transitionStageIfCurrent(
   task: TaskRow,
   to: { stageId: string; stageKind: TaskStageKind; stageVisit: number; status: TaskStatus },
-  extraPatch: Partial<typeof tasks.$inferInsert> = {},
-  database: DbExecutor = db,
-  eventBus: EventBus = bus,
+  extraPatch: Partial<typeof tasks.$inferInsert>,
+  database: DbExecutor,
+  eventBus: EventBus,
   options?: { allowFromFailed?: boolean; emitEvents?: boolean },
 ): Promise<TaskRow | null> {
   const row = await transitionStageInTx(task, to, extraPatch, database, options);
@@ -231,10 +274,11 @@ export async function transitionStageIfCurrent(
 }
 
 export async function emitStageTransitionEvents(
-  fromTask: Pick<TaskRow, "id" | "projectId" | "stageId" | "stageKind">,
+  fromTask: Pick<TaskRow, "id" | "orgId" | "projectId" | "stageId" | "stageKind">,
   to: { stageId: string; stageKind: TaskStageKind; stageVisit: number; status: TaskStatus },
-  eventBus: EventBus = bus,
+  eventBus: EventBus,
 ): Promise<void> {
+  const scope = { orgId: fromTask.orgId, projectId: fromTask.projectId };
   await eventBus.emit(
     fromTask.id,
     "TASK_STAGE_CHANGED",
@@ -246,7 +290,7 @@ export async function emitStageTransitionEvents(
       stageVisit: to.stageVisit,
       status: to.status,
     },
-    fromTask.projectId,
+    scope,
   );
   if (to.stageKind !== "TODO" && to.stageKind !== "DONE") {
     await eventBus.emit(
@@ -257,7 +301,7 @@ export async function emitStageTransitionEvents(
         stageKind: to.stageKind,
         stageVisit: to.stageVisit,
       },
-      fromTask.projectId,
+      scope,
     );
   }
 }
@@ -265,9 +309,9 @@ export async function emitStageTransitionEvents(
 export async function transitionStage(
   task: TaskRow,
   to: { stageId: string; stageKind: TaskStageKind; stageVisit: number; status: TaskStatus },
-  extraPatch: Partial<typeof tasks.$inferInsert> = {},
-  database: DbExecutor = db,
-  eventBus: EventBus = bus,
+  extraPatch: Partial<typeof tasks.$inferInsert>,
+  database: DbExecutor,
+  eventBus: EventBus,
 ): Promise<TaskRow> {
   const row = await transitionStageIfCurrent(task, to, extraPatch, database, eventBus, {
     allowFromFailed: task.status === "FAILED",
@@ -281,8 +325,8 @@ export async function transitionStage(
 export async function failTask(
   taskId: string,
   error: string,
-  database: DbExecutor = db,
-  eventBus: EventBus = bus,
+  database: DbExecutor,
+  eventBus: EventBus,
   expected?: { stageId: string; stageVisit: number },
 ): Promise<TaskRow | null> {
   if (!isUuid(taskId)) return null;
@@ -301,7 +345,8 @@ export async function failTask(
     .returning();
   if (!updated) return null;
 
-  eventBus.bindTaskProject(updated.id, updated.projectId);
+  const scope = { orgId: updated.orgId, projectId: updated.projectId };
+  eventBus.bindTaskScope(updated.id, updated.orgId, updated.projectId);
   await eventBus.emit(
     taskId,
     "TASK_STATUS_CHANGED",
@@ -313,7 +358,7 @@ export async function failTask(
       stageKind: prev.stageKind,
       stageVisit: prev.stageVisit,
     },
-    prev.projectId,
+    scope,
   );
   await eventBus.emit(
     taskId,
@@ -324,7 +369,7 @@ export async function failTask(
       stageVisit: prev.stageVisit,
       error,
     },
-    prev.projectId,
+    scope,
   );
   return updated;
 }
@@ -334,7 +379,7 @@ export const isActiveRun = (status: RunStatus): boolean =>
 export const isFailedRun = (status: RunStatus): boolean => status === "FAILED" || status === "TIMED_OUT";
 
 /** Next 1-based attempt number, counting CANCELLED runs so restarts never reuse "attempt 1". */
-export async function nextTestAttempt(taskId: string, database: DbExecutor = db): Promise<number> {
+export async function nextTestAttempt(taskId: string, database: DbExecutor): Promise<number> {
   const [row] = await database
     .select({ attempt: testRuns.attempt })
     .from(testRuns)
@@ -348,7 +393,7 @@ export async function nextTestAttempt(taskId: string, database: DbExecutor = db)
 export async function nextAgentAttempt(
   taskId: string,
   agent: RunKind,
-  database: DbExecutor = db,
+  database: DbExecutor,
 ): Promise<number> {
   const [row] = await database
     .select({ attempt: agentRuns.attempt })
@@ -363,7 +408,7 @@ export async function nextAgentAttempt(
 export async function nextStageVisit(
   taskId: string,
   stageId: string,
-  database: DbExecutor = db,
+  database: DbExecutor,
 ): Promise<number> {
   const [aRow, tRow, apRow, qRow, dRow] = await Promise.all([
     database
@@ -414,7 +459,7 @@ export async function nextStageVisit(
  */
 export async function reviewsForLatestReviewCycle(
   taskId: string,
-  database: DbExecutor = db,
+  database: DbExecutor,
 ): Promise<ReviewRow[]> {
   const [latestReviewerRun] = await database
     .select({
@@ -484,6 +529,7 @@ export function tail(text: string, max: number): string {
 export function toTaskSummary(row: TaskRow): TaskSummary {
   return {
     id: row.id,
+    orgId: row.orgId,
     projectId: row.projectId,
     title: row.title,
     description: row.description,

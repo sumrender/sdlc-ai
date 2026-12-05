@@ -105,7 +105,11 @@ class FakeEcs implements EcsClientLike {
 function makeExecutor(
   client: EcsClientLike,
   cache = new InMemoryTaskDefCache(),
-  extras?: { logsClient?: CloudWatchLogsClientLike; sidecarLogPollMs?: number },
+  extras?: {
+    logsClient?: CloudWatchLogsClientLike;
+    sidecarLogPollMs?: number;
+    efsAccessPointManager?: { ensureOrgAccessPoint: (orgId: string) => Promise<string> };
+  },
 ) {
   return new EcsExecutor({
     client,
@@ -121,7 +125,9 @@ function makeExecutor(
     taskRoleArn: "arn:task",
     logGroup: "/ecs/workers",
     efsFileSystemId: "fs-1",
-    efsAccessPointId: "fsap-1",
+    efsAccessPointManager: extras?.efsAccessPointManager ?? {
+      ensureOrgAccessPoint: async (orgId: string) => `fsap-${orgId.slice(0, 8)}`,
+    },
     taskFamilyPrefix: "sdlc-worker",
     cpuArchitecture: "X86_64",
     workerEphemeralStorageGiB: 50,
@@ -131,6 +137,7 @@ function makeExecutor(
 
 function makeRequest(overrides: Partial<LaunchRunRequest> = {}): LaunchRunRequest {
   return {
+    orgId: "11111111-1111-4111-8111-111111111111",
     runId: "run-1",
     taskId: "task-1",
     projectId: "project-1",
@@ -188,7 +195,56 @@ describe("EcsExecutor", () => {
 
     const tags = run?.input.tags as Array<{ key: string; value: string }>;
     assert.equal(tags.find((t) => t.key === "sdlc:managed")?.value, "true");
+    assert.equal(tags.find((t) => t.key === "sdlc:org-id")?.value, "11111111-1111-4111-8111-111111111111");
     assert.equal(tags.find((t) => t.key === "sdlc:run-id")?.value, "run-1");
+
+    const reg = client.inputs.find((entry) => entry.command === "register");
+    assert.match(String(reg?.input.family), /^sdlc-worker-11111111-[0-9a-f]{8}$/);
+  });
+
+  it("uses req.efsAccessPointId directly or falls back to efsAccessPointManager, and throws if missing", async () => {
+    const client = new FakeEcs();
+    let ensuredFor: string[] = [];
+    const executor = makeExecutor(client, new InMemoryTaskDefCache(), {
+      efsAccessPointManager: {
+        ensureOrgAccessPoint: async (orgId) => {
+          ensuredFor.push(orgId);
+          return "fsap-managed-1";
+        },
+      },
+    });
+
+    await executor.launch(makeRequest({ efsAccessPointId: "fsap-explicit-9" }));
+    assert.deepEqual(ensuredFor, []);
+    const regExplicit = client.inputs.find((entry) => entry.command === "register");
+    const volsExplicit = regExplicit?.input.volumes as Array<{
+      efsVolumeConfiguration?: { authorizationConfig?: { accessPointId?: string } };
+    }>;
+    assert.equal(volsExplicit?.[1]?.efsVolumeConfiguration?.authorizationConfig?.accessPointId, "fsap-explicit-9");
+
+    await executor.launch(
+      makeRequest({ orgId: "22222222-2222-4222-8222-222222222222", runId: "run-org-b" }),
+    );
+    assert.deepEqual(ensuredFor, ["22222222-2222-4222-8222-222222222222"]);
+
+    const noApExecutor = new EcsExecutor({
+      client: new FakeEcs(),
+      taskDefCache: new InMemoryTaskDefCache(),
+      cluster: "sdlc-cluster",
+      subnets: ["subnet-1"],
+      securityGroups: ["sg-1"],
+      assignPublicIp: true,
+      runtimeImage: "ecr/runtime:1",
+      executionRoleArn: "arn:exec",
+      taskRoleArn: "arn:task",
+      logGroup: "/ecs/workers",
+      efsFileSystemId: "fs-1",
+      taskFamilyPrefix: "sdlc-worker",
+      cpuArchitecture: "X86_64",
+      workerEphemeralStorageGiB: 50,
+      region: "ap-south-1",
+    });
+    await assert.rejects(() => noApExecutor.launch(makeRequest()), /Missing EFS access point ID/);
   });
 
   it("throws when RunTask reports failures", async () => {

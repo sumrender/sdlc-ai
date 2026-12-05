@@ -1,11 +1,25 @@
 export const LAST_PROJECT_STORAGE_KEY = "sdlc:lastProjectSlug";
 
+export const authMeQueryKey = ["auth-me"] as const;
+export const orgsQueryKey = ["orgs"] as const;
+export const orgDetailQueryKey = (orgId: string) => ["org", orgId] as const;
+export const orgMembersQueryKey = (orgId: string) => ["org-members", orgId] as const;
+export const orgInvitationsQueryKey = (orgId: string) => ["org-invitations", orgId] as const;
+export const orgSecretsQueryKey = (orgId: string) => ["org-secrets", orgId] as const;
+export const githubInstallationsQueryKey = (orgId: string) => ["github-installations", orgId] as const;
+export const githubInstallationReposQueryKey = (orgId: string, instId: string) =>
+  ["github-installation-repos", orgId, instId] as const;
+
 export const projectsQueryKey = ["projects"] as const;
+export const scopedProjectsQueryKey = (orgId?: string) =>
+  orgId ? (["projects", orgId] as const) : projectsQueryKey;
 export const projectSettingsQueryKey = (projectId: string) => ["project-settings", projectId] as const;
 export const projectGitHubWorkflowsQueryKey = (projectId: string) =>
   ["project-github-workflows", projectId] as const;
 
 export const allTasksQueryKey = ["tasks"] as const;
+export const scopedAllTasksQueryKey = (orgId?: string) =>
+  orgId ? (["tasks", orgId] as const) : allTasksQueryKey;
 export const tasksQueryKey = (projectId: string) => ["tasks", projectId] as const;
 
 export const taskQueryKey = (taskId: string) => ["task", taskId] as const;
@@ -14,3 +28,5 @@ export const modelsQueryKey = (projectId?: string) =>
   projectId ? (["models", projectId] as const) : (["models"] as const);
 
 export const mcpTokensQueryKey = ["mcp-tokens"] as const;
+export const scopedMcpTokensQueryKey = (orgId?: string) =>
+  orgId ? (["mcp-tokens", orgId] as const) : mcpTokensQueryKey;

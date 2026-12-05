@@ -1,6 +1,25 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { parseGitHubRef } from "./api.js";
+import {
+  API_PATHS,
+  AcceptInvitationResponseSchema,
+  AuthMeResponseSchema,
+  CreateOrgInvitationSchema,
+  CreateOrganizationSchema,
+  DevLoginSchema,
+  GitHubInstallationReposResponseSchema,
+  InstallUrlResponseSchema,
+  McpTokenDtoSchema,
+  OrgSecretsListResponseSchema,
+  ProjectSettingsSchema,
+  SwitchOrgSchema,
+  TestConnectionSchema,
+  UpdateOrgMemberRoleSchema,
+  UpdateOrganizationSchema,
+  parseGitHubRef,
+} from "./api.js";
+import { ProjectConfigV3Schema } from "./config.js";
+import { SseMessageSchema } from "./domain.js";
 
 describe("parseGitHubRef", () => {
   it("parses plain numeric issue/PR references", () => {
@@ -22,5 +41,150 @@ describe("parseGitHubRef", () => {
     assert.equal(parseGitHubRef("javascript:github.com/o/r/issues/5"), null);
     assert.equal(parseGitHubRef("github.com/o/r/issues/5"), null);
     assert.equal(parseGitHubRef("https://github.com/o/r/commits/123"), null);
+  });
+});
+
+describe("multi-tenant auth & organization contracts", () => {
+  const sampleOrg = {
+    id: "11111111-1111-4111-8111-111111111111",
+    slug: "acme-corp",
+    name: "Acme Corp",
+    isPersonal: false,
+    role: "owner" as const,
+    maxConcurrentTasks: 4,
+    createdAt: "2026-01-01T00:00:00Z",
+  };
+
+  it("validates AuthMeResponseSchema and auth mutation schemas", () => {
+    const me = AuthMeResponseSchema.parse({
+      user: {
+        id: "22222222-2222-4222-8222-222222222222",
+        githubLogin: "octocat",
+        name: "Octo Cat",
+        email: "octo@example.com",
+        avatarUrl: null,
+      },
+      activeOrg: sampleOrg,
+      orgs: [sampleOrg],
+      authMode: "dev",
+      githubOAuthEnabled: false,
+      githubAppEnabled: true,
+    });
+    assert.equal(me.activeOrg.slug, "acme-corp");
+    assert.equal(me.authMode, "dev");
+
+    assert.equal(SwitchOrgSchema.safeParse({ orgId: sampleOrg.id }).success, true);
+    assert.equal(SwitchOrgSchema.safeParse({ orgId: "not-a-uuid" }).success, false);
+
+    assert.equal(
+      DevLoginSchema.parse({ githubLogin: " dev-user ", orgSlug: "team-alpha" }).githubLogin,
+      "dev-user",
+    );
+    assert.equal(DevLoginSchema.safeParse({ githubLogin: "dev", orgSlug: "admin" }).success, false);
+  });
+
+  it("validates organization, member, invitation, org secrets, and GitHub App schemas", () => {
+    const created = CreateOrganizationSchema.parse({ name: "  My Org  ", slug: "my-org" });
+    assert.equal(created.name, "My Org");
+    assert.equal(CreateOrganizationSchema.safeParse({ name: "Bad", slug: "login" }).success, false);
+
+    assert.equal(UpdateOrganizationSchema.safeParse({}).success, false);
+    assert.equal(UpdateOrganizationSchema.safeParse({ maxConcurrentTasks: 6 }).success, true);
+
+    const invite = CreateOrgInvitationSchema.parse({});
+    assert.equal(invite.role, "member");
+    assert.equal(invite.expiresInDays, 7);
+
+    assert.equal(UpdateOrgMemberRoleSchema.parse({ role: "admin" }).role, "admin");
+    assert.equal(AcceptInvitationResponseSchema.parse({ org: sampleOrg }).org.id, sampleOrg.id);
+
+    const secrets = OrgSecretsListResponseSchema.parse({
+      secrets: [{ name: "OPENAI_API_KEY", hint: "sk-...99", updatedAt: "2026-01-01T00:00:00Z" }],
+      dekVersion: 1,
+    });
+    assert.equal(secrets.dekVersion, 1);
+
+    assert.equal(InstallUrlResponseSchema.parse({ url: "https://github.com/apps/sdlc/installations/new" }).url.length > 0, true);
+    const repos = GitHubInstallationReposResponseSchema.parse({
+      repos: [{ id: 1, owner: "acme", repo: "app", fullName: "acme/app", defaultBranch: "main", private: true }],
+    });
+    assert.equal(repos.repos[0]?.fullName, "acme/app");
+  });
+
+  it("validates tenant-scoped ProjectSettingsSchema, TestConnectionSchema, McpTokenDtoSchema, SseMessageSchema, and API_PATHS", () => {
+    const config = ProjectConfigV3Schema.parse({
+      version: 3,
+      components: [{ id: "app", name: "App" }],
+      pipeline: [
+        { id: "planning", name: "Planning", kind: "PLANNING" },
+        { id: "development", name: "Development", kind: "DEVELOPMENT" },
+        { id: "human-review", name: "Human Review", kind: "HUMAN_REVIEW" },
+      ],
+    });
+
+    const settings = ProjectSettingsSchema.parse({
+      project: {
+        id: "33333333-3333-4333-8333-333333333333",
+        orgId: sampleOrg.id,
+        slug: "web",
+        previewSlug: "web-a1b2c3",
+        name: "Web",
+        owner: "acme",
+        repo: "web",
+        defaultBranch: "main",
+        config,
+        configHash: "abc",
+        maxConcurrentTasks: 3,
+        createdAt: "2026-01-01T00:00:00Z",
+        updatedAt: "2026-01-01T00:00:00Z",
+      },
+      github: { ok: true, login: "acme" },
+      fakes: true,
+    });
+    assert.equal(settings.orgActiveTaskCount, 0);
+    assert.equal(settings.maxOrgConcurrentTasks, 4);
+    assert.deepEqual(settings.orgSecrets, []);
+    assert.equal(settings.githubInstallation, null);
+
+    assert.equal(
+      TestConnectionSchema.safeParse({
+        owner: "acme",
+        repo: "web",
+        githubInstallationId: "44444444-4444-4444-8444-444444444444",
+      }).success,
+      true,
+    );
+
+    const token = McpTokenDtoSchema.parse({
+      id: "tok-1",
+      orgId: sampleOrg.id,
+      name: "ci",
+      tokenPrefix: "sdlc_1234",
+      role: "write",
+      projectIds: null,
+      expiresAt: null,
+      lastUsedAt: null,
+      revokedAt: null,
+      createdAt: "2026-01-01T00:00:00Z",
+    });
+    assert.equal(token.orgId, sampleOrg.id);
+
+    const eventSse = SseMessageSchema.parse({
+      kind: "event",
+      orgId: sampleOrg.id,
+      projectId: "proj-1",
+      event: {
+        id: "ev-1",
+        taskId: "t-1",
+        type: "TASK_CREATED",
+        payload: {},
+        createdAt: "2026-01-01T00:00:00Z",
+      },
+    });
+    assert.equal(eventSse.orgId, sampleOrg.id);
+
+    assert.equal(API_PATHS.authMe, "/auth/me");
+    assert.equal(API_PATHS.orgGitHubAppInstallUrl("org/1"), "/orgs/org%2F1/github-app/install-url");
+    assert.equal(API_PATHS.acceptInvitation("tok/1"), "/invitations/tok%2F1/accept");
   });
 });

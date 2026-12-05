@@ -35,6 +35,7 @@ async function listenServer(server: http.Server): Promise<number> {
 function makePreviewRow(overrides: Partial<TaskPreviewRow> = {}): TaskPreviewRow {
   return {
     id: "11111111-1111-1111-1111-111111111111",
+    orgId: "44444444-4444-4444-4444-444444444444",
     taskId: "22222222-2222-2222-2222-222222222222",
     projectId: "33333333-3333-3333-3333-333333333333",
     slug: "abcd1234",
@@ -61,12 +62,17 @@ function makePreviewRow(overrides: Partial<TaskPreviewRow> = {}): TaskPreviewRow
 }
 
 describe("PreviewProxy HTTP and WebSocket forwarding", () => {
-  it("strips only the internal preview cookie from Cookie headers", () => {
+  it("strips internal preview and control-plane auth cookies from Cookie headers", () => {
     assert.equal(
-      stripPreviewCookieHeader(`session=app1; ${PREVIEW_COOKIE_NAME}=secret.sig; theme=dark`),
+      stripPreviewCookieHeader(
+        `session=app1; ${PREVIEW_COOKIE_NAME}=secret.sig; sdlc_session=cp1; __Host-sdlc_session=cp2; theme=dark`,
+      ),
       "session=app1; theme=dark",
     );
-    assert.equal(stripPreviewCookieHeader(`${PREVIEW_COOKIE_NAME}=onlyme`), undefined);
+    assert.equal(
+      stripPreviewCookieHeader(`${PREVIEW_COOKIE_NAME}=onlyme; SDLC_SESSION=abc; __HOST-SDLC_SESSION=def`),
+      undefined,
+    );
   });
 
   it("handles STARTING, STOPPED, unauthenticated 401, ticket auth exchange, Host/Location rewrites, and WebSocket upgrades", async () => {
@@ -120,7 +126,9 @@ describe("PreviewProxy HTTP and WebSocket forwarding", () => {
 
     const proxy = new PreviewProxy({
       resolvePreviewHost: async (slug): Promise<ResolvedPreviewTarget | null> =>
-        currentRow && currentRow.slug === slug ? { kind: "task", hostSlug: slug, preview: currentRow } : null,
+        currentRow && currentRow.slug === slug
+          ? { kind: "task", orgId: currentRow.orgId, hostSlug: slug, preview: currentRow }
+          : null,
       runTokenSecret: SECRET,
       controlPlaneUrl: "https://sdlc.sumrender.in",
       hostConfig: { baseDomain: "sumrender.in", hostPrefix: "preview-", scheme: "https" },
@@ -177,9 +185,19 @@ describe("PreviewProxy HTTP and WebSocket forwarding", () => {
     const unauthRes = await reqProxy("/app");
     assert.equal(unauthRes.status, 401);
 
-    // 3. Exchange valid ticket -> 302 with HttpOnly Secure cookie
+    // 3. Cross-org ticket is rejected; valid ticket exchanges -> 302 with HttpOnly Secure cookie
     const signingKey = derivePreviewSigningKey(SECRET);
+    const wrongOrgTicket = signPreviewTicket(signingKey, {
+      orgId: "99999999-9999-9999-9999-999999999999",
+      previewId: currentRow.id,
+      slug: currentRow.slug,
+      taskId: currentRow.taskId,
+    });
+    const wrongOrgRes = await reqProxy(`/__sdlc_preview_auth?ticket=${encodeURIComponent(wrongOrgTicket)}`);
+    assert.equal(wrongOrgRes.status, 403);
+
     const ticket = signPreviewTicket(signingKey, {
+      orgId: currentRow.orgId,
       previewId: currentRow.id,
       slug: currentRow.slug,
       taskId: currentRow.taskId,
@@ -328,15 +346,23 @@ describe("PreviewProxy HTTP and WebSocket forwarding", () => {
     const proxy = new PreviewProxy({
       resolvePreviewHost: async (slug): Promise<ResolvedPreviewTarget | null> => {
         if (slug === "meme") {
+          const orgId = "44444444-4444-4444-4444-444444444444";
           return {
             kind: "project_main",
+            orgId,
             hostSlug: "meme",
-            project: { id: "33333333-3333-3333-3333-333333333333", slug: "meme", name: "Meme" },
+            project: {
+              id: "33333333-3333-3333-3333-333333333333",
+              orgId,
+              slug: "meme",
+              previewSlug: "meme",
+              name: "Meme",
+            },
             preview: pinnedRow,
           };
         }
         if (slug === taskARow.slug) {
-          return { kind: "task", hostSlug: taskARow.slug, preview: taskARow };
+          return { kind: "task", orgId: taskARow.orgId, hostSlug: taskARow.slug, preview: taskARow };
         }
         return null;
       },
@@ -383,16 +409,17 @@ describe("PreviewProxy HTTP and WebSocket forwarding", () => {
         r.end();
       });
 
-    // 1. Unpinned project_main -> 404 "No Main Preview Pinned" linking to project board
+    // 1. Unpinned project_main -> 404 "Preview Not Active" without leaking project slug
     const unpinnedRes = await reqHost("preview-meme.sumrender.in", "/");
     assert.equal(unpinnedRes.status, 404);
-    assert.match(unpinnedRes.body, /No Main Preview Pinned/);
-    assert.match(unpinnedRes.body, /https:\/\/sdlc\.sumrender\.in\/projects\/meme/);
+    assert.match(unpinnedRes.body, /Preview Not Active/);
+    assert.doesNotMatch(unpinnedRes.body, /projects\/meme/);
 
     // 2. Pin Task A -> ticket exchange for slug "meme", forward HTTP + headers + Location rewrite to preview-meme.sumrender.in
     pinnedRow = taskARow;
     const signingKey = derivePreviewSigningKey(SECRET);
     const ticketA = signPreviewTicket(signingKey, {
+      orgId: taskARow.orgId,
       previewId: taskARow.id,
       slug: "meme",
       taskId: taskARow.taskId,
@@ -455,6 +482,7 @@ describe("PreviewProxy HTTP and WebSocket forwarding", () => {
 
     // Task A's dynamic URL still works with its own ticket
     const ticketDynA = signPreviewTicket(signingKey, {
+      orgId: taskARow.orgId,
       previewId: taskARow.id,
       slug: taskARow.slug,
       taskId: taskARow.taskId,
@@ -496,7 +524,7 @@ describe("PreviewProxy HTTP and WebSocket forwarding", () => {
       resolvePreviewHost: async (slug): Promise<ResolvedPreviewTarget | null> => {
         // Wait long enough for the client request body to buffer and req.complete to turn true while paused.
         await new Promise((r) => setTimeout(r, 25));
-        return slug === row.slug ? { kind: "task", hostSlug: slug, preview: row } : null;
+        return slug === row.slug ? { kind: "task", orgId: row.orgId, hostSlug: slug, preview: row } : null;
       },
       runTokenSecret: SECRET,
       controlPlaneUrl: "https://sdlc.sumrender.in",
@@ -548,6 +576,7 @@ describe("PreviewProxy HTTP and WebSocket forwarding", () => {
 
     const signingKey = derivePreviewSigningKey(SECRET);
     const ticket = signPreviewTicket(signingKey, {
+      orgId: row.orgId,
       previewId: row.id,
       slug: row.slug,
       taskId: row.taskId,
@@ -572,5 +601,64 @@ describe("PreviewProxy HTTP and WebSocket forwarding", () => {
     assert.equal(received[1]?.method, "POST");
     assert.equal(received[1]?.url, "/api/users/sync");
     assert.equal(received[1]?.body, "");
+  });
+
+  it("M5: sanitizes unsafe protocol-relative or backslash exposePath values on auth callback redirect", async () => {
+    for (const unsafePath of ["//evil.com", "/\\evil.com", "/app\r\nX-Injected: 1"]) {
+      const row = makePreviewRow({
+        slug: "safe1234",
+        status: "RUNNING",
+        exposePath: unsafePath,
+        upstreamHost: "127.0.0.1",
+        upstreamPort: 5173,
+      });
+
+      const proxy = new PreviewProxy({
+        resolvePreviewHost: async (slug): Promise<ResolvedPreviewTarget | null> =>
+          slug === row.slug ? { kind: "task", orgId: row.orgId, hostSlug: slug, preview: row } : null,
+        runTokenSecret: SECRET,
+        controlPlaneUrl: "https://sdlc.sumrender.in",
+        hostConfig: { baseDomain: "sumrender.in", hostPrefix: "preview-", scheme: "https" },
+      });
+
+      const proxyServer = http.createServer((req, res) => {
+        void proxy.handleHttp(req, res);
+      });
+      const proxyPort = await listenServer(proxyServer);
+
+      const signingKey = derivePreviewSigningKey(SECRET);
+      const ticket = signPreviewTicket(signingKey, {
+        orgId: row.orgId,
+        previewId: row.id,
+        slug: row.slug,
+        taskId: row.taskId,
+      });
+
+      const res = await new Promise<{ status: number; headers: http.IncomingHttpHeaders }>((resolve, reject) => {
+        const r = http.request(
+          {
+            host: "127.0.0.1",
+            port: proxyPort,
+            path: `/__sdlc_preview_auth?ticket=${encodeURIComponent(ticket)}`,
+            method: "GET",
+            headers: {
+              Host: `preview-${row.slug}.sumrender.in`,
+              Connection: "close",
+            },
+          },
+          (response) => {
+            response.resume();
+            response.on("end", () => {
+              resolve({ status: response.statusCode ?? 0, headers: response.headers });
+            });
+          },
+        );
+        r.on("error", reject);
+        r.end();
+      });
+
+      assert.equal(res.status, 302);
+      assert.equal(res.headers.location, "/");
+    }
   });
 });

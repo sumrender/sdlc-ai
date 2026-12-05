@@ -53,6 +53,7 @@ describe("computeTaskDefShapeHash", () => {
     const base = computeTaskDefShapeHash(makeShape());
     assert.notEqual(base, computeTaskDefShapeHash(makeShape({ workerImage: "node:24" })));
     assert.notEqual(base, computeTaskDefShapeHash(makeShape({ memory: "2048" })));
+    assert.notEqual(base, computeTaskDefShapeHash(makeShape({ efsAccessPointId: "fsap-2" })));
     assert.notEqual(base, computeTaskDefShapeHash(makeShape({ previewPort: 18080 })));
   });
 });

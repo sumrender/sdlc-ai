@@ -266,6 +266,7 @@ describe("worker-protocol schemas", () => {
 
     const sse = SseMessageSchema.parse({
       kind: "agent_usage",
+      orgId: "org-1",
       projectId: "proj-1",
       taskId: "task-1",
       agentRunId: "run-1",

@@ -1,0 +1,327 @@
+import { and, asc, eq } from "drizzle-orm";
+import type { Context, MiddlewareHandler } from "hono";
+import type { AuthMode, OrgMemberRole } from "@sdlc-ai/shared";
+import type { TenantVault } from "../crypto/vault.js";
+import { orgMembers, organizations, users, type OrganizationRow, type UserRow } from "../db/schema.js";
+import type { DbScope } from "../db/tenant.js";
+import { HttpError } from "../errors.js";
+import { parseCookies, resolveSession, sessionCookieName } from "./session.js";
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export const ROLE_RANK: Record<OrgMemberRole, number> = {
+  owner: 3,
+  admin: 2,
+  member: 1,
+};
+
+export interface AuthContext {
+  user: UserRow;
+  org: OrganizationRow;
+  orgId: string;
+  role: OrgMemberRole;
+  sessionId: string | null;
+  authMethod: "session" | "dev";
+  verifiedEmails: readonly string[];
+}
+
+export interface AuthMiddlewareDeps {
+  dbScope: DbScope;
+  vault: TenantVault;
+  authMode: AuthMode;
+  controlPlaneUrl: string;
+  sessionTtlDays?: number;
+}
+
+const AUTH_CONTEXT_KEY = "auth";
+
+async function findMembership(
+  dbScope: DbScope,
+  userId: string,
+  orgId: string,
+): Promise<{ org: OrganizationRow; role: OrgMemberRole } | null> {
+  return dbScope.system().query(async (tx) => {
+    const [row] = await tx
+      .select({ org: organizations, role: orgMembers.role })
+      .from(orgMembers)
+      .innerJoin(organizations, eq(orgMembers.orgId, organizations.id))
+      .where(and(eq(orgMembers.userId, userId), eq(orgMembers.orgId, orgId)))
+      .limit(1);
+    return row ?? null;
+  });
+}
+
+async function findFirstMembership(
+  dbScope: DbScope,
+  userId: string,
+): Promise<{ org: OrganizationRow; role: OrgMemberRole } | null> {
+  return dbScope.system().query(async (tx) => {
+    const [row] = await tx
+      .select({ org: organizations, role: orgMembers.role })
+      .from(orgMembers)
+      .innerJoin(organizations, eq(orgMembers.orgId, organizations.id))
+      .where(eq(orgMembers.userId, userId))
+      .orderBy(asc(orgMembers.createdAt))
+      .limit(1);
+    return row ?? null;
+  });
+}
+
+async function ensureDevUserAndOrg(
+  dbScope: DbScope,
+  vault: TenantVault,
+): Promise<{ user: UserRow; org: OrganizationRow; role: OrgMemberRole }> {
+  const existing = await dbScope.system().query(async (tx) => {
+    const [user] = await tx
+      .select()
+      .from(users)
+      .where(eq(users.githubId, "dev-local"))
+      .limit(1);
+    const [org] = await tx
+      .select()
+      .from(organizations)
+      .where(eq(organizations.slug, "default"))
+      .limit(1);
+    if (!user || !org) return null;
+    const [member] = await tx
+      .select()
+      .from(orgMembers)
+      .where(and(eq(orgMembers.orgId, org.id), eq(orgMembers.userId, user.id)))
+      .limit(1);
+    if (!member) return null;
+    return { user, org, role: member.role };
+  });
+
+  if (existing) {
+    return existing;
+  }
+
+  const { encryptedDek, dekVersion } = await vault.generateWrappedDek();
+  const now = new Date();
+
+  return dbScope.system().transaction(async (tx) => {
+    await tx
+      .insert(users)
+      .values({
+        githubId: "dev-local",
+        githubLogin: "dev",
+        name: "Local Developer",
+        email: "dev@local.invalid",
+        verifiedEmails: ["dev@local.invalid"],
+        createdAt: now,
+        updatedAt: now,
+      })
+      .onConflictDoNothing({ target: users.githubId });
+
+    const [user] = await tx
+      .select()
+      .from(users)
+      .where(eq(users.githubId, "dev-local"))
+      .limit(1);
+    if (!user) {
+      throw new Error("Failed to ensure dev user");
+    }
+
+    await tx
+      .insert(organizations)
+      .values({
+        slug: "default",
+        name: "Default Organization",
+        isPersonal: false,
+        encryptedDek,
+        dekVersion,
+        createdAt: now,
+        updatedAt: now,
+      })
+      .onConflictDoNothing({ target: organizations.slug });
+
+    const [org] = await tx
+      .select()
+      .from(organizations)
+      .where(eq(organizations.slug, "default"))
+      .limit(1);
+    if (!org) {
+      throw new Error("Failed to ensure default organization");
+    }
+
+    await tx
+      .insert(orgMembers)
+      .values({
+        orgId: org.id,
+        userId: user.id,
+        role: "owner",
+        createdAt: now,
+        updatedAt: now,
+      })
+      .onConflictDoNothing({ target: [orgMembers.orgId, orgMembers.userId] });
+
+    const [member] = await tx
+      .select()
+      .from(orgMembers)
+      .where(and(eq(orgMembers.orgId, org.id), eq(orgMembers.userId, user.id)))
+      .limit(1);
+    if (!member) {
+      throw new Error("Failed to ensure dev membership");
+    }
+
+    return { user, org, role: member.role };
+  });
+}
+
+function requestedOrgIdFromContext(c: Context): string | undefined {
+  const header = c.req.header("x-org-id")?.trim();
+  const query = c.req.query("orgId")?.trim();
+  const raw = header || query || undefined;
+  if (raw !== undefined && !UUID_RE.test(raw)) {
+    throw new HttpError(400, "Invalid organization ID");
+  }
+  return raw;
+}
+
+function verifiedEmailsForUser(user: UserRow): readonly string[] {
+  if (!Array.isArray(user.verifiedEmails)) return [];
+  return [...new Set(user.verifiedEmails.map((email) => email.trim().toLowerCase()).filter(Boolean))];
+}
+
+export async function resolveRequestAuth(c: Context, deps: AuthMiddlewareDeps): Promise<AuthContext> {
+  const cookieName = sessionCookieName(deps.controlPlaneUrl);
+  const cookies = parseCookies(c.req.header("cookie"));
+  const rawToken = cookies.get(cookieName);
+  const requestedOrgId = requestedOrgIdFromContext(c);
+
+  if (rawToken) {
+    const resolved = await resolveSession(deps.dbScope, rawToken, {
+      ttlDays: deps.sessionTtlDays,
+    });
+    if (resolved) {
+      const { session, user } = resolved;
+      let target: { org: OrganizationRow; role: OrgMemberRole } | null = null;
+
+      if (requestedOrgId) {
+        target = await findMembership(deps.dbScope, user.id, requestedOrgId);
+        if (!target) {
+          throw new HttpError(403, "You do not have access to this organization");
+        }
+      } else {
+        if (session.activeOrgId) {
+          target = await findMembership(deps.dbScope, user.id, session.activeOrgId);
+        }
+        if (!target) {
+          target = await findFirstMembership(deps.dbScope, user.id);
+        }
+        if (!target) {
+          throw new HttpError(403, "User does not belong to any organization");
+        }
+      }
+
+      return {
+        user,
+        org: target.org,
+        orgId: target.org.id,
+        role: target.role,
+        sessionId: session.id,
+        authMethod: "session",
+        verifiedEmails: verifiedEmailsForUser(user),
+      };
+    }
+
+    if (deps.authMode === "required") {
+      throw new HttpError(401, "Authentication required");
+    }
+  }
+
+  if (deps.authMode === "dev") {
+    const dev = await ensureDevUserAndOrg(deps.dbScope, deps.vault);
+    let targetOrg = dev.org;
+    let targetRole = dev.role;
+
+    if (requestedOrgId && requestedOrgId !== dev.org.id) {
+      const membership = await findMembership(deps.dbScope, dev.user.id, requestedOrgId);
+      if (!membership) {
+        throw new HttpError(403, "You do not have access to this organization");
+      }
+      targetOrg = membership.org;
+      targetRole = membership.role;
+    }
+
+    return {
+      user: dev.user,
+      org: targetOrg,
+      orgId: targetOrg.id,
+      role: targetRole,
+      sessionId: null,
+      authMethod: "dev",
+      verifiedEmails: verifiedEmailsForUser(dev.user),
+    };
+  }
+
+  throw new HttpError(401, "Authentication required");
+}
+
+export function createAuthMiddleware(deps: AuthMiddlewareDeps): MiddlewareHandler {
+  return async (c, next) => {
+    if (c.get(AUTH_CONTEXT_KEY)) {
+      await next();
+      return;
+    }
+    const auth = await resolveRequestAuth(c, deps);
+    c.set(AUTH_CONTEXT_KEY, auth);
+    await next();
+  };
+}
+
+export function getAuth(c: Context): AuthContext {
+  const auth = c.get(AUTH_CONTEXT_KEY) as AuthContext | undefined;
+  if (!auth) {
+    throw new HttpError(401, "Authentication required");
+  }
+  return auth;
+}
+
+export function hasOrgRole(actual: OrgMemberRole, minimum: OrgMemberRole): boolean {
+  return ROLE_RANK[actual] >= ROLE_RANK[minimum];
+}
+
+export function requireOrgRole(minRole: OrgMemberRole): MiddlewareHandler {
+  return async (c, next) => {
+    const auth = getAuth(c);
+    if (!hasOrgRole(auth.role, minRole)) {
+      throw new HttpError(403, `Requires ${minRole} role or higher`);
+    }
+    await next();
+  };
+}
+
+/**
+ * Resolves membership and enforces `minRole` for an explicit `:orgId` route parameter,
+ * preventing cross-org privilege confusion when `X-Org-Id` / `activeOrgId` differs from `:orgId`.
+ */
+export async function requireOrgParamAccess(
+  c: Context,
+  dbScope: DbScope,
+  minRole: OrgMemberRole,
+): Promise<{ auth: AuthContext; org: OrganizationRow; role: OrgMemberRole }> {
+  const auth = getAuth(c);
+  const orgId = c.req.param("orgId")?.trim() ?? "";
+  if (!UUID_RE.test(orgId)) {
+    throw new HttpError(400, "Invalid organization ID");
+  }
+
+  let org = auth.org;
+  let role = auth.role;
+
+  if (orgId !== auth.orgId) {
+    const membership = await findMembership(dbScope, auth.user.id, orgId);
+    if (!membership) {
+      throw new HttpError(403, "You do not have access to this organization");
+    }
+    org = membership.org;
+    role = membership.role;
+  }
+
+  if (!hasOrgRole(role, minRole)) {
+    throw new HttpError(403, `Requires ${minRole} role or higher`);
+  }
+
+  return { auth, org, role };
+}

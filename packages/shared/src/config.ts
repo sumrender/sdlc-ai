@@ -20,6 +20,40 @@ export function slugifyProject(input: string): string {
   return base === "new" ? "project-new" : base;
 }
 
+export const RESERVED_ORG_SLUGS = new Set([
+  "new",
+  "api",
+  "auth",
+  "admin",
+  "settings",
+  "mcp",
+  "internal",
+  "login",
+  "invite",
+]);
+
+export const OrgSlugSchema = z
+  .string()
+  .min(2)
+  .max(48)
+  .regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/, "must be lowercase kebab-case")
+  .refine((s) => !RESERVED_ORG_SLUGS.has(s), "organization slug is reserved");
+export type OrgSlug = z.infer<typeof OrgSlugSchema>;
+
+export function slugifyOrg(input: string): string {
+  const base = input
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48)
+    .replace(/-+$/g, "");
+  if (!base) return "org";
+  if (base.length < 2 || RESERVED_ORG_SLUGS.has(base)) {
+    return `org-${base}`;
+  }
+  return base;
+}
+
 export const RepositorySchema = z.object({
   owner: z.string().trim().min(1),
   repo: z.string().trim().min(1),
@@ -171,7 +205,10 @@ export const PreviewExposeSchema = z.object({
     .string()
     .min(1)
     .default("/")
-    .refine((p) => p.startsWith("/"), 'preview.expose.path must start with "/"'),
+    .refine(
+      (p) => p.startsWith("/") && !p.startsWith("//") && !p.includes("\\") && !/[\x00-\x1f\x7f]/.test(p),
+      'preview.expose.path must be a safe relative path starting with "/"',
+    ),
   rewriteHost: z.boolean().default(true),
 });
 export type PreviewExpose = z.infer<typeof PreviewExposeSchema>;

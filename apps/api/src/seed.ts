@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { eq, inArray } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import {
   ProjectConfigV3Schema,
   hashProjectConfig,
@@ -14,21 +14,29 @@ import {
   type TaskStatus,
   type Verdict,
 } from "@sdlc-ai/shared";
-import { createArtifactStore, type ArtifactStore } from "./artifacts/store.js";
+import { TenantArtifactStore, createArtifactStore, type ArtifactStore } from "./artifacts/store.js";
+import { defaultTenantVault, type TenantVault } from "./crypto/vault.js";
 import { closeDb, db, runMigrations, type Db } from "./db/index.js";
 import {
   agentRuns,
   approvals,
   artifacts,
   events,
+  orgMembers,
+  organizations,
   projects,
   reviews,
   tasks,
   testRuns,
+  users,
   type ProjectRow,
   type TaskRow,
 } from "./db/schema.js";
+import { createDbScope, type DbExecutor } from "./db/tenant.js";
 import { env } from "./env.js";
+
+export const DEFAULT_ORG_ID = "00000000-0000-4000-8000-000000000001";
+export const DEV_USER_ID = "00000000-0000-4000-8000-000000000002";
 
 const minutesAgo = (m: number) => new Date(Date.now() - m * 60_000);
 const sha = () => randomUUID().replace(/-/g, "") + "abcd1234";
@@ -45,6 +53,7 @@ export interface SeedSlugs {
 export interface SeedDatabaseOptions {
   dbInstance?: Db;
   store?: ArtifactStore;
+  vault?: TenantVault;
   reset?: boolean;
   slugs?: SeedSlugs;
   quiet?: boolean;
@@ -233,17 +242,104 @@ interface SyncedProjectEntry {
   created: boolean;
 }
 
+async function ensureDefaultOrgAndDevUser(tx: DbExecutor, vault: TenantVault): Promise<string> {
+  const now = new Date();
+  await tx
+    .insert(users)
+    .values({
+      id: DEV_USER_ID,
+      githubId: "dev-local",
+      githubLogin: "dev",
+      name: "Local Developer",
+      email: "dev@local.invalid",
+      verifiedEmails: ["dev@local.invalid"],
+      createdAt: now,
+      updatedAt: now,
+    })
+    .onConflictDoUpdate({
+      target: users.githubId,
+      set: {
+        githubLogin: "dev",
+        name: "Local Developer",
+        email: "dev@local.invalid",
+        verifiedEmails: ["dev@local.invalid"],
+        updatedAt: now,
+      },
+    });
+
+  const [devUser] = await tx
+    .select()
+    .from(users)
+    .where(eq(users.githubId, "dev-local"))
+    .limit(1);
+  if (!devUser) {
+    throw new Error("Failed to upsert dev user during seed");
+  }
+
+  const [existingOrg] = await tx
+    .select()
+    .from(organizations)
+    .where(eq(organizations.slug, "default"))
+    .limit(1);
+
+  let orgId: string;
+  if (existingOrg) {
+    orgId = existingOrg.id;
+  } else {
+    const { encryptedDek, dekVersion } = await vault.generateWrappedDek();
+    await tx
+      .insert(organizations)
+      .values({
+        id: DEFAULT_ORG_ID,
+        slug: "default",
+        name: "Default Organization",
+        isPersonal: false,
+        encryptedDek,
+        dekVersion,
+        createdAt: now,
+        updatedAt: now,
+      })
+      .onConflictDoNothing({ target: organizations.slug });
+
+    const [createdOrg] = await tx
+      .select()
+      .from(organizations)
+      .where(eq(organizations.slug, "default"))
+      .limit(1);
+    if (!createdOrg) {
+      throw new Error("Failed to ensure default organization during seed");
+    }
+    orgId = createdOrg.id;
+  }
+
+  await tx
+    .insert(orgMembers)
+    .values({
+      orgId,
+      userId: devUser.id,
+      role: "owner",
+      createdAt: now,
+      updatedAt: now,
+    })
+    .onConflictDoNothing({ target: [orgMembers.orgId, orgMembers.userId] });
+
+  return orgId;
+}
+
 async function syncSeedProjects(options: {
-  dbInstance: Db;
+  tx: DbExecutor;
+  orgId: string;
   reset: boolean;
   slugs: SeedSlugs;
   log: (msg: string) => void;
 }): Promise<SyncedProjectEntry[]> {
-  const { dbInstance, reset, slugs, log } = options;
+  const { tx, orgId, reset, slugs, log } = options;
   const { sdlcConfig, readPunjabiConfig } = buildSeedConfigs();
   const defs = [
     {
+      orgId,
       slug: slugs.sdlc,
+      previewSlug: slugs.sdlc,
       name: "SDLC-AI Platform",
       owner: "sumrender",
       repo: "sdlc-ai",
@@ -253,7 +349,9 @@ async function syncSeedProjects(options: {
       maxConcurrentTasks: 3,
     },
     {
+      orgId,
       slug: slugs.readPunjabi,
+      previewSlug: slugs.readPunjabi,
       name: "Read Punjabi",
       owner: "sumrender",
       repo: "read-punjabi",
@@ -266,9 +364,13 @@ async function syncSeedProjects(options: {
 
   const out: SyncedProjectEntry[] = [];
   for (const def of defs) {
-    const [existing] = await dbInstance.select().from(projects).where(eq(projects.slug, def.slug)).limit(1);
+    const [existing] = await tx
+      .select()
+      .from(projects)
+      .where(and(eq(projects.orgId, orgId), eq(projects.slug, def.slug)))
+      .limit(1);
     if (!existing) {
-      const [inserted] = await dbInstance.insert(projects).values(def).returning();
+      const [inserted] = await tx.insert(projects).values(def).returning();
       out.push({ row: inserted!, created: true });
       continue;
     }
@@ -279,7 +381,7 @@ async function syncSeedProjects(options: {
       continue;
     }
 
-    const [updated] = await dbInstance
+    const [updated] = await tx
       .update(projects)
       .set({
         name: def.name,
@@ -292,7 +394,7 @@ async function syncSeedProjects(options: {
         archivedAt: null,
         updatedAt: new Date(),
       })
-      .where(eq(projects.id, existing.id))
+      .where(and(eq(projects.orgId, orgId), eq(projects.id, existing.id)))
       .returning();
     out.push({ row: updated!, created: false });
   }
@@ -302,509 +404,526 @@ async function syncSeedProjects(options: {
 /** Seeds sample projects and tasks; skips existing projects and leaves tasks untouched unless reset=true. */
 export async function seedDatabase(options: SeedDatabaseOptions = {}): Promise<SeedResult> {
   const dbInstance = options.dbInstance ?? db;
+  const dbScope = createDbScope(dbInstance);
   const store = options.store ?? createArtifactStore({ kind: "fs", dir: env.ARTIFACTS_DIR });
+  const vault = options.vault ?? defaultTenantVault;
   const reset = options.reset ?? false;
   const slugs = options.slugs ?? DEFAULT_SEED_SLUGS;
   const log = options.quiet ? () => undefined : (msg: string) => console.log(msg);
 
-  const synced = await syncSeedProjects({ dbInstance, reset, slugs, log });
-  const sdlcEntry = synced[0]!;
-  const punjabiEntry = synced[1]!;
-  const sdlcProj = sdlcEntry.row;
-  const punjabiProj = punjabiEntry.row;
+  return dbScope.system().transaction(async (tx) => {
+    const orgId = await ensureDefaultOrgAndDevUser(tx, vault);
+    const tenantStore = TenantArtifactStore.forOrg(store, orgId);
+    const synced = await syncSeedProjects({ tx, orgId, reset, slugs, log });
+    const sdlcEntry = synced[0]!;
+    const punjabiEntry = synced[1]!;
+    const sdlcProj = sdlcEntry.row;
+    const punjabiProj = punjabiEntry.row;
 
-  let deletedTaskCount = 0;
-  if (reset) {
-    const seedProjectIds = [sdlcProj.id, punjabiProj.id];
-    const existingSeedTasks = await dbInstance
-      .select({ id: tasks.id })
-      .from(tasks)
-      .where(inArray(tasks.projectId, seedProjectIds));
-    for (const t of existingSeedTasks) {
-      await store.deletePrefix(`tasks/${t.id}/`).catch(() => undefined);
+    let deletedTaskCount = 0;
+    if (reset) {
+      const seedProjectIds = [sdlcProj.id, punjabiProj.id];
+      const existingSeedTasks = await tx
+        .select({ id: tasks.id })
+        .from(tasks)
+        .where(and(eq(tasks.orgId, orgId), inArray(tasks.projectId, seedProjectIds)));
+      for (const t of existingSeedTasks) {
+        await tenantStore.deletePrefix(`tasks/${t.id}/`).catch(() => undefined);
+        await store.deletePrefix(`tasks/${t.id}/`).catch(() => undefined);
+      }
+      if (existingSeedTasks.length > 0) {
+        const deletedRows = await tx
+          .delete(tasks)
+          .where(and(eq(tasks.orgId, orgId), inArray(tasks.projectId, seedProjectIds)))
+          .returning({ id: tasks.id });
+        deletedTaskCount = deletedRows.length;
+      }
     }
-    if (existingSeedTasks.length > 0) {
-      const deletedRows = await dbInstance
-        .delete(tasks)
-        .where(inArray(tasks.projectId, seedProjectIds))
-        .returning({ id: tasks.id });
-      deletedTaskCount = deletedRows.length;
-    }
-  }
 
-  let prSeq = 120;
-  let seededTaskCount = 0;
+    let prSeq = 120;
+    let seededTaskCount = 0;
 
-  const createTaskRow = async (input: {
-    project: ProjectRow;
-    title: string;
-    description: string;
-    stageId: string;
-    stageKind: TaskStageKind;
-    stageVisit: number;
-    status: TaskStatus;
-    ageMinutes: number;
-    stageEnteredMinutesAgo: number;
-    plan?: string;
-    withPr?: boolean;
-    merged?: boolean;
-  }): Promise<TaskRow> => {
-    const id = randomUUID();
-    const slug = input.title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 36);
-    const prNum = input.withPr ? ++prSeq : null;
-    const config = ProjectConfigV3Schema.parse(input.project.config);
-
-    const [row] = await dbInstance
-      .insert(tasks)
-      .values({
-        id,
-        projectId: input.project.id,
-        title: input.title,
-        description: input.description,
-        stageId: input.stageId,
-        stageKind: input.stageKind,
-        stageVisit: input.stageVisit,
-        status: input.status,
-        rejectCounts: {},
-        plan: input.plan ?? null,
-        branchName: input.stageKind === "TODO" ? null : `task/${id.slice(0, 8)}-${slug}`,
-        pullRequestNumber: prNum,
-        pullRequestUrl: prNum ? `https://github.com/${input.project.owner}/${input.project.repo}/pull/${prNum}` : null,
-        mergedCommitSha: input.merged ? sha() : null,
-        configHash: input.stageKind === "TODO" ? null : input.project.configHash,
-        configSnapshot: input.stageKind === "TODO" ? null : config,
-        stageEnteredAt: minutesAgo(input.stageEnteredMinutesAgo),
-        createdAt: minutesAgo(input.ageMinutes),
-        updatedAt: minutesAgo(1),
-      })
-      .returning();
-
-    seededTaskCount += 1;
-    await emitEvent(row!, "TASK_CREATED", { taskId: row!.id, title: row!.title }, input.ageMinutes);
-    return row!;
-  };
-
-  const emitEvent = async (
-    task: TaskRow,
-    type: EventType,
-    payload: Record<string, unknown>,
-    agoMinutes: number,
-  ) => {
-    await dbInstance.insert(events).values({
-      taskId: task.id,
-      type,
-      payload,
-      createdAt: minutesAgo(agoMinutes),
-    });
-  };
-
-  const seedAgentRun = async (input: {
-    task: TaskRow;
-    stageId: string;
-    stageVisit: number;
-    agent: RunKind;
-    reviewerId?: string | null;
-    componentId?: string | null;
-    status: RunStatus;
-    agoMinutes: number;
-    logContent: string;
-  }) => {
-    const runId = randomUUID();
-    const model = input.agent === "DEVELOPER" ? env.MODEL_DEVELOPER : env.MODEL_FAST;
-    const [row] = await dbInstance
-      .insert(agentRuns)
-      .values({
-        id: runId,
-        taskId: input.task.id,
-        stageId: input.stageId,
-        stageVisit: input.stageVisit,
-        agent: input.agent,
-        reviewerId: input.reviewerId ?? null,
-        componentId: input.componentId ?? null,
-        status: input.status,
-        attempt: 1,
-        opencodeSessionId: `ses_seed_${runId.slice(0, 8)}`,
-        model,
-        startedAt: minutesAgo(input.agoMinutes),
-        completedAt: minutesAgo(Math.max(0, input.agoMinutes - 1)),
-        exitCode: input.status === "COMPLETED" ? 0 : 1,
-        createdAt: minutesAgo(input.agoMinutes),
-      })
-      .returning();
-
-    const stored = await store.put(
-      `tasks/${input.task.id}/runs/${runId}/run.log`,
-      input.logContent,
-      "text/plain; charset=utf-8",
-    );
-    await dbInstance.insert(artifacts).values({
-      taskId: input.task.id,
-      stageId: input.stageId,
-      agentRunId: runId,
-      type: "LOG",
-      name: "run.log",
-      storageKey: stored.storageKey,
-      contentType: stored.contentType,
-      sizeBytes: stored.sizeBytes,
-      createdAt: minutesAgo(Math.max(0, input.agoMinutes - 1)),
-    });
-
-    await emitEvent(
-      input.task,
-      "AGENT_RUN_COMPLETED",
-      { agentRunId: runId, agent: input.agent, reviewerId: input.reviewerId ?? null },
-      Math.max(0, input.agoMinutes - 1),
-    );
-    return row!;
-  };
-
-  const seedVerifyRun = async (input: {
-    task: TaskRow;
-    stageId: string;
-    stageVisit: number;
-    componentId: string;
-    command: string;
-    agoMinutes: number;
-  }) => {
-    const runId = randomUUID();
-    const summaryMarkdown = `Verification passed for **${input.componentId}**: 8 passed (14.2s).`;
-    const [row] = await dbInstance
-      .insert(testRuns)
-      .values({
-        id: runId,
-        taskId: input.task.id,
-        stageId: input.stageId,
-        stageVisit: input.stageVisit,
-        componentId: input.componentId,
-        command: input.command,
-        status: "COMPLETED",
-        attempt: 1,
-        exitCode: 0,
-        passed: 8,
-        failed: 0,
-        skipped: 0,
-        durationMs: 14_200,
-        summaryMarkdown,
-        coverageChecked: true,
-        startedAt: minutesAgo(input.agoMinutes),
-        completedAt: minutesAgo(Math.max(0, input.agoMinutes - 1)),
-        createdAt: minutesAgo(input.agoMinutes),
-      })
-      .returning();
-
-    const reportHtml = `<!doctype html><html><head><meta charset="utf-8"><title>Verification Report</title></head><body><h1>Verification Passed</h1><p>${summaryMarkdown}</p></body></html>`;
-    const stored = await store.put(
-      `tasks/${input.task.id}/runs/${runId}/playwright-report/index.html`,
-      reportHtml,
-      "text/html; charset=utf-8",
-    );
-    await dbInstance.insert(artifacts).values({
-      taskId: input.task.id,
-      stageId: input.stageId,
-      testRunId: runId,
-      type: "REPORT",
-      name: "playwright-report/index.html",
-      storageKey: stored.storageKey,
-      contentType: stored.contentType,
-      sizeBytes: stored.sizeBytes,
-      createdAt: minutesAgo(Math.max(0, input.agoMinutes - 1)),
-    });
-
-    await emitEvent(
-      input.task,
-      "VERIFY_COMPLETED",
-      { testRunId: runId, componentId: input.componentId, passed: true },
-      Math.max(0, input.agoMinutes - 1),
-    );
-    return row!;
-  };
-
-  const seedReview = async (input: {
-    task: TaskRow;
-    stageId: string;
-    stageVisit: number;
-    reviewerId: string;
-    verdict: Verdict;
-    findings: Finding[];
-    agoMinutes: number;
-  }) => {
-    const agentRun = await seedAgentRun({
-      task: input.task,
-      stageId: input.stageId,
-      stageVisit: input.stageVisit,
-      agent: "REVIEWER",
-      reviewerId: input.reviewerId,
-      status: "COMPLETED",
-      agoMinutes: input.agoMinutes,
-      logContent: `[reviewer:${input.reviewerId}] Verdict: ${input.verdict}\n`,
-    });
-
-    const [row] = await dbInstance
-      .insert(reviews)
-      .values({
-        taskId: input.task.id,
-        stageId: input.stageId,
-        stageVisit: input.stageVisit,
-        agentRunId: agentRun.id,
-        reviewerId: input.reviewerId,
-        verdict: input.verdict,
-        findings: input.findings,
-        createdAt: minutesAgo(Math.max(0, input.agoMinutes - 1)),
-      })
-      .returning();
-
-    await emitEvent(
-      input.task,
-      "REVIEW_COMPLETED",
-      { reviewId: row!.id, reviewerId: input.reviewerId, verdict: input.verdict, findingCount: input.findings.length },
-      Math.max(0, input.agoMinutes - 1),
-    );
-    return row!;
-  };
-
-  if (reset || sdlcEntry.created) {
-    // 1. sdlc-ai: TODO / READY
-    await createTaskRow({
-      project: sdlcProj,
-      title: "Add pipeline stage duration metrics to task detail",
-      description: "Show per-stage elapsed time in the task detail timeline header.",
-      stageId: "TODO",
-      stageKind: "TODO",
-      stageVisit: 1,
-      status: "READY",
-      ageMinutes: 10,
-      stageEnteredMinutesAgo: 10,
-    });
-
-    // 2. sdlc-ai: PLANNING / WAITING (plan approval)
-    {
-      const plan = [
-        "1. Update `apps/api/src/pipeline/workflow.ts` to persist stage duration metadata.",
-        "2. Add unit tests in `apps/api/src/pipeline/workflow.test.ts`.",
-        "3. Run `pnpm --filter @sdlc-ai/api typecheck` and `pnpm --filter @sdlc-ai/api test`.",
-      ].join("\n");
-      const t = await createTaskRow({
-        project: sdlcProj,
-        title: "Support webhook notifications on stage transitions",
-        description: "Emit signed outbound webhook deliveries whenever a task enters HUMAN_REVIEW or DONE.",
-        stageId: "planning",
-        stageKind: "PLANNING",
-        stageVisit: 1,
-        status: "WAITING",
-        ageMinutes: 25,
-        stageEnteredMinutesAgo: 20,
-        plan,
+    const emitEvent = async (
+      task: TaskRow,
+      type: EventType,
+      payload: Record<string, unknown>,
+      agoMinutes: number,
+    ) => {
+      await tx.insert(events).values({
+        orgId: task.orgId,
+        taskId: task.id,
+        type,
+        payload,
+        createdAt: minutesAgo(agoMinutes),
       });
-      await seedAgentRun({
-        task: t,
-        stageId: "planning",
-        stageVisit: 1,
-        agent: "PLANNER",
-        status: "COMPLETED",
-        agoMinutes: 22,
-        logContent: "[planner] Explored repository\n[planner] Produced implementation plan.\n",
-      });
-      const [ap] = await dbInstance
-        .insert(approvals)
+    };
+
+    const createTaskRow = async (input: {
+      project: ProjectRow;
+      title: string;
+      description: string;
+      stageId: string;
+      stageKind: TaskStageKind;
+      stageVisit: number;
+      status: TaskStatus;
+      ageMinutes: number;
+      stageEnteredMinutesAgo: number;
+      plan?: string;
+      withPr?: boolean;
+      merged?: boolean;
+    }): Promise<TaskRow> => {
+      const id = randomUUID();
+      const slug = input.title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 36);
+      const prNum = input.withPr ? ++prSeq : null;
+      const config = ProjectConfigV3Schema.parse(input.project.config);
+
+      const [row] = await tx
+        .insert(tasks)
         .values({
-          taskId: t.id,
-          stageId: "planning",
-          stageVisit: 1,
-          status: "PENDING",
-          createdAt: minutesAgo(20),
+          id,
+          orgId: input.project.orgId,
+          projectId: input.project.id,
+          title: input.title,
+          description: input.description,
+          stageId: input.stageId,
+          stageKind: input.stageKind,
+          stageVisit: input.stageVisit,
+          status: input.status,
+          rejectCounts: {},
+          plan: input.plan ?? null,
+          branchName: input.stageKind === "TODO" ? null : `task/${id.slice(0, 8)}-${slug}`,
+          pullRequestNumber: prNum,
+          pullRequestUrl: prNum ? `https://github.com/${input.project.owner}/${input.project.repo}/pull/${prNum}` : null,
+          mergedCommitSha: input.merged ? sha() : null,
+          configHash: input.stageKind === "TODO" ? null : input.project.configHash,
+          configSnapshot: input.stageKind === "TODO" ? null : config,
+          stageEnteredAt: minutesAgo(input.stageEnteredMinutesAgo),
+          createdAt: minutesAgo(input.ageMinutes),
+          updatedAt: minutesAgo(1),
         })
         .returning();
-      await emitEvent(t, "APPROVAL_REQUESTED", { approvalId: ap!.id, stageId: "planning", stageVisit: 1 }, 20);
+
+      seededTaskCount += 1;
+      await emitEvent(row!, "TASK_CREATED", { taskId: row!.id, title: row!.title }, input.ageMinutes);
+      return row!;
+    };
+
+    const seedAgentRun = async (input: {
+      task: TaskRow;
+      stageId: string;
+      stageVisit: number;
+      agent: RunKind;
+      reviewerId?: string | null;
+      componentId?: string | null;
+      status: RunStatus;
+      agoMinutes: number;
+      logContent: string;
+    }) => {
+      const runId = randomUUID();
+      const model = input.agent === "DEVELOPER" ? env.MODEL_DEVELOPER : env.MODEL_FAST;
+      const [row] = await tx
+        .insert(agentRuns)
+        .values({
+          id: runId,
+          orgId: input.task.orgId,
+          taskId: input.task.id,
+          stageId: input.stageId,
+          stageVisit: input.stageVisit,
+          agent: input.agent,
+          reviewerId: input.reviewerId ?? null,
+          componentId: input.componentId ?? null,
+          status: input.status,
+          attempt: 1,
+          opencodeSessionId: `ses_seed_${runId.slice(0, 8)}`,
+          model,
+          startedAt: minutesAgo(input.agoMinutes),
+          completedAt: minutesAgo(Math.max(0, input.agoMinutes - 1)),
+          exitCode: input.status === "COMPLETED" ? 0 : 1,
+          createdAt: minutesAgo(input.agoMinutes),
+        })
+        .returning();
+
+      const stored = await tenantStore.put(
+        `tasks/${input.task.id}/runs/${runId}/run.log`,
+        input.logContent,
+        "text/plain; charset=utf-8",
+      );
+      await tx.insert(artifacts).values({
+        orgId: input.task.orgId,
+        taskId: input.task.id,
+        stageId: input.stageId,
+        agentRunId: runId,
+        type: "LOG",
+        name: "run.log",
+        storageKey: stored.storageKey,
+        contentType: stored.contentType,
+        sizeBytes: stored.sizeBytes,
+        createdAt: minutesAgo(Math.max(0, input.agoMinutes - 1)),
+      });
+
+      await emitEvent(
+        input.task,
+        "AGENT_RUN_COMPLETED",
+        { agentRunId: runId, agent: input.agent, reviewerId: input.reviewerId ?? null },
+        Math.max(0, input.agoMinutes - 1),
+      );
+      return row!;
+    };
+
+    const seedVerifyRun = async (input: {
+      task: TaskRow;
+      stageId: string;
+      stageVisit: number;
+      componentId: string;
+      command: string;
+      agoMinutes: number;
+    }) => {
+      const runId = randomUUID();
+      const summaryMarkdown = `Verification passed for **${input.componentId}**: 8 passed (14.2s).`;
+      const [row] = await tx
+        .insert(testRuns)
+        .values({
+          id: runId,
+          orgId: input.task.orgId,
+          taskId: input.task.id,
+          stageId: input.stageId,
+          stageVisit: input.stageVisit,
+          componentId: input.componentId,
+          command: input.command,
+          status: "COMPLETED",
+          attempt: 1,
+          exitCode: 0,
+          passed: 8,
+          failed: 0,
+          skipped: 0,
+          durationMs: 14_200,
+          summaryMarkdown,
+          coverageChecked: true,
+          startedAt: minutesAgo(input.agoMinutes),
+          completedAt: minutesAgo(Math.max(0, input.agoMinutes - 1)),
+          createdAt: minutesAgo(input.agoMinutes),
+        })
+        .returning();
+
+      const reportHtml = `<!doctype html><html><head><meta charset="utf-8"><title>Verification Report</title></head><body><h1>Verification Passed</h1><p>${summaryMarkdown}</p></body></html>`;
+      const stored = await tenantStore.put(
+        `tasks/${input.task.id}/runs/${runId}/playwright-report/index.html`,
+        reportHtml,
+        "text/html; charset=utf-8",
+      );
+      await tx.insert(artifacts).values({
+        orgId: input.task.orgId,
+        taskId: input.task.id,
+        stageId: input.stageId,
+        testRunId: runId,
+        type: "REPORT",
+        name: "playwright-report/index.html",
+        storageKey: stored.storageKey,
+        contentType: stored.contentType,
+        sizeBytes: stored.sizeBytes,
+        createdAt: minutesAgo(Math.max(0, input.agoMinutes - 1)),
+      });
+
+      await emitEvent(
+        input.task,
+        "VERIFY_COMPLETED",
+        { testRunId: runId, componentId: input.componentId, passed: true },
+        Math.max(0, input.agoMinutes - 1),
+      );
+      return row!;
+    };
+
+    const seedReview = async (input: {
+      task: TaskRow;
+      stageId: string;
+      stageVisit: number;
+      reviewerId: string;
+      verdict: Verdict;
+      findings: Finding[];
+      agoMinutes: number;
+    }) => {
+      const agentRun = await seedAgentRun({
+        task: input.task,
+        stageId: input.stageId,
+        stageVisit: input.stageVisit,
+        agent: "REVIEWER",
+        reviewerId: input.reviewerId,
+        status: "COMPLETED",
+        agoMinutes: input.agoMinutes,
+        logContent: `[reviewer:${input.reviewerId}] Verdict: ${input.verdict}\n`,
+      });
+
+      const [row] = await tx
+        .insert(reviews)
+        .values({
+          orgId: input.task.orgId,
+          taskId: input.task.id,
+          stageId: input.stageId,
+          stageVisit: input.stageVisit,
+          agentRunId: agentRun.id,
+          reviewerId: input.reviewerId,
+          verdict: input.verdict,
+          findings: input.findings,
+          createdAt: minutesAgo(Math.max(0, input.agoMinutes - 1)),
+        })
+        .returning();
+
+      await emitEvent(
+        input.task,
+        "REVIEW_COMPLETED",
+        { reviewId: row!.id, reviewerId: input.reviewerId, verdict: input.verdict, findingCount: input.findings.length },
+        Math.max(0, input.agoMinutes - 1),
+      );
+      return row!;
+    };
+
+    if (reset || sdlcEntry.created) {
+      // 1. sdlc-ai: TODO / READY
+      await createTaskRow({
+        project: sdlcProj,
+        title: "Add pipeline stage duration metrics to task detail",
+        description: "Show per-stage elapsed time in the task detail timeline header.",
+        stageId: "TODO",
+        stageKind: "TODO",
+        stageVisit: 1,
+        status: "READY",
+        ageMinutes: 10,
+        stageEnteredMinutesAgo: 10,
+      });
+
+      // 2. sdlc-ai: PLANNING / WAITING (plan approval)
+      {
+        const plan = [
+          "1. Update `apps/api/src/pipeline/workflow.ts` to persist stage duration metadata.",
+          "2. Add unit tests in `apps/api/src/pipeline/workflow.test.ts`.",
+          "3. Run `pnpm --filter @sdlc-ai/api typecheck` and `pnpm --filter @sdlc-ai/api test`.",
+        ].join("\n");
+        const t = await createTaskRow({
+          project: sdlcProj,
+          title: "Support webhook notifications on stage transitions",
+          description: "Emit signed outbound webhook deliveries whenever a task enters HUMAN_REVIEW or DONE.",
+          stageId: "planning",
+          stageKind: "PLANNING",
+          stageVisit: 1,
+          status: "WAITING",
+          ageMinutes: 25,
+          stageEnteredMinutesAgo: 20,
+          plan,
+        });
+        await seedAgentRun({
+          task: t,
+          stageId: "planning",
+          stageVisit: 1,
+          agent: "PLANNER",
+          status: "COMPLETED",
+          agoMinutes: 22,
+          logContent: "[planner] Explored repository\n[planner] Produced implementation plan.\n",
+        });
+        const [ap] = await tx
+          .insert(approvals)
+          .values({
+            orgId: t.orgId,
+            taskId: t.id,
+            stageId: "planning",
+            stageVisit: 1,
+            status: "PENDING",
+            createdAt: minutesAgo(20),
+          })
+          .returning();
+        await emitEvent(t, "APPROVAL_REQUESTED", { approvalId: ap!.id, stageId: "planning", stageVisit: 1 }, 20);
+      }
+
+      // 3. sdlc-ai: HUMAN_REVIEW / WAITING (full history: planner, dev, verify, 3 reviews, approval)
+      {
+        const plan = [
+          "1. Enforce strict Zod validation on project secret names.",
+          "2. Add regression tests in `apps/api/src/routes/internal.test.ts`.",
+        ].join("\n");
+        const t = await createTaskRow({
+          project: sdlcProj,
+          title: "Harden secret redaction across internal proxy errors",
+          description: "Ensure upstream fetch errors never leak decrypted project tokens in logs or responses.",
+          stageId: "human-review",
+          stageKind: "HUMAN_REVIEW",
+          stageVisit: 1,
+          status: "WAITING",
+          ageMinutes: 90,
+          stageEnteredMinutesAgo: 15,
+          plan,
+          withPr: true,
+        });
+        await seedAgentRun({
+          task: t,
+          stageId: "planning",
+          stageVisit: 1,
+          agent: "PLANNER",
+          status: "COMPLETED",
+          agoMinutes: 85,
+          logContent: "[planner] Plan approved.\n",
+        });
+        await seedAgentRun({
+          task: t,
+          stageId: "development",
+          stageVisit: 1,
+          agent: "DEVELOPER",
+          status: "COMPLETED",
+          agoMinutes: 65,
+          logContent: "[developer] Updated error redaction and added unit tests.\n",
+        });
+        await seedVerifyRun({
+          task: t,
+          stageId: "verify-web",
+          stageVisit: 1,
+          componentId: "web",
+          command: "pnpm --filter @sdlc-ai/web test:e2e",
+          agoMinutes: 40,
+        });
+        await seedReview({
+          task: t,
+          stageId: "agent-review",
+          stageVisit: 1,
+          reviewerId: "backend",
+          verdict: "PASS",
+          findings: [
+            {
+              severity: "INFO",
+              message: "All proxy error paths redact candidate secrets cleanly.",
+              file: "apps/api/src/routes/internal.ts",
+              line: 444,
+            },
+          ],
+          agoMinutes: 25,
+        });
+        await seedReview({
+          task: t,
+          stageId: "agent-review",
+          stageVisit: 1,
+          reviewerId: "security",
+          verdict: "PASS",
+          findings: [],
+          agoMinutes: 24,
+        });
+        const [ap] = await tx
+          .insert(approvals)
+          .values({
+            orgId: t.orgId,
+            taskId: t.id,
+            stageId: "human-review",
+            stageVisit: 1,
+            status: "PENDING",
+            createdAt: minutesAgo(15),
+          })
+          .returning();
+        await emitEvent(t, "APPROVAL_REQUESTED", { approvalId: ap!.id, stageId: "human-review", stageVisit: 1 }, 15);
+      }
+    } else {
+      log(`[seed] Project "${sdlcProj.slug}" already exists — skipping sample tasks (pass --reset to recreate).`);
     }
 
-    // 3. sdlc-ai: HUMAN_REVIEW / WAITING (full history: planner, dev, verify, 3 reviews, approval)
-    {
-      const plan = [
-        "1. Enforce strict Zod validation on project secret names.",
-        "2. Add regression tests in `apps/api/src/routes/internal.test.ts`.",
-      ].join("\n");
-      const t = await createTaskRow({
-        project: sdlcProj,
-        title: "Harden secret redaction across internal proxy errors",
-        description: "Ensure upstream fetch errors never leak decrypted project tokens in logs or responses.",
-        stageId: "human-review",
-        stageKind: "HUMAN_REVIEW",
+    if (reset || punjabiEntry.created) {
+      // 4. read-punjabi: TODO / READY
+      await createTaskRow({
+        project: punjabiProj,
+        title: "Add keyboard shortcuts for Gurmukhi flashcards",
+        description: "Allow Space to flip the card and Left/Right arrows to move between lessons.",
+        stageId: "TODO",
+        stageKind: "TODO",
         stageVisit: 1,
-        status: "WAITING",
-        ageMinutes: 90,
-        stageEnteredMinutesAgo: 15,
-        plan,
-        withPr: true,
+        status: "READY",
+        ageMinutes: 12,
+        stageEnteredMinutesAgo: 12,
       });
-      await seedAgentRun({
-        task: t,
-        stageId: "planning",
-        stageVisit: 1,
-        agent: "PLANNER",
-        status: "COMPLETED",
-        agoMinutes: 85,
-        logContent: "[planner] Plan approved.\n",
-      });
-      await seedAgentRun({
-        task: t,
-        stageId: "development",
-        stageVisit: 1,
-        agent: "DEVELOPER",
-        status: "COMPLETED",
-        agoMinutes: 65,
-        logContent: "[developer] Updated error redaction and added unit tests.\n",
-      });
-      await seedVerifyRun({
-        task: t,
-        stageId: "verify-web",
-        stageVisit: 1,
-        componentId: "web",
-        command: "pnpm --filter @sdlc-ai/web test:e2e",
-        agoMinutes: 40,
-      });
-      await seedReview({
-        task: t,
-        stageId: "agent-review",
-        stageVisit: 1,
-        reviewerId: "backend",
-        verdict: "PASS",
-        findings: [
-          {
-            severity: "INFO",
-            message: "All proxy error paths redact candidate secrets cleanly.",
-            file: "apps/api/src/routes/internal.ts",
-            line: 444,
-          },
-        ],
-        agoMinutes: 25,
-      });
-      await seedReview({
-        task: t,
-        stageId: "agent-review",
-        stageVisit: 1,
-        reviewerId: "security",
-        verdict: "PASS",
-        findings: [],
-        agoMinutes: 24,
-      });
-      const [ap] = await dbInstance
-        .insert(approvals)
-        .values({
+
+      // 5. read-punjabi: DONE / COMPLETED
+      {
+        const plan = [
+          "1. Add audio playback rate selector (0.75x / 1.0x) to `src/components/LessonPlayer.tsx`.",
+          "2. Add Vitest unit test and Playwright E2E check.",
+        ].join("\n");
+        const t = await createTaskRow({
+          project: punjabiProj,
+          title: "Add playback speed toggle to lesson audio",
+          description: "Learners can slow down Gurmukhi pronunciation audio to 0.75x.",
+          stageId: "DONE",
+          stageKind: "DONE",
+          stageVisit: 1,
+          status: "COMPLETED",
+          ageMinutes: 180,
+          stageEnteredMinutesAgo: 110,
+          plan,
+          withPr: true,
+          merged: true,
+        });
+        await seedAgentRun({
+          task: t,
+          stageId: "planning",
+          stageVisit: 1,
+          agent: "PLANNER",
+          status: "COMPLETED",
+          agoMinutes: 175,
+          logContent: "[planner] Plan ready.\n",
+        });
+        await seedAgentRun({
+          task: t,
+          stageId: "development",
+          stageVisit: 1,
+          agent: "DEVELOPER",
+          status: "COMPLETED",
+          agoMinutes: 155,
+          logContent: "[developer] Implemented playback speed selector and Vitest specs.\n",
+        });
+        await seedVerifyRun({
+          task: t,
+          stageId: "verify-web",
+          stageVisit: 1,
+          componentId: "web",
+          command: "npx playwright test",
+          agoMinutes: 135,
+        });
+        await seedReview({
+          task: t,
+          stageId: "agent-review",
+          stageVisit: 1,
+          reviewerId: "frontend",
+          verdict: "PASS",
+          findings: [
+            {
+              severity: "INFO",
+              message: "Accessible aria-pressed state verified on speed toggle buttons.",
+              file: "src/components/LessonPlayer.tsx",
+              line: 42,
+            },
+          ],
+          agoMinutes: 125,
+        });
+        await tx.insert(approvals).values({
+          orgId: t.orgId,
           taskId: t.id,
           stageId: "human-review",
           stageVisit: 1,
-          status: "PENDING",
-          createdAt: minutesAgo(15),
-        })
-        .returning();
-      await emitEvent(t, "APPROVAL_REQUESTED", { approvalId: ap!.id, stageId: "human-review", stageVisit: 1 }, 15);
+          status: "APPROVED",
+          createdAt: minutesAgo(120),
+          decidedAt: minutesAgo(112),
+        });
+        await emitEvent(t, "MERGED", { sha: t.mergedCommitSha, pullRequestNumber: t.pullRequestNumber }, 111);
+        await emitEvent(t, "TASK_STATUS_CHANGED", { status: "COMPLETED", stageId: "DONE", stageKind: "DONE" }, 110);
+      }
+    } else {
+      log(`[seed] Project "${punjabiProj.slug}" already exists — skipping sample tasks (pass --reset to recreate).`);
     }
-  } else {
-    log(`[seed] Project "${sdlcProj.slug}" already exists — skipping sample tasks (pass --reset to recreate).`);
-  }
 
-  if (reset || punjabiEntry.created) {
-    // 4. read-punjabi: TODO / READY
-    await createTaskRow({
-      project: punjabiProj,
-      title: "Add keyboard shortcuts for Gurmukhi flashcards",
-      description: "Allow Space to flip the card and Left/Right arrows to move between lessons.",
-      stageId: "TODO",
-      stageKind: "TODO",
-      stageVisit: 1,
-      status: "READY",
-      ageMinutes: 12,
-      stageEnteredMinutesAgo: 12,
-    });
-
-    // 5. read-punjabi: DONE / COMPLETED
-    {
-      const plan = [
-        "1. Add audio playback rate selector (0.75x / 1.0x) to `src/components/LessonPlayer.tsx`.",
-        "2. Add Vitest unit test and Playwright E2E check.",
-      ].join("\n");
-      const t = await createTaskRow({
-        project: punjabiProj,
-        title: "Add playback speed toggle to lesson audio",
-        description: "Learners can slow down Gurmukhi pronunciation audio to 0.75x.",
-        stageId: "DONE",
-        stageKind: "DONE",
-        stageVisit: 1,
-        status: "COMPLETED",
-        ageMinutes: 180,
-        stageEnteredMinutesAgo: 110,
-        plan,
-        withPr: true,
-        merged: true,
-      });
-      await seedAgentRun({
-        task: t,
-        stageId: "planning",
-        stageVisit: 1,
-        agent: "PLANNER",
-        status: "COMPLETED",
-        agoMinutes: 175,
-        logContent: "[planner] Plan ready.\n",
-      });
-      await seedAgentRun({
-        task: t,
-        stageId: "development",
-        stageVisit: 1,
-        agent: "DEVELOPER",
-        status: "COMPLETED",
-        agoMinutes: 155,
-        logContent: "[developer] Implemented playback speed selector and Vitest specs.\n",
-      });
-      await seedVerifyRun({
-        task: t,
-        stageId: "verify-web",
-        stageVisit: 1,
-        componentId: "web",
-        command: "npx playwright test",
-        agoMinutes: 135,
-      });
-      await seedReview({
-        task: t,
-        stageId: "agent-review",
-        stageVisit: 1,
-        reviewerId: "frontend",
-        verdict: "PASS",
-        findings: [
-          {
-            severity: "INFO",
-            message: "Accessible aria-pressed state verified on speed toggle buttons.",
-            file: "src/components/LessonPlayer.tsx",
-            line: 42,
-          },
-        ],
-        agoMinutes: 125,
-      });
-      await dbInstance.insert(approvals).values({
-        taskId: t.id,
-        stageId: "human-review",
-        stageVisit: 1,
-        status: "APPROVED",
-        createdAt: minutesAgo(120),
-        decidedAt: minutesAgo(112),
-      });
-      await emitEvent(t, "MERGED", { sha: t.mergedCommitSha, pullRequestNumber: t.pullRequestNumber }, 111);
-      await emitEvent(t, "TASK_STATUS_CHANGED", { status: "COMPLETED", stageId: "DONE", stageKind: "DONE" }, 110);
-    }
-  } else {
-    log(`[seed] Project "${punjabiProj.slug}" already exists — skipping sample tasks (pass --reset to recreate).`);
-  }
-
-  const createdProjectSlugs = synced.filter((entry) => entry.created).map((entry) => entry.row.slug);
-  log(
-    `[seed] Done (created projects: ${createdProjectSlugs.length}, deleted tasks: ${deletedTaskCount}, seeded tasks: ${seededTaskCount}) across ${sdlcProj.slug}, ${punjabiProj.slug}`,
-  );
-  return {
-    projects: [sdlcProj, punjabiProj],
-    createdProjectSlugs,
-    seededTaskCount,
-    deletedTaskCount,
-    reset,
-  };
+    const createdProjectSlugs = synced.filter((entry) => entry.created).map((entry) => entry.row.slug);
+    log(
+      `[seed] Done (created projects: ${createdProjectSlugs.length}, deleted tasks: ${deletedTaskCount}, seeded tasks: ${seededTaskCount}) across ${sdlcProj.slug}, ${punjabiProj.slug}`,
+    );
+    return {
+      projects: [sdlcProj, punjabiProj],
+      createdProjectSlugs,
+      seededTaskCount,
+      deletedTaskCount,
+      reset,
+    };
+  });
 }
 
 const isDirectRun =

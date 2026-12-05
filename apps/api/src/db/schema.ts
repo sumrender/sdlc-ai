@@ -2,6 +2,7 @@ import { sql } from "drizzle-orm";
 import {
   boolean,
   doublePrecision,
+  foreignKey,
   index,
   integer,
   jsonb,
@@ -18,6 +19,7 @@ import {
   DEPLOYMENT_STATUSES,
   HUMAN_REVIEW_DECISIONS,
   MCP_TOKEN_ROLES,
+  ORG_MEMBER_ROLES,
   PREVIEW_STATUSES,
   QUESTION_STATUSES,
   RUN_STATUSES,
@@ -43,38 +45,192 @@ export const artifactTypeEnum = pgEnum("artifact_type", ARTIFACT_TYPES);
 export const previewStatusEnum = pgEnum("preview_status", PREVIEW_STATUSES);
 export const sandboxStatusEnum = pgEnum("sandbox_status", SANDBOX_STATUSES);
 export const mcpTokenRoleEnum = pgEnum("mcp_token_role", MCP_TOKEN_ROLES);
+export const orgMemberRoleEnum = pgEnum("org_member_role", ORG_MEMBER_ROLES);
 
 const ts = (name: string) => timestamp(name, { withTimezone: true });
 
-export const projects = pgTable("projects", {
+export const users = pgTable("users", {
   id: uuid("id").primaryKey().defaultRandom(),
-  slug: text("slug").notNull().unique(),
+  githubId: text("github_id").notNull().unique(),
+  githubLogin: text("github_login").notNull(),
   name: text("name").notNull(),
-  owner: text("owner").notNull(),
-  repo: text("repo").notNull(),
-  defaultBranch: text("default_branch").notNull().default("main"),
-  config: jsonb("config").$type<ProjectConfigV3>().notNull(),
-  configHash: text("config_hash").notNull(),
-  maxConcurrentTasks: integer("max_concurrent_tasks").notNull().default(3),
-  archivedAt: ts("archived_at"),
+  email: text("email"),
+  verifiedEmails: jsonb("verified_emails").$type<string[]>().notNull().default([]),
+  avatarUrl: text("avatar_url"),
   createdAt: ts("created_at").notNull().defaultNow(),
   updatedAt: ts("updated_at").notNull().defaultNow(),
 });
+
+export const organizations = pgTable("organizations", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  slug: text("slug").notNull().unique(),
+  name: text("name").notNull(),
+  isPersonal: boolean("is_personal").notNull().default(false),
+  encryptedDek: text("encrypted_dek").notNull(),
+  dekVersion: integer("dek_version").notNull().default(1),
+  efsAccessPointId: text("efs_access_point_id"),
+  maxConcurrentTasks: integer("max_concurrent_tasks").notNull().default(4),
+  createdAt: ts("created_at").notNull().defaultNow(),
+  updatedAt: ts("updated_at").notNull().defaultNow(),
+});
+
+export const orgMembers = pgTable(
+  "org_members",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    orgId: uuid("org_id")
+      .notNull()
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    role: orgMemberRoleEnum("role").notNull().default("member"),
+    createdAt: ts("created_at").notNull().defaultNow(),
+    updatedAt: ts("updated_at").notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("org_members_org_user_key").on(t.orgId, t.userId),
+    index("org_members_user_idx").on(t.userId),
+  ],
+);
+
+export const orgInvitations = pgTable(
+  "org_invitations",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    orgId: uuid("org_id")
+      .notNull()
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    email: text("email"),
+    role: orgMemberRoleEnum("role").notNull().default("member"),
+    tokenHash: text("token_hash").notNull().unique(),
+    invitedByUserId: uuid("invited_by_user_id").references(() => users.id, { onDelete: "set null" }),
+    expiresAt: ts("expires_at").notNull(),
+    acceptedAt: ts("accepted_at"),
+    createdAt: ts("created_at").notNull().defaultNow(),
+  },
+  (t) => [index("org_invitations_org_idx").on(t.orgId)],
+);
+
+export const sessions = pgTable(
+  "sessions",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    tokenHash: text("token_hash").notNull().unique(),
+    activeOrgId: uuid("active_org_id").references(() => organizations.id, { onDelete: "set null" }),
+    userAgent: text("user_agent"),
+    ipAddress: text("ip_address"),
+    expiresAt: ts("expires_at").notNull(),
+    lastSeenAt: ts("last_seen_at").notNull().defaultNow(),
+    revokedAt: ts("revoked_at"),
+    createdAt: ts("created_at").notNull().defaultNow(),
+  },
+  (t) => [index("sessions_user_idx").on(t.userId)],
+);
+
+export const githubInstallations = pgTable(
+  "github_installations",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    orgId: uuid("org_id")
+      .notNull()
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    installationId: text("installation_id").notNull().unique(),
+    accountLogin: text("account_login").notNull(),
+    accountType: text("account_type").notNull(),
+    accountAvatarUrl: text("account_avatar_url"),
+    repositorySelection: text("repository_selection").notNull().default("selected"),
+    suspendedAt: ts("suspended_at"),
+    installedByUserId: uuid("installed_by_user_id").references(() => users.id, { onDelete: "set null" }),
+    createdAt: ts("created_at").notNull().defaultNow(),
+    updatedAt: ts("updated_at").notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("github_installations_org_id_key").on(t.orgId, t.id),
+    index("github_installations_org_idx").on(t.orgId),
+  ],
+);
+
+export const orgSecrets = pgTable(
+  "org_secrets",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    orgId: uuid("org_id")
+      .notNull()
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    ciphertext: text("ciphertext").notNull(),
+    hint: text("hint").notNull(),
+    dekVersion: integer("dek_version").notNull().default(1),
+    createdAt: ts("created_at").notNull().defaultNow(),
+    updatedAt: ts("updated_at").notNull().defaultNow(),
+  },
+  (t) => [uniqueIndex("org_secrets_org_name_key").on(t.orgId, t.name)],
+);
+
+export const projects = pgTable(
+  "projects",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    orgId: uuid("org_id")
+      .notNull()
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    slug: text("slug").notNull(),
+    previewSlug: text("preview_slug").notNull().unique(),
+    name: text("name").notNull(),
+    owner: text("owner").notNull(),
+    repo: text("repo").notNull(),
+    githubInstallationId: uuid("github_installation_id"),
+    defaultBranch: text("default_branch").notNull().default("main"),
+    config: jsonb("config").$type<ProjectConfigV3>().notNull(),
+    configHash: text("config_hash").notNull(),
+    maxConcurrentTasks: integer("max_concurrent_tasks").notNull().default(3),
+    archivedAt: ts("archived_at"),
+    createdAt: ts("created_at").notNull().defaultNow(),
+    updatedAt: ts("updated_at").notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("project_org_id_key").on(t.orgId, t.id),
+    uniqueIndex("projects_org_slug_key").on(t.orgId, t.slug),
+    index("projects_org_idx").on(t.orgId),
+    // 0000_init.sql uses PostgreSQL 16 column-list `ON DELETE SET NULL ("github_installation_id")`
+    // instead of `.onDelete("no action")` so deleting an installation nulls only `github_installation_id`
+    // (not NOT NULL `org_id`). Preserve that clause in any future generated migrations.
+    foreignKey({
+      name: "projects_org_installation_fk",
+      columns: [t.orgId, t.githubInstallationId],
+      foreignColumns: [githubInstallations.orgId, githubInstallations.id],
+    }).onDelete("no action"),
+  ],
+);
 
 export const projectSecrets = pgTable(
   "project_secrets",
   {
     id: uuid("id").primaryKey().defaultRandom(),
-    projectId: uuid("project_id")
+    orgId: uuid("org_id")
       .notNull()
-      .references(() => projects.id, { onDelete: "cascade" }),
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    projectId: uuid("project_id").notNull(),
     name: text("name").notNull(),
     ciphertext: text("ciphertext").notNull(),
     hint: text("hint").notNull(),
+    dekVersion: integer("dek_version").notNull().default(1),
     createdAt: ts("created_at").notNull().defaultNow(),
     updatedAt: ts("updated_at").notNull().defaultNow(),
   },
-  (t) => [uniqueIndex("project_secrets_project_name_key").on(t.projectId, t.name)],
+  (t) => [
+    uniqueIndex("project_secrets_project_name_key").on(t.projectId, t.name),
+    index("project_secrets_org_project_idx").on(t.orgId, t.projectId),
+    foreignKey({
+      name: "project_secrets_org_project_fk",
+      columns: [t.orgId, t.projectId],
+      foreignColumns: [projects.orgId, projects.id],
+    }).onDelete("cascade"),
+  ],
 );
 
 // One owner per PR / branch within a Project: composite partial unique indexes
@@ -84,9 +240,10 @@ export const tasks = pgTable(
   "tasks",
   {
     id: uuid("id").primaryKey().defaultRandom(),
-    projectId: uuid("project_id")
+    orgId: uuid("org_id")
       .notNull()
-      .references(() => projects.id, { onDelete: "cascade" }),
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    projectId: uuid("project_id").notNull(),
     title: text("title").notNull(),
     description: text("description").notNull().default(""),
     stageId: text("stage_id").notNull().default("TODO"),
@@ -111,6 +268,8 @@ export const tasks = pgTable(
     updatedAt: ts("updated_at").notNull().defaultNow(),
   },
   (t) => [
+    uniqueIndex("task_org_id_key").on(t.orgId, t.id),
+    index("tasks_org_project_stage_idx").on(t.orgId, t.projectId, t.stageId),
     index("tasks_stage_kind_idx").on(t.stageKind),
     index("tasks_project_stage_idx").on(t.projectId, t.stageId),
     uniqueIndex("tasks_project_pull_request_number_key")
@@ -119,6 +278,11 @@ export const tasks = pgTable(
     uniqueIndex("tasks_project_branch_name_key")
       .on(t.projectId, t.branchName)
       .where(sql`${t.branchName} is not null`),
+    foreignKey({
+      name: "tasks_org_project_fk",
+      columns: [t.orgId, t.projectId],
+      foreignColumns: [projects.orgId, projects.id],
+    }).onDelete("cascade"),
   ],
 );
 
@@ -126,9 +290,10 @@ export const agentRuns = pgTable(
   "agent_runs",
   {
     id: uuid("id").primaryKey().defaultRandom(),
-    taskId: uuid("task_id")
+    orgId: uuid("org_id")
       .notNull()
-      .references(() => tasks.id, { onDelete: "cascade" }),
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    taskId: uuid("task_id").notNull(),
     stageId: text("stage_id").notNull(),
     stageVisit: integer("stage_visit").notNull().default(1),
     agent: text("agent").notNull(),
@@ -142,7 +307,7 @@ export const agentRuns = pgTable(
     opencodeSessionId: text("opencode_session_id"),
     model: text("model").notNull(),
     executionRef: text("execution_ref"),
-    sandboxId: uuid("sandbox_id").references(() => taskSandboxes.id, { onDelete: "set null" }),
+    sandboxId: uuid("sandbox_id"),
     inputTokens: integer("input_tokens").notNull().default(0),
     outputTokens: integer("output_tokens").notNull().default(0),
     reasoningTokens: integer("reasoning_tokens").notNull().default(0),
@@ -161,19 +326,35 @@ export const agentRuns = pgTable(
     error: text("error"),
     createdAt: ts("created_at").notNull().defaultNow(),
   },
-  (t) => [index("agent_runs_task_stage_idx").on(t.taskId, t.stageId, t.stageVisit)],
+  (t) => [
+    uniqueIndex("agent_run_org_id_key").on(t.orgId, t.id),
+    index("agent_runs_org_task_stage_idx").on(t.orgId, t.taskId, t.stageId, t.stageVisit),
+    index("agent_runs_task_stage_idx").on(t.taskId, t.stageId, t.stageVisit),
+    foreignKey({
+      name: "agent_runs_org_task_fk",
+      columns: [t.orgId, t.taskId],
+      foreignColumns: [tasks.orgId, tasks.id],
+    }).onDelete("cascade"),
+    // 0000_init.sql uses PostgreSQL 16 column-list `ON DELETE SET NULL ("sandbox_id")`
+    // instead of `.onDelete("no action")` so deleting a sandbox nulls only `sandbox_id`
+    // (not NOT NULL `org_id`). Preserve that clause in any future generated migrations.
+    foreignKey({
+      name: "agent_runs_org_sandbox_fk",
+      columns: [t.orgId, t.sandboxId],
+      foreignColumns: [taskSandboxes.orgId, taskSandboxes.id],
+    }).onDelete("no action"),
+  ],
 );
 
 export const agentRunCommands = pgTable(
   "agent_run_commands",
   {
     id: uuid("id").primaryKey().defaultRandom(),
-    agentRunId: uuid("agent_run_id")
+    orgId: uuid("org_id")
       .notNull()
-      .references(() => agentRuns.id, { onDelete: "cascade" }),
-    taskId: uuid("task_id")
-      .notNull()
-      .references(() => tasks.id, { onDelete: "cascade" }),
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    agentRunId: uuid("agent_run_id").notNull(),
+    taskId: uuid("task_id").notNull(),
     seq: integer("seq").notNull(),
     kind: text("kind").$type<RunCommandKind>().notNull(),
     message: text("message"),
@@ -185,6 +366,17 @@ export const agentRunCommands = pgTable(
   (t) => [
     uniqueIndex("agent_run_commands_run_seq_key").on(t.agentRunId, t.seq),
     index("agent_run_commands_run_status_idx").on(t.agentRunId, t.status),
+    index("agent_run_commands_org_task_idx").on(t.orgId, t.taskId),
+    foreignKey({
+      name: "agent_run_commands_org_run_fk",
+      columns: [t.orgId, t.agentRunId],
+      foreignColumns: [agentRuns.orgId, agentRuns.id],
+    }).onDelete("cascade"),
+    foreignKey({
+      name: "agent_run_commands_org_task_fk",
+      columns: [t.orgId, t.taskId],
+      foreignColumns: [tasks.orgId, tasks.id],
+    }).onDelete("cascade"),
   ],
 );
 
@@ -192,9 +384,10 @@ export const testRuns = pgTable(
   "test_runs",
   {
     id: uuid("id").primaryKey().defaultRandom(),
-    taskId: uuid("task_id")
+    orgId: uuid("org_id")
       .notNull()
-      .references(() => tasks.id, { onDelete: "cascade" }),
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    taskId: uuid("task_id").notNull(),
     stageId: text("stage_id").notNull(),
     stageVisit: integer("stage_visit").notNull().default(1),
     componentId: text("component_id"),
@@ -202,7 +395,7 @@ export const testRuns = pgTable(
     status: runStatusEnum("status").notNull().default("QUEUED"),
     attempt: integer("attempt").notNull().default(1),
     executionRef: text("execution_ref"),
-    sandboxId: uuid("sandbox_id").references(() => taskSandboxes.id, { onDelete: "set null" }),
+    sandboxId: uuid("sandbox_id"),
     exitCode: integer("exit_code"),
     passed: integer("passed"),
     failed: integer("failed"),
@@ -217,21 +410,37 @@ export const testRuns = pgTable(
     completedAt: ts("completed_at"),
     createdAt: ts("created_at").notNull().defaultNow(),
   },
-  (t) => [index("test_runs_task_stage_idx").on(t.taskId, t.stageId, t.stageVisit)],
+  (t) => [
+    uniqueIndex("test_run_org_id_key").on(t.orgId, t.id),
+    index("test_runs_org_task_stage_idx").on(t.orgId, t.taskId, t.stageId, t.stageVisit),
+    index("test_runs_task_stage_idx").on(t.taskId, t.stageId, t.stageVisit),
+    foreignKey({
+      name: "test_runs_org_task_fk",
+      columns: [t.orgId, t.taskId],
+      foreignColumns: [tasks.orgId, tasks.id],
+    }).onDelete("cascade"),
+    // 0000_init.sql uses PostgreSQL 16 column-list `ON DELETE SET NULL ("sandbox_id")`
+    // instead of `.onDelete("no action")` so deleting a sandbox nulls only `sandbox_id`
+    // (not NOT NULL `org_id`). Preserve that clause in any future generated migrations.
+    foreignKey({
+      name: "test_runs_org_sandbox_fk",
+      columns: [t.orgId, t.sandboxId],
+      foreignColumns: [taskSandboxes.orgId, taskSandboxes.id],
+    }).onDelete("no action"),
+  ],
 );
 
 export const questions = pgTable(
   "questions",
   {
     id: uuid("id").primaryKey().defaultRandom(),
-    taskId: uuid("task_id")
+    orgId: uuid("org_id")
       .notNull()
-      .references(() => tasks.id, { onDelete: "cascade" }),
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    taskId: uuid("task_id").notNull(),
     stageId: text("stage_id").notNull(),
     stageVisit: integer("stage_visit").notNull().default(1),
-    agentRunId: uuid("agent_run_id")
-      .notNull()
-      .references(() => agentRuns.id, { onDelete: "cascade" }),
+    agentRunId: uuid("agent_run_id").notNull(),
     text: text("text").notNull(),
     options: jsonb("options").$type<string[]>(),
     status: questionStatusEnum("status").notNull().default("PENDING"),
@@ -239,21 +448,33 @@ export const questions = pgTable(
     createdAt: ts("created_at").notNull().defaultNow(),
     answeredAt: ts("answered_at"),
   },
-  (t) => [index("questions_task_id_idx").on(t.taskId)],
+  (t) => [
+    index("questions_org_task_idx").on(t.orgId, t.taskId),
+    index("questions_task_id_idx").on(t.taskId),
+    foreignKey({
+      name: "questions_org_task_fk",
+      columns: [t.orgId, t.taskId],
+      foreignColumns: [tasks.orgId, tasks.id],
+    }).onDelete("cascade"),
+    foreignKey({
+      name: "questions_org_run_fk",
+      columns: [t.orgId, t.agentRunId],
+      foreignColumns: [agentRuns.orgId, agentRuns.id],
+    }).onDelete("cascade"),
+  ],
 );
 
 export const reviews = pgTable(
   "reviews",
   {
     id: uuid("id").primaryKey().defaultRandom(),
-    taskId: uuid("task_id")
+    orgId: uuid("org_id")
       .notNull()
-      .references(() => tasks.id, { onDelete: "cascade" }),
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    taskId: uuid("task_id").notNull(),
     stageId: text("stage_id").notNull(),
     stageVisit: integer("stage_visit").notNull().default(1),
-    agentRunId: uuid("agent_run_id")
-      .notNull()
-      .references(() => agentRuns.id, { onDelete: "cascade" }),
+    agentRunId: uuid("agent_run_id").notNull(),
     reviewerId: text("reviewer_id").notNull(),
     verdict: verdictEnum("verdict").notNull(),
     findings: jsonb("findings").$type<Finding[]>().notNull().default([]),
@@ -265,16 +486,30 @@ export const reviews = pgTable(
     originalFindings: jsonb("original_findings").$type<Finding[]>(),
     createdAt: ts("created_at").notNull().defaultNow(),
   },
-  (t) => [index("reviews_task_id_idx").on(t.taskId)],
+  (t) => [
+    index("reviews_org_task_idx").on(t.orgId, t.taskId),
+    index("reviews_task_id_idx").on(t.taskId),
+    foreignKey({
+      name: "reviews_org_task_fk",
+      columns: [t.orgId, t.taskId],
+      foreignColumns: [tasks.orgId, tasks.id],
+    }).onDelete("cascade"),
+    foreignKey({
+      name: "reviews_org_run_fk",
+      columns: [t.orgId, t.agentRunId],
+      foreignColumns: [agentRuns.orgId, agentRuns.id],
+    }).onDelete("cascade"),
+  ],
 );
 
 export const approvals = pgTable(
   "approvals",
   {
     id: uuid("id").primaryKey().defaultRandom(),
-    taskId: uuid("task_id")
+    orgId: uuid("org_id")
       .notNull()
-      .references(() => tasks.id, { onDelete: "cascade" }),
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    taskId: uuid("task_id").notNull(),
     stageId: text("stage_id").notNull(),
     stageVisit: integer("stage_visit").notNull().default(1),
     status: approvalStatusEnum("status").notNull().default("PENDING"),
@@ -282,16 +517,25 @@ export const approvals = pgTable(
     createdAt: ts("created_at").notNull().defaultNow(),
     decidedAt: ts("decided_at"),
   },
-  (t) => [index("approvals_task_id_idx").on(t.taskId)],
+  (t) => [
+    index("approvals_org_task_idx").on(t.orgId, t.taskId),
+    index("approvals_task_id_idx").on(t.taskId),
+    foreignKey({
+      name: "approvals_org_task_fk",
+      columns: [t.orgId, t.taskId],
+      foreignColumns: [tasks.orgId, tasks.id],
+    }).onDelete("cascade"),
+  ],
 );
 
 export const deployments = pgTable(
   "deployments",
   {
     id: uuid("id").primaryKey().defaultRandom(),
-    taskId: uuid("task_id")
+    orgId: uuid("org_id")
       .notNull()
-      .references(() => tasks.id, { onDelete: "cascade" }),
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    taskId: uuid("task_id").notNull(),
     stageId: text("stage_id").notNull(),
     stageVisit: integer("stage_visit").notNull().default(1),
     targetId: text("target_id").notNull(),
@@ -305,19 +549,28 @@ export const deployments = pgTable(
     lastPolledAt: ts("last_polled_at"),
     createdAt: ts("created_at").notNull().defaultNow(),
   },
-  (t) => [index("deployments_task_id_idx").on(t.taskId)],
+  (t) => [
+    index("deployments_org_task_idx").on(t.orgId, t.taskId),
+    index("deployments_task_id_idx").on(t.taskId),
+    foreignKey({
+      name: "deployments_org_task_fk",
+      columns: [t.orgId, t.taskId],
+      foreignColumns: [tasks.orgId, tasks.id],
+    }).onDelete("cascade"),
+  ],
 );
 
 export const artifacts = pgTable(
   "artifacts",
   {
     id: uuid("id").primaryKey().defaultRandom(),
-    taskId: uuid("task_id")
+    orgId: uuid("org_id")
       .notNull()
-      .references(() => tasks.id, { onDelete: "cascade" }),
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    taskId: uuid("task_id").notNull(),
     stageId: text("stage_id").notNull(),
-    agentRunId: uuid("agent_run_id").references(() => agentRuns.id, { onDelete: "cascade" }),
-    testRunId: uuid("test_run_id").references(() => testRuns.id, { onDelete: "cascade" }),
+    agentRunId: uuid("agent_run_id"),
+    testRunId: uuid("test_run_id"),
     type: artifactTypeEnum("type").notNull(),
     name: text("name").notNull(),
     storageKey: text("storage_key").notNull(),
@@ -325,21 +578,54 @@ export const artifacts = pgTable(
     sizeBytes: integer("size_bytes"),
     createdAt: ts("created_at").notNull().defaultNow(),
   },
-  (t) => [index("artifacts_task_id_idx").on(t.taskId)],
+  (t) => [
+    index("artifacts_org_task_idx").on(t.orgId, t.taskId),
+    index("artifacts_task_id_idx").on(t.taskId),
+    foreignKey({
+      name: "artifacts_org_task_fk",
+      columns: [t.orgId, t.taskId],
+      foreignColumns: [tasks.orgId, tasks.id],
+    }).onDelete("cascade"),
+    // 0000_init.sql uses PostgreSQL 16 column-list `ON DELETE SET NULL ("agent_run_id")`
+    // instead of `.onDelete("no action")` so deleting an agent run nulls only `agent_run_id`
+    // (not NOT NULL `org_id`). Preserve that clause in any future generated migrations.
+    foreignKey({
+      name: "artifacts_org_run_fk",
+      columns: [t.orgId, t.agentRunId],
+      foreignColumns: [agentRuns.orgId, agentRuns.id],
+    }).onDelete("no action"),
+    // 0000_init.sql uses PostgreSQL 16 column-list `ON DELETE SET NULL ("test_run_id")`
+    // instead of `.onDelete("no action")` so deleting a test run nulls only `test_run_id`
+    // (not NOT NULL `org_id`). Preserve that clause in any future generated migrations.
+    foreignKey({
+      name: "artifacts_org_test_run_fk",
+      columns: [t.orgId, t.testRunId],
+      foreignColumns: [testRuns.orgId, testRuns.id],
+    }).onDelete("no action"),
+  ],
 );
 
 export const events = pgTable(
   "events",
   {
     id: uuid("id").primaryKey().defaultRandom(),
-    taskId: uuid("task_id")
+    orgId: uuid("org_id")
       .notNull()
-      .references(() => tasks.id, { onDelete: "cascade" }),
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    taskId: uuid("task_id").notNull(),
     type: text("type").notNull(),
     payload: jsonb("payload").$type<Record<string, unknown>>().notNull().default({}),
     createdAt: ts("created_at").notNull().defaultNow(),
   },
-  (t) => [index("events_task_created_idx").on(t.taskId, t.createdAt)],
+  (t) => [
+    index("events_org_task_created_idx").on(t.orgId, t.taskId, t.createdAt),
+    index("events_task_created_idx").on(t.taskId, t.createdAt),
+    foreignKey({
+      name: "events_org_task_fk",
+      columns: [t.orgId, t.taskId],
+      foreignColumns: [tasks.orgId, tasks.id],
+    }).onDelete("cascade"),
+  ],
 );
 
 export const ecsTaskDefinitions = pgTable("ecs_task_definitions", {
@@ -353,12 +639,11 @@ export const taskSandboxes = pgTable(
   "task_sandboxes",
   {
     id: uuid("id").primaryKey().defaultRandom(),
-    taskId: uuid("task_id")
+    orgId: uuid("org_id")
       .notNull()
-      .references(() => tasks.id, { onDelete: "cascade" }),
-    projectId: uuid("project_id")
-      .notNull()
-      .references(() => projects.id, { onDelete: "cascade" }),
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    taskId: uuid("task_id").notNull(),
+    projectId: uuid("project_id").notNull(),
     status: sandboxStatusEnum("status").notNull().default("STARTING"),
     executionRef: text("execution_ref"),
     configHash: text("config_hash").notNull(),
@@ -372,11 +657,23 @@ export const taskSandboxes = pgTable(
     createdAt: ts("created_at").notNull().defaultNow(),
   },
   (t) => [
+    uniqueIndex("task_sandbox_org_id_key").on(t.orgId, t.id),
+    index("task_sandboxes_org_task_idx").on(t.orgId, t.taskId),
     index("task_sandboxes_task_idx").on(t.taskId),
     index("task_sandboxes_status_idx").on(t.status),
     uniqueIndex("task_sandboxes_active_task_key")
       .on(t.taskId)
       .where(sql`${t.status} in ('STARTING', 'ACTIVE', 'IDLE')`),
+    foreignKey({
+      name: "task_sandboxes_org_task_fk",
+      columns: [t.orgId, t.taskId],
+      foreignColumns: [tasks.orgId, tasks.id],
+    }).onDelete("cascade"),
+    foreignKey({
+      name: "task_sandboxes_org_project_fk",
+      columns: [t.orgId, t.projectId],
+      foreignColumns: [projects.orgId, projects.id],
+    }).onDelete("cascade"),
   ],
 );
 
@@ -384,12 +681,11 @@ export const taskPreviews = pgTable(
   "task_previews",
   {
     id: uuid("id").primaryKey().defaultRandom(),
-    taskId: uuid("task_id")
+    orgId: uuid("org_id")
       .notNull()
-      .references(() => tasks.id, { onDelete: "cascade" }),
-    projectId: uuid("project_id")
-      .notNull()
-      .references(() => projects.id, { onDelete: "cascade" }),
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    taskId: uuid("task_id").notNull(),
+    projectId: uuid("project_id").notNull(),
     slug: text("slug").notNull().unique(),
     status: previewStatusEnum("status").notNull().default("STARTING"),
     isMain: boolean("is_main").notNull().default(false),
@@ -397,7 +693,7 @@ export const taskPreviews = pgTable(
     branchName: text("branch_name").notNull(),
     commitSha: text("commit_sha"),
     executionRef: text("execution_ref"),
-    sandboxId: uuid("sandbox_id").references(() => taskSandboxes.id, { onDelete: "set null" }),
+    sandboxId: uuid("sandbox_id"),
     upstreamHost: text("upstream_host"),
     upstreamPort: integer("upstream_port"),
     targetPort: integer("target_port").notNull(),
@@ -412,11 +708,30 @@ export const taskPreviews = pgTable(
     createdAt: ts("created_at").notNull().defaultNow(),
   },
   (t) => [
+    index("task_previews_org_task_created_idx").on(t.orgId, t.taskId, t.createdAt),
     index("task_previews_task_created_idx").on(t.taskId, t.createdAt),
     index("task_previews_status_expires_idx").on(t.status, t.expiresAt),
     uniqueIndex("task_previews_project_main_key")
       .on(t.projectId)
       .where(sql`${t.isMain} = true`),
+    foreignKey({
+      name: "task_previews_org_task_fk",
+      columns: [t.orgId, t.taskId],
+      foreignColumns: [tasks.orgId, tasks.id],
+    }).onDelete("cascade"),
+    foreignKey({
+      name: "task_previews_org_project_fk",
+      columns: [t.orgId, t.projectId],
+      foreignColumns: [projects.orgId, projects.id],
+    }).onDelete("cascade"),
+    // 0000_init.sql uses PostgreSQL 16 column-list `ON DELETE SET NULL ("sandbox_id")`
+    // instead of `.onDelete("no action")` so deleting a sandbox nulls only `sandbox_id`
+    // (not NOT NULL `org_id`). Preserve that clause in any future generated migrations.
+    foreignKey({
+      name: "task_previews_org_sandbox_fk",
+      columns: [t.orgId, t.sandboxId],
+      foreignColumns: [taskSandboxes.orgId, taskSandboxes.id],
+    }).onDelete("no action"),
   ],
 );
 
@@ -424,6 +739,9 @@ export const mcpTokens = pgTable(
   "mcp_tokens",
   {
     id: uuid("id").primaryKey().defaultRandom(),
+    orgId: uuid("org_id")
+      .notNull()
+      .references(() => organizations.id, { onDelete: "cascade" }),
     name: text("name").notNull(),
     tokenPrefix: text("token_prefix").notNull(),
     tokenHash: text("token_hash").notNull().unique(),
@@ -434,8 +752,19 @@ export const mcpTokens = pgTable(
     revokedAt: ts("revoked_at"),
     createdAt: ts("created_at").notNull().defaultNow(),
   },
-  (t) => [index("mcp_tokens_created_at_idx").on(t.createdAt)],
+  (t) => [
+    index("mcp_tokens_org_created_idx").on(t.orgId, t.createdAt),
+    index("mcp_tokens_created_at_idx").on(t.createdAt),
+  ],
 );
+
+export type UserRow = typeof users.$inferSelect;
+export type OrganizationRow = typeof organizations.$inferSelect;
+export type OrgMemberRow = typeof orgMembers.$inferSelect;
+export type OrgInvitationRow = typeof orgInvitations.$inferSelect;
+export type SessionRow = typeof sessions.$inferSelect;
+export type GitHubInstallationRow = typeof githubInstallations.$inferSelect;
+export type OrgSecretRow = typeof orgSecrets.$inferSelect;
 
 export type ProjectRow = typeof projects.$inferSelect;
 export type ProjectSecretRow = typeof projectSecrets.$inferSelect;

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { asc, eq } from "drizzle-orm";
+import { and, asc, eq } from "drizzle-orm";
 import {
   DEFAULT_RUNTIME_IMAGE,
   ProjectConfigV3Schema,
@@ -7,9 +7,16 @@ import {
   type ProjectConfigV3,
   type TestConnectionInput,
 } from "@sdlc-ai/shared";
-import { secretCrypto } from "../crypto/secrets.js";
-import { db } from "../db/index.js";
-import { projectSecrets, projects, type ProjectRow } from "../db/schema.js";
+import { defaultTenantVault, type SecretScope, type TenantVault } from "../crypto/vault.js";
+import {
+  githubInstallations,
+  orgSecrets,
+  projectSecrets,
+  projects,
+  type GitHubInstallationRow,
+  type ProjectRow,
+} from "../db/schema.js";
+import type { DbExecutor, DbScope } from "../db/tenant.js";
 import type { Env } from "../env.js";
 import { HttpError } from "../errors.js";
 import { FakeDeployProvider, FakeVcsProvider } from "../fakes/index.js";
@@ -27,13 +34,25 @@ export interface EncryptedSecretRow {
   ciphertext: string;
 }
 
+export interface SecretRowsBundle {
+  orgSecrets: EncryptedSecretRow[];
+  projectSecrets: EncryptedSecretRow[];
+}
+
+export interface GitHubAppTokenProvider {
+  getInstallationToken(installationId: string, repoName?: string): Promise<string>;
+}
+
 export interface ProjectRuntime {
+  orgId: string;
   project: ProjectRow;
   config: ProjectConfigV3;
   configSignature: string;
   vcs: VcsProvider;
   deployProvidersByTargetId: Map<string, DeployProvider>;
   secrets: Record<string, string>;
+  installation: GitHubInstallationRow | null;
+  resolveVcsToken(): Promise<string>;
   models: { developer: string; fast: string };
   sandboxImage: string;
 }
@@ -41,44 +60,41 @@ export interface ProjectRuntime {
 export interface ProjectRegistryOptions {
   fakes: boolean;
   env: Pick<Env, "SANDBOX_IMAGE" | "MODEL_DEVELOPER" | "MODEL_FAST">;
-  resolveProject?: (idOrSlug: string) => Promise<ProjectRow>;
-  loadSecretRows?: (projectId: string) => Promise<EncryptedSecretRow[]>;
+  dbScope?: DbScope;
+  vault?: TenantVault;
+  githubApp?: GitHubAppTokenProvider;
+  resolveProject?: (orgId: string, idOrSlug: string) => Promise<ProjectRow>;
+  loadSecretRows?: (orgId: string, projectId: string) => Promise<SecretRowsBundle>;
   /** Test convenience hook when providing plaintext secrets directly without ciphertext rows. */
-  loadSecrets?: (projectId: string) => Promise<Record<string, string>>;
-  decryptSecret?: (ciphertext: string) => string;
+  loadSecrets?: (orgId: string, projectId: string) => Promise<Record<string, string>>;
+  decryptSecret?: (
+    ciphertext: string,
+    context: { orgId: string; scope: SecretScope; name: string },
+  ) => Promise<string> | string;
+  loadInstallation?: (orgId: string, installationDbId: string) => Promise<GitHubInstallationRow | null>;
   vcsProvider?: VcsProvider;
   onFakeVcs?: (projectId: string, vcs: FakeVcsProvider) => void;
 }
 
-async function defaultResolveProject(idOrSlug: string): Promise<ProjectRow> {
-  const [row] = await db
-    .select()
-    .from(projects)
-    .where(UUID_RE.test(idOrSlug) ? eq(projects.id, idOrSlug) : eq(projects.slug, idOrSlug))
-    .limit(1);
-  if (!row) {
-    throw new HttpError(404, `Project not found: ${idOrSlug}`);
-  }
-  return row;
-}
-
-async function defaultLoadSecretRows(projectId: string): Promise<EncryptedSecretRow[]> {
-  return db
-    .select({ name: projectSecrets.name, ciphertext: projectSecrets.ciphertext })
-    .from(projectSecrets)
-    .where(eq(projectSecrets.projectId, projectId))
-    .orderBy(asc(projectSecrets.name));
+function sortSecretRows(rows: readonly EncryptedSecretRow[]): EncryptedSecretRow[] {
+  return [...rows].sort((a, b) =>
+    a.name < b.name ? -1 : a.name > b.name ? 1 : a.ciphertext < b.ciphertext ? -1 : a.ciphertext > b.ciphertext ? 1 : 0,
+  );
 }
 
 export function computeConfigSignature(
-  project: Pick<ProjectRow, "slug" | "owner" | "repo" | "defaultBranch" | "configHash">,
-  secretRows: readonly EncryptedSecretRow[],
+  project: Pick<
+    ProjectRow,
+    "orgId" | "slug" | "owner" | "repo" | "defaultBranch" | "configHash" | "githubInstallationId"
+  >,
+  orgSecretRows: readonly EncryptedSecretRow[],
+  projectSecretRows: readonly EncryptedSecretRow[],
   fakes: boolean,
+  installation?: Pick<GitHubInstallationRow, "installationId" | "suspendedAt"> | null,
 ): string {
-  const sortedSecrets = [...secretRows].sort((a, b) =>
-    a.name < b.name ? -1 : a.name > b.name ? 1 : a.ciphertext < b.ciphertext ? -1 : a.ciphertext > b.ciphertext ? 1 : 0,
-  );
   const hash = createHash("sha256");
+  hash.update(project.orgId);
+  hash.update("\0");
   hash.update(project.configHash);
   hash.update("\0");
   hash.update(project.slug);
@@ -89,9 +105,24 @@ export function computeConfigSignature(
   hash.update("@");
   hash.update(project.defaultBranch);
   hash.update("\0");
+  hash.update(project.githubInstallationId ?? "");
+  hash.update("\0");
+  hash.update(
+    installation
+      ? `${installation.installationId}:${installation.suspendedAt ? installation.suspendedAt.toISOString() : "active"}`
+      : "",
+  );
+  hash.update("\0");
   hash.update(fakes ? "fakes" : "live");
-  for (const row of sortedSecrets) {
-    hash.update("\0");
+
+  for (const row of sortSecretRows(orgSecretRows)) {
+    hash.update("\0org:");
+    hash.update(row.name);
+    hash.update("=");
+    hash.update(row.ciphertext);
+  }
+  for (const row of sortSecretRows(projectSecretRows)) {
+    hash.update("\0project:");
     hash.update(row.name);
     hash.update("=");
     hash.update(row.ciphertext);
@@ -114,82 +145,264 @@ function createLiveDeployProvider(kind: DeployProviderKind): DeployProvider {
 
 export class ProjectRegistry {
   private readonly cache = new Map<string, Omit<ProjectRuntime, "project">>();
-  private readonly resolveProject: (idOrSlug: string) => Promise<ProjectRow>;
-  private readonly loadSecretRows?: (projectId: string) => Promise<EncryptedSecretRow[]>;
-  private readonly loadPlainSecrets?: (projectId: string) => Promise<Record<string, string>>;
+  private readonly vault: TenantVault;
   private readonly liveVcs: VcsProvider;
 
   constructor(private readonly options: ProjectRegistryOptions) {
-    this.resolveProject = options.resolveProject ?? defaultResolveProject;
-    this.loadSecretRows = options.loadSecretRows ?? (options.loadSecrets ? undefined : defaultLoadSecretRows);
-    this.loadPlainSecrets = options.loadSecrets;
+    const hasCustomProjectAndSecrets =
+      Boolean(options.resolveProject) && (Boolean(options.loadSecretRows) || Boolean(options.loadSecrets));
+    if (!options.dbScope && !hasCustomProjectAndSecrets) {
+      throw new Error(
+        "ProjectRegistry requires dbScope unless custom resolveProject and loadSecretRows/loadSecrets hooks are provided",
+      );
+    }
+    this.vault = options.vault ?? defaultTenantVault;
     this.liveVcs = options.vcsProvider ?? new GitHubVcsProvider();
   }
 
-  async forProject(idOrSlug: string): Promise<ProjectRuntime> {
-    const project = await this.resolveProject(idOrSlug);
-    const { secretRows, secrets } = await this.readProjectSecrets(project.id);
-    const configSignature = computeConfigSignature(project, secretRows, this.options.fakes);
-
-    const cached = this.cache.get(project.id);
-    if (cached && cached.configSignature === configSignature) {
-      return { project, ...cached };
+  async forProject(orgId: string, idOrSlug: string): Promise<ProjectRuntime> {
+    if (!orgId) {
+      throw new HttpError(400, "Organization ID is required");
     }
 
-    const runtime = this.buildRuntime(project, secrets, configSignature);
-    this.cache.set(project.id, runtime);
-    return { project, ...runtime };
+    return this.withOrgExecutor(orgId, async (tx) => {
+      const project = await this.loadProject(orgId, idOrSlug, tx);
+      const installation = project.githubInstallationId
+        ? await this.readInstallation(orgId, project.githubInstallationId, tx)
+        : null;
+
+      if (this.options.loadSecrets && !this.options.loadSecretRows) {
+        const plain = await this.options.loadSecrets(orgId, project.id);
+        const syntheticProjectRows: EncryptedSecretRow[] = Object.keys(plain)
+          .sort()
+          .map((name) => ({
+            name,
+            ciphertext: createHash("sha256").update(`${name}:${plain[name] ?? ""}`).digest("hex"),
+          }));
+        const configSignature = computeConfigSignature(project, [], syntheticProjectRows, this.options.fakes, installation);
+        const cached = this.cache.get(project.id);
+        if (cached && cached.orgId === orgId && cached.configSignature === configSignature) {
+          return { project, ...cached };
+        }
+        const runtime = this.buildRuntime(orgId, project, plain, installation, configSignature);
+        this.cache.set(project.id, runtime);
+        return { project, ...runtime };
+      }
+
+      const secretRows = await this.readSecretRows(orgId, project.id, tx);
+      const configSignature = computeConfigSignature(
+        project,
+        secretRows.orgSecrets,
+        secretRows.projectSecrets,
+        this.options.fakes,
+        installation,
+      );
+
+      const cached = this.cache.get(project.id);
+      if (cached && cached.orgId === orgId && cached.configSignature === configSignature) {
+        return { project, ...cached };
+      }
+
+      const decryptedOrgSecrets = await this.decryptSecretRows(orgId, "org", secretRows.orgSecrets, tx);
+      const decryptedProjectSecrets = await this.decryptSecretRows(
+        orgId,
+        `project:${project.id}`,
+        secretRows.projectSecrets,
+        tx,
+      );
+      const mergedSecrets = { ...decryptedOrgSecrets, ...decryptedProjectSecrets };
+
+      const runtime = this.buildRuntime(orgId, project, mergedSecrets, installation, configSignature);
+      this.cache.set(project.id, runtime);
+      return { project, ...runtime };
+    });
   }
 
   invalidateProject(projectId: string): void {
     this.cache.delete(projectId);
   }
 
+  invalidateOrg(orgId: string): void {
+    for (const [projectId, runtime] of this.cache.entries()) {
+      if (runtime.orgId === orgId) {
+        this.cache.delete(projectId);
+      }
+    }
+  }
+
   invalidateAll(): void {
     this.cache.clear();
   }
 
-  async testGitHubConnection(input: TestConnectionInput): Promise<VcsConnectionStatus> {
+  /**
+   * Loads and decrypts organization-level secrets (for endpoints such as GET /api/models
+   * that are scoped to the active organization without a selected project).
+   */
+  async loadOrgSecrets(orgId: string): Promise<Record<string, string>> {
+    if (!orgId) {
+      throw new HttpError(400, "Organization ID is required");
+    }
+    if (!this.options.dbScope) {
+      return {};
+    }
+    return this.withOrgExecutor(orgId, async (tx) => {
+      if (!tx) return {};
+      const rows = await tx
+        .select({ name: orgSecrets.name, ciphertext: orgSecrets.ciphertext })
+        .from(orgSecrets)
+        .where(eq(orgSecrets.orgId, orgId))
+        .orderBy(asc(orgSecrets.name));
+      return this.decryptSecretRows(orgId, "org", rows, tx);
+    });
+  }
+
+  async testGitHubConnection(orgId: string, input: TestConnectionInput): Promise<VcsConnectionStatus> {
+    if (!orgId) {
+      throw new HttpError(400, "Organization ID is required");
+    }
+
+    let token = input.token;
+    if (input.githubInstallationId) {
+      const installation = await this.withOrgExecutor(orgId, (tx) =>
+        this.readInstallation(orgId, input.githubInstallationId!, tx),
+      );
+      if (!installation) {
+        throw new HttpError(404, `GitHub installation not found: ${input.githubInstallationId}`);
+      }
+      if (!token && !this.options.fakes) {
+        if (installation.suspendedAt) {
+          return { ok: false, error: "GitHub App installation is suspended." };
+        }
+        if (!this.options.githubApp) {
+          return { ok: false, error: "GitHub App is not configured." };
+        }
+        token = await this.options.githubApp.getInstallationToken(installation.installationId, input.repo);
+      }
+    }
+
+    if (input.projectId) {
+      const runtime = await this.forProject(orgId, input.projectId);
+      if (!token && !this.options.fakes) {
+        token = await runtime.resolveVcsToken();
+      }
+    }
+
     if (this.options.fakes) {
       return { ok: true, login: "fake-bot" };
     }
-    let token = input.token;
-    if (!token && input.projectId) {
-      const runtime = await this.forProject(input.projectId);
-      token = runtime.secrets.GITHUB_TOKEN;
-    }
+
     if (!token) {
       return { ok: false, error: "Provide a GitHub token to test the connection." };
     }
     return this.liveVcs.testConnection({ owner: input.owner, repo: input.repo }, token);
   }
 
-  private async readProjectSecrets(
-    projectId: string,
-  ): Promise<{ secretRows: EncryptedSecretRow[]; secrets: Record<string, string> }> {
-    if (this.loadSecretRows) {
-      const rows = await this.loadSecretRows(projectId);
-      const decrypt = this.options.decryptSecret ?? ((ct: string) => secretCrypto.decrypt(ct));
-      const secrets: Record<string, string> = {};
-      for (const row of rows) {
-        secrets[row.name] = decrypt(row.ciphertext);
+  private async withOrgExecutor<T>(orgId: string, fn: (tx: DbExecutor | null) => Promise<T>): Promise<T> {
+    if (this.options.dbScope) {
+      return this.options.dbScope.forOrg(orgId).query((tx) => fn(tx));
+    }
+    return fn(null);
+  }
+
+  private async loadProject(orgId: string, idOrSlug: string, tx: DbExecutor | null): Promise<ProjectRow> {
+    if (this.options.resolveProject) {
+      const row = await this.options.resolveProject(orgId, idOrSlug);
+      if (row.orgId !== orgId) {
+        throw new HttpError(404, `Project not found: ${idOrSlug}`);
       }
-      return { secretRows: rows, secrets };
+      return row;
+    }
+    if (!tx) {
+      throw new Error("ProjectRegistry requires dbScope or resolveProject hook");
     }
 
-    const plain = (await this.loadPlainSecrets?.(projectId)) ?? {};
-    const syntheticRows: EncryptedSecretRow[] = Object.keys(plain)
-      .sort()
-      .map((name) => ({
-        name,
-        ciphertext: createHash("sha256").update(`${name}:${plain[name] ?? ""}`).digest("hex"),
-      }));
-    return { secretRows: syntheticRows, secrets: plain };
+    const [row] = await tx
+      .select()
+      .from(projects)
+      .where(
+        and(eq(projects.orgId, orgId), UUID_RE.test(idOrSlug) ? eq(projects.id, idOrSlug) : eq(projects.slug, idOrSlug)),
+      )
+      .limit(1);
+    if (!row) {
+      throw new HttpError(404, `Project not found: ${idOrSlug}`);
+    }
+    return row;
+  }
+
+  private async readSecretRows(
+    orgId: string,
+    projectId: string,
+    tx: DbExecutor | null,
+  ): Promise<SecretRowsBundle> {
+    if (this.options.loadSecretRows) {
+      return this.options.loadSecretRows(orgId, projectId);
+    }
+    if (!tx) {
+      throw new Error("ProjectRegistry requires dbScope or loadSecretRows hook");
+    }
+
+    const [orgRows, projectRows] = await Promise.all([
+      tx
+        .select({ name: orgSecrets.name, ciphertext: orgSecrets.ciphertext })
+        .from(orgSecrets)
+        .where(eq(orgSecrets.orgId, orgId))
+        .orderBy(asc(orgSecrets.name)),
+      tx
+        .select({ name: projectSecrets.name, ciphertext: projectSecrets.ciphertext })
+        .from(projectSecrets)
+        .where(and(eq(projectSecrets.orgId, orgId), eq(projectSecrets.projectId, projectId)))
+        .orderBy(asc(projectSecrets.name)),
+    ]);
+
+    return { orgSecrets: orgRows, projectSecrets: projectRows };
+  }
+
+  private async readInstallation(
+    orgId: string,
+    installationDbId: string,
+    tx: DbExecutor | null,
+  ): Promise<GitHubInstallationRow | null> {
+    if (this.options.loadInstallation) {
+      const row = await this.options.loadInstallation(orgId, installationDbId);
+      return row && row.orgId === orgId ? row : null;
+    }
+    if (!tx) {
+      throw new Error("ProjectRegistry requires dbScope or loadInstallation hook to load GitHub installations");
+    }
+
+    const [row] = await tx
+      .select()
+      .from(githubInstallations)
+      .where(and(eq(githubInstallations.orgId, orgId), eq(githubInstallations.id, installationDbId)))
+      .limit(1);
+    return row ?? null;
+  }
+
+  private async decryptSecretRows(
+    orgId: string,
+    scope: SecretScope,
+    rows: readonly EncryptedSecretRow[],
+    tx: DbExecutor | null,
+  ): Promise<Record<string, string>> {
+    const out: Record<string, string> = {};
+    for (const row of rows) {
+      if (this.options.decryptSecret) {
+        out[row.name] = await this.options.decryptSecret(row.ciphertext, { orgId, scope, name: row.name });
+        continue;
+      }
+      if (!tx) {
+        throw new Error("ProjectRegistry requires dbScope or decryptSecret hook to decrypt secret rows");
+      }
+      out[row.name] = await this.vault.decryptSecret(orgId, scope, row.name, row.ciphertext, tx);
+    }
+    return out;
   }
 
   private buildRuntime(
+    orgId: string,
     project: ProjectRow,
     secrets: Record<string, string>,
+    installation: GitHubInstallationRow | null,
     configSignature: string,
   ): Omit<ProjectRuntime, "project"> {
     const config = ProjectConfigV3Schema.parse(project.config);
@@ -197,6 +410,19 @@ export class ProjectRegistry {
     const models = {
       developer: config.agent.models.developer || this.options.env.MODEL_DEVELOPER,
       fast: config.agent.models.fast || this.options.env.MODEL_FAST,
+    };
+
+    const resolveVcsToken = async (): Promise<string> => {
+      if (installation && this.options.githubApp && !installation.suspendedAt) {
+        return this.options.githubApp.getInstallationToken(installation.installationId, project.repo);
+      }
+      if (secrets.GITHUB_TOKEN) {
+        return secrets.GITHUB_TOKEN;
+      }
+      if (this.options.fakes) {
+        return "fake-token";
+      }
+      return "";
     };
 
     const deployProvidersByTargetId = new Map<string, DeployProvider>();
@@ -212,11 +438,14 @@ export class ProjectRegistry {
         deployProvidersByTargetId.set(target.id, new FakeDeployProvider(url, target.provider));
       }
       return {
+        orgId,
         config,
         configSignature,
         vcs,
         deployProvidersByTargetId,
         secrets,
+        installation,
+        resolveVcsToken,
         models,
         sandboxImage,
       };
@@ -227,11 +456,14 @@ export class ProjectRegistry {
     }
 
     return {
+      orgId,
       config,
       configSignature,
       vcs: this.liveVcs,
       deployProvidersByTargetId,
       secrets,
+      installation,
+      resolveVcsToken,
       models,
       sandboxImage,
     };

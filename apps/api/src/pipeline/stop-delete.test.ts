@@ -34,6 +34,7 @@ describe("FakeExecutionPlane stop and sweepOrphans lifecycle", () => {
 
     const handle = await plane.launch({
       runId: "run-stop-1",
+      orgId: "org-1",
       taskId: "task-stop-1",
       projectId: "proj-1",
       projectSlug: "demo",
@@ -60,6 +61,7 @@ describe("FakeExecutionPlane stop and sweepOrphans lifecycle", () => {
     const plane = new FakeExecutionPlane({ stepDelayMs: 200 });
     const h1 = await plane.launch({
       runId: "run-keep",
+      orgId: "org-1",
       taskId: "t1",
       projectId: "p1",
       projectSlug: "demo",
@@ -75,6 +77,7 @@ describe("FakeExecutionPlane stop and sweepOrphans lifecycle", () => {
     });
     const h2 = await plane.launch({
       runId: "run-orphan",
+      orgId: "org-1",
       taskId: "t2",
       projectId: "p1",
       projectSlug: "demo",

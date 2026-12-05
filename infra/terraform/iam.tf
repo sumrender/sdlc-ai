@@ -138,6 +138,28 @@ resource "aws_iam_role_policy" "api_cloudwatch_logs" {
   })
 }
 
+resource "aws_iam_role_policy" "api_efs_access_points" {
+  name = "efs-org-access-points"
+  role = aws_iam_role.api_task_role.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect = "Allow"
+      Action = [
+        "elasticfilesystem:CreateAccessPoint",
+        "elasticfilesystem:DeleteAccessPoint",
+        "elasticfilesystem:DescribeAccessPoints",
+        "elasticfilesystem:TagResource",
+      ]
+      Resource = [
+        aws_efs_file_system.cache.arn,
+        "arn:aws:elasticfilesystem:${var.aws_region}:${data.aws_caller_identity.current.account_id}:access-point/*",
+      ]
+    }]
+  })
+}
+
 # ---- Worker roles ------------------------------------------------------------
 
 resource "aws_iam_role" "worker_execution_role" {
@@ -166,8 +188,11 @@ resource "aws_iam_role_policy" "worker_efs" {
       Action   = ["elasticfilesystem:ClientMount", "elasticfilesystem:ClientWrite"]
       Resource = [aws_efs_file_system.cache.arn]
       Condition = {
-        StringEquals = {
-          "elasticfilesystem:AccessPointArn" = aws_efs_access_point.projects.arn
+        StringLike = {
+          "elasticfilesystem:AccessPointArn" = "arn:aws:elasticfilesystem:${var.aws_region}:${data.aws_caller_identity.current.account_id}:access-point/fsap-*"
+        }
+        Null = {
+          "elasticfilesystem:AccessPointArn" = "false"
         }
       }
     }]

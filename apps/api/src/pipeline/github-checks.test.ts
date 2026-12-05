@@ -1,26 +1,27 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
-import { like } from "drizzle-orm";
+import { eq, like } from "drizzle-orm";
 import {
-  GitHubWorkflowsResponseSchema,
   ProjectConfigV3Schema,
   hashProjectConfig,
   type StageConfig,
   type TaskDetail,
 } from "@sdlc-ai/shared";
 import { LocalFsArtifactStore } from "../artifacts/store.js";
+import { defaultTenantVault } from "../crypto/vault.js";
 import { closeDb, db, runMigrations } from "../db/index.js";
-import { projects } from "../db/schema.js";
+import { organizations, projects } from "../db/schema.js";
+import { createDbScope } from "../db/tenant.js";
 import { EventBus } from "../events/bus.js";
-import { FakeDeployProvider, FakeExecutionPlane, FakeVcsProvider } from "../fakes/index.js";
+import { FakeExecutionPlane, FakeVcsProvider } from "../fakes/index.js";
 import { parseWorkflowTriggers } from "../integrations/github.js";
 import { ProjectRegistry } from "../integrations/project-registry.js";
 import type { VcsCheckRun } from "../ports.js";
-import { createApp } from "../routes/app.js";
-import { createDeps } from "./deps.js";
+import { createDeps, type Deps } from "./deps.js";
 import { evaluateGitHubChecks, isControlPlaneTestRunRef } from "./github-checks.js";
 import { WorkflowService } from "./workflow.js";
 
@@ -172,8 +173,9 @@ describe("WorkflowService GITHUB_CHECKS integration", () => {
   let tempDir: string;
   let fakePlane: FakeExecutionPlane;
   let fakeVcs: FakeVcsProvider;
+  let deps: Deps;
   let workflow: WorkflowService;
-  let app: ReturnType<typeof createApp>;
+  let orgId: string;
   let projectId: string;
   let projectSlug: string;
 
@@ -195,6 +197,17 @@ describe("WorkflowService GITHUB_CHECKS integration", () => {
       },
     ]);
 
+    orgId = randomUUID();
+    const dek = await defaultTenantVault.generateWrappedDek();
+    await db.insert(organizations).values({
+      id: orgId,
+      slug: `gh-checks-org-${orgId.slice(0, 6)}`,
+      name: "GH Checks Org",
+      encryptedDek: dek.encryptedDek,
+      dekVersion: dek.dekVersion,
+    });
+
+    const dbScope = createDbScope(db);
     const bus = new EventBus();
     const artifacts = new LocalFsArtifactStore(tempDir);
     const registry = new ProjectRegistry({
@@ -204,15 +217,18 @@ describe("WorkflowService GITHUB_CHECKS integration", () => {
         MODEL_DEVELOPER: "dev-model",
         MODEL_FAST: "fast-model",
       },
+      dbScope,
+      vault: defaultTenantVault,
       loadSecrets: async () => ({
         GITHUB_TOKEN: "ghp_test_token",
       }),
       vcsProvider: fakeVcs,
-      deployProviderFactory: () => new FakeDeployProvider("https://fake.example"),
     });
 
-    const deps = createDeps({
+    deps = createDeps({
       db,
+      dbScope,
+      vault: defaultTenantVault,
       executionPlane: fakePlane,
       artifacts,
       bus,
@@ -224,7 +240,6 @@ describe("WorkflowService GITHUB_CHECKS integration", () => {
       onLogs: (id, b) => workflow.onWorkerLogs(id, b),
       onComplete: (id, p) => workflow.onWorkerComplete(id, p),
     });
-    app = createApp(workflow);
 
     const config = ProjectConfigV3Schema.parse({
       version: 3,
@@ -252,7 +267,9 @@ describe("WorkflowService GITHUB_CHECKS integration", () => {
     const [proj] = await db
       .insert(projects)
       .values({
+        orgId,
         slug: projectSlug,
+        previewSlug: `${projectSlug}-pv`,
         name: "GH Checks Test",
         owner: "acme",
         repo: "klar",
@@ -265,44 +282,36 @@ describe("WorkflowService GITHUB_CHECKS integration", () => {
   });
 
   after(async () => {
-    await db.delete(projects).where(like(projects.slug, "gh-checks-test-%")).catch(() => undefined);
+    await db.delete(organizations).where(eq(organizations.id, orgId)).catch(() => undefined);
     fs.rmSync(tempDir, { recursive: true, force: true });
     await closeDb();
   });
 
-  it("exposes repo workflows via GET /api/projects/:id/github-workflows", async () => {
-    const res = await app.request(`/api/projects/${projectSlug}/github-workflows`);
-    assert.equal(res.status, 200);
-    const body = GitHubWorkflowsResponseSchema.parse(await res.json());
-    assert.equal(body.error, null);
-    assert.equal(body.workflows.length, 1);
-    assert.equal(body.workflows[0]?.name, "Fallow Code Analysis");
-    assert.equal(body.workflows[0]?.runsOnPullRequest, true);
+  it("exposes repo workflows via runtime.vcs.listWorkflows using resolveVcsToken", async () => {
+    const runtime = await deps.registry.forProject(orgId, projectSlug);
+    const token = await runtime.resolveVcsToken();
+    const workflows = await runtime.vcs.listWorkflows(
+      { owner: runtime.project.owner, repo: runtime.project.repo },
+      token,
+    );
+    assert.equal(workflows.length, 1);
+    assert.equal(workflows[0]?.name, "Fallow Code Analysis");
+    assert.equal(workflows[0]?.runsOnPullRequest, true);
   });
 
   it("rejects failed PR checks back to DEVELOPMENT with feedback, tolerates reconciler, and advances on pass", async () => {
-    const createRes = await app.request("/api/tasks", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ projectId, title: "Fix unused export" }),
-    });
-    assert.equal(createRes.status, 201);
-    const created = (await createRes.json()) as { id: string; branchName: string | null };
-
-    const startRes = await app.request(`/api/tasks/${created.id}/start`, { method: "POST" });
-    assert.equal(startRes.status, 200);
+    const created = await workflow.createTask(orgId, { projectId, title: "Fix unused export" });
+    await workflow.start(orgId, created.id);
 
     // Wait until task enters GITHUB_CHECKS and opens a PR + testRun.
     const enteredGh = await waitFor<TaskDetail>(async () => {
-      const r = await app.request(`/api/tasks/${created.id}`);
-      const d = (await r.json()) as TaskDetail;
+      const d = await workflow.taskDetail(orgId, created.id);
       return d.stageKind === "GITHUB_CHECKS" && d.testRuns.length >= 1 ? d : null;
     });
 
     const branch = enteredGh.branchName!;
     const sha1 = "sha1111111111111111111111111111111111111";
     fakeVcs.setBranchHeadSha(branch, sha1);
-    // Update the testRun's ref indirectly or configure checks for the current headSha.
     const firstRun = enteredGh.testRuns[0]!;
     assert.equal(isControlPlaneTestRunRef(firstRun.executionRef), true);
     const actualSha1 = firstRun.executionRef!.slice("github-checks:".length);
@@ -324,8 +333,7 @@ describe("WorkflowService GITHUB_CHECKS integration", () => {
     await workflow.pollGitHubChecks();
     await workflow.reconcileActiveRuns();
 
-    const stillRunningRes = await app.request(`/api/tasks/${created.id}`);
-    const stillRunning = (await stillRunningRes.json()) as TaskDetail;
+    const stillRunning = await workflow.taskDetail(orgId, created.id);
     assert.equal(stillRunning.stageKind, "GITHUB_CHECKS");
     assert.equal(stillRunning.status, "RUNNING");
 
@@ -358,8 +366,7 @@ describe("WorkflowService GITHUB_CHECKS integration", () => {
 
     // Wait for DEVELOPMENT reject loop to complete and re-enter GITHUB_CHECKS (visit 2).
     const secondVisit = await waitFor<TaskDetail>(async () => {
-      const r = await app.request(`/api/tasks/${created.id}`);
-      const d = (await r.json()) as TaskDetail;
+      const d = await workflow.taskDetail(orgId, created.id);
       return d.stageKind === "GITHUB_CHECKS" && d.testRuns.length >= 2 ? d : null;
     });
 
@@ -397,8 +404,7 @@ describe("WorkflowService GITHUB_CHECKS integration", () => {
     await workflow.pollGitHubChecks();
 
     const humanReview = await waitFor<TaskDetail>(async () => {
-      const r = await app.request(`/api/tasks/${created.id}`);
-      const d = (await r.json()) as TaskDetail;
+      const d = await workflow.taskDetail(orgId, created.id);
       return d.stageKind === "HUMAN_REVIEW" && d.status === "WAITING" ? d : null;
     });
     assert.equal(humanReview.testRuns.at(-1)?.status, "COMPLETED");

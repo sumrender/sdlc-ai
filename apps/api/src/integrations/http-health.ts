@@ -1,5 +1,6 @@
 import type { DeployTargetConfig } from "@sdlc-ai/shared";
 import type { DeployPollContext, DeployPollResult, DeployProvider } from "../ports.js";
+import { assertSafeOutboundUrl } from "../security/outbound-url.js";
 import { matchesCommitSha, resolveConfigString, safeSecretError } from "./deploy-utils.js";
 
 const REQUEST_TIMEOUT_MS = 10_000;
@@ -59,13 +60,25 @@ export class HttpHealthDeployProvider implements DeployProvider {
       };
     }
 
-    const validatedUrl = validateHttpUrl(healthUrl);
-    if (!validatedUrl) {
+    const httpUrl = validateHttpUrl(healthUrl);
+    if (!httpUrl) {
       return {
         status: "FAILED",
         url: null,
         providerRef: null,
         error: "http-health deploy target healthUrl must be a valid http or https URL",
+      };
+    }
+
+    let validatedUrl: string;
+    try {
+      validatedUrl = (await assertSafeOutboundUrl(httpUrl)).toString();
+    } catch (err) {
+      return {
+        status: "FAILED",
+        url: null,
+        providerRef: null,
+        error: safeSecretError(err, context.secrets),
       };
     }
 
@@ -76,6 +89,7 @@ export class HttpHealthDeployProvider implements DeployProvider {
       const res = await fetchFn(validatedUrl, {
         method: "GET",
         headers: { Accept: "application/json, text/plain, */*" },
+        redirect: "error",
         signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       });
 

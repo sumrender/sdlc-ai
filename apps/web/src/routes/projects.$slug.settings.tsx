@@ -222,10 +222,12 @@ function SettingsView({
   archiveError: string | null;
   onOpenDelete: () => void;
 }) {
-  const { project, github, secrets, mainPreview } = settings;
+  const { project, github, githubInstallation, secrets, orgSecrets, mainPreview } = settings;
   const config = project.config;
   const repoUrl = `https://github.com/${project.owner}/${project.repo}`;
-  const savedSecretNames = new Set(secrets.map((s) => s.name));
+  const projectSecretNames = new Set(secrets.map((s) => s.name));
+  const orgSecretNames = new Set(orgSecrets.map((s) => s.name));
+  const savedSecretNames = new Set([...projectSecretNames, ...orgSecretNames]);
   const missingSecrets = extractSecretRefs(config).filter((name) => !savedSecretNames.has(name));
   const workflowsQuery = useProjectGitHubWorkflows(project.id, github.ok);
   const [copiedMainOrigin, setCopiedMainOrigin] = useState(false);
@@ -308,6 +310,18 @@ function SettingsView({
             <XCircle className="mt-0.5 h-5 w-5 shrink-0 text-red-600" aria-hidden />
           )}
           <div className="min-w-0 text-sm">
+            {githubInstallation && (
+              <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
+                <Badge variant="info" className="text-[10px]">
+                  GitHub App: {githubInstallation.accountLogin} ({githubInstallation.accountType})
+                </Badge>
+                {githubInstallation.suspendedAt && (
+                  <Badge variant="destructive" className="text-[10px]">
+                    Installation suspended
+                  </Badge>
+                )}
+              </div>
+            )}
             {github.ok ? (
               <>
                 <p>
@@ -501,8 +515,8 @@ function SettingsView({
             {settings.activeTasks.length > 0 ? (
               <ul className="flex flex-col gap-1">
                 <li className="text-xs text-muted-foreground">
-                  {settings.activeTaskCount} of {settings.maxConcurrentTasks} project slots ({settings.globalActiveTaskCount} of{" "}
-                  {settings.maxGlobalConcurrentTasks} host-wide)
+                  {settings.activeTaskCount} of {settings.maxConcurrentTasks} project slots ({settings.orgActiveTaskCount} of{" "}
+                  {settings.maxOrgConcurrentTasks} org-wide)
                 </li>
                 {settings.activeTasks.map((t) => (
                   <li key={t.id}>
@@ -515,7 +529,7 @@ function SettingsView({
               </ul>
             ) : (
               <span className="text-muted-foreground">
-                None for this project ({settings.globalActiveTaskCount} of {settings.maxGlobalConcurrentTasks} host-wide).
+                None for this project ({settings.orgActiveTaskCount} of {settings.maxOrgConcurrentTasks} org-wide).
               </span>
             )}
           </Row>
@@ -531,7 +545,7 @@ function SettingsView({
           </span>
         }
       >
-        <div className="flex flex-col gap-3">
+        <div className="flex flex-col gap-4">
           {missingSecrets.length > 0 && (
             <div role="alert" className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
               <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" aria-hidden />
@@ -543,8 +557,7 @@ function SettingsView({
           )}
           {secrets.length === 0 ? (
             <p className="text-sm text-muted-foreground">
-              No project secrets configured yet. Click <span className="font-medium text-foreground">Edit Project</span> to store a GitHub
-              token or config secret.
+              No project-level secrets configured yet. Click <span className="font-medium text-foreground">Edit Project</span> to store a project-specific token or override an organization secret.
             </p>
           ) : (
             <div className="overflow-x-auto">
@@ -552,6 +565,7 @@ function SettingsView({
                 <thead>
                   <tr className="text-left text-[11px] uppercase tracking-wide text-muted-foreground">
                     <th className="pb-2 pr-4 font-semibold">Name</th>
+                    <th className="pb-2 pr-4 font-semibold">Scope</th>
                     <th className="pb-2 pr-4 font-semibold">Hint</th>
                     <th className="pb-2 font-semibold">Last updated</th>
                   </tr>
@@ -560,12 +574,66 @@ function SettingsView({
                   {secrets.map((secret) => (
                     <tr key={secret.name}>
                       <td className="py-2 pr-4 font-mono text-xs font-medium">{secret.name}</td>
+                      <td className="py-2 pr-4">
+                        {orgSecretNames.has(secret.name) ? (
+                          <Badge variant="warning" className="text-[10px]">
+                            Overrides org
+                          </Badge>
+                        ) : (
+                          <Badge variant="outline" className="text-[10px]">
+                            Project
+                          </Badge>
+                        )}
+                      </td>
                       <td className="py-2 pr-4 font-mono text-xs text-muted-foreground">{secret.hint}</td>
                       <td className="py-2 text-xs text-muted-foreground">{formatDateTime(secret.updatedAt)}</td>
                     </tr>
                   ))}
                 </tbody>
               </table>
+            </div>
+          )}
+
+          {orgSecrets.length > 0 && (
+            <div className="border-t border-border pt-3">
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <h3 className="text-xs font-semibold text-foreground">Inherited Organization Secrets</h3>
+                <Link to="/settings/org" className="text-xs text-blue-700 hover:underline">
+                  Manage in Organization Settings
+                </Link>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead>
+                    <tr className="text-left text-[11px] uppercase tracking-wide text-muted-foreground">
+                      <th className="pb-2 pr-4 font-semibold">Name</th>
+                      <th className="pb-2 pr-4 font-semibold">Status</th>
+                      <th className="pb-2 pr-4 font-semibold">Hint</th>
+                      <th className="pb-2 font-semibold">Last updated</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-border">
+                    {orgSecrets.map((secret) => (
+                      <tr key={secret.name}>
+                        <td className="py-2 pr-4 font-mono text-xs font-medium">{secret.name}</td>
+                        <td className="py-2 pr-4">
+                          {projectSecretNames.has(secret.name) ? (
+                            <Badge variant="secondary" className="text-[10px]">
+                              Overridden by project
+                            </Badge>
+                          ) : (
+                            <Badge variant="info" className="text-[10px]">
+                              Inherited from org
+                            </Badge>
+                          )}
+                        </td>
+                        <td className="py-2 pr-4 font-mono text-xs text-muted-foreground">{secret.hint}</td>
+                        <td className="py-2 text-xs text-muted-foreground">{formatDateTime(secret.updatedAt)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             </div>
           )}
         </div>
@@ -923,8 +991,8 @@ function ConcurrencyEditor({ settings }: { settings: ProjectSettings }) {
   return (
     <div className="flex flex-col gap-2 text-sm">
       <p className="text-muted-foreground">
-        {settings.activeTaskCount} of {settings.maxConcurrentTasks} project slots in use ({settings.globalActiveTaskCount} of{" "}
-        {settings.maxGlobalConcurrentTasks} host-wide). Lowering the limit never stops running Tasks; it only blocks new Starts.
+        {settings.activeTaskCount} of {settings.maxConcurrentTasks} project slots in use ({settings.orgActiveTaskCount} of{" "}
+        {settings.maxOrgConcurrentTasks} org-wide). Lowering the limit never stops running Tasks; it only blocks new Starts.
       </p>
       <div className="flex flex-wrap items-center gap-2">
         <label htmlFor="max-concurrent-tasks" className="text-xs text-muted-foreground">

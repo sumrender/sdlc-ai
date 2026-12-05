@@ -1,0 +1,474 @@
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import { after, before, describe, it } from "node:test";
+import { eq, inArray, sql } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/postgres-js";
+import { Hono } from "hono";
+import type { Octokit } from "octokit";
+import postgres from "postgres";
+import { createCsrfMiddleware } from "../auth/csrf.js";
+import { createSession, sessionCookieName } from "../auth/session.js";
+import { EnvKekProvider } from "../crypto/secrets.js";
+import { TenantVault } from "../crypto/vault.js";
+import { closeDb, db, runMigrations, type Db } from "../db/index.js";
+import * as schema from "../db/schema.js";
+import { githubInstallations, orgMembers, organizations, users } from "../db/schema.js";
+import { createDbScope, type DbScope } from "../db/tenant.js";
+import { env } from "../env.js";
+import { HttpError } from "../errors.js";
+import { githubAppRoutes } from "../routes/github-app.js";
+import { GitHubAppService, signGitHubAppJwt } from "./github-app.js";
+import { GitHubVcsProvider } from "./github.js";
+
+const TEST_KEK = crypto.randomBytes(32).toString("hex");
+const STATE_SECRET = "github-app-state-secret-32-bytes!!";
+const WEBHOOK_SECRET = "whsec_test_secret_123456";
+
+const { privateKey: TEST_PRIVATE_PEM, publicKey: TEST_PUBLIC_PEM } = crypto.generateKeyPairSync("rsa", {
+  modulusLength: 2048,
+  publicKeyEncoding: { type: "spki", format: "pem" },
+  privateKeyEncoding: { type: "pkcs8", format: "pem" },
+});
+
+function signWebhookPayload(rawBody: Buffer, secret: string): string {
+  return `sha256=${crypto.createHmac("sha256", secret).update(rawBody).digest("hex")}`;
+}
+
+describe("Phase 4: GitHub App Service, Routes, Webhooks & testConnection", () => {
+  const testRunId = crypto.randomUUID().slice(0, 8);
+  const simRole = `sdlc_ghapp_sim_${testRunId}`;
+  const simPassword = crypto.randomBytes(16).toString("hex");
+
+  let simClient: postgres.Sql;
+  let simDb: Db;
+  let dbScope: DbScope;
+  let vault: TenantVault;
+
+  const createdUserIds: string[] = [];
+  const createdOrgIds: string[] = [];
+
+  before(async () => {
+    await runMigrations();
+
+    await db.execute(
+      sql.raw(`
+        DO $$
+        BEGIN
+          IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${simRole}') THEN
+            CREATE ROLE "${simRole}" LOGIN PASSWORD '${simPassword}' NOSUPERUSER NOBYPASSRLS;
+          END IF;
+        END $$;
+      `),
+    );
+    await db.execute(sql.raw(`GRANT sdlc_app TO "${simRole}"`));
+    await db.execute(sql.raw(`GRANT USAGE ON SCHEMA public TO "${simRole}"`));
+    await db.execute(sql.raw(`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO "${simRole}"`));
+
+    const simUrl = new URL(env.DATABASE_URL);
+    simUrl.username = simRole;
+    simUrl.password = simPassword;
+    simClient = postgres(simUrl.toString(), {
+      max: 5,
+      idle_timeout: 10,
+      connect_timeout: 15,
+      onnotice: () => undefined,
+    });
+    simDb = drizzle(simClient, { schema });
+    dbScope = createDbScope(simDb);
+    vault = new TenantVault(new EnvKekProvider({ key: TEST_KEK }));
+  });
+
+  after(async () => {
+    try {
+      await dbScope.system().transaction(async (tx) => {
+        if (createdOrgIds.length > 0) {
+          await tx.delete(organizations).where(inArray(organizations.id, createdOrgIds));
+        }
+        if (createdUserIds.length > 0) {
+          await tx.delete(users).where(inArray(users.id, createdUserIds));
+        }
+      });
+    } finally {
+      await simClient.end({ timeout: 5 }).catch(() => undefined);
+      await db.execute(sql.raw(`REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM "${simRole}"`)).catch(() => undefined);
+      await db.execute(sql.raw(`REVOKE USAGE ON SCHEMA public FROM "${simRole}"`)).catch(() => undefined);
+      await db.execute(sql.raw(`REVOKE sdlc_app FROM "${simRole}"`)).catch(() => undefined);
+      await db.execute(sql.raw(`DROP ROLE IF EXISTS "${simRole}"`)).catch(() => undefined);
+      await closeDb().catch(() => undefined);
+    }
+  });
+
+  it("signs RS256 GitHub App JWTs and normalizes escaped or base64 PEMs", () => {
+    const escapedPem = TEST_PRIVATE_PEM.replace(/\n/g, "\\n");
+    const base64Pem = Buffer.from(TEST_PRIVATE_PEM, "utf8").toString("base64");
+
+    for (const pem of [TEST_PRIVATE_PEM, escapedPem, base64Pem]) {
+      const jwt = signGitHubAppJwt("12345", pem, 1_700_000_000);
+      const parts = jwt.split(".");
+      assert.equal(parts.length, 3);
+
+      const header = JSON.parse(Buffer.from(parts[0]!, "base64url").toString("utf8")) as { alg: string; typ: string };
+      const payload = JSON.parse(Buffer.from(parts[1]!, "base64url").toString("utf8")) as {
+        iat: number;
+        exp: number;
+        iss: string;
+      };
+      assert.equal(header.alg, "RS256");
+      assert.equal(header.typ, "JWT");
+      assert.equal(payload.iss, "12345");
+      assert.equal(payload.iat, 1_700_000_000 - 60);
+      assert.equal(payload.exp, 1_700_000_000 + 540);
+
+      const verifier = crypto.createVerify("RSA-SHA256");
+      verifier.update(`${parts[0]}.${parts[1]}`);
+      verifier.end();
+      assert.equal(verifier.verify(TEST_PUBLIC_PEM, Buffer.from(parts[2]!, "base64url")), true);
+    }
+  });
+
+  it("enforces /user/installations anti-hijack (403) and cross-org uniqueness (409), caches repo-scoped tokens, and handles webhooks", async () => {
+    const invalidatedOrgs: string[] = [];
+    let currentNowMs = new Date("2026-06-01T12:00:00.000Z").getTime();
+    let userInstallationsForOAuth: Array<{ id: number }> = [];
+    let accessTokenCallCount = 0;
+    const accessTokenBodies: Array<string | null> = [];
+
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+
+      if (url === "https://github.com/login/oauth/access_token") {
+        return new Response(JSON.stringify({ access_token: "gho_user_token" }), { status: 200 });
+      }
+      if (url.startsWith("https://api.github.com/user/installations")) {
+        return new Response(
+          JSON.stringify({
+            total_count: userInstallationsForOAuth.length,
+            installations: userInstallationsForOAuth,
+          }),
+          { status: 200 },
+        );
+      }
+      if (url === "https://api.github.com/app/installations/777001") {
+        return new Response(
+          JSON.stringify({
+            id: 777001,
+            account: {
+              login: "acme-org",
+              type: "Organization",
+              avatar_url: "https://avatars.example.com/acme",
+            },
+            repository_selection: "selected",
+            suspended_at: null,
+          }),
+          { status: 200 },
+        );
+      }
+      if (url === "https://api.github.com/app/installations/777001/access_tokens") {
+        accessTokenCallCount += 1;
+        accessTokenBodies.push(typeof init?.body === "string" ? init.body : null);
+        const expIso = new Date(currentNowMs + 60 * 60 * 1000).toISOString();
+        return new Response(
+          JSON.stringify({
+            token: `ghs_inst_${accessTokenCallCount}`,
+            expires_at: expIso,
+          }),
+          { status: 201 },
+        );
+      }
+      if (url.startsWith("https://api.github.com/installation/repositories")) {
+        return new Response(
+          JSON.stringify({
+            total_count: 1,
+            repositories: [
+              {
+                id: 501,
+                name: "web-app",
+                full_name: "acme-org/web-app",
+                default_branch: "main",
+                private: true,
+                owner: { login: "acme-org" },
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    };
+
+    const githubApp = new GitHubAppService({
+      appId: "999",
+      appSlug: "sdlc-test-app",
+      privateKey: TEST_PRIVATE_PEM,
+      webhookSecret: WEBHOOK_SECRET,
+      stateSecret: STATE_SECRET,
+      dbScope,
+      fetchFn: fakeFetch,
+      nowMs: () => currentNowMs,
+      onOrgInvalidated: (orgId) => invalidatedOrgs.push(orgId),
+    });
+
+    // Seed two users and two organizations.
+    const { userA, userB, orgA, orgB } = await dbScope.system().transaction(async (tx) => {
+      const { encryptedDek, dekVersion } = await vault.generateWrappedDek();
+      const [uA, uB] = await tx
+        .insert(users)
+        .values([
+          { githubId: `ga-a-${testRunId}`, githubLogin: `ga-a-${testRunId}`, name: "User A" },
+          { githubId: `ga-b-${testRunId}`, githubLogin: `ga-b-${testRunId}`, name: "User B" },
+        ])
+        .returning();
+      const [oA, oB] = await tx
+        .insert(organizations)
+        .values([
+          { slug: `ghorg-a-${testRunId}`, name: "GH Org A", encryptedDek, dekVersion },
+          { slug: `ghorg-b-${testRunId}`, name: "GH Org B", encryptedDek, dekVersion },
+        ])
+        .returning();
+      assert.ok(uA && uB && oA && oB);
+      await tx.insert(orgMembers).values([
+        { orgId: oA.id, userId: uA.id, role: "admin" },
+        { orgId: oB.id, userId: uB.id, role: "owner" },
+      ]);
+      return { userA: uA, userB: uB, orgA: oA, orgB: oB };
+    });
+    createdUserIds.push(userA.id, userB.id);
+    createdOrgIds.push(orgA.id, orgB.id);
+
+    const { rawToken: tokenA } = await createSession(dbScope, {
+      userId: userA.id,
+      activeOrgId: orgA.id,
+      ttlDays: 14,
+    });
+    const { rawToken: tokenB } = await createSession(dbScope, {
+      userId: userB.id,
+      activeOrgId: orgB.id,
+      ttlDays: 14,
+    });
+
+    const app = new Hono();
+    app.onError((err, c) => {
+      if (err instanceof HttpError) {
+        return c.json({ error: err.message }, err.status as 400);
+      }
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);
+    });
+    app.use(
+      "*",
+      createCsrfMiddleware({
+        allowedOrigins: ["https://app.example.com"],
+        sessionCookieName: sessionCookieName("https://app.example.com"),
+      }),
+    );
+    const api = new Hono();
+    api.route(
+      "/",
+      githubAppRoutes({
+        dbScope,
+        vault,
+        authMode: "required",
+        controlPlaneUrl: "https://app.example.com",
+        githubApp,
+        githubOAuthClientId: "oauth-id",
+        githubOAuthClientSecret: "oauth-secret",
+        registry: { invalidateOrg: (orgId) => invalidatedOrgs.push(`reg:${orgId}`) },
+      }),
+    );
+    app.route("/api", api);
+
+    // Build install URL for Org A.
+    const installUrlRes = await app.request(`/api/orgs/${orgA.id}/github-app/install-url`, {
+      headers: { Cookie: `__Host-sdlc_session=${encodeURIComponent(tokenA)}` },
+    });
+    assert.equal(installUrlRes.status, 200);
+    const { url: installUrl } = (await installUrlRes.json()) as { url: string };
+    const stateA = new URL(installUrl).searchParams.get("state")!;
+    assert.ok(stateA);
+
+    // Anti-hijack: user's /user/installations does NOT include 777001 -> 403.
+    userInstallationsForOAuth = [{ id: 111111 }];
+    const hijackRes = await app.request(
+      `/api/github/app/callback?installation_id=777001&code=code-1&state=${encodeURIComponent(stateA)}`,
+      {
+        headers: { Cookie: `__Host-sdlc_session=${encodeURIComponent(tokenA)}` },
+      },
+    );
+    assert.equal(hijackRes.status, 403);
+
+    // Now user's /user/installations includes 777001 -> links to Org A and redirects.
+    userInstallationsForOAuth = [{ id: 777001 }];
+    const okCbRes = await app.request(
+      `/api/github/app/callback?installation_id=777001&code=code-2&state=${encodeURIComponent(stateA)}`,
+      {
+        headers: { Cookie: `__Host-sdlc_session=${encodeURIComponent(tokenA)}` },
+        redirect: "manual",
+      },
+    );
+    assert.equal(okCbRes.status, 302);
+    assert.equal(okCbRes.headers.get("location"), "/settings/org?github_app=connected");
+
+    // Cross-org conflict: User B tries to link 777001 to Org B -> 409.
+    const installUrlBRes = await app.request(`/api/orgs/${orgB.id}/github-app/install-url`, {
+      headers: { Cookie: `__Host-sdlc_session=${encodeURIComponent(tokenB)}` },
+    });
+    const { url: installUrlB } = (await installUrlBRes.json()) as { url: string };
+    const stateB = new URL(installUrlB).searchParams.get("state")!;
+    const conflictRes = await app.request(
+      `/api/github/app/callback?installation_id=777001&code=code-3&state=${encodeURIComponent(stateB)}`,
+      {
+        headers: { Cookie: `__Host-sdlc_session=${encodeURIComponent(tokenB)}` },
+      },
+    );
+    assert.equal(conflictRes.status, 409);
+
+    // Token caching & repo scoping.
+    const tokWeb1 = await githubApp.getInstallationToken("777001", "web-app");
+    const tokWeb2 = await githubApp.getInstallationToken("777001", "web-app");
+    assert.equal(tokWeb1, tokWeb2);
+    assert.equal(accessTokenCallCount, 1);
+    assert.equal(accessTokenBodies[0], JSON.stringify({ repositories: ["web-app"] }));
+
+    // Different repo mints separate token.
+    const tokApi = await githubApp.getInstallationToken("777001", "api-svc");
+    assert.notEqual(tokApi, tokWeb1);
+    assert.equal(accessTokenCallCount, 2);
+
+    // Advance clock past 50 min (60m - 10m margin) -> cache expires and refreshes.
+    currentNowMs += 51 * 60 * 1000;
+    const tokWeb3 = await githubApp.getInstallationToken("777001", "web-app");
+    assert.notEqual(tokWeb3, tokWeb1);
+    assert.equal(accessTokenCallCount, 3);
+
+    // List installations & repos via HTTP routes.
+    const listInstRes = await app.request(`/api/orgs/${orgA.id}/github-installations`, {
+      headers: { Cookie: `__Host-sdlc_session=${encodeURIComponent(tokenA)}` },
+    });
+    assert.equal(listInstRes.status, 200);
+    const instList = (await listInstRes.json()) as Array<{ id: string; installationId: string }>;
+    assert.equal(instList.length, 1);
+    const instDbId = instList[0]!.id;
+
+    const reposRes = await app.request(`/api/orgs/${orgA.id}/github-installations/${instDbId}/repos`, {
+      headers: { Cookie: `__Host-sdlc_session=${encodeURIComponent(tokenA)}` },
+    });
+    assert.equal(reposRes.status, 200);
+    const reposBody = (await reposRes.json()) as { repos: Array<{ fullName: string }> };
+    assert.equal(reposBody.repos[0]?.fullName, "acme-org/web-app");
+
+    // Raw-bytes webhook HMAC tests.
+    const suspendPayload = Buffer.from(
+      JSON.stringify({
+        action: "suspend",
+        installation: { id: 777001, suspended_at: "2026-06-01T13:00:00.000Z" },
+      }),
+      "utf8",
+    );
+    const validSig = signWebhookPayload(suspendPayload, WEBHOOK_SECRET);
+
+    // Tampered body -> 401.
+    const tamperedBody = Buffer.from(suspendPayload.toString("utf8").replace("777001", "777002"), "utf8");
+    const tamperedRes = await app.request("/api/github/webhooks", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-github-event": "installation",
+        "x-hub-signature-256": validSig,
+      },
+      body: tamperedBody,
+    });
+    assert.equal(tamperedRes.status, 401);
+
+    // Unconfigured webhook secret -> 401.
+    const noSecretService = new GitHubAppService({
+      appId: "999",
+      appSlug: "sdlc-test-app",
+      privateKey: TEST_PRIVATE_PEM,
+      stateSecret: STATE_SECRET,
+      dbScope,
+    });
+    assert.equal(noSecretService.verifyWebhookSignature(suspendPayload, validSig), false);
+
+    // Valid suspend webhook -> marks suspendedAt, clears cache, invalidates org.
+    invalidatedOrgs.length = 0;
+    const suspendRes = await app.request("/api/github/webhooks", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-github-event": "installation",
+        "x-hub-signature-256": validSig,
+      },
+      body: suspendPayload,
+    });
+    assert.equal(suspendRes.status, 200);
+    assert.equal(invalidatedOrgs.includes(orgA.id), true);
+
+    // Suspended installation blocks /repos with 409.
+    const suspendedReposRes = await app.request(`/api/orgs/${orgA.id}/github-installations/${instDbId}/repos`, {
+      headers: { Cookie: `__Host-sdlc_session=${encodeURIComponent(tokenA)}` },
+    });
+    assert.equal(suspendedReposRes.status, 409);
+
+    // Unsuspend webhook restores it.
+    const unsuspendPayload = Buffer.from(
+      JSON.stringify({ action: "unsuspend", installation: { id: 777001 } }),
+      "utf8",
+    );
+    const unsuspendRes = await app.request("/api/github/webhooks", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-github-event": "installation",
+        "x-hub-signature-256": signWebhookPayload(unsuspendPayload, WEBHOOK_SECRET),
+      },
+      body: unsuspendPayload,
+    });
+    assert.equal(unsuspendRes.status, 200);
+
+    const [unsuspendedRow] = await dbScope
+      .forOrg(orgA.id)
+      .query((tx) => tx.select().from(githubInstallations).where(eq(githubInstallations.id, instDbId)));
+    assert.equal(unsuspendedRow?.suspendedAt, null);
+
+    // installation.deleted webhook deletes the row.
+    const deletePayload = Buffer.from(
+      JSON.stringify({ action: "deleted", installation: { id: 777001 } }),
+      "utf8",
+    );
+    const delWebhookRes = await app.request("/api/github/webhooks", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-github-event": "installation",
+        "x-hub-signature-256": signWebhookPayload(deletePayload, WEBHOOK_SECRET),
+      },
+      body: deletePayload,
+    });
+    assert.equal(delWebhookRes.status, 200);
+
+    const remaining = await dbScope
+      .forOrg(orgA.id)
+      .query((tx) => tx.select().from(githubInstallations).where(eq(githubInstallations.id, instDbId)));
+    assert.equal(remaining.length, 0);
+  });
+
+  it("GitHubVcsProvider.testConnection returns github-app[bot] when getAuthenticated throws 403", async () => {
+    const fakeOctokit = {
+      rest: {
+        repos: {
+          get: async () => ({ data: { id: 1 } }),
+        },
+        users: {
+          getAuthenticated: async () => {
+            const err = new Error("Resource not accessible by integration") as Error & { status: number };
+            err.status = 403;
+            throw err;
+          },
+        },
+      },
+    } as unknown as Octokit;
+
+    const vcs = new GitHubVcsProvider(() => fakeOctokit);
+    const status = await vcs.testConnection({ owner: "acme", repo: "app" }, "ghs_installation_token");
+    assert.deepEqual(status, { ok: true, login: "github-app[bot]" });
+  });
+});

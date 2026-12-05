@@ -32,6 +32,7 @@ export const SandboxTokenScopeSchema = z.enum(SANDBOX_TOKEN_SCOPES);
 export type SandboxTokenScope = z.infer<typeof SandboxTokenScopeSchema>;
 
 export const RunTokenClaimsSchema = z.object({
+  orgId: z.string().uuid(),
   runId: z.string().min(1),
   taskId: z.string().min(1),
   projectId: z.string().min(1),
@@ -49,6 +50,7 @@ export type RunTokenClaims = z.infer<typeof RunTokenClaimsSchema>;
 
 export const SandboxTokenClaimsSchema = z.object({
   kind: z.literal("sandbox"),
+  orgId: z.string().uuid(),
   sandboxId: z.string().min(1),
   taskId: z.string().min(1),
   projectId: z.string().min(1),
@@ -129,6 +131,7 @@ function decodeB64UrlJson(segment: string): unknown {
 }
 
 export interface SignRunTokenInput {
+  orgId: string;
   runId: string;
   taskId: string;
   projectId: string;
@@ -148,6 +151,7 @@ export function signRunToken(input: SignRunTokenInput, secret: RunTokenSecret): 
   const exp = input.exp ?? iat + ttl;
 
   const claims = RunTokenClaimsSchema.parse({
+    orgId: input.orgId,
     runId: input.runId,
     taskId: input.taskId,
     projectId: input.projectId,
@@ -275,6 +279,7 @@ export function scopesForStage(stageKind: StageKind, runKind?: RunKind): RunToke
 }
 
 export interface MintStageRunTokenInput {
+  orgId: string;
   runId: string;
   taskId: string;
   projectId: string;
@@ -308,6 +313,7 @@ export function mintRunTokenForStage(input: MintStageRunTokenInput, secret: RunT
 
   return signRunToken(
     {
+      orgId: input.orgId,
       runId: input.runId,
       taskId: input.taskId,
       projectId: input.projectId,
@@ -323,6 +329,7 @@ export function mintRunTokenForStage(input: MintStageRunTokenInput, secret: RunT
 }
 
 export interface SignSandboxTokenInput {
+  orgId: string;
   sandboxId: string;
   taskId: string;
   projectId: string;
@@ -342,6 +349,7 @@ export function signSandboxToken(input: SignSandboxTokenInput, secret: RunTokenS
 
   const claims = SandboxTokenClaimsSchema.parse({
     kind: "sandbox",
+    orgId: input.orgId,
     sandboxId: input.sandboxId,
     taskId: input.taskId,
     projectId: input.projectId,

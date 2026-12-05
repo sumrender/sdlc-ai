@@ -29,7 +29,7 @@ export interface EventStreamOptions {
   retryDelayMs?: number;
 }
 
-const defaultCreateSource = (url: string): EventSourceLike => new EventSource(url);
+const defaultCreateSource = (url: string): EventSourceLike => new EventSource(url, { withCredentials: true });
 
 /**
  * Subscribes to the SSE endpoint, validates every message with the shared

@@ -6,7 +6,7 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { ProjectConfigV3Schema, type RunSpec } from "@sdlc-ai/shared";
 import { RunControlMonitor } from "./control.js";
-import { buildOpenCodeConfig, extractJsonBlock, normalizeModel, OpenCodeHarness } from "./harness/opencode.js";
+import { buildAgentMarkdown, buildOpenCodeConfig, extractJsonBlock, normalizeModel, OpenCodeHarness } from "./harness/opencode.js";
 import { formatMcpToolsPromptHint, resolveStageMcpServers } from "./stages/common.js";
 
 describe("OpenCodeHarness", () => {
@@ -103,9 +103,15 @@ describe("OpenCodeHarness", () => {
 
       // Agent markdown was written with read-only permissions during execution and cleaned up afterwards
       assert.match(invocations[0]!.agentMdDuringRun, /edit: deny/);
+      assert.match(invocations[0]!.agentMdDuringRun, /question: deny/);
+      assert.match(invocations[0]!.agentMdDuringRun, /external_directory: deny/);
       assert.match(invocations[0]!.agentMdDuringRun, /"git rev-parse\*": allow/);
       assert.match(invocations[0]!.agentMdDuringRun, /"git branch --show-current": allow/);
       assert.match(invocations[0]!.agentMdDuringRun, /"stat \*": allow/);
+      assert.match(buildAgentMarkdown("Dev", "full", "Implement"), /question: deny/);
+      assert.match(buildAgentMarkdown("Dev", "full", "Implement"), /external_directory: deny/);
+      assert.match(buildAgentMarkdown("Planner", "read-only", "Plan"), /question: deny/);
+      assert.match(buildAgentMarkdown("Planner", "read-only", "Plan"), /external_directory: deny/);
       assert.equal(fs.existsSync(path.join(repo, ".opencode")), false);
 
       // Repo opencode.json untouched & temp config cleaned up

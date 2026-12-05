@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
+import { Link } from "@tanstack/react-router";
 import {
   AlertTriangle,
   ArrowRight,
@@ -7,6 +8,7 @@ import {
   Copy,
   Eye,
   EyeOff,
+  Github,
   KeyRound,
   Plus,
   Sparkles,
@@ -37,7 +39,9 @@ import { Button } from "~/components/ui/button";
 import { Input } from "~/components/ui/input";
 import { Label } from "~/components/ui/label";
 import { Textarea } from "~/components/ui/textarea";
+import { useAuthMe } from "~/lib/auth-query";
 import { partitionModelsByTier, type PartitionedModels } from "~/lib/models";
+import { useGitHubInstallationRepos, useGitHubInstallations, useOrgSecrets } from "~/lib/org-query";
 import {
   useAvailableModels,
   useDeleteProjectSecret,
@@ -120,6 +124,10 @@ export function ProjectForm(props: ProjectFormProps) {
 
   const [githubToken, setGithubToken] = useState("");
   const [showGithubToken, setShowGithubToken] = useState(false);
+  const [githubInstallationId, setGithubInstallationId] = useState<string | null>(
+    initialProject?.githubInstallationId ?? null,
+  );
+  const [manualRepoMode, setManualRepoMode] = useState<boolean>(false);
 
   const [configJson, setConfigJson] = useState<string>(() =>
     initialProject ? JSON.stringify(initialProject.config, null, 2) : "",
@@ -137,6 +145,18 @@ export function ProjectForm(props: ProjectFormProps) {
     setHydrated(true);
   }, []);
 
+  const authMe = useAuthMe();
+  const activeOrgId = authMe.data?.activeOrg.id;
+  const installationsQuery = useGitHubInstallations(activeOrgId, Boolean(activeOrgId));
+  const installations = installationsQuery.data ?? [];
+  const activeInstallations = installations.filter((inst) => inst.suspendedAt === null);
+  const reposQuery = useGitHubInstallationRepos(
+    activeOrgId,
+    githubInstallationId ?? undefined,
+    Boolean(activeOrgId && githubInstallationId && !manualRepoMode),
+  );
+  const orgSecretsQuery = useOrgSecrets(activeOrgId, Boolean(activeOrgId) && !isEdit);
+
   const testConn = useTestProjectConnection();
   const upsertSecret = useUpsertProjectSecret(initialProject?.id ?? "");
   const deleteSecret = useDeleteProjectSecret(initialProject?.id ?? "");
@@ -145,6 +165,8 @@ export function ProjectForm(props: ProjectFormProps) {
   const partitionedModels = useMemo(() => partitionModelsByTier(availableModels), [availableModels]);
 
   const existingSecrets: SecretMeta[] = isEdit ? props.initial.secrets : [];
+  const orgSecrets: SecretMeta[] = isEdit ? props.initial.orgSecrets : (orgSecretsQuery.data?.secrets ?? []);
+  const orgSecretNames = useMemo(() => new Set(orgSecrets.map((s) => s.name)), [orgSecrets]);
   const hasSavedGithubToken = existingSecrets.some((s) => s.name === "GITHUB_TOKEN");
 
   const configResult = useMemo(() => parseConfigJson(configJson), [configJson]);
@@ -167,10 +189,11 @@ export function ProjectForm(props: ProjectFormProps) {
 
   const configuredSecretNames = useMemo(() => {
     const names = new Set<string>(existingSecrets.map((s) => s.name));
+    for (const s of orgSecrets) names.add(s.name);
     for (const row of draftSecrets) names.add(row.name);
     if (githubToken.trim()) names.add("GITHUB_TOKEN");
     return names;
-  }, [existingSecrets, draftSecrets, githubToken]);
+  }, [existingSecrets, orgSecrets, draftSecrets, githubToken]);
 
   const missingSecretRefs = useMemo(
     () => referencedSecrets.filter((ref) => !configuredSecretNames.has(ref)),
@@ -324,6 +347,7 @@ export function ProjectForm(props: ProjectFormProps) {
         ...(slug.trim() ? { slug: slug.trim() } : {}),
         ...(name.trim() ? { name: name.trim() } : {}),
         repository,
+        ...(githubInstallationId ? { githubInstallationId } : {}),
         config: configResult.config,
         maxConcurrentTasks: parsedConcurrency,
         ...(Object.keys(secretsMap).length > 0 ? { secrets: secretsMap } : {}),
@@ -334,6 +358,7 @@ export function ProjectForm(props: ProjectFormProps) {
     props.onSubmit({
       ...(name.trim() ? { name: name.trim() } : {}),
       repository,
+      githubInstallationId,
       config: configResult.config,
       maxConcurrentTasks: parsedConcurrency,
       ...(Object.keys(secretsMap).length > 0 ? { secrets: secretsMap } : {}),
@@ -379,6 +404,86 @@ export function ProjectForm(props: ProjectFormProps) {
               <p className="mt-1 text-xs text-red-600">{slugValidation.error.issues[0]?.message}</p>
             )}
           </Field>
+
+          {activeInstallations.length > 0 && (
+            <div className="sm:col-span-2 rounded-lg border border-border bg-secondary/30 p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
+                  <Github className="h-3.5 w-3.5" aria-hidden />
+                  <span>GitHub App Installation</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextManual = !manualRepoMode;
+                    setManualRepoMode(nextManual);
+                    if (nextManual) {
+                      setGithubInstallationId(null);
+                    }
+                  }}
+                  className="text-[11px] font-medium text-blue-700 hover:underline"
+                >
+                  {manualRepoMode ? "Use GitHub App picker" : "Enter owner/repo & PAT manually"}
+                </button>
+              </div>
+
+              {!manualRepoMode && (
+                <div className="mt-2.5 grid gap-3 sm:grid-cols-2">
+                  <Field label="Installation" htmlFor="pf-gh-installation">
+                    <select
+                      id="pf-gh-installation"
+                      data-testid="project-github-installation-select"
+                      value={githubInstallationId ?? ""}
+                      onChange={(e) => setGithubInstallationId(e.target.value || null)}
+                      className="h-9 w-full rounded-md border border-input bg-background px-3 text-xs shadow-xs focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                    >
+                      <option value="">None (use PAT / manual)</option>
+                      {activeInstallations.map((inst) => (
+                        <option key={inst.id} value={inst.id}>
+                          {inst.accountLogin} ({inst.accountType})
+                        </option>
+                      ))}
+                    </select>
+                  </Field>
+
+                  {githubInstallationId && (
+                    <Field label="Repository from GitHub App" htmlFor="pf-gh-repo-picker">
+                      <select
+                        id="pf-gh-repo-picker"
+                        data-testid="project-github-repo-select"
+                        disabled={reposQuery.isPending}
+                        value={owner && repo ? `${owner}/${repo}` : ""}
+                        onChange={(e) => {
+                          const picked = (reposQuery.data?.repos ?? []).find(
+                            (r) => r.fullName === e.target.value,
+                          );
+                          if (!picked) return;
+                          setOwner(picked.owner);
+                          handleRepoChange(picked.repo);
+                          setDefaultBranch(picked.defaultBranch);
+                        }}
+                        className="h-9 w-full rounded-md border border-input bg-background px-3 font-mono text-xs shadow-xs focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
+                      >
+                        <option value="">
+                          {reposQuery.isPending
+                            ? "Loading repositories…"
+                            : "Select a repository…"}
+                        </option>
+                        {(reposQuery.data?.repos ?? []).map((r) => (
+                          <option key={r.id} value={r.fullName}>
+                            {r.fullName} ({r.defaultBranch})
+                          </option>
+                        ))}
+                      </select>
+                      {reposQuery.isError && (
+                        <p className="mt-1 text-xs text-red-600">{reposQuery.error.message}</p>
+                      )}
+                    </Field>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
 
           <Field label="GitHub owner" htmlFor="pf-owner" required>
             <Input
@@ -427,9 +532,11 @@ export function ProjectForm(props: ProjectFormProps) {
             htmlFor="pf-gh-token"
             className="sm:col-span-2"
             hint={
-              isEdit && hasSavedGithubToken
-                ? "Encrypted in DB. Leave blank to keep the existing token, or paste a replacement."
-                : "Encrypted at rest in DB. Optional if the server uses a host fallback token."
+              githubInstallationId
+                ? "Optional — the selected GitHub App installation issues short-lived tokens automatically. Provide a PAT only if you want to override it."
+                : isEdit && hasSavedGithubToken
+                  ? "Encrypted in DB. Leave blank to keep the existing token, or paste a replacement."
+                  : "Encrypted at rest in DB. Optional if the organization vault or GitHub App provides access."
             }
           >
             <div className="flex flex-wrap gap-2">
@@ -464,6 +571,7 @@ export function ProjectForm(props: ProjectFormProps) {
                     owner: owner.trim(),
                     repo: repo.trim(),
                     ...(stagedGithubToken ? { token: stagedGithubToken } : {}),
+                    ...(githubInstallationId ? { githubInstallationId } : {}),
                     ...(initialProject ? { projectId: initialProject.id } : {}),
                   })
                 }
@@ -653,6 +761,29 @@ export function ProjectForm(props: ProjectFormProps) {
             <span className="font-mono">${"{{ secrets.NAME }}"}</span>. Values are encrypted at rest and never returned in full.
           </p>
 
+          {orgSecrets.length > 0 && (
+            <div className="rounded-lg border border-border bg-secondary/30 p-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-medium text-foreground">
+                  Inherited from organization ({orgSecrets.length})
+                </span>
+                <Link to="/settings/org" className="text-blue-700 hover:underline">
+                  Manage org secrets
+                </Link>
+              </div>
+              <div className="mt-1.5 flex flex-wrap gap-1.5">
+                {orgSecrets.map((sec) => (
+                  <Badge key={sec.name} variant="info" className="font-mono text-[10px]">
+                    {sec.name} ({sec.hint})
+                  </Badge>
+                ))}
+              </div>
+              <p className="mt-1.5 text-[11px] text-muted-foreground">
+                Already available to tasks in this project. Adding a secret with the same name below overrides the org value for this project only.
+              </p>
+            </div>
+          )}
+
           {missingSecretRefs.length > 0 && (
             <div
               role="alert"
@@ -693,7 +824,14 @@ export function ProjectForm(props: ProjectFormProps) {
                 <tbody className="divide-y divide-border">
                   {existingSecrets.map((secret) => (
                     <tr key={secret.name}>
-                      <td className="px-3 py-2 font-mono font-medium">{secret.name}</td>
+                      <td className="px-3 py-2 font-mono font-medium">
+                        {secret.name}{" "}
+                        {orgSecretNames.has(secret.name) && (
+                          <Badge variant="warning" className="ml-1 text-[10px]">
+                            Overrides org
+                          </Badge>
+                        )}
+                      </td>
                       <td className="px-3 py-2 font-mono text-muted-foreground">{secret.hint}</td>
                       <td className="px-3 py-2 text-muted-foreground">{formatDateTime(secret.updatedAt)}</td>
                       <td className="px-3 py-2 text-right">
