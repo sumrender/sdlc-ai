@@ -75,9 +75,24 @@ aws --profile "$AWS_PROFILE" --region "$AWS_REGION" ecs wait services-stable \
   --cluster "$CLUSTER" --services api web
 
 echo "==> smoke checks"
-curl -fsS "$APP_URL/api/health" >/dev/null
-curl -fsS "$APP_URL/healthz" >/dev/null
-INTERNAL_STATUS="$(curl -s -o /dev/null -w '%{http_code}' "$APP_URL/internal/runs/probe/spec")"
+CF_ACCESS_TOKEN_FILE="${CF_ACCESS_TOKEN_FILE:-$HOME/.cloudflared/sdlc-ai-service-token.env}"
+if [ -z "${CF_ACCESS_CLIENT_ID:-}" ] || [ -z "${CF_ACCESS_CLIENT_SECRET:-}" ]; then
+  if [ -r "$CF_ACCESS_TOKEN_FILE" ]; then
+    set -a
+    # shellcheck disable=SC1090
+    . "$CF_ACCESS_TOKEN_FILE"
+    set +a
+  fi
+fi
+
+CURL_CF_ARGS=()
+if [ -n "${CF_ACCESS_CLIENT_ID:-}" ] && [ -n "${CF_ACCESS_CLIENT_SECRET:-}" ]; then
+  CURL_CF_ARGS=(-H "CF-Access-Client-Id: $CF_ACCESS_CLIENT_ID" -H "CF-Access-Client-Secret: $CF_ACCESS_CLIENT_SECRET")
+fi
+
+curl -fsS ${CURL_CF_ARGS[@]+"${CURL_CF_ARGS[@]}"} "$APP_URL/api/health" >/dev/null
+curl -fsS ${CURL_CF_ARGS[@]+"${CURL_CF_ARGS[@]}"} "$APP_URL/healthz" >/dev/null
+INTERNAL_STATUS="$(curl -s -o /dev/null -w '%{http_code}' ${CURL_CF_ARGS[@]+"${CURL_CF_ARGS[@]}"} "$APP_URL/internal/runs/probe/spec")"
 [ "$INTERNAL_STATUS" = "403" ] || fail "/internal/* returned $INTERNAL_STATUS, expected 403"
 
 echo
