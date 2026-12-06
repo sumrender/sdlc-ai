@@ -24,3 +24,6 @@ infra/terraform/*.tfvars
 !infra/terraform/terraform.tfvars.example
 .impeccable/
 
+# Local private keys (never committed)
+*.pem
+

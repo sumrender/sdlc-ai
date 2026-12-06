@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import type { AuthMeResponse, BoardTask, ProjectSummary } from "@sdlc-ai/shared";
 import { AppHeader } from "~/components/AppHeader";
+import { BrandMark } from "~/components/BrandMark";
 import { OrgSwitcher, SidebarUserFooter } from "~/components/OrgSwitcher";
 import { Button } from "~/components/ui/button";
 import { ApiRequestError, type ApiClient } from "~/lib/api";
@@ -42,8 +43,9 @@ export const Route = createRootRouteWithContext<RouterContext>()({
     meta: [
       { charSet: "utf-8" },
       { name: "viewport", content: "width=device-width, initial-scale=1" },
-      { title: "AI powered SDLC" },
+      { title: "SDLC-AI" },
     ],
+    links: [{ rel: "icon", type: "image/svg+xml", href: "/favicon.svg" }],
   }),
   component: RootComponent,
 });
@@ -239,12 +241,10 @@ function Sidebar({
   return (
     <aside className="hidden w-60 shrink-0 flex-col border-r border-border bg-card md:flex">
       <div className="flex items-center gap-2 border-b border-border px-4 py-3.5">
-        <span aria-hidden className="flex h-7 w-7 items-center justify-center rounded-lg bg-[#f6821f] text-sm font-bold text-white">
-          S
-        </span>
+        <BrandMark size="md" />
         <div className="min-w-0 leading-tight">
-          <p className="truncate text-[13px] font-semibold">AI powered SDLC</p>
-          <p className="truncate text-[11px] text-muted-foreground">control plane</p>
+          <p className="truncate text-[13px] font-semibold">SDLC-AI</p>
+          <p className="truncate text-[11px] text-muted-foreground">Control plane</p>
         </div>
       </div>
 

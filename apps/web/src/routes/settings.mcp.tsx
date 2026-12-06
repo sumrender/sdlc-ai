@@ -159,7 +159,30 @@ function buildClientSnippets(mcpUrl: string, rawToken: string | null) {
     null,
     2,
   );
-  const genericCurl = `curl -sS -X POST "${mcpUrl}" \\\n  -H "Content-Type: application/json" \\\n  -H "Accept: application/json, text/event-stream" \\\n  -H "Authorization: Bearer ${tokenValue}" \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"curl","version":"1.0"}}}'`;
+  const initializePayload = JSON.stringify(
+    {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-03-26",
+        capabilities: {},
+        clientInfo: {
+          name: "curl",
+          version: "1.0",
+        },
+      },
+    },
+    null,
+    2,
+  );
+  const genericCurl = [
+    `curl -sS -X POST "${mcpUrl}" \\`,
+    `  -H "Content-Type: application/json" \\`,
+    `  -H "Accept: application/json, text/event-stream" \\`,
+    `  -H "Authorization: Bearer ${tokenValue}" \\`,
+    `  -d '${initializePayload}'`,
+  ].join("\n");
 
   return { claudeCli, claudeJson, cursorJson, opencodeJson, genericCurl };
 }
@@ -212,7 +235,7 @@ function McpAccessPage() {
   const snippets = buildClientSnippets(mcpUrl, createdToken?.rawToken ?? null);
 
   return (
-    <div className="flex flex-col gap-4 p-4 lg:p-6">
+    <div className="mx-auto flex w-full max-w-5xl min-w-0 flex-col gap-4 p-4 lg:p-6">
       <header className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <div className="flex items-center gap-2 text-[13px] text-muted-foreground">
@@ -333,8 +356,8 @@ function McpAccessPage() {
         }
       >
         {activeTab === "claude-code" && (
-          <div className="flex flex-col gap-4">
-            <div>
+          <div className="flex min-w-0 max-w-full flex-col gap-4">
+            <div className="min-w-0 max-w-full">
               <div className="mb-1.5 flex items-center justify-between gap-2">
                 <p className="flex items-center gap-1.5 text-xs font-medium text-foreground">
                   <Terminal className="h-3.5 w-3.5 text-muted-foreground" aria-hidden />
@@ -342,18 +365,18 @@ function McpAccessPage() {
                 </p>
                 <CopyButton value={snippets.claudeCli} />
               </div>
-              <pre className="overflow-x-auto rounded-md border border-border bg-secondary/40 p-3 font-mono text-xs leading-relaxed">
+              <pre className="min-w-0 max-w-full overflow-x-auto rounded-md border border-border bg-secondary/40 p-3 font-mono text-xs leading-relaxed">
                 {snippets.claudeCli}
               </pre>
             </div>
-            <div>
+            <div className="min-w-0 max-w-full">
               <div className="mb-1.5 flex items-center justify-between gap-2">
                 <p className="text-xs font-medium text-foreground">
                   Or add to <code className="font-mono">.mcp.json</code>
                 </p>
                 <CopyButton value={snippets.claudeJson} />
               </div>
-              <pre className="overflow-x-auto rounded-md border border-border bg-secondary/40 p-3 font-mono text-xs leading-relaxed">
+              <pre className="min-w-0 max-w-full overflow-x-auto rounded-md border border-border bg-secondary/40 p-3 font-mono text-xs leading-relaxed">
                 {snippets.claudeJson}
               </pre>
             </div>
@@ -361,7 +384,7 @@ function McpAccessPage() {
         )}
 
         {activeTab === "cursor" && (
-          <div>
+          <div className="min-w-0 max-w-full">
             <div className="mb-1.5 flex items-center justify-between gap-2">
               <p className="text-xs font-medium text-foreground">
                 Add to <code className="font-mono">.cursor/mcp.json</code> or{" "}
@@ -369,33 +392,33 @@ function McpAccessPage() {
               </p>
               <CopyButton value={snippets.cursorJson} />
             </div>
-            <pre className="overflow-x-auto rounded-md border border-border bg-secondary/40 p-3 font-mono text-xs leading-relaxed">
+            <pre className="min-w-0 max-w-full overflow-x-auto rounded-md border border-border bg-secondary/40 p-3 font-mono text-xs leading-relaxed">
               {snippets.cursorJson}
             </pre>
           </div>
         )}
 
         {activeTab === "opencode" && (
-          <div>
+          <div className="min-w-0 max-w-full">
             <div className="mb-1.5 flex items-center justify-between gap-2">
               <p className="text-xs font-medium text-foreground">
                 Add to <code className="font-mono">opencode.json</code>
               </p>
               <CopyButton value={snippets.opencodeJson} />
             </div>
-            <pre className="overflow-x-auto rounded-md border border-border bg-secondary/40 p-3 font-mono text-xs leading-relaxed">
+            <pre className="min-w-0 max-w-full overflow-x-auto rounded-md border border-border bg-secondary/40 p-3 font-mono text-xs leading-relaxed">
               {snippets.opencodeJson}
             </pre>
           </div>
         )}
 
         {activeTab === "generic" && (
-          <div>
+          <div className="min-w-0 max-w-full">
             <div className="mb-1.5 flex items-center justify-between gap-2">
               <p className="text-xs font-medium text-foreground">Smoke test with curl (MCP initialize)</p>
               <CopyButton value={snippets.genericCurl} />
             </div>
-            <pre className="overflow-x-auto rounded-md border border-border bg-secondary/40 p-3 font-mono text-xs leading-relaxed">
+            <pre className="min-w-0 max-w-full overflow-x-auto rounded-md border border-border bg-secondary/40 p-3 font-mono text-xs leading-relaxed">
               {snippets.genericCurl}
             </pre>
           </div>

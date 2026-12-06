@@ -162,7 +162,7 @@ function CreateOrgDialog({
   const [slugTouched, setSlugTouched] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const createOrg = useCreateOrg();
+  const createOrg = useCreateOrg({ invalidateAuthMe: false });
   const switchOrg = useSwitchOrg();
 
   const handleNameChange = (nextName: string) => {

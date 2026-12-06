@@ -1,6 +1,7 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { Building2, CheckCircle2, Github, Loader2 } from "lucide-react";
 import { API_PATHS } from "@sdlc-ai/shared";
+import { BrandMark } from "~/components/BrandMark";
 import { Section } from "~/components/Section";
 import { Button } from "~/components/ui/button";
 import { ApiRequestError, BE_ORIGIN } from "~/lib/api";
@@ -25,14 +26,9 @@ function InviteAcceptPage() {
     <div className="flex min-h-screen items-center justify-center bg-background p-4">
       <div className="flex w-full max-w-md flex-col gap-4">
         <div className="flex items-center gap-2.5 px-1">
-          <span
-            aria-hidden
-            className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#f6821f] text-sm font-bold text-white"
-          >
-            S
-          </span>
+          <BrandMark size="lg" />
           <div>
-            <h1 className="text-lg font-semibold tracking-tight text-foreground">AI powered SDLC</h1>
+            <h1 className="text-lg font-semibold tracking-tight text-foreground">SDLC-AI</h1>
             <p className="text-xs text-muted-foreground">Organization Invitation</p>
           </div>
         </div>

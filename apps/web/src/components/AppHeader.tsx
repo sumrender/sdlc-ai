@@ -1,27 +1,49 @@
 import { useState, type ReactNode } from "react";
+import { useRouterState } from "@tanstack/react-router";
 import { Plus } from "lucide-react";
 import type { ProjectSummary } from "@sdlc-ai/shared";
+import { BrandMark } from "~/components/BrandMark";
 import { Button } from "~/components/ui/button";
 import { ModelSelector } from "./ModelSelector";
 import { NewTaskDialog } from "./NewTaskDialog";
 
+function getHeaderSectionLabel(pathname: string): string {
+  if (pathname === "/settings/org" || pathname === "/settings/org/") return "Organization";
+  if (pathname === "/settings/mcp" || pathname === "/settings/mcp/") return "MCP Access";
+  if (pathname === "/projects/new" || pathname === "/projects/new/") return "New Project";
+  return "Projects";
+}
+
+function isProjectOrTaskPath(pathname: string): boolean {
+  if (pathname.startsWith("/tasks/")) return true;
+  if (pathname === "/projects/new" || pathname === "/projects/new/") return false;
+  return pathname.startsWith("/projects/");
+}
+
 export function AppHeader({ nav, activeProject }: { nav?: ReactNode; activeProject?: ProjectSummary | null }) {
   const [newTaskOpen, setNewTaskOpen] = useState(false);
+  const pathname = useRouterState({ select: (s) => s.location.pathname });
+  const showProjectPill = isProjectOrTaskPath(pathname) && Boolean(activeProject);
+  const sectionLabel = getHeaderSectionLabel(pathname);
 
   return (
     <header className="sticky top-0 z-30 border-b border-border bg-card">
       <div className="flex h-14 items-center gap-3 px-4">
-        <span className="flex items-center gap-2">
-          <span aria-hidden className="flex h-6 w-6 items-center justify-center rounded-md bg-[#f6821f] text-[11px] font-bold text-white">
-            S
+        <div className="flex min-w-0 items-center gap-2.5">
+          <span className="flex items-center gap-2 md:hidden">
+            <BrandMark size="sm" />
+            <span className="text-sm font-semibold tracking-tight">SDLC-AI</span>
           </span>
-          <span className="text-sm font-semibold tracking-tight">AI powered SDLC</span>
-          {activeProject && (
+          {showProjectPill && activeProject ? (
             <span className="hidden rounded-md border border-border bg-secondary/60 px-2 py-0.5 font-mono text-[11px] text-muted-foreground sm:inline-flex">
               {activeProject.owner}/{activeProject.repo}
             </span>
+          ) : (
+            <span className="hidden text-xs font-medium text-muted-foreground sm:inline-flex">
+              {sectionLabel}
+            </span>
           )}
-        </span>
+        </div>
         {nav}
         <div className="ml-auto flex items-center gap-2">
           <ModelSelector activeProject={activeProject} />

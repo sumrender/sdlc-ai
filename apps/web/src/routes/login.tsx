@@ -2,6 +2,7 @@ import { useState, type FormEvent } from "react";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { Github, KeyRound, Loader2 } from "lucide-react";
 import { API_PATHS, OrgSlugSchema } from "@sdlc-ai/shared";
+import { BrandMark } from "~/components/BrandMark";
 import { Section } from "~/components/Section";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
@@ -67,15 +68,10 @@ function LoginPage() {
     <div className="flex min-h-screen items-center justify-center bg-background p-4">
       <div className="flex w-full max-w-md flex-col gap-4">
         <div className="flex items-center gap-2.5 px-1">
-          <span
-            aria-hidden
-            className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#f6821f] text-sm font-bold text-white"
-          >
-            S
-          </span>
+          <BrandMark size="lg" />
           <div>
-            <h1 className="text-lg font-semibold tracking-tight text-foreground">AI powered SDLC</h1>
-            <p className="text-xs text-muted-foreground">Multi-tenant control plane</p>
+            <h1 className="text-lg font-semibold tracking-tight text-foreground">SDLC-AI</h1>
+            <p className="text-xs text-muted-foreground">Autonomous AI software factory</p>
           </div>
         </div>
 

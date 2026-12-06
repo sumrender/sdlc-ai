@@ -38,14 +38,16 @@ export function useOrgDetail(orgId: string | undefined) {
   });
 }
 
-export function useCreateOrg() {
+export function useCreateOrg(options?: { invalidateAuthMe?: boolean }) {
   const { client } = useApi();
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (input: CreateOrganizationInputRaw) => client.createOrg(input),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: orgsQueryKey });
-      void queryClient.invalidateQueries({ queryKey: authMeQueryKey });
+      if (options?.invalidateAuthMe !== false) {
+        void queryClient.invalidateQueries({ queryKey: authMeQueryKey });
+      }
     },
   });
 }
@@ -70,9 +72,9 @@ export function useDeleteOrg(orgId: string) {
   const navigate = useNavigate();
   return useMutation({
     mutationFn: () => client.deleteOrg(orgId),
-    onSuccess: () => {
-      resetClientSessionCache(queryClient);
-      void queryClient.invalidateQueries({ queryKey: authMeQueryKey });
+    onSuccess: async () => {
+      await resetClientSessionCache(queryClient);
+      await queryClient.refetchQueries({ queryKey: authMeQueryKey });
       void navigate({ to: "/" });
     },
   });
@@ -154,10 +156,9 @@ export function useAcceptInvitation() {
       const authMe = await client.switchOrg({ orgId: accepted.org.id });
       return { accepted, authMe };
     },
-    onSuccess: ({ authMe }) => {
-      resetClientSessionCache(queryClient);
+    onSuccess: async ({ authMe }) => {
+      await resetClientSessionCache(queryClient);
       queryClient.setQueryData(authMeQueryKey, authMe);
-      void queryClient.invalidateQueries({ queryKey: authMeQueryKey });
       void navigate({ to: "/" });
     },
   });

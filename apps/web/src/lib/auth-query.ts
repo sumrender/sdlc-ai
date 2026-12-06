@@ -4,11 +4,14 @@ import type { DevLoginInput, SwitchOrgInput } from "@sdlc-ai/shared";
 import { useApi } from "./api-context";
 import { LAST_PROJECT_STORAGE_KEY, authMeQueryKey } from "./query-keys";
 
-export function resetClientSessionCache(queryClient: QueryClient): void {
+export async function resetClientSessionCache(queryClient: QueryClient): Promise<void> {
   if (typeof window !== "undefined") {
     window.localStorage.removeItem(LAST_PROJECT_STORAGE_KEY);
   }
-  queryClient.clear();
+  await queryClient.cancelQueries();
+  queryClient.removeQueries({
+    predicate: (query) => query.queryKey[0] !== authMeQueryKey[0],
+  });
 }
 
 /** Client-only session & active organization query (`retry: false`). */
@@ -30,10 +33,9 @@ export function useSwitchOrg(options?: { navigateTo?: string | null }) {
 
   return useMutation({
     mutationFn: (input: SwitchOrgInput) => client.switchOrg(input),
-    onSuccess: (authMe) => {
-      resetClientSessionCache(queryClient);
+    onSuccess: async (authMe) => {
+      await resetClientSessionCache(queryClient);
       queryClient.setQueryData(authMeQueryKey, authMe);
-      void queryClient.invalidateQueries({ queryKey: authMeQueryKey });
       if (options?.navigateTo !== null) {
         void navigate({ to: options?.navigateTo ?? "/" });
       }
@@ -49,9 +51,9 @@ export function useLogout() {
 
   return useMutation({
     mutationFn: () => client.logout(),
-    onSuccess: () => {
-      resetClientSessionCache(queryClient);
-      void queryClient.invalidateQueries({ queryKey: authMeQueryKey });
+    onSuccess: async () => {
+      await resetClientSessionCache(queryClient);
+      await queryClient.resetQueries({ queryKey: authMeQueryKey });
       void navigate({ to: "/login" });
     },
   });
@@ -65,10 +67,9 @@ export function useDevLogin(options?: { navigateTo?: string | null }) {
 
   return useMutation({
     mutationFn: (input: DevLoginInput) => client.devLogin(input),
-    onSuccess: (authMe) => {
-      resetClientSessionCache(queryClient);
+    onSuccess: async (authMe) => {
+      await resetClientSessionCache(queryClient);
       queryClient.setQueryData(authMeQueryKey, authMe);
-      void queryClient.invalidateQueries({ queryKey: authMeQueryKey });
       if (options?.navigateTo !== null) {
         void navigate({ href: options?.navigateTo ?? "/" });
       }

@@ -12,6 +12,7 @@ export function getRouter() {
 
   return createRouter({
     routeTree,
+    defaultPreload: "intent",
     scrollRestoration: true,
     context: { queryClient, api },
     Wrap: ({ children }) => (

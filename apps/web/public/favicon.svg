@@ -1,0 +1,23 @@
+<svg viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="sdlc-brand-bg" x1="2" y1="2" x2="30" y2="30" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ff9b3d" />
+      <stop offset="55%" stop-color="#f6821f" />
+      <stop offset="100%" stop-color="#dc6406" />
+    </linearGradient>
+  </defs>
+  <rect width="32" height="32" rx="8" fill="url(#sdlc-brand-bg)" />
+  <rect x="0.5" y="0.5" width="31" height="31" rx="7.5" stroke="#ffffff" stroke-opacity="0.16" />
+  <path
+    d="M21.8 9.6C20.2 7.3 11.6 7.3 10.1 10.4C9.0 12.7 11.2 14.0 14.3 14.7"
+    stroke="#ffffff"
+    stroke-width="3.1"
+    stroke-linecap="round"
+  />
+  <path
+    d="M10.2 22.4C11.8 24.7 20.4 24.7 21.9 21.6C23.0 19.3 20.8 18.0 17.7 17.3"
+    stroke="#ffffff"
+    stroke-width="3.1"
+    stroke-linecap="round"
+  />
+</svg>
