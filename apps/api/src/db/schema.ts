@@ -835,6 +835,71 @@ export const e2eRunArtifacts = pgTable(
   ],
 );
 
+export const mcpOAuthClients = pgTable("mcp_oauth_clients", {
+  clientId: text("client_id").primaryKey(),
+  clientName: text("client_name").notNull(),
+  redirectUris: jsonb("redirect_uris").$type<string[]>().notNull(),
+  tokenEndpointAuthMethod: text("token_endpoint_auth_method").notNull().default("none"),
+  createdAt: ts("created_at").notNull().defaultNow(),
+});
+
+export const mcpOAuthCodes = pgTable(
+  "mcp_oauth_codes",
+  {
+    codeHash: text("code_hash").primaryKey(),
+    clientId: text("client_id")
+      .notNull()
+      .references(() => mcpOAuthClients.clientId, { onDelete: "cascade" }),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    orgId: uuid("org_id")
+      .notNull()
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    role: mcpTokenRoleEnum("role").notNull().default("write"),
+    projectIds: jsonb("project_ids").$type<string[] | null>().default(null),
+    redirectUri: text("redirect_uri").notNull(),
+    codeChallenge: text("code_challenge").notNull(),
+    codeChallengeMethod: text("code_challenge_method").notNull().default("S256"),
+    resource: text("resource"),
+    expiresAt: ts("expires_at").notNull(),
+    usedAt: ts("used_at"),
+    createdAt: ts("created_at").notNull().defaultNow(),
+  },
+  (t) => [index("mcp_oauth_codes_org_created_idx").on(t.orgId, t.createdAt)],
+);
+
+export const mcpOAuthGrants = pgTable(
+  "mcp_oauth_grants",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    orgId: uuid("org_id")
+      .notNull()
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    clientId: text("client_id")
+      .notNull()
+      .references(() => mcpOAuthClients.clientId, { onDelete: "cascade" }),
+    clientName: text("client_name").notNull(),
+    role: mcpTokenRoleEnum("role").notNull().default("write"),
+    projectIds: jsonb("project_ids").$type<string[] | null>().default(null),
+    accessTokenHash: text("access_token_hash").notNull().unique(),
+    accessTokenExpiresAt: ts("access_token_expires_at").notNull(),
+    refreshTokenHash: text("refresh_token_hash").notNull().unique(),
+    refreshTokenExpiresAt: ts("refresh_token_expires_at").notNull(),
+    previousRefreshTokenHash: text("previous_refresh_token_hash"),
+    lastUsedAt: ts("last_used_at"),
+    revokedAt: ts("revoked_at"),
+    createdAt: ts("created_at").notNull().defaultNow(),
+  },
+  (t) => [
+    index("mcp_oauth_grants_org_created_idx").on(t.orgId, t.createdAt),
+    index("mcp_oauth_grants_prev_refresh_idx").on(t.previousRefreshTokenHash),
+  ],
+);
+
 export type UserRow = typeof users.$inferSelect;
 export type OrganizationRow = typeof organizations.$inferSelect;
 export type OrgMemberRow = typeof orgMembers.$inferSelect;
@@ -860,5 +925,8 @@ export type TaskSandboxRow = typeof taskSandboxes.$inferSelect;
 export type NewTaskSandboxRow = typeof taskSandboxes.$inferInsert;
 export type TaskPreviewRow = typeof taskPreviews.$inferSelect;
 export type McpTokenRow = typeof mcpTokens.$inferSelect;
+export type McpOAuthClientRow = typeof mcpOAuthClients.$inferSelect;
+export type McpOAuthCodeRow = typeof mcpOAuthCodes.$inferSelect;
+export type McpOAuthGrantRow = typeof mcpOAuthGrants.$inferSelect;
 export type E2eRunRow = typeof e2eRuns.$inferSelect;
 export type E2eRunArtifactRow = typeof e2eRunArtifacts.$inferSelect;

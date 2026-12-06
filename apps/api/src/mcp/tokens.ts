@@ -6,7 +6,12 @@ import type { DbScope } from "../db/tenant.js";
 import { HttpError } from "../errors.js";
 
 export const MCP_TOKEN_PREFIX = "sdlc_mcp_";
+export const MCP_OAUTH_TOKEN_PREFIX = "sdlc_oa_";
 const LAST_USED_TOUCH_INTERVAL_MS = 60_000;
+
+export interface OAuthAccessTokenAuthenticator {
+  authenticateAccessToken(rawToken: string): Promise<AuthenticatedMcpToken | null>;
+}
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function isUuid(value: string): boolean {
@@ -114,7 +119,10 @@ export function isTokenActive(
 }
 
 export class DbMcpTokenStore implements McpTokenStore {
-  constructor(private readonly dbScope: DbScope) {}
+  constructor(
+    private readonly dbScope: DbScope,
+    private readonly oauthAuthenticator?: OAuthAccessTokenAuthenticator,
+  ) {}
 
   async listTokens(orgId: string): Promise<McpTokenDto[]> {
     const rows = await this.dbScope.forOrg(orgId).query((tx) =>
@@ -209,6 +217,9 @@ export class DbMcpTokenStore implements McpTokenStore {
 
   async authenticate(rawToken: string): Promise<AuthenticatedMcpToken | null> {
     const trimmed = rawToken.trim();
+    if (trimmed.startsWith(MCP_OAUTH_TOKEN_PREFIX) && this.oauthAuthenticator) {
+      return this.oauthAuthenticator.authenticateAccessToken(trimmed);
+    }
     if (!trimmed.startsWith(MCP_TOKEN_PREFIX) || trimmed.length <= MCP_TOKEN_PREFIX.length) {
       return null;
     }

@@ -12,6 +12,9 @@ import * as schema from "./schema.js";
 import {
   artifacts,
   githubInstallations,
+  mcpOAuthClients,
+  mcpOAuthCodes,
+  mcpOAuthGrants,
   mcpTokens,
   orgSecrets,
   organizations,
@@ -272,12 +275,63 @@ describe("PostgreSQL RLS and composite FK multi-tenant isolation", () => {
           tokenHash: `hash-b-${testRunId}`,
         },
       ]);
+
+      await tx.insert(mcpOAuthClients).values({
+        clientId: `client-${testRunId}`,
+        clientName: "Tenant Test Client",
+        redirectUris: ["http://127.0.0.1:41111/cb"],
+      });
+
+      await tx.insert(mcpOAuthCodes).values([
+        {
+          codeHash: `code-a-${testRunId}`,
+          clientId: `client-${testRunId}`,
+          userId: userAId,
+          orgId: orgAId,
+          redirectUri: "http://127.0.0.1:41111/cb",
+          codeChallenge: "challenge-a",
+          expiresAt: new Date(Date.now() + 60_000),
+        },
+        {
+          codeHash: `code-b-${testRunId}`,
+          clientId: `client-${testRunId}`,
+          userId: userBId,
+          orgId: orgBId,
+          redirectUri: "http://127.0.0.1:41111/cb",
+          codeChallenge: "challenge-b",
+          expiresAt: new Date(Date.now() + 60_000),
+        },
+      ]);
+
+      await tx.insert(mcpOAuthGrants).values([
+        {
+          orgId: orgAId,
+          userId: userAId,
+          clientId: `client-${testRunId}`,
+          clientName: "Tenant Test Client",
+          accessTokenHash: `oa-a-${testRunId}`,
+          accessTokenExpiresAt: new Date(Date.now() + 60_000),
+          refreshTokenHash: `or-a-${testRunId}`,
+          refreshTokenExpiresAt: new Date(Date.now() + 3600_000),
+        },
+        {
+          orgId: orgBId,
+          userId: userBId,
+          clientId: `client-${testRunId}`,
+          clientName: "Tenant Test Client",
+          accessTokenHash: `oa-b-${testRunId}`,
+          accessTokenExpiresAt: new Date(Date.now() + 60_000),
+          refreshTokenHash: `or-b-${testRunId}`,
+          refreshTokenExpiresAt: new Date(Date.now() + 3600_000),
+        },
+      ]);
     });
   });
 
   after(async () => {
     try {
       await scope.system().transaction(async (tx) => {
+        await tx.delete(mcpOAuthClients).where(eq(mcpOAuthClients.clientId, `client-${testRunId}`));
         if (orgAId) await tx.delete(organizations).where(eq(organizations.id, orgAId));
         if (orgBId) await tx.delete(organizations).where(eq(organizations.id, orgBId));
         if (userAId) await tx.delete(users).where(eq(users.id, userAId));
@@ -335,6 +389,14 @@ describe("PostgreSQL RLS and composite FK multi-tenant isolation", () => {
       const mcpRows = await tx.select().from(mcpTokens);
       assert.equal(mcpRows.length, 1);
       assert.equal(mcpRows[0]?.orgId, orgAId);
+
+      const oauthCodeRows = await tx.select().from(mcpOAuthCodes);
+      assert.equal(oauthCodeRows.length, 1);
+      assert.equal(oauthCodeRows[0]?.orgId, orgAId);
+
+      const oauthGrantRows = await tx.select().from(mcpOAuthGrants);
+      assert.equal(oauthGrantRows.length, 1);
+      assert.equal(oauthGrantRows[0]?.orgId, orgAId);
     });
   });
 

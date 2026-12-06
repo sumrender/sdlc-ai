@@ -9,6 +9,10 @@ import {
   DevLoginSchema,
   GitHubInstallationReposResponseSchema,
   InstallUrlResponseSchema,
+  McpOAuthApproveInputSchema,
+  McpOAuthAuthorizeContextResponseSchema,
+  McpOAuthGrantDtoSchema,
+  McpOAuthGrantsListResponseSchema,
   McpTokenDtoSchema,
   OrgSecretsListResponseSchema,
   ProjectSettingsSchema,
@@ -189,6 +193,51 @@ describe("multi-tenant auth & organization contracts", () => {
     assert.equal(API_PATHS.acceptInvitation("tok/1"), "/invitations/tok%2F1/accept");
     assert.equal(API_PATHS.projectE2eRuns("my-proj"), "/projects/my-proj/e2e-runs");
     assert.equal(API_PATHS.e2eRun("run-1"), "/e2e-runs/run-1");
+    assert.equal(API_PATHS.oauthRegister, "/oauth/register");
+    assert.equal(API_PATHS.oauthToken, "/oauth/token");
+    assert.equal(API_PATHS.oauthRevoke, "/oauth/revoke");
+    assert.equal(API_PATHS.oauthAuthorizeContext, "/oauth/authorize/context");
+    assert.equal(API_PATHS.oauthAuthorizeApprove, "/oauth/authorize/approve");
+    assert.equal(API_PATHS.oauthGrants, "/oauth/grants");
+    assert.equal(API_PATHS.revokeOauthGrant("grant/1"), "/oauth/grants/grant%2F1");
+
+    const ctx = McpOAuthAuthorizeContextResponseSchema.parse({
+      clientId: "sdlc_client_1",
+      clientName: "Claude Code",
+      redirectUri: "http://127.0.0.1:4321/callback",
+      state: "xyz",
+      scope: "mcp:write",
+      resource: "https://sdlc.sumrender.in/mcp",
+      requestedRole: "write",
+    });
+    assert.equal(ctx.requestedRole, "write");
+
+    const approve = McpOAuthApproveInputSchema.parse({
+      clientId: "sdlc_client_1",
+      redirectUri: "http://127.0.0.1:4321/callback",
+      codeChallenge: "abc123",
+      codeChallengeMethod: "S256",
+      orgId: sampleOrg.id,
+      role: "admin",
+      projectIds: null,
+    });
+    assert.equal(approve.codeChallengeMethod, "S256");
+
+    const grant = McpOAuthGrantDtoSchema.parse({
+      id: "11111111-1111-4111-8111-111111111111",
+      orgId: sampleOrg.id,
+      userId: "22222222-2222-4222-8222-222222222222",
+      clientId: "sdlc_client_1",
+      clientName: "Claude Code",
+      role: "write",
+      projectIds: null,
+      accessTokenExpiresAt: "2026-01-01T01:00:00Z",
+      refreshTokenExpiresAt: "2026-01-31T00:00:00Z",
+      lastUsedAt: null,
+      revokedAt: null,
+      createdAt: "2026-01-01T00:00:00Z",
+    });
+    assert.equal(McpOAuthGrantsListResponseSchema.parse({ grants: [grant] }).grants.length, 1);
   });
 
   it("validates StartE2eRunSchema and rejects unsafe refs/specPaths", () => {

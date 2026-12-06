@@ -18,6 +18,9 @@ import {
   GitHubInstallationReposResponseSchema,
   GitHubWorkflowsResponseSchema,
   InstallUrlResponseSchema,
+  McpOAuthApproveResponseSchema,
+  McpOAuthAuthorizeContextResponseSchema,
+  McpOAuthGrantsListResponseSchema,
   McpServerTestResultSchema,
   McpTokenDtoSchema,
   McpTokensListResponseSchema,
@@ -63,6 +66,10 @@ import {
   type GitHubWorkflowsResponse,
   type HumanReviewInput,
   type InstallUrlResponse,
+  type McpOAuthApproveInputRaw,
+  type McpOAuthApproveResponse,
+  type McpOAuthAuthorizeContextResponse,
+  type McpOAuthGrantsListResponse,
   type McpServerTestResult,
   type McpTokenDto,
   type McpTokensListResponse,
@@ -221,6 +228,10 @@ export interface ApiClient {
   createMcpToken(input: CreateMcpTokenInputRaw): Promise<CreateMcpTokenResponse>;
   revokeMcpToken(tokenId: string): Promise<McpTokenDto>;
   deleteMcpToken(tokenId: string): Promise<void>;
+  getOAuthAuthorizeContext(params: URLSearchParams): Promise<McpOAuthAuthorizeContextResponse>;
+  approveOAuthAuthorize(input: McpOAuthApproveInputRaw): Promise<McpOAuthApproveResponse>;
+  listOAuthGrants(): Promise<McpOAuthGrantsListResponse>;
+  revokeOAuthGrant(grantId: string): Promise<void>;
   listProjectE2eRuns(projectId: string, limit?: number): Promise<E2eRunSummaryDto[]>;
   startProjectE2eRun(projectId: string, input: StartE2eRunInputRaw): Promise<E2eRunDetailDto>;
   getE2eRun(runId: string): Promise<E2eRunDetailDto>;
@@ -388,6 +399,19 @@ export function createApiClient({ origin, fetch = globalThis.fetch }: ApiClientO
     revokeMcpToken: (tokenId) => post(API_PATHS.revokeMcpToken(tokenId), McpTokenDtoSchema),
     deleteMcpToken: async (tokenId) => {
       await request(API_PATHS.mcpToken(tokenId), OkResponseSchema, { method: "DELETE" });
+    },
+    getOAuthAuthorizeContext: (params) => {
+      const qs = params.toString();
+      return request(
+        `${API_PATHS.oauthAuthorizeContext}${qs ? `?${qs}` : ""}`,
+        McpOAuthAuthorizeContextResponseSchema,
+      );
+    },
+    approveOAuthAuthorize: (input) =>
+      post(API_PATHS.oauthAuthorizeApprove, McpOAuthApproveResponseSchema, input),
+    listOAuthGrants: () => request(API_PATHS.oauthGrants, McpOAuthGrantsListResponseSchema),
+    revokeOAuthGrant: async (grantId) => {
+      await request(API_PATHS.revokeOauthGrant(grantId), OkResponseSchema, { method: "DELETE" });
     },
     listProjectE2eRuns: (projectId, limit) => {
       const qs = limit ? `?limit=${limit}` : "";

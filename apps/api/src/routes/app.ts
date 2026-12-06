@@ -9,27 +9,26 @@ import { env, isDockerExecutionPlane } from "../env.js";
 import { HttpError } from "../errors.js";
 import { FakeExecutionPlane } from "../fakes/index.js";
 import { GitHubApiError } from "../integrations/github.js";
+import { resolveAvailableModelsForOrg } from "../integrations/models-resolver.js";
 import {
-  DEFAULT_OPENCODE_BASE_URL,
-  DEFAULT_OPENCODE_GO_BASE_URL,
-  listAvailableOpenCodeModels,
-} from "../integrations/opencode-models.js";
+  createOAuthProtectedRouter,
+  createOAuthPublicHandlers,
+  createOAuthWellKnownRouter,
+  DbMcpOAuthStore,
+  type McpOAuthStore,
+} from "../mcp/oauth.js";
 import { createInboundMcpRouter } from "../mcp/server.js";
 import { DbMcpTokenStore, type McpTokenStore } from "../mcp/tokens.js";
 import type { Deps } from "../pipeline/deps.js";
 import { deleteOrganizationRecord } from "../pipeline/projects-service.js";
 import type { WorkflowService } from "../pipeline/workflow.js";
-import { assertSafeOutboundUrl, type OutboundDnsLookupFn } from "../security/outbound-url.js";
+import type { OutboundDnsLookupFn } from "../security/outbound-url.js";
 import { authRoutes } from "./auth.js";
 import { parseBody, readJson } from "./body.js";
 import { e2eRoutes } from "./e2e.js";
 import { eventRoutes } from "./events.js";
 import { githubAppProtectedRoutes, githubAppPublicRoutes } from "./github-app.js";
-import {
-  createInternalRouter,
-  resolveConfiguredLlmProvider,
-  type DefaultLlmEnvKeys,
-} from "./internal.js";
+import { createInternalRouter, resolveConfiguredLlmProvider } from "./internal.js";
 import { resolveConfiguredMcpServer } from "./mcp-proxy.js";
 import { mcpTokensRoutes } from "./mcp-tokens.js";
 import { orgRoutes } from "./orgs.js";
@@ -47,6 +46,7 @@ export interface GitHubOAuthConfig {
 export interface CreateAppOptions {
   controlPlaneUrl?: string;
   mcpTokenStore?: McpTokenStore;
+  mcpOAuthStore?: McpOAuthStore;
   authMode?: AuthMode;
   allowPlatformLlmFallback?: boolean;
   githubOAuthConfig?: GitHubOAuthConfig;
@@ -54,12 +54,19 @@ export interface CreateAppOptions {
   fetchFn?: typeof fetch;
 }
 
-function isMcpPath(pathname: string): boolean {
+function isMcpOrOAuthPublicPath(pathname: string): boolean {
   return (
     pathname === "/mcp" ||
     pathname.startsWith("/mcp/") ||
     pathname === "/api/mcp" ||
-    pathname.startsWith("/api/mcp/")
+    pathname.startsWith("/api/mcp/") ||
+    pathname.startsWith("/.well-known/") ||
+    pathname === "/api/oauth/register" ||
+    pathname === "/api/oauth/token" ||
+    pathname === "/api/oauth/revoke" ||
+    pathname === "/oauth/register" ||
+    pathname === "/oauth/token" ||
+    pathname === "/oauth/revoke"
   );
 }
 
@@ -131,7 +138,8 @@ export function createApp(workflow: WorkflowService, options: CreateAppOptions =
   }
 
   const controlPlaneUrl = options.controlPlaneUrl ?? env.CONTROL_PLANE_URL;
-  const tokenStore = options.mcpTokenStore ?? new DbMcpTokenStore(deps.dbScope);
+  const oauthStore = options.mcpOAuthStore ?? new DbMcpOAuthStore(deps.dbScope);
+  const tokenStore = options.mcpTokenStore ?? new DbMcpTokenStore(deps.dbScope, oauthStore);
   const authMode: AuthMode = options.authMode ?? env.AUTH_MODE;
   const allowPlatformLlmFallback = options.allowPlatformLlmFallback ?? env.ALLOW_PLATFORM_LLM_FALLBACK;
   const githubOAuthClientId = options.githubOAuthConfig?.clientId ?? env.GITHUB_OAUTH_CLIENT_ID;
@@ -158,7 +166,7 @@ export function createApp(workflow: WorkflowService, options: CreateAppOptions =
   });
 
   app.use("*", async (c, next) => {
-    if (isMcpPath(c.req.path)) {
+    if (isMcpOrOAuthPublicPath(c.req.path)) {
       return mcpCors(c, next);
     }
     const reqOrigin = c.req.header("origin");
@@ -188,7 +196,7 @@ export function createApp(workflow: WorkflowService, options: CreateAppOptions =
   });
   app.notFound((c) => c.json({ error: "Not Found" }, 404));
 
-  const envLlmKeys: DefaultLlmEnvKeys = allowPlatformLlmFallback
+  const envLlmKeys: Record<string, string | undefined> = allowPlatformLlmFallback
     ? {
         OPENCODE_API_KEY: env.OPENCODE_API_KEY,
         ANTHROPIC_API_KEY: env.ANTHROPIC_API_KEY,
@@ -330,47 +338,12 @@ export function createApp(workflow: WorkflowService, options: CreateAppOptions =
     const refreshParam = c.req.query("refresh")?.trim().toLowerCase();
     const refresh = refreshParam === "true" || refreshParam === "1";
 
-    const runtime = projectId ? await deps.registry.forProject(auth.orgId, projectId) : null;
-    const tenantSecrets = runtime
-      ? runtime.secrets
-      : await deps.registry.loadOrgSecrets(auth.orgId).catch(() => ({}));
-    const modelEnvKeys: DefaultLlmEnvKeys = allowPlatformLlmFallback
-      ? { OPENCODE_API_KEY: env.OPENCODE_API_KEY }
-      : {};
-    const goResolved = resolveConfiguredLlmProvider(
-      "opencode-go",
-      runtime?.config ?? null,
-      tenantSecrets,
-      modelEnvKeys,
-    );
-    const zenResolved = resolveConfiguredLlmProvider(
-      "opencode",
-      runtime?.config ?? null,
-      tenantSecrets,
-      modelEnvKeys,
-    );
-
-    const goBaseUrl = goResolved?.baseUrl ?? runtime?.config.agent.providers["opencode-go"]?.baseUrl;
-    const zenBaseUrl = zenResolved?.baseUrl ?? runtime?.config.agent.providers.opencode?.baseUrl;
-
-    if (goBaseUrl && goBaseUrl !== DEFAULT_OPENCODE_GO_BASE_URL) {
-      await assertSafeOutboundUrl(goBaseUrl, options.lookupFn ? { lookupFn: options.lookupFn } : undefined);
-    }
-    if (zenBaseUrl && zenBaseUrl !== DEFAULT_OPENCODE_BASE_URL) {
-      await assertSafeOutboundUrl(zenBaseUrl, options.lookupFn ? { lookupFn: options.lookupFn } : undefined);
-    }
-
-    const result = await listAvailableOpenCodeModels({
-      fakes: env.SDLC_FAKES,
-      goBaseUrl,
-      zenBaseUrl,
-      goApiKey: goResolved?.apiKey,
-      zenApiKey: zenResolved?.apiKey,
-      defaultModels: {
-        developer: env.MODEL_DEVELOPER,
-        fast: env.MODEL_FAST,
-      },
+    const result = await resolveAvailableModelsForOrg({
+      deps,
+      orgId: auth.orgId,
+      projectId,
       refresh,
+      allowPlatformLlmFallback,
       lookupFn: options.lookupFn,
     });
     return c.json(result);
@@ -406,15 +379,28 @@ export function createApp(workflow: WorkflowService, options: CreateAppOptions =
   protectedApi.route(API_PATHS.projects, projectsRoutes(deps, workflow));
   protectedApi.route(API_PATHS.e2eRuns, e2eRoutes(deps, workflow));
   protectedApi.route(API_PATHS.mcpTokens, mcpTokensRoutes(tokenStore));
+  protectedApi.route("/oauth", createOAuthProtectedRouter({ oauthStore, controlPlaneUrl }));
   protectedApi.route(API_PATHS.events, eventRoutes(deps.bus, deps.dbScope));
 
   apiRouter.route("/", protectedApi);
+
+  // Public OAuth 2.1 discovery, dynamic client registration, token & revocation endpoints.
+  app.route("/.well-known", createOAuthWellKnownRouter({ controlPlaneUrl }));
+  const publicOAuthHandlers = createOAuthPublicHandlers({ oauthStore });
+  app.post("/api/oauth/register", publicOAuthHandlers.handleRegister);
+  app.post("/oauth/register", publicOAuthHandlers.handleRegister);
+  app.post("/api/oauth/token", publicOAuthHandlers.handleToken);
+  app.post("/oauth/token", publicOAuthHandlers.handleToken);
+  app.post("/api/oauth/revoke", publicOAuthHandlers.handleRevoke);
+  app.post("/oauth/revoke", publicOAuthHandlers.handleRevoke);
 
   const inboundMcpRouter = createInboundMcpRouter({
     deps,
     workflow,
     tokenStore,
     controlPlaneUrl,
+    allowPlatformLlmFallback,
+    lookupFn: options.lookupFn,
   });
   app.route("/mcp", inboundMcpRouter);
   app.route("/api/mcp", inboundMcpRouter);

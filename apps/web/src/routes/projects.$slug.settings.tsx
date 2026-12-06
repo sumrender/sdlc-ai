@@ -53,6 +53,9 @@ import { cn } from "~/lib/utils";
 import { LAST_PROJECT_STORAGE_KEY } from "./index";
 
 export const Route = createFileRoute("/projects/$slug/settings")({
+  validateSearch: (search: Record<string, unknown>): { action?: string } => ({
+    action: typeof search.action === "string" ? search.action : undefined,
+  }),
   component: ProjectSettingsPage,
 });
 
@@ -65,15 +68,26 @@ const PROVIDER_LABEL: Record<DeployProviderKind, string> = {
 
 function ProjectSettingsPage() {
   const { slug } = Route.useParams();
+  const { action } = Route.useSearch();
   const query = useProjectSettings(slug);
-  const [editing, setEditing] = useState(false);
+  const [editing, setEditing] = useState(action === "edit-secrets");
 
   useEffect(() => {
-    setEditing(false);
+    setEditing(action === "edit-secrets");
     if (typeof window !== "undefined") {
       window.localStorage.setItem(LAST_PROJECT_STORAGE_KEY, slug);
     }
-  }, [slug]);
+  }, [slug, action]);
+
+  useEffect(() => {
+    if (!query.data || typeof window === "undefined") return;
+    const hash = window.location.hash.replace(/^#/, "");
+    if (!hash) return;
+    const el = document.getElementById(hash);
+    if (el) {
+      el.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  }, [query.data, editing]);
 
   return (
     <div className="flex flex-col gap-3 p-4 lg:p-6">
@@ -300,6 +314,7 @@ function SettingsView({
       </Section>
 
       <Section
+        id="github-app"
         title="GitHub connection"
         aside={github.ok ? <Badge variant="success">Connected</Badge> : <Badge variant="destructive">Not connected</Badge>}
       >
@@ -547,6 +562,7 @@ function SettingsView({
       </Section>
 
       <Section
+        id="secrets"
         title="Project Secrets"
         className="lg:col-span-2"
         aside={

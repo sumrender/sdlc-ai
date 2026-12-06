@@ -16,6 +16,7 @@ import {
 import {
   MCP_TOKEN_ROLES,
   type CreateMcpTokenInputRaw,
+  type McpOAuthGrantDto,
   type McpTokenDto,
   type McpTokenRole,
   type OrgMemberRole,
@@ -37,7 +38,12 @@ import { Label } from "~/components/ui/label";
 import { BE_ORIGIN } from "~/lib/api";
 import { useApi } from "~/lib/api-context";
 import { useAuthMe } from "~/lib/auth-query";
-import { mcpTokensQueryKey, scopedMcpTokensQueryKey } from "~/lib/query-keys";
+import {
+  mcpOAuthGrantsQueryKey,
+  mcpTokensQueryKey,
+  scopedMcpOAuthGrantsQueryKey,
+  scopedMcpTokensQueryKey,
+} from "~/lib/query-keys";
 import { useProjectsQuery } from "~/lib/settings-query";
 import { formatDateTime } from "~/lib/task-detail";
 import { cn } from "~/lib/utils";
@@ -93,6 +99,16 @@ function getTokenStatus(token: McpTokenDto): { label: "Active" | "Revoked" | "Ex
   return { label: "Active", variant: "success" };
 }
 
+function getGrantStatus(grant: McpOAuthGrantDto): { label: "Active" | "Revoked" | "Expired"; variant: "success" | "destructive" | "secondary" } {
+  if (grant.revokedAt) {
+    return { label: "Revoked", variant: "destructive" };
+  }
+  if (new Date(grant.refreshTokenExpiresAt).getTime() <= Date.now()) {
+    return { label: "Expired", variant: "secondary" };
+  }
+  return { label: "Active", variant: "success" };
+}
+
 function CopyButton({ value, label = "Copy" }: { value: string; label?: string }) {
   const [copied, setCopied] = useState(false);
 
@@ -113,6 +129,43 @@ function CopyButton({ value, label = "Copy" }: { value: string; label?: string }
 }
 
 function buildClientSnippets(mcpUrl: string, rawToken: string | null) {
+  const oauthClaudeCli = `claude mcp add --transport http sdlc-ai "${mcpUrl}"`;
+  const oauthClaudeJson = JSON.stringify(
+    {
+      mcpServers: {
+        "sdlc-ai": {
+          type: "http",
+          url: mcpUrl,
+        },
+      },
+    },
+    null,
+    2,
+  );
+  const oauthCursorJson = JSON.stringify(
+    {
+      mcpServers: {
+        "sdlc-ai": {
+          url: mcpUrl,
+        },
+      },
+    },
+    null,
+    2,
+  );
+  const oauthOpencodeJson = JSON.stringify(
+    {
+      mcp: {
+        "sdlc-ai": {
+          type: "remote",
+          url: mcpUrl,
+        },
+      },
+    },
+    null,
+    2,
+  );
+
   const tokenValue = rawToken ?? "<YOUR_MCP_TOKEN>";
   const claudeCli = `claude mcp add --transport http sdlc-ai "${mcpUrl}" \\\n  --header "Authorization: Bearer ${tokenValue}"`;
   const claudeJson = JSON.stringify(
@@ -184,7 +237,17 @@ function buildClientSnippets(mcpUrl: string, rawToken: string | null) {
     `  -d '${initializePayload}'`,
   ].join("\n");
 
-  return { claudeCli, claudeJson, cursorJson, opencodeJson, genericCurl };
+  return {
+    oauthClaudeCli,
+    oauthClaudeJson,
+    oauthCursorJson,
+    oauthOpencodeJson,
+    claudeCli,
+    claudeJson,
+    cursorJson,
+    opencodeJson,
+    genericCurl,
+  };
 }
 
 function McpAccessPage() {
@@ -200,6 +263,11 @@ function McpAccessPage() {
     queryFn: () => client.listMcpTokens(),
   });
 
+  const grantsQuery = useQuery({
+    queryKey: scopedMcpOAuthGrantsQueryKey(activeOrg?.id),
+    queryFn: () => client.listOAuthGrants(),
+  });
+
   const [mcpUrl, setMcpUrl] = useState<string>(computeDefaultMcpUrl);
   useEffect(() => {
     if (BE_ORIGIN.startsWith("/") && typeof window !== "undefined") {
@@ -209,8 +277,15 @@ function McpAccessPage() {
 
   const [createdToken, setCreatedToken] = useState<{ token: McpTokenDto; rawToken: string } | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
+  const [authSnippetMode, setAuthSnippetMode] = useState<"oauth" | "bearer">("oauth");
   const [activeTab, setActiveTab] = useState<ClientSnippetTab>("claude-code");
   const [actionError, setActionError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (createdToken) {
+      setAuthSnippetMode("bearer");
+    }
+  }, [createdToken]);
 
   const revokeMutation = useMutation({
     mutationFn: (tokenId: string) => client.revokeMcpToken(tokenId),
@@ -230,8 +305,18 @@ function McpAccessPage() {
     onError: (err) => setActionError(err instanceof Error ? err.message : String(err)),
   });
 
+  const revokeGrantMutation = useMutation({
+    mutationFn: (grantId: string) => client.revokeOAuthGrant(grantId),
+    onSuccess: () => {
+      setActionError(null);
+      void queryClient.invalidateQueries({ queryKey: mcpOAuthGrantsQueryKey });
+    },
+    onError: (err) => setActionError(err instanceof Error ? err.message : String(err)),
+  });
+
   const projectById = new Map<string, ProjectSummary>(projects.map((p) => [p.id, p]));
   const tokens = tokensQuery.data?.tokens ?? [];
+  const grants = grantsQuery.data?.grants ?? [];
   const snippets = buildClientSnippets(mcpUrl, createdToken?.rawToken ?? null);
 
   return (
@@ -308,7 +393,7 @@ function McpAccessPage() {
         title="Streamable HTTP Endpoint"
         aside={
           <Badge variant="outline" className="font-mono text-[10px]">
-            Stateless · Bearer Auth
+            OAuth 2.1 + PKCE · Bearer Auth
           </Badge>
         }
       >
@@ -319,39 +404,67 @@ function McpAccessPage() {
           <CopyButton value={mcpUrl} label="Copy URL" />
         </div>
         <p className="mt-2.5 text-xs text-muted-foreground">
-          Also aliased at <code className="rounded bg-secondary px-1 py-0.5 font-mono">/api/mcp</code>. Send{" "}
-          <code className="rounded bg-secondary px-1 py-0.5 font-mono">Authorization: Bearer sdlc_mcp_...</code> with{" "}
-          <code className="rounded bg-secondary px-1 py-0.5 font-mono">Accept: application/json, text/event-stream</code>.
-          Secrets and human-review approvals are never exposed over MCP.
+          Supports <strong>1-click OAuth 2.1 + PKCE</strong> sign-in (with automatic discovery at{" "}
+          <code className="rounded bg-secondary px-1 py-0.5 font-mono">/.well-known/oauth-protected-resource</code>) as
+          well as static <code className="rounded bg-secondary px-1 py-0.5 font-mono">sdlc_mcp_...</code> Bearer tokens
+          for CI. Encrypted secrets and human-review approvals/merges remain strictly browser-only.
         </p>
       </Section>
 
       <Section
         title="Client Setup Snippets"
         aside={
-          <div className="flex flex-wrap items-center gap-1">
-            {(
-              [
-                ["claude-code", "Claude Code"],
-                ["cursor", "Cursor"],
-                ["opencode", "OpenCode"],
-                ["generic", "Generic HTTP"],
-              ] as const
-            ).map(([id, label]) => (
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex items-center rounded-md border border-border bg-secondary/40 p-0.5 text-[11px]">
               <button
-                key={id}
                 type="button"
-                onClick={() => setActiveTab(id)}
+                onClick={() => setAuthSnippetMode("oauth")}
                 className={cn(
-                  "rounded-md px-2.5 py-1 text-xs font-medium transition-colors",
-                  activeTab === id
-                    ? "bg-secondary text-foreground"
-                    : "text-muted-foreground hover:bg-secondary/50 hover:text-foreground",
+                  "rounded px-2 py-0.5 font-medium transition-colors",
+                  authSnippetMode === "oauth"
+                    ? "bg-background text-foreground shadow-sm"
+                    : "text-muted-foreground hover:text-foreground",
                 )}
               >
-                {label}
+                OAuth (Recommended)
               </button>
-            ))}
+              <button
+                type="button"
+                onClick={() => setAuthSnippetMode("bearer")}
+                className={cn(
+                  "rounded px-2 py-0.5 font-medium transition-colors",
+                  authSnippetMode === "bearer"
+                    ? "bg-background text-foreground shadow-sm"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                Static Token
+              </button>
+            </div>
+            <div className="flex flex-wrap items-center gap-1">
+              {(
+                [
+                  ["claude-code", "Claude Code"],
+                  ["cursor", "Cursor"],
+                  ["opencode", "OpenCode"],
+                  ["generic", "Generic HTTP"],
+                ] as const
+              ).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setActiveTab(id)}
+                  className={cn(
+                    "rounded-md px-2.5 py-1 text-xs font-medium transition-colors",
+                    activeTab === id
+                      ? "bg-secondary text-foreground"
+                      : "text-muted-foreground hover:bg-secondary/50 hover:text-foreground",
+                  )}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
           </div>
         }
       >
@@ -361,12 +474,12 @@ function McpAccessPage() {
               <div className="mb-1.5 flex items-center justify-between gap-2">
                 <p className="flex items-center gap-1.5 text-xs font-medium text-foreground">
                   <Terminal className="h-3.5 w-3.5 text-muted-foreground" aria-hidden />
-                  CLI command
+                  {authSnippetMode === "oauth" ? "CLI command (opens browser to sign in)" : "CLI command"}
                 </p>
-                <CopyButton value={snippets.claudeCli} />
+                <CopyButton value={authSnippetMode === "oauth" ? snippets.oauthClaudeCli : snippets.claudeCli} />
               </div>
               <pre className="min-w-0 max-w-full overflow-x-auto rounded-md border border-border bg-secondary/40 p-3 font-mono text-xs leading-relaxed">
-                {snippets.claudeCli}
+                {authSnippetMode === "oauth" ? snippets.oauthClaudeCli : snippets.claudeCli}
               </pre>
             </div>
             <div className="min-w-0 max-w-full">
@@ -374,10 +487,10 @@ function McpAccessPage() {
                 <p className="text-xs font-medium text-foreground">
                   Or add to <code className="font-mono">.mcp.json</code>
                 </p>
-                <CopyButton value={snippets.claudeJson} />
+                <CopyButton value={authSnippetMode === "oauth" ? snippets.oauthClaudeJson : snippets.claudeJson} />
               </div>
               <pre className="min-w-0 max-w-full overflow-x-auto rounded-md border border-border bg-secondary/40 p-3 font-mono text-xs leading-relaxed">
-                {snippets.claudeJson}
+                {authSnippetMode === "oauth" ? snippets.oauthClaudeJson : snippets.claudeJson}
               </pre>
             </div>
           </div>
@@ -390,10 +503,10 @@ function McpAccessPage() {
                 Add to <code className="font-mono">.cursor/mcp.json</code> or{" "}
                 <code className="font-mono">~/.cursor/mcp.json</code>
               </p>
-              <CopyButton value={snippets.cursorJson} />
+              <CopyButton value={authSnippetMode === "oauth" ? snippets.oauthCursorJson : snippets.cursorJson} />
             </div>
             <pre className="min-w-0 max-w-full overflow-x-auto rounded-md border border-border bg-secondary/40 p-3 font-mono text-xs leading-relaxed">
-              {snippets.cursorJson}
+              {authSnippetMode === "oauth" ? snippets.oauthCursorJson : snippets.cursorJson}
             </pre>
           </div>
         )}
@@ -404,10 +517,10 @@ function McpAccessPage() {
               <p className="text-xs font-medium text-foreground">
                 Add to <code className="font-mono">opencode.json</code>
               </p>
-              <CopyButton value={snippets.opencodeJson} />
+              <CopyButton value={authSnippetMode === "oauth" ? snippets.oauthOpencodeJson : snippets.opencodeJson} />
             </div>
             <pre className="min-w-0 max-w-full overflow-x-auto rounded-md border border-border bg-secondary/40 p-3 font-mono text-xs leading-relaxed">
-              {snippets.opencodeJson}
+              {authSnippetMode === "oauth" ? snippets.oauthOpencodeJson : snippets.opencodeJson}
             </pre>
           </div>
         )}
@@ -425,8 +538,93 @@ function McpAccessPage() {
         )}
       </Section>
 
+      <Section title={`Connected OAuth Clients (${grants.length})`} flush>
+        {grantsQuery.isLoading ? (
+          <p className="p-4 text-xs text-muted-foreground">Loading connected OAuth clients...</p>
+        ) : grantsQuery.error ? (
+          <p className="p-4 text-xs text-red-600">
+            Failed to load OAuth clients:{" "}
+            {grantsQuery.error instanceof Error ? grantsQuery.error.message : String(grantsQuery.error)}
+          </p>
+        ) : grants.length === 0 ? (
+          <p className="p-4 text-xs text-muted-foreground">
+            No OAuth clients authorized yet. Add the MCP URL above in Claude Code, Cursor, or OpenCode and sign in
+            when prompted.
+          </p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full border-collapse text-left text-xs">
+              <thead>
+                <tr className="border-b border-border bg-secondary/30 text-[11px] font-medium text-muted-foreground">
+                  <th className="px-4 py-2.5">Client</th>
+                  <th className="px-4 py-2.5">Role</th>
+                  <th className="px-4 py-2.5">Scope</th>
+                  <th className="px-4 py-2.5">Refresh Expires</th>
+                  <th className="px-4 py-2.5">Last Used</th>
+                  <th className="px-4 py-2.5">Status</th>
+                  <th className="px-4 py-2.5 text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border">
+                {grants.map((g) => {
+                  const status = getGrantStatus(g);
+                  const isActive = status.label === "Active";
+                  return (
+                    <tr key={g.id} className="hover:bg-secondary/20">
+                      <td className="px-4 py-2.5">
+                        <div className="font-medium text-foreground">{g.clientName}</div>
+                        <div className="font-mono text-[10px] text-muted-foreground">{g.clientId}</div>
+                      </td>
+                      <td className="px-4 py-2.5">
+                        <Badge variant={ROLE_BADGE_VARIANT[g.role]}>{g.role}</Badge>
+                      </td>
+                      <td className="px-4 py-2.5">
+                        {g.projectIds === null ? (
+                          <span className="text-muted-foreground">All projects</span>
+                        ) : (
+                          <div className="flex flex-wrap gap-1">
+                            {g.projectIds.map((pid) => {
+                              const proj = projectById.get(pid);
+                              return (
+                                <Badge key={pid} variant="outline" className="font-mono text-[10px]">
+                                  {proj ? proj.slug : pid.slice(0, 8)}
+                                </Badge>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </td>
+                      <td className="px-4 py-2.5 text-muted-foreground">{formatDateTime(g.refreshTokenExpiresAt)}</td>
+                      <td className="px-4 py-2.5 text-muted-foreground">
+                        {g.lastUsedAt ? formatDateTime(g.lastUsedAt) : "Never"}
+                      </td>
+                      <td className="px-4 py-2.5">
+                        <Badge variant={status.variant}>{status.label}</Badge>
+                      </td>
+                      <td className="px-4 py-2.5 text-right">
+                        {isActive && (
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            disabled={revokeGrantMutation.isPending}
+                            onClick={() => revokeGrantMutation.mutate(g.id)}
+                          >
+                            <Ban className="h-3.5 w-3.5" aria-hidden /> Revoke
+                          </Button>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Section>
+
       <Section
-        title={`API Tokens (${tokens.length})`}
+        title={`Static API Tokens (${tokens.length})`}
         aside={
           <Button size="sm" variant="outline" onClick={() => setCreateOpen(true)}>
             <Plus className="h-3.5 w-3.5" aria-hidden /> Create Token

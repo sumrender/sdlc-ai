@@ -196,6 +196,7 @@ function TaskDetailView({ task, live }: { task: TaskDetail; live: ReturnType<typ
       )}
 
       <Section
+        id="decision"
         title="Decision"
         aside={
           pendingApproval ? (
@@ -233,6 +234,7 @@ function TaskDetailView({ task, live }: { task: TaskDetail; live: ReturnType<typ
             <AgentActivity task={task} activity={live.activity} onOpenLog={openRunLog} />
           </Section>
           <Section
+            id="reviews"
             title="Reviews"
             aside={
               <span className="text-xs text-muted-foreground" data-testid="review-summary-counts">

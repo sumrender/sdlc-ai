@@ -17,12 +17,16 @@ import { createSession, sessionCookieName } from "../auth/session.js";
 import { defaultTenantVault } from "../crypto/vault.js";
 import { closeDb, db, runMigrations } from "../db/index.js";
 import {
+  agentRuns,
+  approvals,
+  artifacts,
   mcpTokens,
   orgMembers,
   organizations,
   projectSecrets,
   projects,
   questions,
+  reviews,
   tasks,
   users,
 } from "../db/schema.js";
@@ -868,5 +872,206 @@ describe("Hosted Inbound MCP Server (/mcp) and Token Management", () => {
       await callTool(writer.rawToken, "stop_preview", { taskId: task.id }),
     );
     assert.equal(stopped.preview.status, "STOPPED");
+  });
+
+  it("supports Bucket 2 project/task/review tools and returns browser deep-links", async () => {
+    const { tokenStore, callTool } = setupHarness();
+    const { orgId } = await seedOrgAndUser("bucket2");
+    const { project, config } = await seedProject(orgId, "bucket2");
+
+    const admin = await tokenStore.createToken(orgId, {
+      name: "bucket2-admin",
+      role: "admin",
+    });
+
+    // Reject secrets in update_project
+    const updateWithSecrets = await callTool(admin.rawToken, "update_project", {
+      projectId: project.slug,
+      name: "Should fail",
+      secrets: { API_KEY: "nope" },
+    });
+    assert.equal(updateWithSecrets.isError, true);
+
+    // update_project with missing secret reference returns secretsUrl + missingSecrets
+    const updatedConfig = {
+      ...config,
+      runtime: {
+        ...config.runtime,
+        env: { CUSTOM_KEY: "${{ secrets.CUSTOM_KEY }}" },
+      },
+    };
+    const updatedProj = parseToolJson<{
+      project: { name: string };
+      missingSecrets: string[];
+      links: { secretsUrl: string; githubAppUrl: string };
+    }>(
+      await callTool(admin.rawToken, "update_project", {
+        projectId: project.slug,
+        name: "Renamed Project",
+        config: updatedConfig,
+      }),
+    );
+    assert.equal(updatedProj.project.name, "Renamed Project");
+    assert.deepEqual(updatedProj.missingSecrets, ["CUSTOM_KEY"]);
+    assert.equal(
+      updatedProj.links.secretsUrl,
+      `${controlPlaneUrl}/projects/${project.slug}/settings?action=edit-secrets#secrets`,
+    );
+    assert.equal(updatedProj.links.githubAppUrl, `${controlPlaneUrl}/projects/${project.slug}/settings#github-app`);
+
+    // update_project_settings
+    const settingsUpdated = parseToolJson<{ project: { maxConcurrentTasks: number } }>(
+      await callTool(admin.rawToken, "update_project_settings", {
+        projectId: project.id,
+        maxConcurrentTasks: 5,
+      }),
+    );
+    assert.equal(settingsUpdated.project.maxConcurrentTasks, 5);
+
+    // archive & restore
+    const archived = parseToolJson<{ project: { archivedAt: string | null } }>(
+      await callTool(admin.rawToken, "archive_project", { projectId: project.slug }),
+    );
+    assert.ok(archived.project.archivedAt);
+
+    const restored = parseToolJson<{ project: { archivedAt: string | null } }>(
+      await callTool(admin.rawToken, "restore_project", { projectId: project.slug }),
+    );
+    assert.equal(restored.project.archivedAt, null);
+
+    // list_models & get_action_links
+    const models = parseToolJson<{ models: unknown[] }>(
+      await callTool(admin.rawToken, "list_models", { projectId: project.id }),
+    );
+    assert.ok(Array.isArray(models.models));
+
+    const seededTask = await dbScope.forOrg(orgId).transaction(async (tx) => {
+      const [t] = await tx
+        .insert(tasks)
+        .values({
+          orgId,
+          projectId: project.id,
+          title: "Reviewable task",
+          stageId: "human-review",
+          stageKind: "HUMAN_REVIEW",
+          status: "WAITING",
+          branchName: "task/99-reviewable",
+          configHash: project.configHash,
+          configSnapshot: config,
+        })
+        .returning();
+      const [ap] = await tx
+        .insert(approvals)
+        .values({
+          orgId,
+          taskId: t!.id,
+          stageId: "human-review",
+          status: "PENDING",
+        })
+        .returning();
+      const [run] = await tx
+        .insert(agentRuns)
+        .values({
+          orgId,
+          taskId: t!.id,
+          stageId: "review",
+          stageVisit: 1,
+          agent: "REVIEWER",
+          reviewerId: "quality",
+          model: "opencode/deepseek-v4.1-flash-free",
+          status: "COMPLETED",
+        })
+        .returning();
+      const [rev] = await tx
+        .insert(reviews)
+        .values({
+          orgId,
+          taskId: t!.id,
+          stageId: "review",
+          stageVisit: 1,
+          agentRunId: run!.id,
+          reviewerId: "quality",
+          verdict: "PASS",
+          findings: [],
+        })
+        .returning();
+      await tx.insert(artifacts).values({
+        orgId,
+        taskId: t!.id,
+        projectId: project.id,
+        stageId: "dev",
+        type: "PLAN",
+        name: "summary.md",
+        storageKey: `orgs/${orgId}/tasks/${t!.id}/summary.md`,
+        contentType: "text/markdown",
+        sizeBytes: 12,
+      });
+      return { task: t!, approval: ap!, review: rev! };
+    });
+
+    // get_task_status includes decisionUrl + pendingApproval in HUMAN_REVIEW
+    const statusRes = parseToolJson<{
+      pendingApproval: { id: string; decisionUrl: string } | null;
+      links: { decisionUrl: string };
+      nextActionHint: string;
+    }>(await callTool(admin.rawToken, "get_task_status", { taskId: seededTask.task.id }));
+    assert.equal(statusRes.pendingApproval?.id, seededTask.approval.id);
+    assert.equal(statusRes.links.decisionUrl, `${controlPlaneUrl}/tasks/${seededTask.task.id}#decision`);
+    assert.match(statusRes.nextActionHint, /#decision/);
+
+    // list_task_artifacts & get_action_links
+    const artRes = parseToolJson<{ artifacts: Array<{ name: string; contentUrl: string }> }>(
+      await callTool(admin.rawToken, "list_task_artifacts", { taskId: seededTask.task.id }),
+    );
+    assert.equal(artRes.artifacts.length, 1);
+    assert.equal(artRes.artifacts[0]?.name, "summary.md");
+
+    const linksRes = parseToolJson<{
+      orgSecretsUrl: string;
+      project: { secretsUrl: string } | null;
+      task: { decisionUrl: string } | null;
+    }>(await callTool(admin.rawToken, "get_action_links", { projectId: project.slug, taskId: seededTask.task.id }));
+    assert.equal(linksRes.orgSecretsUrl, `${controlPlaneUrl}/settings/org#secrets`);
+    assert.equal(linksRes.project?.secretsUrl, updatedProj.links.secretsUrl);
+    assert.equal(linksRes.task?.decisionUrl, statusRes.links.decisionUrl);
+
+    // decide_review & update_review
+    const decideRes = parseToolJson<{ task: { id: string } }>(
+      await callTool(admin.rawToken, "decide_review", {
+        taskId: seededTask.task.id,
+        reviewId: seededTask.review.id,
+        decision: "ACCEPTED",
+        comment: "Looks solid",
+      }),
+    );
+    assert.equal(decideRes.task.id, seededTask.task.id);
+
+    const editRevRes = await callTool(admin.rawToken, "update_review", {
+      taskId: seededTask.task.id,
+      reviewId: seededTask.review.id,
+      verdict: "REJECT",
+    });
+    assert.equal(editRevRes.isError, undefined);
+
+    // delete_task
+    const delTaskRes = parseToolJson<{ id: string }>(
+      await callTool(admin.rawToken, "delete_task", { taskId: seededTask.task.id, confirm: true }),
+    );
+    assert.equal(delTaskRes.id, seededTask.task.id);
+
+    // delete_project requires matching confirmSlug
+    const badDelProj = await callTool(admin.rawToken, "delete_project", {
+      projectId: project.id,
+      confirmSlug: "wrong-slug",
+    });
+    assert.equal(badDelProj.isError, true);
+
+    const delProj = parseToolJson<{ id: string }>(
+      await callTool(admin.rawToken, "delete_project", {
+        projectId: project.id,
+        confirmSlug: project.slug,
+      }),
+    );
+    assert.equal(delProj.id, project.id);
   });
 });

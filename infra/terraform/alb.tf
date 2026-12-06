@@ -230,6 +230,32 @@ resource "aws_lb_listener_rule" "api" {
   }
 }
 
+resource "aws_lb_listener_rule" "api_well_known" {
+  listener_arn = local.https_enabled ? aws_lb_listener.https[0].arn : aws_lb_listener.http.arn
+  priority     = 21
+
+  action {
+    type             = "forward"
+    target_group_arn = aws_lb_target_group.api.arn
+  }
+
+  condition {
+    path_pattern {
+      values = ["/.well-known/*"]
+    }
+  }
+
+  dynamic "condition" {
+    for_each = local.preview_enabled ? [1] : []
+
+    content {
+      host_header {
+        values = [var.domain_name]
+      }
+    }
+  }
+}
+
 resource "aws_lb_listener_rule" "web_https" {
   count = local.preview_enabled ? 1 : 0
 

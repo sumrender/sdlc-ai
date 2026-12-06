@@ -110,6 +110,8 @@ function RootComponent() {
   const navigate = useNavigate();
   const isPublicAuthRoute =
     pathname === "/login" || pathname === "/login/" || pathname.startsWith("/invite/");
+  const isStandaloneAuthedRoute =
+    pathname === "/oauth/authorize" || pathname === "/oauth/authorize/";
 
   const authMe = useAuthMe();
   const isUnauthorized =
@@ -177,6 +179,16 @@ function RootComponent() {
               Sign out
             </Button>
           </div>
+        </div>
+      </RootDocument>
+    );
+  }
+
+  if (isStandaloneAuthedRoute) {
+    return (
+      <RootDocument>
+        <div className="min-h-screen bg-background text-foreground">
+          <Outlet />
         </div>
       </RootDocument>
     );

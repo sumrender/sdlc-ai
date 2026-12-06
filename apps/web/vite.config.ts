@@ -18,6 +18,10 @@ export default defineConfig({
         target: apiTarget,
         changeOrigin: false,
       },
+      "/.well-known": {
+        target: apiTarget,
+        changeOrigin: false,
+      },
     },
   },
   plugins: [tsConfigPaths(), tanstackStart(), viteReact()],

@@ -408,6 +408,7 @@ function OrgSecretsSection({ orgId, isAdmin }: { orgId: string; isAdmin: boolean
 
   return (
     <Section
+      id="secrets"
       title="Organization Secrets Vault"
       aside={
         <span className="flex items-center gap-1 text-xs text-muted-foreground">

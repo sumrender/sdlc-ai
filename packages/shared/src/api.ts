@@ -543,6 +543,13 @@ export const API_PATHS = {
   mcpTokens: "/mcp-tokens",
   mcpToken: (tokenId: string) => `/mcp-tokens/${encodeURIComponent(tokenId)}`,
   revokeMcpToken: (tokenId: string) => `/mcp-tokens/${encodeURIComponent(tokenId)}/revoke`,
+  oauthRegister: "/oauth/register",
+  oauthToken: "/oauth/token",
+  oauthRevoke: "/oauth/revoke",
+  oauthAuthorizeContext: "/oauth/authorize/context",
+  oauthAuthorizeApprove: "/oauth/authorize/approve",
+  oauthGrants: "/oauth/grants",
+  revokeOauthGrant: (grantId: string) => `/oauth/grants/${encodeURIComponent(grantId)}`,
   events: "/events",
 } as const;
 
@@ -633,3 +640,54 @@ export const McpTokensListResponseSchema = z.object({
   mcpEndpointPath: z.string(),
 });
 export type McpTokensListResponse = z.infer<typeof McpTokensListResponseSchema>;
+
+export const McpOAuthGrantDtoSchema = z.object({
+  id: z.string(),
+  orgId: z.string(),
+  userId: z.string(),
+  clientId: z.string(),
+  clientName: z.string(),
+  role: McpTokenRoleSchema,
+  projectIds: z.array(z.string()).nullable(),
+  accessTokenExpiresAt: z.string(),
+  refreshTokenExpiresAt: z.string(),
+  lastUsedAt: z.string().nullable(),
+  revokedAt: z.string().nullable(),
+  createdAt: z.string(),
+});
+export type McpOAuthGrantDto = z.infer<typeof McpOAuthGrantDtoSchema>;
+
+export const McpOAuthGrantsListResponseSchema = z.object({
+  grants: z.array(McpOAuthGrantDtoSchema),
+});
+export type McpOAuthGrantsListResponse = z.infer<typeof McpOAuthGrantsListResponseSchema>;
+
+export const McpOAuthAuthorizeContextResponseSchema = z.object({
+  clientId: z.string(),
+  clientName: z.string(),
+  redirectUri: z.string(),
+  state: z.string().nullable(),
+  scope: z.string().nullable(),
+  resource: z.string().nullable(),
+  requestedRole: McpTokenRoleSchema,
+});
+export type McpOAuthAuthorizeContextResponse = z.infer<typeof McpOAuthAuthorizeContextResponseSchema>;
+
+export const McpOAuthApproveInputSchema = z.object({
+  clientId: z.string().trim().min(1),
+  redirectUri: z.string().trim().min(1),
+  codeChallenge: z.string().trim().min(1),
+  codeChallengeMethod: z.literal("S256"),
+  state: z.string().optional(),
+  resource: z.string().optional(),
+  orgId: z.string().uuid(),
+  role: McpTokenRoleSchema,
+  projectIds: z.array(z.string().uuid()).min(1).nullable().optional(),
+});
+export type McpOAuthApproveInput = z.output<typeof McpOAuthApproveInputSchema>;
+export type McpOAuthApproveInputRaw = z.input<typeof McpOAuthApproveInputSchema>;
+
+export const McpOAuthApproveResponseSchema = z.object({
+  redirectUrl: z.string(),
+});
+export type McpOAuthApproveResponse = z.infer<typeof McpOAuthApproveResponseSchema>;

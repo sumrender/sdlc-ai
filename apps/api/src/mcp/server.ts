@@ -1,33 +1,69 @@
-import { eq } from "drizzle-orm";
+import { and, asc, eq } from "drizzle-orm";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { Hono } from "hono";
 import { ZodError, z } from "zod";
 import {
+  AnswerQuestionSchema,
   CreateTaskSchema,
+  DecideReviewSchema,
+  DeleteTaskSchema,
   ExtendPreviewSchema,
+  FindingSchema,
+  HumanReviewDecisionSchema,
   MAX_PREVIEW_TTL_MINUTES,
   MIN_PREVIEW_TTL_MINUTES,
   MaxConcurrentTasksSchema,
+  PauseTaskSchema,
   ProjectConfigV3Schema,
+  ProjectModelsUpdateSchema,
   ProjectSlugSchema,
   RepositorySchema,
+  ResumeTaskSchema,
+  SendReviewBackSchema,
   SlugSchema,
   StartE2eRunSchema,
   TaskStageKindSchema,
+  UpdateProjectSettingsSchema,
+  VerdictSchema,
   VerifyCaptureModeSchema,
+  extractSecretRefs,
   redactSecrets,
   type E2eRunDetailDto,
   type ProjectConfigV3,
   type ProjectConfigV3Input,
   type TaskDetail,
 } from "@sdlc-ai/shared";
-import { organizations } from "../db/schema.js";
+import { artifacts, organizations } from "../db/schema.js";
+import { env } from "../env.js";
 import { HttpError } from "../errors.js";
+import { resolveAvailableModelsForOrg } from "../integrations/models-resolver.js";
 import type { Deps } from "../pipeline/deps.js";
-import { createProjectRecord } from "../pipeline/projects-service.js";
-import { listProjectSecretsMeta, listProjects, requireProject, requireTask } from "../pipeline/tasks.js";
+import {
+  archiveProjectRecord,
+  createProjectRecord,
+  deleteProjectRecord,
+  restoreProjectRecord,
+  updateProjectRecord,
+  updateProjectSettingsRecord,
+} from "../pipeline/projects-service.js";
+import {
+  listOrgSecretsMeta,
+  listProjectSecretsMeta,
+  listProjects,
+  requireProject,
+  requireTask,
+  toArtifactDto,
+} from "../pipeline/tasks.js";
 import type { WorkflowService } from "../pipeline/workflow.js";
+import type { OutboundDnsLookupFn } from "../security/outbound-url.js";
+import {
+  buildOrgLinks,
+  buildProjectLinks,
+  buildTaskLinks,
+  normalizeBaseUrl,
+  type TaskLinks,
+} from "./links.js";
 import {
   assertMcpRole,
   assertProjectAccess,
@@ -42,6 +78,8 @@ export interface InboundMcpOptions {
   workflow: WorkflowService;
   tokenStore: McpTokenStore;
   controlPlaneUrl: string;
+  allowPlatformLlmFallback?: boolean;
+  lookupFn?: OutboundDnsLookupFn;
 }
 
 export const STARTER_PROJECT_CONFIG_V3: ProjectConfigV3Input = {
@@ -93,16 +131,33 @@ const PROJECT_CONFIG_GUIDE = {
   starterExample: STARTER_PROJECT_CONFIG_V3,
 };
 
-function normalizeBaseUrl(url: string): string {
-  return url.replace(/\/+$/, "");
-}
-
 function projectSettingsUrl(controlPlaneUrl: string, slug: string): string {
-  return `${normalizeBaseUrl(controlPlaneUrl)}/projects/${encodeURIComponent(slug)}/settings`;
+  return buildProjectLinks(controlPlaneUrl, slug).settingsUrl;
 }
 
 function taskUiUrl(controlPlaneUrl: string, taskId: string): string {
-  return `${normalizeBaseUrl(controlPlaneUrl)}/tasks/${encodeURIComponent(taskId)}`;
+  return buildTaskLinks(controlPlaneUrl, taskId).taskUrl;
+}
+
+async function computeMissingSecrets(
+  deps: Deps,
+  orgId: string,
+  projectId: string,
+  config: ProjectConfigV3,
+): Promise<{ secretsMeta: Awaited<ReturnType<typeof listProjectSecretsMeta>>; missingSecrets: string[] }> {
+  const [secretsMeta, orgSecretsMeta] = await Promise.all([
+    deps.dbScope.forOrg(orgId).query((tx) => listProjectSecretsMeta(orgId, projectId, tx)),
+    deps.dbScope.forOrg(orgId).query((tx) => listOrgSecretsMeta(orgId, tx)),
+  ]);
+  const configured = new Set([
+    ...secretsMeta.map((s) => s.name),
+    ...orgSecretsMeta.map((s) => s.name),
+  ]);
+  const referenced = extractSecretRefs(config);
+  return {
+    secretsMeta,
+    missingSecrets: referenced.filter((name) => !configured.has(name)),
+  };
 }
 
 function formatToolError(err: unknown): string {
@@ -138,16 +193,20 @@ async function runMcpTool(fn: () => Promise<unknown>): Promise<ToolTextResult> {
   }
 }
 
-function buildNextActionHint(detail: TaskDetail, taskUrl: string): string {
+function buildNextActionHint(detail: TaskDetail, links: TaskLinks): string {
   const pendingQuestion = detail.questions.find((q) => q.status === "PENDING");
   if (pendingQuestion) {
-    return `Task is WAITING on a Planner clarifying question. Call steer_task with taskId="${detail.id}" and your answer.`;
+    return `Task is WAITING on a Planner clarifying question. Call answer_task_question or steer_task with taskId="${detail.id}".`;
+  }
+  const pendingApproval = detail.approvals.find((a) => a.status === "PENDING");
+  if (pendingApproval) {
+    return `Task is awaiting human approval (${detail.stageKind}, stage "${pendingApproval.stageId}") at ${links.decisionUrl} (approvals and PR merges must be confirmed in the browser).`;
   }
   if (detail.status === "FAILED") {
     return `Task FAILED${detail.error ? `: ${detail.error}` : ""}. Call retry_task to re-run the failed stage.`;
   }
   if (detail.stageKind === "HUMAN_REVIEW" && detail.status === "WAITING") {
-    return `Task is awaiting human approval at ${taskUrl} (approvals cannot be submitted over MCP).`;
+    return `Task is awaiting human approval at ${links.decisionUrl} (approvals and PR merges must be confirmed in the browser).`;
   }
   if (detail.status === "RUNNING") {
     return `Task is actively RUNNING in stage "${detail.stageId}" (${detail.stageKind}). Poll get_task_status or call steer_task to redirect the active run.`;
@@ -259,11 +318,21 @@ function createConfiguredMcpServer(auth: AuthenticatedMcpToken, opts: InboundMcp
         assertMcpRole(auth, "read");
         const runtime = await deps.registry.forProject(auth.orgId, projectId);
         assertProjectAccess(auth, runtime.project.id);
-        const [secretsMeta, activeTasks, mainPreview] = await Promise.all([
-          deps.dbScope.forOrg(auth.orgId).query((tx) => listProjectSecretsMeta(auth.orgId, runtime.project.id, tx)),
+        const [{ secretsMeta, missingSecrets }, activeTasks, mainPreview] = await Promise.all([
+          computeMissingSecrets(deps, auth.orgId, runtime.project.id, runtime.config),
           workflow.activeTasks(auth.orgId, runtime.project.id),
           workflow.preview.getProjectMainPreview(auth.orgId, runtime.project.id),
         ]);
+        const links = buildProjectLinks(controlPlaneUrl, runtime.project.slug);
+        const setupHints: string[] = [];
+        if (!runtime.project.githubInstallationId) {
+          setupHints.push(`Attach a GitHub App installation at ${links.githubAppUrl}.`);
+        }
+        if (missingSecrets.length > 0) {
+          setupHints.push(
+            `Configure missing secret(s) (${missingSecrets.join(", ")}) at ${links.secretsUrl}.`,
+          );
+        }
         return {
           project: {
             id: runtime.project.id,
@@ -273,12 +342,14 @@ function createConfiguredMcpServer(auth: AuthenticatedMcpToken, opts: InboundMcp
             owner: runtime.project.owner,
             repo: runtime.project.repo,
             defaultBranch: runtime.project.defaultBranch,
+            githubInstallationId: runtime.project.githubInstallationId,
             configHash: runtime.project.configHash,
             maxConcurrentTasks: runtime.project.maxConcurrentTasks,
             archivedAt: runtime.project.archivedAt ? runtime.project.archivedAt.toISOString() : null,
             config: runtime.config,
           },
           secrets: secretsMeta,
+          missingSecrets,
           activeTasks: activeTasks.map((t) => ({
             id: t.id,
             title: t.title,
@@ -287,7 +358,9 @@ function createConfiguredMcpServer(auth: AuthenticatedMcpToken, opts: InboundMcp
             status: t.status,
           })),
           mainPreview,
-          settingsUrl: projectSettingsUrl(controlPlaneUrl, runtime.project.slug),
+          settingsUrl: links.settingsUrl,
+          links,
+          nextActionHint: setupHints.length > 0 ? setupHints.join(" ") : null,
         };
       }),
   );
@@ -363,7 +436,8 @@ function createConfiguredMcpServer(auth: AuthenticatedMcpToken, opts: InboundMcp
           config: parsedConfig,
           maxConcurrentTasks: maxConcurrentTasks ?? 3,
         });
-        const settingsUrl = projectSettingsUrl(controlPlaneUrl, created.slug);
+        const links = buildProjectLinks(controlPlaneUrl, created.slug);
+        const { missingSecrets } = await computeMissingSecrets(deps, auth.orgId, created.id, parsedConfig);
         return {
           project: {
             id: created.id,
@@ -375,9 +449,192 @@ function createConfiguredMcpServer(auth: AuthenticatedMcpToken, opts: InboundMcp
             configHash: created.configHash,
             maxConcurrentTasks: created.maxConcurrentTasks,
           },
-          settingsUrl,
-          nextStep: `Open ${settingsUrl} in the SDLC-AI UI to connect a GitHub App installation (and configure any LLM/MCP secrets) before starting tasks.`,
+          missingSecrets,
+          settingsUrl: links.settingsUrl,
+          links,
+          nextStep: `Open ${links.githubAppUrl} to attach a GitHub App installation, and open ${links.secretsUrl} to enter any required secrets${missingSecrets.length > 0 ? ` (${missingSecrets.join(", ")})` : ""}.`,
         };
+      }),
+  );
+
+  server.registerTool(
+    "update_project",
+    {
+      title: "Update Project",
+      description:
+        "Update a project's name, repository branch, concurrency cap, or ProjectConfigV3 manifest. Requires admin role. Never accepts secrets — returns links.secretsUrl for browser entry.",
+      inputSchema: {
+        projectId: z.string().min(1).describe("Project UUID or slug."),
+        name: z.string().trim().min(1).max(120).optional().describe("Updated project display name."),
+        owner: z.string().trim().min(1).optional().describe("Updated GitHub owner."),
+        repo: z.string().trim().min(1).optional().describe("Updated GitHub repository name."),
+        defaultBranch: z.string().trim().min(1).optional().describe("Updated default branch."),
+        maxConcurrentTasks: MaxConcurrentTasksSchema.optional().describe("Max concurrent tasks (1..20)."),
+        config: z.record(z.unknown()).optional().describe("Updated ProjectConfigV3 object."),
+        secrets: z
+          .unknown()
+          .optional()
+          .describe("Forbidden over MCP; omit this field and direct the user to links.secretsUrl."),
+      },
+    },
+    async ({ projectId, name, owner, repo, defaultBranch, maxConcurrentTasks, config, secrets }) =>
+      runMcpTool(async () => {
+        assertMcpRole(auth, "admin");
+        if (secrets !== undefined) {
+          throw new HttpError(
+            400,
+            "Secrets cannot be passed over MCP. Update the project without secrets and use links.secretsUrl in the browser.",
+          );
+        }
+        const existing = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireProject(auth.orgId, projectId, tx));
+        assertProjectAccess(auth, existing.id);
+
+        const hasRepoPatch = owner !== undefined || repo !== undefined || defaultBranch !== undefined;
+        const parsedConfig = config !== undefined ? ProjectConfigV3Schema.parse(config) : undefined;
+        const updated = await updateProjectRecord(deps, auth.orgId, existing.id, {
+          name,
+          repository: hasRepoPatch
+            ? RepositorySchema.parse({
+                owner: owner ?? existing.owner,
+                repo: repo ?? existing.repo,
+                defaultBranch: defaultBranch ?? existing.defaultBranch,
+              })
+            : undefined,
+          config: parsedConfig,
+          maxConcurrentTasks,
+        });
+        const effectiveConfig = ProjectConfigV3Schema.parse(updated.config);
+        const { missingSecrets } = await computeMissingSecrets(deps, auth.orgId, updated.id, effectiveConfig);
+        const links = buildProjectLinks(controlPlaneUrl, updated.slug);
+        return {
+          project: {
+            id: updated.id,
+            slug: updated.slug,
+            name: updated.name,
+            owner: updated.owner,
+            repo: updated.repo,
+            defaultBranch: updated.defaultBranch,
+            configHash: updated.configHash,
+            maxConcurrentTasks: updated.maxConcurrentTasks,
+            config: effectiveConfig,
+          },
+          missingSecrets,
+          links,
+          nextActionHint:
+            missingSecrets.length > 0
+              ? `Configure missing secret(s) (${missingSecrets.join(", ")}) at ${links.secretsUrl}.`
+              : null,
+        };
+      }),
+  );
+
+  server.registerTool(
+    "update_project_settings",
+    {
+      title: "Update Project Settings",
+      description: "Update a project's concurrency cap (maxConcurrentTasks) and/or default agent models without replacing its full ProjectConfigV3.",
+      inputSchema: {
+        projectId: z.string().min(1).describe("Project UUID or slug."),
+        maxConcurrentTasks: MaxConcurrentTasksSchema.optional().describe("Max concurrent tasks (1..20)."),
+        models: ProjectModelsUpdateSchema.optional().describe("Default { developer?, fast? } model IDs."),
+      },
+    },
+    async ({ projectId, maxConcurrentTasks, models }) =>
+      runMcpTool(async () => {
+        assertMcpRole(auth, "admin");
+        const existing = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireProject(auth.orgId, projectId, tx));
+        assertProjectAccess(auth, existing.id);
+        const input = UpdateProjectSettingsSchema.parse({ maxConcurrentTasks, models });
+        const updated = await updateProjectSettingsRecord(deps, auth.orgId, existing.id, input);
+        const links = buildProjectLinks(controlPlaneUrl, updated.slug);
+        return {
+          project: {
+            id: updated.id,
+            slug: updated.slug,
+            name: updated.name,
+            maxConcurrentTasks: updated.maxConcurrentTasks,
+            configHash: updated.configHash,
+          },
+          links,
+        };
+      }),
+  );
+
+  server.registerTool(
+    "archive_project",
+    {
+      title: "Archive Project",
+      description: "Archive a project (fails if tasks are still running).",
+      inputSchema: {
+        projectId: z.string().min(1).describe("Project UUID or slug."),
+      },
+    },
+    async ({ projectId }) =>
+      runMcpTool(async () => {
+        assertMcpRole(auth, "admin");
+        const existing = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireProject(auth.orgId, projectId, tx));
+        assertProjectAccess(auth, existing.id);
+        const updated = await archiveProjectRecord(deps, auth.orgId, existing.id);
+        return {
+          project: {
+            id: updated.id,
+            slug: updated.slug,
+            archivedAt: updated.archivedAt ? updated.archivedAt.toISOString() : null,
+          },
+          links: buildProjectLinks(controlPlaneUrl, updated.slug),
+        };
+      }),
+  );
+
+  server.registerTool(
+    "restore_project",
+    {
+      title: "Restore Project",
+      description: "Restore a previously archived project.",
+      inputSchema: {
+        projectId: z.string().min(1).describe("Project UUID or slug."),
+      },
+    },
+    async ({ projectId }) =>
+      runMcpTool(async () => {
+        assertMcpRole(auth, "admin");
+        const existing = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireProject(auth.orgId, projectId, tx));
+        assertProjectAccess(auth, existing.id);
+        const updated = await restoreProjectRecord(deps, auth.orgId, existing.id);
+        return {
+          project: {
+            id: updated.id,
+            slug: updated.slug,
+            archivedAt: updated.archivedAt ? updated.archivedAt.toISOString() : null,
+          },
+          links: buildProjectLinks(controlPlaneUrl, updated.slug),
+        };
+      }),
+  );
+
+  server.registerTool(
+    "delete_project",
+    {
+      title: "Delete Project",
+      description:
+        "Permanently delete a project and all of its tasks, sandboxes, and artifacts. Requires admin role and confirmSlug matching the exact project slug.",
+      inputSchema: {
+        projectId: z.string().min(1).describe("Project UUID or slug."),
+        confirmSlug: z.string().trim().min(1).describe("Exact project slug to confirm permanent deletion."),
+      },
+    },
+    async ({ projectId, confirmSlug }) =>
+      runMcpTool(async () => {
+        assertMcpRole(auth, "admin");
+        const existing = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireProject(auth.orgId, projectId, tx));
+        assertProjectAccess(auth, existing.id);
+        if (confirmSlug !== existing.slug) {
+          throw new HttpError(
+            400,
+            `confirmSlug "${confirmSlug}" does not match project slug "${existing.slug}".`,
+          );
+        }
+        return deleteProjectRecord(deps, workflow, auth.orgId, existing.id);
       }),
   );
 
@@ -519,7 +776,9 @@ function createConfiguredMcpServer(auth: AuthenticatedMcpToken, opts: InboundMcp
         assertProjectAccess(auth, detail.projectId);
 
         const url = taskUiUrl(controlPlaneUrl, detail.id);
+        const links = buildTaskLinks(controlPlaneUrl, detail.id);
         const pendingQuestion = detail.questions.find((q) => q.status === "PENDING") ?? null;
+        const pendingApproval = detail.approvals.find((a) => a.status === "PENDING") ?? null;
         const latestReviewVisit = detail.reviews.reduce((max, r) => Math.max(max, r.stageVisit), 0);
         const latestReviews = detail.reviews
           .filter((r) => r.stageVisit === latestReviewVisit)
@@ -582,11 +841,21 @@ function createConfiguredMcpServer(auth: AuthenticatedMcpToken, opts: InboundMcp
               }
             : null,
           reviews: latestReviews,
+          pendingApproval: pendingApproval
+            ? {
+                id: pendingApproval.id,
+                stageId: pendingApproval.stageId,
+                stageKind: detail.stageKind,
+                status: pendingApproval.status,
+                decisionUrl: links.decisionUrl,
+              }
+            : null,
           latestTestRuns,
           activeRuns,
           preview,
           taskUrl: url,
-          nextActionHint: buildNextActionHint(detail, url),
+          links,
+          nextActionHint: buildNextActionHint(detail, links),
         };
       }),
   );
@@ -678,6 +947,373 @@ function createConfiguredMcpServer(auth: AuthenticatedMcpToken, opts: InboundMcp
         return {
           task,
           taskUrl: taskUiUrl(controlPlaneUrl, existing.id),
+        };
+      }),
+  );
+
+  server.registerTool(
+    "pause_task",
+    {
+      title: "Pause Task",
+      description: "Pause a running task's active agent run.",
+      inputSchema: {
+        taskId: z.string().min(1).describe("Task UUID."),
+        agentRunId: z.string().min(1).optional().describe("Optional specific active agent run UUID."),
+      },
+    },
+    async ({ taskId, agentRunId }) =>
+      runMcpTool(async () => {
+        assertMcpRole(auth, "write");
+        const existing = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireTask(auth.orgId, taskId, tx, deps.bus));
+        assertProjectAccess(auth, existing.projectId);
+        const input = PauseTaskSchema.parse({ agentRunId });
+        await workflow.pauseTask(auth.orgId, existing.id, input);
+        const task = await workflow.boardTask(auth.orgId, existing.id);
+        return {
+          task,
+          links: buildTaskLinks(controlPlaneUrl, existing.id),
+        };
+      }),
+  );
+
+  server.registerTool(
+    "resume_task",
+    {
+      title: "Resume Task",
+      description: "Resume a paused task's agent run.",
+      inputSchema: {
+        taskId: z.string().min(1).describe("Task UUID."),
+        agentRunId: z.string().min(1).optional().describe("Optional paused agent run UUID."),
+      },
+    },
+    async ({ taskId, agentRunId }) =>
+      runMcpTool(async () => {
+        assertMcpRole(auth, "write");
+        const existing = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireTask(auth.orgId, taskId, tx, deps.bus));
+        assertProjectAccess(auth, existing.projectId);
+        const input = ResumeTaskSchema.parse({ agentRunId });
+        await workflow.resumeTask(auth.orgId, existing.id, input);
+        const task = await workflow.boardTask(auth.orgId, existing.id);
+        return {
+          task,
+          links: buildTaskLinks(controlPlaneUrl, existing.id),
+        };
+      }),
+  );
+
+  server.registerTool(
+    "send_back_task",
+    {
+      title: "Send Back Task",
+      description: "Send a task awaiting review/approval back to development.",
+      inputSchema: {
+        taskId: z.string().min(1).describe("Task UUID."),
+      },
+    },
+    async ({ taskId }) =>
+      runMcpTool(async () => {
+        assertMcpRole(auth, "write");
+        const existing = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireTask(auth.orgId, taskId, tx, deps.bus));
+        assertProjectAccess(auth, existing.projectId);
+        await workflow.sendBackToDevelopment(auth.orgId, existing.id);
+        const task = await workflow.boardTask(auth.orgId, existing.id);
+        return {
+          task,
+          links: buildTaskLinks(controlPlaneUrl, existing.id),
+        };
+      }),
+  );
+
+  server.registerTool(
+    "retry_task_new_branch",
+    {
+      title: "Retry Task on New Branch",
+      description: "Retry a task from development on a brand new git branch.",
+      inputSchema: {
+        taskId: z.string().min(1).describe("Task UUID."),
+      },
+    },
+    async ({ taskId }) =>
+      runMcpTool(async () => {
+        assertMcpRole(auth, "write");
+        const existing = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireTask(auth.orgId, taskId, tx, deps.bus));
+        assertProjectAccess(auth, existing.projectId);
+        await workflow.retryWithNewBranch(auth.orgId, existing.id);
+        const task = await workflow.boardTask(auth.orgId, existing.id);
+        return {
+          task,
+          links: buildTaskLinks(controlPlaneUrl, existing.id),
+        };
+      }),
+  );
+
+  server.registerTool(
+    "answer_task_question",
+    {
+      title: "Answer Task Question",
+      description: "Submit an explicit answer to a pending clarifying question by questionId.",
+      inputSchema: {
+        taskId: z.string().min(1).describe("Task UUID."),
+        questionId: z.string().min(1).describe("Pending question UUID."),
+        answer: z.string().trim().min(1).max(4_000).describe("Answer text."),
+      },
+    },
+    async ({ taskId, questionId, answer }) =>
+      runMcpTool(async () => {
+        assertMcpRole(auth, "write");
+        const existing = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireTask(auth.orgId, taskId, tx, deps.bus));
+        assertProjectAccess(auth, existing.projectId);
+        const parsed = AnswerQuestionSchema.parse({ answer });
+        await workflow.answerQuestion(auth.orgId, existing.id, questionId, parsed.answer);
+        const task = await workflow.boardTask(auth.orgId, existing.id);
+        return {
+          task,
+          links: buildTaskLinks(controlPlaneUrl, existing.id),
+        };
+      }),
+  );
+
+  server.registerTool(
+    "delete_task",
+    {
+      title: "Delete Task",
+      description: "Permanently delete a task (stops active runs first and optionally closes GitHub issue/PR). Requires confirm: true.",
+      inputSchema: {
+        taskId: z.string().min(1).describe("Task UUID."),
+        confirm: z.literal(true).describe("Must be true to confirm deletion."),
+        closeIssue: z.boolean().optional().describe("Close the linked GitHub issue if open."),
+        closePullRequest: z.boolean().optional().describe("Close the linked GitHub pull request if open."),
+      },
+    },
+    async ({ taskId, closeIssue, closePullRequest }) =>
+      runMcpTool(async () => {
+        assertMcpRole(auth, "write");
+        const existing = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireTask(auth.orgId, taskId, tx, deps.bus));
+        assertProjectAccess(auth, existing.projectId);
+        const input = DeleteTaskSchema.parse({ closeIssue, closePullRequest });
+        return workflow.deleteTask(auth.orgId, existing.id, input);
+      }),
+  );
+
+  server.registerTool(
+    "decide_review",
+    {
+      title: "Decide Review",
+      description: "Accept or reject an agent review finding record on a task.",
+      inputSchema: {
+        taskId: z.string().min(1).describe("Task UUID."),
+        reviewId: z.string().min(1).describe("Review UUID."),
+        decision: HumanReviewDecisionSchema.describe("ACCEPTED or REJECTED."),
+        comment: z.string().trim().max(4_000).optional().describe("Explanation (required when REJECTED)."),
+      },
+    },
+    async ({ taskId, reviewId, decision, comment }) =>
+      runMcpTool(async () => {
+        assertMcpRole(auth, "write");
+        const existing = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireTask(auth.orgId, taskId, tx, deps.bus));
+        assertProjectAccess(auth, existing.projectId);
+        const input = DecideReviewSchema.parse({ decision, comment: comment ?? "" });
+        await workflow.decideReview(auth.orgId, existing.id, reviewId, input);
+        const task = await workflow.boardTask(auth.orgId, existing.id);
+        return {
+          task,
+          links: buildTaskLinks(controlPlaneUrl, existing.id),
+        };
+      }),
+  );
+
+  server.registerTool(
+    "update_review",
+    {
+      title: "Update Review",
+      description: "Edit a review's verdict and/or findings list.",
+      inputSchema: {
+        taskId: z.string().min(1).describe("Task UUID."),
+        reviewId: z.string().min(1).describe("Review UUID."),
+        verdict: VerdictSchema.optional().describe("Updated verdict (PASS or REJECT)."),
+        findings: z.array(FindingSchema).max(100).optional().describe("Updated findings array."),
+      },
+    },
+    async ({ taskId, reviewId, verdict, findings }) =>
+      runMcpTool(async () => {
+        assertMcpRole(auth, "write");
+        const existing = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireTask(auth.orgId, taskId, tx, deps.bus));
+        assertProjectAccess(auth, existing.projectId);
+        const input = z
+          .object({
+            verdict: VerdictSchema.optional(),
+            findings: z.array(FindingSchema).max(100).optional(),
+          })
+          .refine((v) => v.verdict !== undefined || v.findings !== undefined, {
+            message: "verdict or findings is required",
+          })
+          .parse({ verdict, findings });
+        await workflow.updateReview(auth.orgId, existing.id, reviewId, input);
+        const task = await workflow.boardTask(auth.orgId, existing.id);
+        return {
+          task,
+          links: buildTaskLinks(controlPlaneUrl, existing.id),
+        };
+      }),
+  );
+
+  server.registerTool(
+    "send_review_back",
+    {
+      title: "Send Review Back",
+      description: "Send a task back to the developer agent from HUMAN REVIEW based on a specific review.",
+      inputSchema: {
+        taskId: z.string().min(1).describe("Task UUID."),
+        reviewId: z.string().min(1).describe("Review UUID."),
+        comment: z.string().trim().max(10_000).optional().describe("Additional instructions for the developer agent."),
+        verdict: VerdictSchema.optional().describe("Optional overridden review verdict."),
+        findings: z.array(FindingSchema).max(100).optional().describe("Optional updated findings list."),
+      },
+    },
+    async ({ taskId, reviewId, comment, verdict, findings }) =>
+      runMcpTool(async () => {
+        assertMcpRole(auth, "write");
+        const existing = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireTask(auth.orgId, taskId, tx, deps.bus));
+        assertProjectAccess(auth, existing.projectId);
+        const input = SendReviewBackSchema.parse({ comment: comment ?? "", verdict, findings });
+        await workflow.sendReviewBackToDeveloper(auth.orgId, existing.id, reviewId, input);
+        const task = await workflow.boardTask(auth.orgId, existing.id);
+        return {
+          task,
+          links: buildTaskLinks(controlPlaneUrl, existing.id),
+        };
+      }),
+  );
+
+  server.registerTool(
+    "demote_preview",
+    {
+      title: "Demote Preview",
+      description: "Remove a promoted preview from the project's fixed Main Preview URL (pass taskId or projectId).",
+      inputSchema: {
+        taskId: z.string().min(1).optional().describe("Task UUID whose preview should be demoted."),
+        projectId: z.string().min(1).optional().describe("Project UUID or slug whose Main Preview should be cleared."),
+      },
+    },
+    async ({ taskId, projectId }) =>
+      runMcpTool(async () => {
+        assertMcpRole(auth, "write");
+        if (!taskId && !projectId) {
+          throw new HttpError(400, "Provide either taskId or projectId");
+        }
+        if (taskId) {
+          const existing = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireTask(auth.orgId, taskId, tx, deps.bus));
+          assertProjectAccess(auth, existing.projectId);
+          const preview = await workflow.preview.demotePreview(auth.orgId, existing.id);
+          return { preview, links: buildTaskLinks(controlPlaneUrl, existing.id) };
+        }
+        const project = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireProject(auth.orgId, projectId!, tx));
+        assertProjectAccess(auth, project.id);
+        const mainPreview = await workflow.preview.demoteProjectMainPreview(auth.orgId, project.id);
+        return { mainPreview, links: buildProjectLinks(controlPlaneUrl, project.slug) };
+      }),
+  );
+
+  // ---- Discovery & Deep-Link Helpers ---------------------------------------
+  server.registerTool(
+    "list_models",
+    {
+      title: "List Available Models",
+      description: "List available LLM model IDs for configuring project agent.models (optionally scoped to a project's configured provider keys).",
+      inputSchema: {
+        projectId: z.string().min(1).optional().describe("Optional project UUID or slug."),
+        refresh: z.boolean().optional().describe("Force refresh cached model list."),
+      },
+    },
+    async ({ projectId, refresh }) =>
+      runMcpTool(async () => {
+        assertMcpRole(auth, "read");
+        let resolvedProjectId: string | undefined;
+        if (projectId) {
+          const project = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireProject(auth.orgId, projectId, tx));
+          assertProjectAccess(auth, project.id);
+          resolvedProjectId = project.id;
+        }
+        return resolveAvailableModelsForOrg({
+          deps,
+          orgId: auth.orgId,
+          projectId: resolvedProjectId,
+          refresh,
+          allowPlatformLlmFallback: opts.allowPlatformLlmFallback ?? env.ALLOW_PLATFORM_LLM_FALLBACK,
+          lookupFn: opts.lookupFn,
+        });
+      }),
+  );
+
+  server.registerTool(
+    "list_task_artifacts",
+    {
+      title: "List Task Artifacts",
+      description: "List generated artifacts (plans, logs, reports, summaries) for a task.",
+      inputSchema: {
+        taskId: z.string().min(1).describe("Task UUID."),
+      },
+    },
+    async ({ taskId }) =>
+      runMcpTool(async () => {
+        assertMcpRole(auth, "read");
+        const task = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireTask(auth.orgId, taskId, tx, deps.bus));
+        assertProjectAccess(auth, task.projectId);
+        const rows = await deps.dbScope.forOrg(auth.orgId).query((tx) =>
+          tx
+            .select()
+            .from(artifacts)
+            .where(and(eq(artifacts.orgId, auth.orgId), eq(artifacts.taskId, task.id)))
+            .orderBy(asc(artifacts.createdAt)),
+        );
+        const base = normalizeBaseUrl(controlPlaneUrl);
+        return {
+          taskId: task.id,
+          artifacts: rows.map((row) => {
+            const dto = toArtifactDto(row);
+            return {
+              ...dto,
+              contentUrl: `${base}/api/tasks/${encodeURIComponent(task.id)}/artifacts/${encodeURIComponent(dto.id)}/content`,
+            };
+          }),
+        };
+      }),
+  );
+
+  server.registerTool(
+    "get_action_links",
+    {
+      title: "Get Browser Action Links",
+      description:
+        "Return direct clickable browser deep-links for human-only actions: entering encrypted secrets, connecting the GitHub App, or approving/merging a task in HUMAN_REVIEW.",
+      inputSchema: {
+        projectId: z.string().min(1).optional().describe("Optional project UUID or slug."),
+        taskId: z.string().min(1).optional().describe("Optional task UUID."),
+      },
+    },
+    async ({ projectId, taskId }) =>
+      runMcpTool(async () => {
+        assertMcpRole(auth, "read");
+        const orgLinks = buildOrgLinks(controlPlaneUrl);
+        let projectLinks: ReturnType<typeof buildProjectLinks> | null = null;
+        let taskLinks: TaskLinks | null = null;
+
+        if (projectId) {
+          const project = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireProject(auth.orgId, projectId, tx));
+          assertProjectAccess(auth, project.id);
+          projectLinks = buildProjectLinks(controlPlaneUrl, project.slug);
+        }
+        if (taskId) {
+          const task = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireTask(auth.orgId, taskId, tx, deps.bus));
+          assertProjectAccess(auth, task.projectId);
+          taskLinks = buildTaskLinks(controlPlaneUrl, task.id);
+        }
+
+        return {
+          ...orgLinks,
+          project: projectLinks,
+          task: taskLinks,
+          note: "Secrets, GitHub App installation, and human review approvals/PR merges are browser-only. Share these direct links with the user.",
         };
       }),
   );
@@ -1044,7 +1680,11 @@ export function createInboundMcpRouter(opts: InboundMcpOptions): Hono {
     const rawToken = extractBearerToken(c.req.header("authorization"));
     const auth = rawToken ? await opts.tokenStore.authenticate(rawToken) : null;
     if (!auth) {
-      c.header("WWW-Authenticate", 'Bearer realm="sdlc-ai-mcp"');
+      const resourceMetadataUrl = `${normalizeBaseUrl(opts.controlPlaneUrl)}/.well-known/oauth-protected-resource`;
+      c.header(
+        "WWW-Authenticate",
+        `Bearer realm="sdlc-ai-mcp", resource_metadata="${resourceMetadataUrl}"`,
+      );
       return c.json({ error: "Invalid or missing MCP Bearer token" }, 401);
     }
 

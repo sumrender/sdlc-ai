@@ -13,6 +13,7 @@ import { Route as IndexRouteImport } from './routes/index'
 import { Route as LoginRouteImport } from './routes/login'
 import { Route as E2eRunsIdRouteImport } from './routes/e2e-runs.$id'
 import { Route as InviteTokenRouteImport } from './routes/invite.$token'
+import { Route as OauthAuthorizeRouteImport } from './routes/oauth.authorize'
 import { Route as ProjectsNewRouteImport } from './routes/projects.new'
 import { Route as SettingsMcpRouteImport } from './routes/settings.mcp'
 import { Route as SettingsOrgRouteImport } from './routes/settings.org'
@@ -39,6 +40,11 @@ const E2eRunsIdRoute = E2eRunsIdRouteImport.update({
 const InviteTokenRoute = InviteTokenRouteImport.update({
   id: '/invite/$token',
   path: '/invite/$token',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const OauthAuthorizeRoute = OauthAuthorizeRouteImport.update({
+  id: '/oauth/authorize',
+  path: '/oauth/authorize',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ProjectsNewRoute = ProjectsNewRouteImport.update({
@@ -82,6 +88,7 @@ export interface FileRoutesByFullPath {
   '/login': typeof LoginRoute
   '/e2e-runs/$id': typeof E2eRunsIdRoute
   '/invite/$token': typeof InviteTokenRoute
+  '/oauth/authorize': typeof OauthAuthorizeRoute
   '/projects/new': typeof ProjectsNewRoute
   '/settings/mcp': typeof SettingsMcpRoute
   '/settings/org': typeof SettingsOrgRoute
@@ -95,6 +102,7 @@ export interface FileRoutesByTo {
   '/login': typeof LoginRoute
   '/e2e-runs/$id': typeof E2eRunsIdRoute
   '/invite/$token': typeof InviteTokenRoute
+  '/oauth/authorize': typeof OauthAuthorizeRoute
   '/projects/new': typeof ProjectsNewRoute
   '/settings/mcp': typeof SettingsMcpRoute
   '/settings/org': typeof SettingsOrgRoute
@@ -109,6 +117,7 @@ export interface FileRoutesById {
   '/login': typeof LoginRoute
   '/e2e-runs/$id': typeof E2eRunsIdRoute
   '/invite/$token': typeof InviteTokenRoute
+  '/oauth/authorize': typeof OauthAuthorizeRoute
   '/projects/new': typeof ProjectsNewRoute
   '/settings/mcp': typeof SettingsMcpRoute
   '/settings/org': typeof SettingsOrgRoute
@@ -124,6 +133,7 @@ export interface FileRouteTypes {
     | '/login'
     | '/e2e-runs/$id'
     | '/invite/$token'
+    | '/oauth/authorize'
     | '/projects/new'
     | '/settings/mcp'
     | '/settings/org'
@@ -137,6 +147,7 @@ export interface FileRouteTypes {
     | '/login'
     | '/e2e-runs/$id'
     | '/invite/$token'
+    | '/oauth/authorize'
     | '/projects/new'
     | '/settings/mcp'
     | '/settings/org'
@@ -150,6 +161,7 @@ export interface FileRouteTypes {
     | '/login'
     | '/e2e-runs/$id'
     | '/invite/$token'
+    | '/oauth/authorize'
     | '/projects/new'
     | '/settings/mcp'
     | '/settings/org'
@@ -164,6 +176,7 @@ export interface RootRouteChildren {
   LoginRoute: typeof LoginRoute
   E2eRunsIdRoute: typeof E2eRunsIdRoute
   InviteTokenRoute: typeof InviteTokenRoute
+  OauthAuthorizeRoute: typeof OauthAuthorizeRoute
   ProjectsNewRoute: typeof ProjectsNewRoute
   SettingsMcpRoute: typeof SettingsMcpRoute
   SettingsOrgRoute: typeof SettingsOrgRoute
@@ -201,6 +214,13 @@ declare module '@tanstack/react-router' {
       path: '/invite/$token'
       fullPath: '/invite/$token'
       preLoaderRoute: typeof InviteTokenRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/oauth/authorize': {
+      id: '/oauth/authorize'
+      path: '/oauth/authorize'
+      fullPath: '/oauth/authorize'
+      preLoaderRoute: typeof OauthAuthorizeRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/projects/new': {
@@ -260,6 +280,7 @@ const rootRouteChildren: RootRouteChildren = {
   LoginRoute: LoginRoute,
   E2eRunsIdRoute: E2eRunsIdRoute,
   InviteTokenRoute: InviteTokenRoute,
+  OauthAuthorizeRoute: OauthAuthorizeRoute,
   ProjectsNewRoute: ProjectsNewRoute,
   SettingsMcpRoute: SettingsMcpRoute,
   SettingsOrgRoute: SettingsOrgRoute,

@@ -953,6 +953,7 @@ export function ProjectForm(props: ProjectFormProps) {
       </Section>
 
       <Section
+        id="secrets"
         title="Write-Only Encrypted Secrets"
         aside={
           <span className="flex items-center gap-1 text-xs text-muted-foreground">

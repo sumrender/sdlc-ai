@@ -2,6 +2,7 @@ import type { ReactNode } from "react";
 import { cn } from "~/lib/utils";
 
 export interface SectionProps {
+  id?: string;
   title: string;
   /** Right-aligned controls or a summary badge. */
   aside?: ReactNode;
@@ -12,9 +13,15 @@ export interface SectionProps {
 }
 
 /** A titled panel on the Task detail page. */
-export function Section({ title, aside, children, className, flush }: SectionProps) {
+export function Section({ id, title, aside, children, className, flush }: SectionProps) {
   return (
-    <section className={cn("flex min-w-0 flex-col overflow-hidden rounded-lg border border-border bg-card", className)}>
+    <section
+      id={id}
+      className={cn(
+        "scroll-mt-20 flex min-w-0 flex-col overflow-hidden rounded-lg border border-border bg-card",
+        className,
+      )}
+    >
       <header className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-2.5">
         <h2 className="text-[13px] font-medium text-foreground">{title}</h2>
         {aside}
