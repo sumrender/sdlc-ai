@@ -1,39 +1,22 @@
 import { useState, type KeyboardEvent, type ReactNode } from "react";
+import { ArrowRight, Github, Pin, PinOff, Play } from "lucide-react";
 import {
-  ArrowRight,
-  CheckCircle2,
-  Clock,
-  ExternalLink,
-  GitBranch,
-  Github,
-  Pin,
-  PinOff,
-  Play,
-  Plug,
-  Terminal,
-} from "lucide-react";
-import { Badge } from "./ui/Badge";
-import { CopyButton } from "./ui/CopyButton";
-import {
-  buildInboundMcpSnippet,
-  DEFAULT_MCP_URL,
   DEFAULT_SIGN_IN_URL,
   DEMO_VIDEO_URL,
   HERO_PIPELINE_STAGES,
   HERO_PREVIEW_LOGS,
-  OUTBOUND_MCP_SNIPPET,
   type PreviewLogEntry,
 } from "../data/site-content";
 import { cn } from "../lib/utils";
+import { Badge } from "./ui/Badge";
 
-type WorkbenchTabId = "pipeline" | "preview" | "mcp";
-type McpDirection = "outbound" | "inbound";
+type WorkbenchTabId = "pipeline" | "e2e" | "preview";
 type LogServiceFilter = "all" | PreviewLogEntry["service"];
 
 const TABS: ReadonlyArray<{ readonly id: WorkbenchTabId; readonly label: string }> = [
   { id: "pipeline", label: "Factory Pipeline" },
+  { id: "e2e", label: "Ephemeral E2E" },
   { id: "preview", label: "Live Preview" },
-  { id: "mcp", label: "Agent MCP" },
 ];
 
 export interface HeroWorkbenchProps {
@@ -42,7 +25,6 @@ export interface HeroWorkbenchProps {
   isAuthenticated?: boolean;
   authenticatedUser?: { githubLogin: string; activeOrgName: string } | null;
   dashboardUrl?: string;
-  mcpUrl?: string;
   authError?: string | null;
   devLoginSlot?: ReactNode;
 }
@@ -53,19 +35,18 @@ export function HeroWorkbench({
   isAuthenticated = false,
   authenticatedUser = null,
   dashboardUrl = "/",
-  mcpUrl = DEFAULT_MCP_URL,
   authError = null,
   devLoginSlot,
 }: HeroWorkbenchProps) {
   const [activeTab, setActiveTab] = useState<WorkbenchTabId>("pipeline");
-  const [selectedStageId, setSelectedStageId] = useState<string>(HERO_PIPELINE_STAGES[2]?.id ?? "verify");
+  const [selectedStageId, setSelectedStageId] = useState<string>(HERO_PIPELINE_STAGES[5]?.id ?? "human");
   const [ttlMinutes, setTtlMinutes] = useState<number>(28);
   const [isMainPinned, setIsMainPinned] = useState<boolean>(true);
   const [serviceFilter, setServiceFilter] = useState<LogServiceFilter>("all");
-  const [mcpDirection, setMcpDirection] = useState<McpDirection>("outbound");
 
   const activeStage = HERO_PIPELINE_STAGES.find((s) => s.id === selectedStageId) ?? HERO_PIPELINE_STAGES[0];
-  const inboundSnippet = buildInboundMcpSnippet(mcpUrl);
+  const visibleLogs =
+    serviceFilter === "all" ? HERO_PREVIEW_LOGS : HERO_PREVIEW_LOGS.filter((line) => line.service === serviceFilter);
 
   const handleTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>, idx: number) => {
     if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
@@ -75,50 +56,60 @@ export function HeroWorkbench({
     if (nextTab) setActiveTab(nextTab.id);
   };
 
-  const visibleLogs =
-    serviceFilter === "all" ? HERO_PREVIEW_LOGS : HERO_PREVIEW_LOGS.filter((line) => line.service === serviceFilter);
-
   return (
-    <section id="top" className="bg-background py-12 sm:py-16">
-      <div className="mx-auto grid max-w-6xl items-start gap-8 px-4 sm:px-6 lg:grid-cols-12 lg:gap-10">
-        <div className="lg:col-span-5">
-          {authError && (
-            <p role="alert" className="mb-4 rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-700">
-              Could not reach control-plane API: {authError}
+    <section id="top" className="mx-auto max-w-6xl px-4 sm:px-6">
+      <div className="bp-rail px-4 pb-16 pt-10 sm:px-10 sm:pt-14">
+        {authError && (
+          <p
+            role="alert"
+            className="mx-auto mb-6 max-w-2xl rounded-xl border border-red-200 bg-red-50 px-4 py-2.5 text-xs text-red-700"
+          >
+            Could not reach control-plane API: {authError}
+          </p>
+        )}
+
+        {isAuthenticated && authenticatedUser && (
+          <div className="mx-auto mb-6 flex max-w-2xl flex-wrap items-center justify-between gap-2.5 rounded-xl border border-emerald-200 bg-emerald-50/80 px-4 py-2.5 text-xs text-emerald-950">
+            <p>
+              Signed in as <span className="font-mono font-semibold">@{authenticatedUser.githubLogin}</span> in{" "}
+              <span className="font-semibold">{authenticatedUser.activeOrgName}</span>.
             </p>
-          )}
+            <a
+              href={dashboardUrl}
+              className="inline-flex h-7 items-center gap-1 rounded-full bg-emerald-700 px-3 text-xs font-medium text-white transition-colors hover:bg-emerald-800"
+            >
+              <span>Continue to Dashboard</span>
+              <ArrowRight className="h-3 w-3" aria-hidden />
+            </a>
+          </div>
+        )}
 
-          {isAuthenticated && authenticatedUser && (
-            <div className="mb-5 flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-emerald-200 bg-emerald-50/80 px-3.5 py-2.5 text-xs text-emerald-950">
-              <p>
-                Signed in as <span className="font-mono font-semibold">@{authenticatedUser.githubLogin}</span> in{" "}
-                <span className="font-semibold">{authenticatedUser.activeOrgName}</span>.
-              </p>
-              <a
-                href={dashboardUrl}
-                className="inline-flex h-7 items-center gap-1 rounded-md bg-emerald-700 px-2.5 text-xs font-medium text-white transition-colors hover:bg-emerald-800"
-              >
-                <span>Dashboard</span>
-                <ArrowRight className="h-3 w-3" aria-hidden />
-              </a>
-            </div>
-          )}
+        <div className="flex justify-center">
+          <a
+            href="#try-mcp"
+            className="inline-flex items-center gap-2 rounded-full border border-border bg-card px-3.5 py-1 text-xs font-medium text-muted-foreground shadow-sm transition-colors hover:border-brand/40 hover:text-foreground"
+          >
+            <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" aria-hidden />
+            <span>Hosted OAuth 2.1 MCP server live — try free with Claude, Codex, Grok Build &amp; OpenCode</span>
+            <ArrowRight className="h-3 w-3 text-brand" aria-hidden />
+          </a>
+        </div>
 
-          <h1 className="text-balance text-3xl font-semibold tracking-tight text-foreground sm:text-[2.2rem] lg:leading-[1.12]">
-            A software factory, ephemeral E2E runner, and preview cloud for coding agents.
+        <div className="mx-auto mt-6 max-w-3xl text-center">
+          <h1 className="text-balance text-4xl font-medium tracking-[-0.036em] leading-[1.08] text-foreground sm:text-5xl lg:text-[3.5rem]">
+            Software pipelines, ephemeral E2E, and branch previews for coding agents.
           </h1>
-          <p className="mt-4 max-w-[65ch] text-[15px] leading-relaxed text-muted-foreground">
-            Run isolated pipelines that plan, code, verify full-stack E2E suites from scratch, and launch live branch previews before
-            you merge and poll your GitHub Actions deploy. Open core to self-host or try free today via our hosted OAuth 2.1 MCP
-            server—with warm cloud sandboxes on the roadmap.
+          <p className="mx-auto mt-4 max-w-[62ch] text-[15px] leading-relaxed text-muted-foreground sm:text-base">
+            Hand off tasks from planning to reviewed PRs, spin up multi-service Playwright suites on demand, and inspect
+            live previews inside zero-secret sandboxes—from your browser or MCP.
           </p>
 
-          <div className="mt-6 flex flex-wrap items-center gap-2.5">
+          <div className="mt-7 flex flex-wrap items-center justify-center gap-3">
             {isAuthenticated ? (
               <>
                 <a
                   href={dashboardUrl}
-                  className="inline-flex h-10 items-center gap-1.5 rounded-lg bg-primary px-4 text-sm font-medium text-primary-foreground shadow-sm transition-colors hover:bg-primary/90"
+                  className="inline-flex h-10 items-center gap-1.5 rounded-full bg-primary px-5 text-sm font-medium text-primary-foreground shadow-sm transition-colors hover:bg-primary/90"
                 >
                   <span>Continue to Dashboard</span>
                   <ArrowRight className="h-4 w-4" aria-hidden />
@@ -127,7 +118,7 @@ export function HeroWorkbench({
                   <a
                     href={signInUrl}
                     data-testid="github-oauth-login-btn"
-                    className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-input bg-card px-3.5 text-sm font-medium text-foreground shadow-sm transition-colors hover:bg-accent"
+                    className="inline-flex h-10 items-center gap-2 rounded-full border border-border bg-card px-4 text-sm font-medium text-foreground shadow-sm transition-colors hover:bg-secondary"
                   >
                     <Github className="h-4 w-4" aria-hidden />
                     <span>Switch account</span>
@@ -138,7 +129,7 @@ export function HeroWorkbench({
               <a
                 href={signInUrl}
                 data-testid="github-oauth-login-btn"
-                className="inline-flex h-10 items-center gap-2 rounded-lg bg-primary px-4 text-sm font-medium text-primary-foreground shadow-sm transition-colors hover:bg-primary/90"
+                className="inline-flex h-10 items-center gap-2 rounded-full bg-primary px-5 text-sm font-medium text-primary-foreground shadow-sm transition-colors hover:bg-primary/90"
               >
                 <Github className="h-4 w-4" aria-hidden />
                 <span>Sign in with GitHub</span>
@@ -147,7 +138,7 @@ export function HeroWorkbench({
               <button
                 type="button"
                 disabled
-                className="inline-flex h-10 cursor-not-allowed items-center gap-2 rounded-lg bg-primary/50 px-4 text-sm font-medium text-primary-foreground/85"
+                className="inline-flex h-10 cursor-not-allowed items-center gap-2 rounded-full bg-primary/50 px-5 text-sm font-medium text-primary-foreground/85"
               >
                 <Github className="h-4 w-4" aria-hidden />
                 <span>Sign in with GitHub</span>
@@ -156,86 +147,72 @@ export function HeroWorkbench({
 
             <a
               href="#try-mcp"
-              className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-input bg-card px-3.5 text-sm font-medium text-foreground shadow-sm transition-colors hover:bg-accent"
+              className="inline-flex h-10 items-center gap-2 rounded-full border border-brand bg-card px-5 text-sm font-medium text-brand shadow-sm transition-colors hover:bg-brand-soft"
             >
-              <Plug className="h-3.5 w-3.5 text-primary" aria-hidden />
-              <span>Try with MCP</span>
+              <span>Connect via MCP</span>
+              <span className="flex -space-x-1" aria-hidden>
+                <span className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-brand-soft font-mono text-[9px] font-semibold text-brand ring-1 ring-card">
+                  C
+                </span>
+                <span className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-secondary font-mono text-[9px] font-semibold text-foreground ring-1 ring-card">
+                  X
+                </span>
+                <span className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-secondary font-mono text-[9px] font-semibold text-foreground ring-1 ring-card">
+                  G
+                </span>
+              </span>
             </a>
 
             <a
               href={DEMO_VIDEO_URL}
               target="_blank"
               rel="noreferrer"
-              className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-input bg-card px-3 text-sm font-medium text-foreground shadow-sm transition-colors hover:bg-accent"
+              className="inline-flex h-10 items-center gap-1.5 rounded-full border border-border bg-card px-4 text-sm font-medium text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
             >
-              <Play className="h-3.5 w-3.5 text-primary" aria-hidden />
+              <Play className="h-3.5 w-3.5 text-brand" aria-hidden />
               <span>Demo</span>
-            </a>
-
-            <a
-              href="#quickstart"
-              className="inline-flex h-10 items-center px-1.5 text-sm font-medium text-[hsl(var(--cf-link))] transition-colors hover:underline"
-            >
-              Self-host
             </a>
           </div>
 
-          {!githubOAuthEnabled && (
-            <p className="mt-2.5 text-[11px] text-muted-foreground">
-              GitHub OAuth is not configured on this server (<code className="font-mono">GITHUB_OAUTH_CLIENT_ID</code> /{" "}
-              <code className="font-mono">GITHUB_OAUTH_CLIENT_SECRET</code> unset).
-            </p>
-          )}
-
           {devLoginSlot && (
-            <div id="dev-login" className="mt-6 rounded-lg border border-border bg-card p-4">
+            <div className="mx-auto mt-6 max-w-lg rounded-2xl border border-border bg-card p-4 text-left shadow-sm">
               {devLoginSlot}
             </div>
           )}
-
-          <dl className="mt-8 grid grid-cols-1 gap-3 border-t border-border pt-5 text-[13px] sm:grid-cols-3">
-            <div>
-              <dt className="font-medium text-foreground">Open-core self-host</dt>
-              <dd className="mt-0.5 text-muted-foreground">Docker &amp; AWS Terraform</dd>
-            </div>
-            <div>
-              <dt className="font-medium text-foreground">Zero sandbox secrets</dt>
-              <dd className="mt-0.5 text-muted-foreground">Scoped Git, LLM &amp; MCP</dd>
-            </div>
-            <div>
-              <dt className="font-medium text-foreground">OAuth 2.1 MCP</dt>
-              <dd className="mt-0.5 text-muted-foreground">Claude, Codex, OpenCode</dd>
-            </div>
-          </dl>
         </div>
 
-        <div className="min-w-0 lg:col-span-7">
-          <div className="overflow-hidden rounded-lg border border-border bg-card">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-secondary/40 px-4 py-2.5">
-              <div className="flex items-center gap-2 text-xs">
-                <span aria-hidden className="h-2 w-2 rounded-full bg-[#f6821f]" />
-                <span className="font-semibold text-foreground">acme/billing-service</span>
-                <span className="font-mono text-[11px] text-muted-foreground">task/42-billing-sync</span>
+        {/* Framed Interactive Workbench (3 product tabs — zero duplicate MCP snippets) */}
+        <div className="bp-console-frame mx-auto mt-10 max-w-5xl">
+          <div className="overflow-hidden rounded-[13px] border border-border bg-card shadow-xl">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border bg-secondary/55 px-4 py-2.5">
+              <div className="flex items-center gap-2.5">
+                <div className="flex items-center gap-1.5" aria-hidden>
+                  <span className="h-2.5 w-2.5 rounded-full bg-stone-300" />
+                  <span className="h-2.5 w-2.5 rounded-full bg-stone-300" />
+                  <span className="h-2.5 w-2.5 rounded-full bg-stone-300" />
+                </div>
+                <span className="font-mono text-xs font-medium text-muted-foreground">
+                  acme/checkout-platform · task #142
+                </span>
               </div>
-              <div role="tablist" aria-label="Product capability preview" className="flex items-center gap-1">
+
+              <div role="tablist" aria-label="Product workbench tabs" className="flex items-center gap-1 rounded-lg bg-secondary p-0.5">
                 {TABS.map((tab, idx) => {
                   const selected = activeTab === tab.id;
                   return (
                     <button
                       key={tab.id}
-                      id={`workbench-tab-${tab.id}`}
+                      id={`wb-tab-${tab.id}`}
                       type="button"
                       role="tab"
                       aria-selected={selected}
-                      aria-controls={`workbench-panel-${tab.id}`}
+                      aria-controls={`wb-panel-${tab.id}`}
                       tabIndex={selected ? 0 : -1}
                       onClick={() => setActiveTab(tab.id)}
                       onKeyDown={(e) => handleTabKeyDown(e, idx)}
                       className={cn(
-                        "rounded-md px-2.5 py-1 text-xs font-medium transition-colors",
-                        selected
-                          ? "bg-card text-foreground shadow-sm ring-1 ring-border"
-                          : "text-muted-foreground hover:text-foreground",
+                        "rounded-md px-3 py-1 text-xs font-medium transition-colors",
+                        selected ? "bg-card text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground",
                       )}
                     >
                       {tab.label}
@@ -246,13 +223,23 @@ export function HeroWorkbench({
             </div>
 
             {activeTab === "pipeline" && activeStage && (
-              <div
-                id="workbench-panel-pipeline"
-                role="tabpanel"
-                aria-labelledby="workbench-tab-pipeline"
-                className="divide-y divide-border"
-              >
-                <div className="grid grid-cols-3 gap-1.5 bg-background/60 p-3 sm:grid-cols-6">
+              <div id="wb-panel-pipeline" role="tabpanel" aria-labelledby="wb-tab-pipeline" className="p-5 sm:p-6">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border pb-4">
+                  <div>
+                    <h2 className="text-base font-semibold tracking-tight text-foreground">
+                      Add Stripe webhook idempotency &amp; checkout retries
+                    </h2>
+                    <p className="mt-0.5 font-mono text-xs text-muted-foreground">
+                      {activeStage.summaryTitle}
+                    </p>
+                  </div>
+                  <Badge variant="warning" className="font-mono text-[11px]">
+                    HUMAN_REVIEW · Browser Gate
+                  </Badge>
+                </div>
+
+                {/* Stepped Execution Trace */}
+                <div className="mt-4 grid gap-2 sm:grid-cols-3 lg:grid-cols-6">
                   {HERO_PIPELINE_STAGES.map((stage) => {
                     const isSelected = stage.id === activeStage.id;
                     return (
@@ -260,238 +247,187 @@ export function HeroWorkbench({
                         key={stage.id}
                         type="button"
                         onClick={() => setSelectedStageId(stage.id)}
+                        aria-pressed={isSelected}
                         className={cn(
-                          "flex flex-col items-start rounded-md px-2.5 py-2 text-left transition-colors",
-                          isSelected ? "bg-card ring-1 ring-primary" : "bg-card/70 hover:bg-card",
+                          "rounded-xl border p-2.5 text-left transition-colors",
+                          isSelected
+                            ? "border-brand bg-brand-soft/65 text-foreground"
+                            : "border-border bg-secondary/40 text-muted-foreground hover:bg-secondary/75 hover:text-foreground",
                         )}
                       >
-                        <span className="font-mono text-[10px] font-semibold text-foreground">{stage.shortLabel}</span>
-                        <span
-                          className={cn(
-                            "mt-1 text-[11px] font-medium",
-                            stage.statusTone === "success" && "text-emerald-700",
-                            stage.statusTone === "info" && "text-blue-700",
-                            stage.statusTone === "warning" && "text-amber-800",
-                          )}
-                        >
-                          {stage.statusLabel}
-                        </span>
+                        <div className="flex items-center justify-between gap-1 font-mono text-[11px] tabular">
+                          <span>{stage.timestamp}</span>
+                          <span className={cn("font-semibold", isSelected ? "text-brand" : "text-emerald-700")}>
+                            {stage.badgeText}
+                          </span>
+                        </div>
+                        <div className="mt-1 truncate text-xs font-semibold text-foreground">{stage.shortLabel}</div>
                       </button>
                     );
                   })}
                 </div>
 
-                <div className="p-4 sm:p-5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <span className="font-mono text-xs text-muted-foreground">{activeStage.stageKind}</span>
-                      <Badge variant={activeStage.statusTone}>{activeStage.statusLabel}</Badge>
-                    </div>
-                    <span className="inline-flex items-center gap-1 font-mono text-[11px] text-muted-foreground">
-                      <GitBranch className="h-3.5 w-3.5" aria-hidden />
-                      PR #42
-                    </span>
+                {/* Hardware Console Readout */}
+                <div className="mt-4 rounded-xl border border-white/10 bg-console p-4 text-stone-200">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-2.5 font-mono text-[11px]">
+                    <span className="text-orange-400">{activeStage.logHeaderLeft}</span>
+                    <span className="tabular text-emerald-400">{activeStage.logHeaderRight}</span>
                   </div>
-
-                  <p className="mt-2.5 text-sm font-semibold text-foreground">{activeStage.summaryTitle}</p>
-                  <p className="mt-1.5 text-[13px] leading-relaxed text-muted-foreground">{activeStage.summaryBody}</p>
-
-                  <div className="mt-4 flex flex-wrap gap-1.5">
-                    {activeStage.artifacts.map((artifact) => (
-                      <span
-                        key={artifact}
-                        className="inline-flex items-center gap-1 rounded-md bg-secondary px-2 py-1 font-mono text-[11px] text-foreground"
-                      >
-                        <CheckCircle2 className="h-3 w-3 text-emerald-700" aria-hidden />
-                        {artifact}
-                      </span>
+                  <div className="mt-3 space-y-1.5 font-mono text-xs leading-relaxed text-stone-300">
+                    {activeStage.logLines.map((line) => (
+                      <div key={line}>{line}</div>
                     ))}
                   </div>
-
-                  <dl className="mt-4 grid grid-cols-1 gap-3 border-t border-border pt-3 text-xs sm:grid-cols-3">
-                    {activeStage.metadata.map((item) => (
-                      <div key={item.label}>
-                        <dt className="text-[11px] text-muted-foreground">{item.label}</dt>
-                        <dd className="mt-0.5 font-mono text-xs font-medium text-foreground tabular">{item.value}</dd>
+                  <div className="mt-4 grid gap-2 border-t border-white/10 pt-3 sm:grid-cols-3">
+                    {activeStage.metrics.map((m) => (
+                      <div key={m.label} className="flex items-center justify-between rounded-lg bg-white/5 px-3 py-1.5 font-mono text-[11px]">
+                        <span className="text-stone-400">{m.label}</span>
+                        <span className="font-medium text-stone-100">{m.value}</span>
                       </div>
                     ))}
-                  </dl>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {activeTab === "e2e" && (
+              <div id="wb-panel-e2e" role="tabpanel" aria-labelledby="wb-tab-e2e" className="p-5 sm:p-6">
+                <div className="grid gap-4 lg:grid-cols-3">
+                  <div className="rounded-xl border border-border bg-secondary/40 p-4 lg:col-span-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-mono text-xs font-semibold text-foreground">
+                        Standalone E2E Stack · pr/189
+                      </span>
+                      <Badge variant="success" className="font-mono">
+                        COMPLETED in 74s
+                      </Badge>
+                    </div>
+                    <div className="mt-3 space-y-1.5 font-mono text-xs text-muted-foreground">
+                      <div>
+                        &rsaquo; Sidecars healthy: <span className="font-medium text-foreground">postgres:16</span>,{" "}
+                        <span className="font-medium text-foreground">redis:7</span>
+                      </div>
+                      <div>
+                        &rsaquo; Managed processes: <span className="font-medium text-foreground">api (:3998)</span>,{" "}
+                        <span className="font-medium text-foreground">web (:3999)</span>
+                      </div>
+                      <div>
+                        &rsaquo; Suite <span className="font-medium text-foreground">pnpm test:e2e --grep @checkout</span>{" "}
+                        &rarr; 48 passed, 0 failed
+                      </div>
+                      <div>&rsaquo; Artifacts persisted to S3: HTML report, 2 Playwright traces, 1 video</div>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-col justify-between rounded-xl border border-white/10 bg-console p-4 text-xs text-stone-200">
+                    <div>
+                      <p className="font-mono text-[11px] uppercase tracking-wider text-stone-400">Capture Policy</p>
+                      <div className="mt-2.5 space-y-1 font-mono text-xs">
+                        <div>
+                          video: <span className="text-orange-400">&quot;retain-on-failure&quot;</span>
+                        </div>
+                        <div>
+                          trace: <span className="text-orange-400">&quot;on&quot;</span>
+                        </div>
+                        <div>
+                          htmlReport: <span className="text-emerald-400">true</span>
+                        </div>
+                      </div>
+                    </div>
+                    <div className="mt-4 rounded-lg border border-white/10 bg-white/5 px-3 py-2 font-mono text-[11px] text-stone-300">
+                      Guaranteed clean teardown on pass, failure, or cancel.
+                    </div>
+                  </div>
                 </div>
               </div>
             )}
 
             {activeTab === "preview" && (
-              <div
-                id="workbench-panel-preview"
-                role="tabpanel"
-                aria-labelledby="workbench-tab-preview"
-                className="divide-y divide-border"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-3 p-4">
-                  <div className="flex flex-wrap items-center gap-2 text-xs">
-                    <Badge variant="success">Live</Badge>
-                    {isMainPinned && (
-                      <Badge variant="info">
-                        <Pin className="h-3 w-3" aria-hidden />
-                        Main Preview
-                      </Badge>
-                    )}
-                    <span className="font-mono font-medium text-foreground">
-                      {isMainPinned ? "acme-billing.preview.local" : "p8k3m9x2.preview.local"}
-                    </span>
-                    <span className="inline-flex items-center gap-1 rounded-full bg-secondary px-2 py-0.5 font-mono text-[11px] text-muted-foreground tabular">
-                      <Clock className="h-3 w-3" aria-hidden />
-                      {ttlMinutes}m left
-                    </span>
-                  </div>
+              <div id="wb-panel-preview" role="tabpanel" aria-labelledby="wb-tab-preview" className="p-5 sm:p-6">
+                <div className="grid gap-4 lg:grid-cols-3">
+                  <div className="flex flex-col justify-between rounded-xl border border-border bg-secondary/40 p-4">
+                    <div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono text-[11px] font-medium text-muted-foreground">TASK PREVIEW</span>
+                        <Badge variant="success" className="font-mono text-[10px]">
+                          RUNNING
+                        </Badge>
+                      </div>
+                      <p className="mt-2 truncate font-mono text-xs font-semibold text-brand">
+                        https://p-142.preview.sdlc.sumrender.in
+                      </p>
+                      <p className="mt-1 font-mono text-[11px] tabular text-muted-foreground">
+                        TTL remaining: {ttlMinutes}m
+                      </p>
+                    </div>
 
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => setIsMainPinned((v) => !v)}
-                      className="inline-flex h-7 items-center gap-1 rounded-md border border-input bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-secondary"
-                    >
-                      {isMainPinned ? (
-                        <>
-                          <PinOff className="h-3.5 w-3.5" aria-hidden />
-                          <span>Unpin Main</span>
-                        </>
-                      ) : (
-                        <>
-                          <Pin className="h-3.5 w-3.5" aria-hidden />
-                          <span>Promote to Main</span>
-                        </>
-                      )}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setTtlMinutes((m) => Math.min(240, m + 30))}
-                      className="inline-flex h-7 items-center rounded-md border border-input bg-card px-2.5 font-mono text-xs font-medium text-foreground transition-colors hover:bg-secondary tabular"
-                    >
-                      +30m
-                    </button>
-                    <a
-                      href="#product"
-                      className="inline-flex h-7 items-center gap-1 rounded-md bg-primary px-2.5 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90"
-                    >
-                      <ExternalLink className="h-3 w-3" aria-hidden />
-                      <span>Open Preview</span>
-                    </a>
-                  </div>
-                </div>
-
-                <div className="flex flex-wrap items-center justify-between gap-2 bg-secondary/30 px-4 py-2 text-xs">
-                  <span className="font-mono text-[11px] text-muted-foreground">
-                    branch task/42-billing-sync · port 3000 · signed session cookie
-                  </span>
-                  <div role="group" aria-label="Filter preview logs by service" className="flex items-center gap-1">
-                    {(["all", "web", "api", "postgres"] as const).map((svc) => (
+                    <div className="mt-4 flex flex-wrap gap-2">
                       <button
-                        key={svc}
                         type="button"
-                        aria-pressed={serviceFilter === svc}
-                        onClick={() => setServiceFilter(svc)}
+                        onClick={() => setTtlMinutes((m) => Math.min(240, m + 30))}
+                        className="inline-flex h-7 items-center rounded-md border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-secondary"
+                      >
+                        +30m TTL
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setIsMainPinned((v) => !v)}
                         className={cn(
-                          "rounded px-2 py-0.5 font-mono text-[11px] font-medium transition-colors",
-                          serviceFilter === svc
-                            ? "bg-foreground text-background"
-                            : "bg-secondary text-muted-foreground hover:text-foreground",
+                          "inline-flex h-7 items-center gap-1 rounded-md border px-2.5 text-xs font-medium transition-colors",
+                          isMainPinned
+                            ? "border-brand/40 bg-brand-soft text-brand"
+                            : "border-border bg-card text-foreground hover:bg-secondary",
                         )}
                       >
-                        {svc}
+                        {isMainPinned ? (
+                          <>
+                            <Pin className="h-3 w-3" aria-hidden />
+                            <span>Main Pinned</span>
+                          </>
+                        ) : (
+                          <>
+                            <PinOff className="h-3 w-3" aria-hidden />
+                            <span>Pin Main URL</span>
+                          </>
+                        )}
                       </button>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="max-h-52 overflow-auto bg-secondary/40 px-4 py-3 font-mono text-[12px] leading-5">
-                  {visibleLogs.map((entry, idx) => (
-                    <div key={`${entry.at}-${entry.service}-${idx}`} className="flex gap-2.5 whitespace-pre-wrap break-words">
-                      <span className="shrink-0 text-muted-foreground tabular">{entry.at}</span>
-                      <span className="shrink-0 font-medium text-blue-700">[{entry.service}]</span>
-                      <span className="min-w-0 flex-1 text-foreground">{entry.line}</span>
                     </div>
-                  ))}
+                  </div>
+
+                  <div className="rounded-xl border border-white/10 bg-console p-4 font-mono text-xs text-stone-200 lg:col-span-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-2.5">
+                      <span className="text-[11px] text-stone-400">SERVICE LOGS · SECRET-REDACTED</span>
+                      <div className="flex items-center gap-1">
+                        {(["all", "web", "api", "postgres"] as const).map((svc) => (
+                          <button
+                            key={svc}
+                            type="button"
+                            onClick={() => setServiceFilter(svc)}
+                            className={cn(
+                              "rounded px-2 py-0.5 text-[11px] transition-colors",
+                              serviceFilter === svc
+                                ? "bg-brand text-white"
+                                : "bg-white/10 text-stone-300 hover:bg-white/20",
+                            )}
+                          >
+                            {svc}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="mt-3 space-y-1.5 text-[11.5px] leading-relaxed">
+                      {visibleLogs.map((entry) => (
+                        <div key={`${entry.at}-${entry.service}`} className="flex gap-2">
+                          <span className="shrink-0 text-stone-500">{entry.at}</span>
+                          <span className="shrink-0 text-orange-400">[{entry.service}]</span>
+                          <span className="text-stone-200">{entry.line}</span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
                 </div>
               </div>
             )}
-
-            {activeTab === "mcp" && (
-              <div
-                id="workbench-panel-mcp"
-                role="tabpanel"
-                aria-labelledby="workbench-tab-mcp"
-                className="divide-y divide-border"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
-                  <div className="inline-flex rounded-md bg-secondary p-0.5 text-xs">
-                    <button
-                      type="button"
-                      onClick={() => setMcpDirection("outbound")}
-                      className={cn(
-                        "rounded px-2.5 py-1 font-medium transition-colors",
-                        mcpDirection === "outbound" ? "bg-card text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground",
-                      )}
-                    >
-                      Outbound MCP (Shipped)
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setMcpDirection("inbound")}
-                      className={cn(
-                        "rounded px-2.5 py-1 font-medium transition-colors",
-                        mcpDirection === "inbound" ? "bg-card text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground",
-                      )}
-                    >
-                      Inbound MCP (Shipped)
-                    </button>
-                  </div>
-
-                  <CopyButton
-                    value={mcpDirection === "outbound" ? OUTBOUND_MCP_SNIPPET : inboundSnippet}
-                    label="Copy JSON"
-                  />
-                </div>
-
-                {mcpDirection === "outbound" ? (
-                  <div className="p-4">
-                    <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-                      <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
-                        <Plug className="h-3.5 w-3.5 text-primary" aria-hidden />
-                        SDLC-AI connects to your MCP servers (remote proxy + local stdio)
-                      </span>
-                      <Badge variant="success">12 tools · 84ms test</Badge>
-                    </div>
-                    <pre className="overflow-x-auto rounded-md bg-secondary/50 p-3 font-mono text-[11.5px] leading-5 text-foreground">
-                      <code>{OUTBOUND_MCP_SNIPPET}</code>
-                    </pre>
-                  </div>
-                ) : (
-                  <div className="p-4">
-                    <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-                      <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
-                        <Terminal className="h-3.5 w-3.5 text-primary" aria-hidden />
-                        External agents call SDLC-AI to ship PRs, run E2E, &amp; launch previews
-                      </span>
-                      <Badge variant="success">Shipped · OAuth 2.1</Badge>
-                    </div>
-                    <pre className="overflow-x-auto rounded-md bg-secondary/50 p-3 font-mono text-[11.5px] leading-5 text-foreground">
-                      <code>{inboundSnippet}</code>
-                    </pre>
-                    <div className="mt-2.5 rounded-md bg-secondary/35 px-3 py-2 font-mono text-[11.5px] text-foreground">
-                      <span className="text-muted-foreground">&gt; call </span>
-                      <span>start_preview(taskId=&quot;task_42&quot;, promoteMain=true)</span>
-                      <span className="text-emerald-700"> -&gt; https://acme-billing.preview.sdlc-ai.dev</span>
-                    </div>
-                  </div>
-                )}
-              </div>
-            )}
-
-            <div className="flex items-center justify-between border-t border-border bg-secondary/30 px-4 py-2 text-[11px] text-muted-foreground">
-              <span>Interactive product preview · illustrative run data</span>
-              <span className="font-mono">SSE · PostgreSQL LISTEN/NOTIFY</span>
-            </div>
           </div>
         </div>
       </div>

@@ -34,7 +34,7 @@ function NewProjectPage() {
           <span aria-hidden>/</span>
           <span className="font-medium text-foreground">New Project</span>
         </nav>
-        <h1 className="mt-1.5 text-xl font-semibold tracking-tight">New Project</h1>
+        <h1 className="mt-1.5 text-2xl font-medium tracking-[-0.025em]">New Project</h1>
         <p className="mt-1 max-w-2xl text-[13px] text-muted-foreground">
           Select a repository from your GitHub App installation, paste a ProjectConfigV3 JSON (or copy the coding-agent
           prompt below to generate one), and configure any encrypted project secrets.

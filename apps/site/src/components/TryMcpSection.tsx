@@ -1,9 +1,9 @@
 import { useState, type KeyboardEvent } from "react";
-import { CheckCircle2, Info, Plug, ShieldCheck, Terminal } from "lucide-react";
-import { Badge } from "./ui/Badge";
-import { CopyButton } from "./ui/CopyButton";
+import { Info, ShieldCheck, Terminal } from "lucide-react";
 import { DEFAULT_MCP_URL, INBOUND_MCP_TOOLS } from "../data/site-content";
 import { cn } from "../lib/utils";
+import { Badge } from "./ui/Badge";
+import { CopyButton } from "./ui/CopyButton";
 
 type ClientTabId = "claude" | "codex" | "grok" | "opencode" | "other";
 
@@ -21,61 +21,13 @@ export interface TryMcpSectionProps {
 
 function buildSnippets(mcpUrl: string) {
   const claudeCli = `claude mcp add --transport http sdlc-ai "${mcpUrl}"`;
-  const claudeJson = JSON.stringify(
-    {
-      mcpServers: {
-        "sdlc-ai": {
-          type: "http",
-          url: mcpUrl,
-        },
-      },
-    },
-    null,
-    2,
-  );
-
+  const claudeJson = JSON.stringify({ mcpServers: { "sdlc-ai": { type: "http", url: mcpUrl } } }, null, 2);
   const codexCli = `codex mcp add sdlc-ai --url "${mcpUrl}"`;
   const codexToml = `[mcp_servers.sdlc-ai]\nurl = "${mcpUrl}"`;
-
-  const grokJson = JSON.stringify(
-    {
-      mcpServers: {
-        "sdlc-ai": {
-          type: "http",
-          url: mcpUrl,
-        },
-      },
-    },
-    null,
-    2,
-  );
-
-  const opencodeJson = JSON.stringify(
-    {
-      mcp: {
-        "sdlc-ai": {
-          type: "remote",
-          url: mcpUrl,
-        },
-      },
-    },
-    null,
-    2,
-  );
+  const grokJson = JSON.stringify({ mcpServers: { "sdlc-ai": { type: "http", url: mcpUrl } } }, null, 2);
+  const opencodeJson = JSON.stringify({ mcp: { "sdlc-ai": { type: "remote", url: mcpUrl } } }, null, 2);
   const opencodeAuthCli = "opencode mcp auth sdlc-ai";
-
-  const genericJson = JSON.stringify(
-    {
-      mcpServers: {
-        "sdlc-ai": {
-          type: "http",
-          url: mcpUrl,
-        },
-      },
-    },
-    null,
-    2,
-  );
+  const genericJson = JSON.stringify({ mcpServers: { "sdlc-ai": { type: "http", url: mcpUrl } } }, null, 2);
 
   return {
     claudeCli,
@@ -87,6 +39,31 @@ function buildSnippets(mcpUrl: string) {
     opencodeAuthCli,
     genericJson,
   };
+}
+
+function DarkCodePanel({
+  label,
+  value,
+  showTerminalIcon,
+}: {
+  label: string;
+  value: string;
+  showTerminalIcon?: boolean;
+}) {
+  return (
+    <div className="min-w-0 overflow-hidden rounded-xl border border-white/10 bg-console text-stone-100">
+      <div className="flex items-center justify-between gap-2 border-b border-white/10 px-3.5 py-2">
+        <span className="flex items-center gap-1.5 font-mono text-[11px] font-medium text-stone-400">
+          {showTerminalIcon && <Terminal className="h-3.5 w-3.5 text-orange-400" aria-hidden />}
+          {label}
+        </span>
+        <CopyButton value={value} label="Copy" tone="dark" />
+      </div>
+      <pre className="overflow-x-auto p-3.5 font-mono text-xs leading-relaxed text-stone-100">
+        <code>{value}</code>
+      </pre>
+    </div>
+  );
 }
 
 export function TryMcpSection({ mcpUrl = DEFAULT_MCP_URL }: TryMcpSectionProps) {
@@ -103,309 +80,241 @@ export function TryMcpSection({ mcpUrl = DEFAULT_MCP_URL }: TryMcpSectionProps) 
   };
 
   return (
-    <section id="try-mcp" className="border-t border-border bg-card py-14 sm:py-16">
-      <div className="mx-auto max-w-6xl px-4 sm:px-6">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-2.5">
-            <h2 className="text-balance text-2xl font-semibold tracking-tight text-foreground sm:text-3xl">
-              Try for Free with Our MCP
+    <section id="try-mcp" className="mx-auto max-w-6xl px-4 sm:px-6">
+      <div className="bp-rail bp-divider bp-crosshairs px-4 py-14 sm:px-10 sm:py-16">
+        <div className="flex flex-wrap items-end justify-between gap-4">
+          <div>
+            <h2 className="text-balance text-2xl font-medium tracking-[-0.03em] leading-[1.14] text-foreground sm:text-4xl">
+              Try for free with our MCP.
             </h2>
-            <Badge variant="success">Shipped · OAuth 2.1 + PKCE</Badge>
+            <p className="mt-2.5 max-w-[68ch] text-[15px] leading-relaxed text-muted-foreground">
+              Connect Claude, Codex, Grok Build, OpenCode, or any compatible client directly to our hosted server. OAuth
+              2.1 + PKCE auto-discovers via{" "}
+              <code className="rounded bg-secondary px-1.5 py-0.5 font-mono text-xs text-foreground">
+                /.well-known/oauth-protected-resource
+              </code>{" "}
+              so you sign in once in the browser—zero API keys to copy.
+            </p>
           </div>
-          <span className="inline-flex items-center gap-1.5 font-mono text-xs text-muted-foreground">
-            <Plug className="h-3.5 w-3.5 text-primary" aria-hidden />
-            Streamable HTTP
-          </span>
+          <Badge variant="success" className="font-mono text-[11px]">
+            OAuth 2.1 + PKCE · Streamable HTTP
+          </Badge>
         </div>
 
-        <p className="mt-2.5 max-w-[72ch] text-[15px] leading-relaxed text-muted-foreground">
-          Connect Claude, Codex, Grok Build, OpenCode, or any MCP client directly to our hosted server. Sign in once in your
-          browser via OAuth 2.1 + PKCE (auto-discovered via{" "}
-          <code className="rounded bg-secondary px-1.5 py-0.5 font-mono text-xs text-foreground">
-            /.well-known/oauth-protected-resource
-          </code>
-          ) to queue factory runs, launch ephemeral E2E stacks, and spin up live branch previews.
-        </p>
+        <div className="bp-bezel-outer mt-8">
+          <div className="bp-bezel-inner overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border bg-secondary/50 px-4 py-3 sm:px-5">
+              <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+                <span className="text-xs font-semibold text-foreground">Endpoint</span>
+                <code className="min-w-0 truncate rounded-md border border-border bg-card px-2.5 py-1 font-mono text-xs text-foreground">
+                  {mcpUrl}
+                </code>
+                <CopyButton value={mcpUrl} label="Copy URL" />
+              </div>
 
-        <div className="mt-7 overflow-hidden rounded-lg border border-border bg-background">
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border bg-secondary/40 px-4 py-3 sm:px-5">
-            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2.5">
-              <span className="text-xs font-semibold text-foreground">MCP Endpoint</span>
-              <code className="min-w-0 truncate rounded-md border border-border bg-card px-2.5 py-1 font-mono text-xs text-foreground">
-                {mcpUrl}
-              </code>
-              <CopyButton value={mcpUrl} label="Copy URL" />
-            </div>
-
-            <div
-              role="tablist"
-              aria-label="MCP client setup instructions"
-              className="flex flex-wrap items-center gap-1 rounded-md bg-secondary/70 p-0.5"
-            >
-              {CLIENT_TABS.map((tab, idx) => {
-                const selected = activeTab === tab.id;
-                return (
-                  <button
-                    key={tab.id}
-                    id={`try-mcp-tab-${tab.id}`}
-                    type="button"
-                    role="tab"
-                    aria-selected={selected}
-                    aria-controls={`try-mcp-panel-${tab.id}`}
-                    tabIndex={selected ? 0 : -1}
-                    onClick={() => setActiveTab(tab.id)}
-                    onKeyDown={(e) => handleTabKeyDown(e, idx)}
-                    className={cn(
-                      "rounded px-2.5 py-1 text-xs font-medium transition-colors",
-                      selected
-                        ? "bg-card text-foreground shadow-sm ring-1 ring-border"
-                        : "text-muted-foreground hover:text-foreground",
-                    )}
-                  >
-                    {tab.label}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          <div className="bg-card p-5 sm:p-6">
-            {activeTab === "claude" && (
               <div
-                id="try-mcp-panel-claude"
-                role="tabpanel"
-                aria-labelledby="try-mcp-tab-claude"
-                className="grid gap-5 lg:grid-cols-2"
+                role="tablist"
+                aria-label="MCP client setup options"
+                className="flex flex-wrap items-center gap-1 rounded-lg bg-secondary p-0.5"
               >
-                <div className="min-w-0 space-y-4">
+                {CLIENT_TABS.map((tab, idx) => {
+                  const selected = activeTab === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      id={`try-mcp-tab-${tab.id}`}
+                      type="button"
+                      role="tab"
+                      aria-selected={selected}
+                      aria-controls={`try-mcp-panel-${tab.id}`}
+                      tabIndex={selected ? 0 : -1}
+                      onClick={() => setActiveTab(tab.id)}
+                      onKeyDown={(e) => handleTabKeyDown(e, idx)}
+                      className={cn(
+                        "rounded-md px-3 py-1 text-xs font-medium transition-colors",
+                        selected ? "bg-card text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      {tab.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="p-5 sm:p-6">
+              {activeTab === "claude" && (
+                <div
+                  id="try-mcp-panel-claude"
+                  role="tabpanel"
+                  aria-labelledby="try-mcp-tab-claude"
+                  className="flex flex-col gap-4"
+                >
                   <div>
-                    <div className="mb-1.5 flex items-center justify-between gap-2">
-                      <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-foreground">
-                        <Terminal className="h-3.5 w-3.5 text-primary" aria-hidden />
-                        Claude Code CLI (opens browser for OAuth 2.1 sign-in)
+                    <h3 className="text-sm font-semibold text-foreground">Claude Code &amp; Claude Desktop</h3>
+                    <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                      Add SDLC-AI with one CLI command or in <code className="font-mono">.mcp.json</code>. Claude Code
+                      discovers our OAuth 2.1 endpoints automatically and opens your browser to sign in.
+                    </p>
+                  </div>
+                  <div className="grid gap-3 lg:grid-cols-2">
+                    <DarkCodePanel label="Claude Code CLI" value={snippets.claudeCli} showTerminalIcon />
+                    <DarkCodePanel label=".mcp.json" value={snippets.claudeJson} />
+                  </div>
+                  <div className="flex items-start gap-2 rounded-xl border border-border bg-secondary/45 px-3.5 py-2.5 text-xs text-muted-foreground">
+                    <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-brand" aria-hidden />
+                    <span>
+                      Using Claude Desktop or claude.ai? Open{" "}
+                      <strong className="font-medium text-foreground">Settings &rarr; Connectors</strong> and paste{" "}
+                      <code className="rounded bg-card px-1.5 py-0.5 font-mono text-foreground">{mcpUrl}</code> as a
+                      custom remote MCP server.
+                    </span>
+                  </div>
+                </div>
+              )}
+
+              {activeTab === "codex" && (
+                <div
+                  id="try-mcp-panel-codex"
+                  role="tabpanel"
+                  aria-labelledby="try-mcp-tab-codex"
+                  className="flex flex-col gap-4"
+                >
+                  <div>
+                    <h3 className="text-sm font-semibold text-foreground">OpenAI Codex CLI &amp; IDE</h3>
+                    <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                      Register via the Codex CLI or add a section to{" "}
+                      <code className="font-mono">~/.codex/config.toml</code>. Codex handles OAuth 2.1 + PKCE
+                      automatically on connect.
+                    </p>
+                  </div>
+                  <div className="grid gap-3 lg:grid-cols-2">
+                    <DarkCodePanel label="Codex CLI" value={snippets.codexCli} showTerminalIcon />
+                    <DarkCodePanel label="~/.codex/config.toml" value={snippets.codexToml} />
+                  </div>
+                </div>
+              )}
+
+              {activeTab === "grok" && (
+                <div
+                  id="try-mcp-panel-grok"
+                  role="tabpanel"
+                  aria-labelledby="try-mcp-tab-grok"
+                  className="flex flex-col gap-4"
+                >
+                  <div>
+                    <h3 className="text-sm font-semibold text-foreground">Grok Build</h3>
+                    <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                      Add SDLC-AI as a Streamable HTTP MCP server in Grok Build using the{" "}
+                      <code className="font-mono">mcpServers</code> block below. Authentication resolves via{" "}
+                      <code className="font-mono">/.well-known/oauth-protected-resource</code>.
+                    </p>
+                  </div>
+                  <DarkCodePanel label="Grok Build MCP Config" value={snippets.grokJson} />
+                </div>
+              )}
+
+              {activeTab === "opencode" && (
+                <div
+                  id="try-mcp-panel-opencode"
+                  role="tabpanel"
+                  aria-labelledby="try-mcp-tab-opencode"
+                  className="flex flex-col gap-4"
+                >
+                  <div>
+                    <h3 className="text-sm font-semibold text-foreground">OpenCode</h3>
+                    <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                      Declare SDLC-AI under <code className="font-mono">mcp</code> in{" "}
+                      <code className="font-mono">opencode.json</code>, then authenticate in the browser with the
+                      OpenCode CLI.
+                    </p>
+                  </div>
+                  <div className="grid gap-3 lg:grid-cols-2">
+                    <DarkCodePanel label="opencode.json" value={snippets.opencodeJson} />
+                    <DarkCodePanel label="Authenticate" value={snippets.opencodeAuthCli} showTerminalIcon />
+                  </div>
+                </div>
+              )}
+
+              {activeTab === "other" && (
+                <div
+                  id="try-mcp-panel-other"
+                  role="tabpanel"
+                  aria-labelledby="try-mcp-tab-other"
+                  className="flex flex-col gap-4"
+                >
+                  <div>
+                    <h3 className="text-sm font-semibold text-foreground">Any Compatible MCP Client</h3>
+                    <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                      Paste these values into Cursor, Windsurf, VS Code, or any client supporting MCP Streamable HTTP +
+                      OAuth 2.1 Dynamic Client Registration.
+                    </p>
+                  </div>
+
+                  <div className="grid min-w-0 gap-3 sm:grid-cols-3">
+                    <div className="flex min-w-0 flex-col justify-between gap-2 rounded-xl border border-border bg-secondary/40 p-3">
+                      <span className="font-mono text-[11px] uppercase tracking-wider text-muted-foreground">
+                        Server URL
                       </span>
-                      <CopyButton value={snippets.claudeCli} label="Copy command" />
-                    </div>
-                    <pre className="overflow-x-auto rounded-md border border-border bg-secondary/40 p-3 font-mono text-xs leading-relaxed text-foreground">
-                      <code>{snippets.claudeCli}</code>
-                    </pre>
-                  </div>
-
-                  <div className="flex items-start gap-2.5 rounded-md border border-border bg-secondary/25 p-3.5 text-xs text-muted-foreground">
-                    <Info className="mt-0.5 h-4 w-4 shrink-0 text-primary" aria-hidden />
-                    <div className="min-w-0 space-y-1">
-                      <p className="font-semibold text-foreground">Claude Desktop &amp; Claude.ai</p>
-                      <p className="leading-relaxed">
-                        Open <span className="font-medium text-foreground">Settings → Connectors → Add custom connector</span>{" "}
-                        and paste <code className="rounded bg-secondary px-1 py-0.5 font-mono text-[11px] text-foreground">{mcpUrl}</code>{" "}
-                        as a remote MCP server URL, then complete OAuth sign-in in your browser.
-                      </p>
-                    </div>
-                  </div>
-                </div>
-
-                <div className="min-w-0">
-                  <div className="mb-1.5 flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-foreground">
-                      Project <code className="font-mono">.mcp.json</code>
-                    </span>
-                    <CopyButton value={snippets.claudeJson} label="Copy JSON" />
-                  </div>
-                  <pre className="overflow-x-auto rounded-md border border-border bg-secondary/40 p-3 font-mono text-xs leading-relaxed text-foreground">
-                    <code>{snippets.claudeJson}</code>
-                  </pre>
-                </div>
-              </div>
-            )}
-
-            {activeTab === "codex" && (
-              <div
-                id="try-mcp-panel-codex"
-                role="tabpanel"
-                aria-labelledby="try-mcp-tab-codex"
-                className="grid gap-5 lg:grid-cols-2"
-              >
-                <div className="min-w-0">
-                  <div className="mb-1.5 flex items-center justify-between gap-2">
-                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-foreground">
-                      <Terminal className="h-3.5 w-3.5 text-primary" aria-hidden />
-                      Codex CLI command
-                    </span>
-                    <CopyButton value={snippets.codexCli} label="Copy command" />
-                  </div>
-                  <pre className="overflow-x-auto rounded-md border border-border bg-secondary/40 p-3 font-mono text-xs leading-relaxed text-foreground">
-                    <code>{snippets.codexCli}</code>
-                  </pre>
-                  <p className="mt-2.5 text-xs leading-relaxed text-muted-foreground">
-                    Registers the remote Streamable HTTP MCP endpoint and triggers OAuth 2.1 + PKCE authorization on first use.
-                  </p>
-                </div>
-
-                <div className="min-w-0">
-                  <div className="mb-1.5 flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-foreground">
-                      Or add to <code className="font-mono">~/.codex/config.toml</code>
-                    </span>
-                    <CopyButton value={snippets.codexToml} label="Copy TOML" />
-                  </div>
-                  <pre className="overflow-x-auto rounded-md border border-border bg-secondary/40 p-3 font-mono text-xs leading-relaxed text-foreground">
-                    <code>{snippets.codexToml}</code>
-                  </pre>
-                </div>
-              </div>
-            )}
-
-            {activeTab === "grok" && (
-              <div
-                id="try-mcp-panel-grok"
-                role="tabpanel"
-                aria-labelledby="try-mcp-tab-grok"
-                className="grid gap-5 lg:grid-cols-2"
-              >
-                <div className="min-w-0 space-y-3">
-                  <p className="text-xs font-semibold text-foreground">Streamable HTTP MCP setup in Grok Build</p>
-                  <ol className="space-y-2 text-xs leading-relaxed text-muted-foreground">
-                    <li className="flex items-start gap-2">
-                      <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-700" aria-hidden />
-                      <span>
-                        Add a new remote <strong className="text-foreground">Streamable HTTP</strong> MCP server named{" "}
-                        <code className="rounded bg-secondary px-1 py-0.5 font-mono text-[11px] text-foreground">sdlc-ai</code>{" "}
-                        with the <code className="rounded bg-secondary px-1 py-0.5 font-mono text-[11px] text-foreground">mcpServers</code>{" "}
-                        config on the right.
-                      </span>
-                    </li>
-                    <li className="flex items-start gap-2">
-                      <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-700" aria-hidden />
-                      <span>
-                        Grok Build discovers OAuth metadata automatically from{" "}
-                        <code className="rounded bg-secondary px-1 py-0.5 font-mono text-[11px] text-foreground">
-                          /.well-known/oauth-protected-resource
-                        </code>{" "}
-                        and opens your browser to authorize via OAuth 2.1 + PKCE.
-                      </span>
-                    </li>
-                  </ol>
-                </div>
-
-                <div className="min-w-0">
-                  <div className="mb-1.5 flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-foreground">
-                      Grok Build <code className="font-mono">mcpServers</code> config
-                    </span>
-                    <CopyButton value={snippets.grokJson} label="Copy JSON" />
-                  </div>
-                  <pre className="overflow-x-auto rounded-md border border-border bg-secondary/40 p-3 font-mono text-xs leading-relaxed text-foreground">
-                    <code>{snippets.grokJson}</code>
-                  </pre>
-                </div>
-              </div>
-            )}
-
-            {activeTab === "opencode" && (
-              <div
-                id="try-mcp-panel-opencode"
-                role="tabpanel"
-                aria-labelledby="try-mcp-tab-opencode"
-                className="grid gap-5 lg:grid-cols-2"
-              >
-                <div className="min-w-0">
-                  <div className="mb-1.5 flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-foreground">
-                      1. Add to <code className="font-mono">opencode.json</code>
-                    </span>
-                    <CopyButton value={snippets.opencodeJson} label="Copy JSON" />
-                  </div>
-                  <pre className="overflow-x-auto rounded-md border border-border bg-secondary/40 p-3 font-mono text-xs leading-relaxed text-foreground">
-                    <code>{snippets.opencodeJson}</code>
-                  </pre>
-                </div>
-
-                <div className="min-w-0">
-                  <div className="mb-1.5 flex items-center justify-between gap-2">
-                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-foreground">
-                      <Terminal className="h-3.5 w-3.5 text-primary" aria-hidden />
-                      2. Authenticate via OAuth 2.1
-                    </span>
-                    <CopyButton value={snippets.opencodeAuthCli} label="Copy command" />
-                  </div>
-                  <pre className="overflow-x-auto rounded-md border border-border bg-secondary/40 p-3 font-mono text-xs leading-relaxed text-foreground">
-                    <code>{snippets.opencodeAuthCli}</code>
-                  </pre>
-                  <p className="mt-2.5 text-xs leading-relaxed text-muted-foreground">
-                    Opens the browser consent screen so you can pick your workspace, role, and project scope.
-                  </p>
-                </div>
-              </div>
-            )}
-
-            {activeTab === "other" && (
-              <div
-                id="try-mcp-panel-other"
-                role="tabpanel"
-                aria-labelledby="try-mcp-tab-other"
-                className="grid gap-5 lg:grid-cols-2"
-              >
-                <div className="min-w-0 space-y-2.5">
-                  <p className="text-xs font-semibold text-foreground">Generic MCP client values</p>
-                  <div className="divide-y divide-border rounded-md border border-border bg-secondary/20 text-xs">
-                    <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5">
-                      <div className="min-w-0">
-                        <span className="block text-[11px] font-medium text-muted-foreground">Server URL</span>
-                        <code className="break-all font-mono text-foreground">{mcpUrl}</code>
-                      </div>
-                      <CopyButton value={mcpUrl} label="Copy" />
-                    </div>
-                    <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5">
-                      <div className="min-w-0">
-                        <span className="block text-[11px] font-medium text-muted-foreground">Transport</span>
-                        <code className="font-mono text-foreground">Streamable HTTP</code>
-                      </div>
-                      <CopyButton value="Streamable HTTP" label="Copy" />
-                    </div>
-                    <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5">
-                      <div className="min-w-0">
-                        <span className="block text-[11px] font-medium text-muted-foreground">Authentication</span>
-                        <code className="break-all font-mono text-foreground">
-                          OAuth 2.1 + PKCE (auto-discovered via /.well-known/oauth-protected-resource)
+                      <div className="flex min-w-0 items-center justify-between gap-2">
+                        <code className="min-w-0 flex-1 truncate font-mono text-xs font-medium text-foreground">
+                          {mcpUrl}
                         </code>
+                        <div className="shrink-0">
+                          <CopyButton value={mcpUrl} label="Copy" />
+                        </div>
                       </div>
-                      <CopyButton
-                        value="OAuth 2.1 + PKCE (auto-discovered via /.well-known/oauth-protected-resource)"
-                        label="Copy"
-                      />
+                    </div>
+
+                    <div className="flex min-w-0 flex-col justify-between gap-2 rounded-xl border border-border bg-secondary/40 p-3">
+                      <span className="font-mono text-[11px] uppercase tracking-wider text-muted-foreground">
+                        Transport
+                      </span>
+                      <div className="flex min-w-0 items-center justify-between gap-2">
+                        <code className="min-w-0 flex-1 truncate font-mono text-xs font-medium text-foreground">
+                          Streamable HTTP
+                        </code>
+                        <div className="shrink-0">
+                          <CopyButton value="Streamable HTTP" label="Copy" />
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex min-w-0 flex-col justify-between gap-2 rounded-xl border border-border bg-secondary/40 p-3">
+                      <span className="font-mono text-[11px] uppercase tracking-wider text-muted-foreground">
+                        Authentication
+                      </span>
+                      <div className="flex min-w-0 items-center justify-between gap-2">
+                        <code className="min-w-0 flex-1 truncate font-mono text-xs font-medium text-foreground">
+                          OAuth 2.1 + PKCE (auto-discovered)
+                        </code>
+                        <div className="shrink-0">
+                          <CopyButton value="OAuth 2.1 + PKCE (/.well-known/oauth-protected-resource)" label="Copy" />
+                        </div>
+                      </div>
                     </div>
                   </div>
-                </div>
 
-                <div className="min-w-0">
-                  <div className="mb-1.5 flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-foreground">
-                      Standard <code className="font-mono">mcpServers</code> JSON snippet
-                    </span>
-                    <CopyButton value={snippets.genericJson} label="Copy JSON" />
-                  </div>
-                  <pre className="overflow-x-auto rounded-md border border-border bg-secondary/40 p-3 font-mono text-xs leading-relaxed text-foreground">
-                    <code>{snippets.genericJson}</code>
-                  </pre>
+                  <DarkCodePanel label="Generic mcpServers JSON" value={snippets.genericJson} />
                 </div>
-              </div>
-            )}
+              )}
+            </div>
 
-            <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-border pt-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border bg-secondary/45 px-4 py-3 sm:px-5">
               <div className="flex flex-wrap items-center gap-1.5">
-                <span className="mr-1 text-xs font-medium text-muted-foreground">Shipped tools:</span>
+                <span className="mr-1 text-xs font-semibold text-foreground">Exposed tools</span>
                 {INBOUND_MCP_TOOLS.map((tool) => (
                   <code
                     key={tool}
-                    className="rounded-md bg-secondary px-2 py-0.5 font-mono text-[11px] font-medium text-foreground"
+                    className="rounded-md border border-border bg-card px-2 py-0.5 font-mono text-[11px] text-foreground"
                   >
                     {tool}
                   </code>
                 ))}
               </div>
-              <span className="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground">
-                <ShieldCheck className="h-3.5 w-3.5 text-emerald-700" aria-hidden />
-                Secrets &amp; merge approvals stay browser-only
+              <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-700" aria-hidden />
+                <span>Secrets &amp; PR merges stay browser-gated</span>
               </span>
             </div>
           </div>

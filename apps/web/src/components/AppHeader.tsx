@@ -27,19 +27,19 @@ export function AppHeader({ nav, activeProject }: { nav?: ReactNode; activeProje
   const sectionLabel = getHeaderSectionLabel(pathname);
 
   return (
-    <header className="sticky top-0 z-30 border-b border-border bg-card">
-      <div className="flex h-14 items-center gap-3 px-4">
+    <header className="sticky top-0 z-30 border-b border-border bg-background/85 backdrop-blur-md">
+      <div className="flex h-14 items-center gap-3 px-4 lg:px-6">
         <div className="flex min-w-0 items-center gap-2.5">
           <span className="flex items-center gap-2 md:hidden">
             <BrandMark size="sm" />
             <span className="text-sm font-semibold tracking-tight">SDLC-AI</span>
           </span>
           {showProjectPill && activeProject ? (
-            <span className="hidden rounded-md border border-border bg-secondary/60 px-2 py-0.5 font-mono text-[11px] text-muted-foreground sm:inline-flex">
+            <span className="hidden rounded-full border border-border bg-card px-2.5 py-0.5 font-mono text-[11px] font-medium text-foreground shadow-sm sm:inline-flex">
               {activeProject.owner}/{activeProject.repo}
             </span>
           ) : (
-            <span className="hidden text-xs font-medium text-muted-foreground sm:inline-flex">
+            <span className="hidden text-xs font-medium tracking-tight text-muted-foreground sm:inline-flex">
               {sectionLabel}
             </span>
           )}

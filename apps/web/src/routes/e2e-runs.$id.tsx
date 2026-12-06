@@ -63,7 +63,7 @@ function E2eRunDetailPage() {
           </nav>
           <div className="mt-2 flex flex-wrap items-center gap-2.5">
             <Badge variant={RUN_BADGE_VARIANT[run.status]}>{run.status}</Badge>
-            <h1 className="text-xl font-semibold tracking-tight">
+            <h1 className="text-2xl font-medium tracking-[-0.025em]">
               E2E: <span className="font-mono text-base">{run.ref}</span>
             </h1>
             {run.commitSha && (

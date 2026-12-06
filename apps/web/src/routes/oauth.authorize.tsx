@@ -184,7 +184,7 @@ function OAuthAuthorizePage() {
           <div className="flex items-center gap-2.5">
             <BrandMark size="lg" />
             <div>
-              <h1 className="text-lg font-semibold tracking-tight text-foreground">Authorize MCP Client</h1>
+              <h1 className="text-xl font-medium tracking-[-0.025em] text-foreground">Authorize MCP Client</h1>
               <p className="text-xs text-muted-foreground">OAuth 2.1 + PKCE access request</p>
             </div>
           </div>

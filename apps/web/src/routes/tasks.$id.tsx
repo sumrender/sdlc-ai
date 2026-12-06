@@ -129,7 +129,7 @@ function TaskDetailView({ task, live }: { task: TaskDetail; live: ReturnType<typ
             <span className="max-w-[40ch] truncate font-medium text-foreground">{task.title}</span>
           </nav>
           <div className="mt-1.5 flex flex-wrap items-center gap-2">
-            <h1 className="text-xl font-semibold tracking-tight">{task.title}</h1>
+            <h1 className="text-2xl font-medium tracking-[-0.025em]">{task.title}</h1>
             <StatusBadge status={task.status} />
             {showUsageTotals && (
               <span

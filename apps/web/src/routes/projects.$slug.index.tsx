@@ -97,7 +97,7 @@ function ProjectBoardPage() {
             <span className="font-medium text-foreground">Board</span>
           </nav>
           <div className="mt-1.5 flex flex-wrap items-center gap-2">
-            <h1 className="text-xl font-semibold tracking-tight">{project.name}</h1>
+            <h1 className="text-2xl font-medium tracking-[-0.025em]">{project.name}</h1>
             <Link
               to="/projects/$slug/e2e"
               params={{ slug }}

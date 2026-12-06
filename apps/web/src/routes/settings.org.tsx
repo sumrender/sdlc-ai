@@ -110,7 +110,7 @@ function OrganizationSettingsPage() {
             <span className="font-medium text-foreground">Organization</span>
           </div>
           <div className="mt-1.5 flex flex-wrap items-center gap-2">
-            <h1 className="text-xl font-semibold tracking-tight">{orgDetail.data?.name ?? activeOrg.name}</h1>
+            <h1 className="text-2xl font-medium tracking-[-0.025em]">{orgDetail.data?.name ?? activeOrg.name}</h1>
             <Badge variant="outline" className="font-mono text-[11px]">
               {activeOrg.slug}
             </Badge>

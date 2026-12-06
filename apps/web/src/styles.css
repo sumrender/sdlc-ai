@@ -4,28 +4,30 @@
 
 @layer base {
   :root {
-    --background: 220 14% 96%;
-    --foreground: 221 39% 11%;
+    --background: 40 14% 97%;
+    --foreground: 24 10% 8%;
     --card: 0 0% 100%;
-    --card-foreground: 221 39% 11%;
+    --card-foreground: 24 10% 8%;
     --popover: 0 0% 100%;
-    --popover-foreground: 221 39% 11%;
-    --primary: 221 83% 53%;
-    --primary-foreground: 0 0% 100%;
-    --secondary: 220 14% 93%;
-    --secondary-foreground: 221 39% 11%;
-    --muted: 220 14% 93%;
-    --muted-foreground: 220 9% 46%;
-    --accent: 220 14% 93%;
-    --accent-foreground: 221 39% 11%;
-    --destructive: 0 72% 51%;
+    --popover-foreground: 24 10% 8%;
+    --primary: 24 10% 8%;
+    --primary-foreground: 40 14% 97%;
+    --secondary: 35 20% 94%;
+    --secondary-foreground: 24 10% 14%;
+    --muted: 35 16% 94%;
+    --muted-foreground: 25 6% 39%;
+    --accent: 35 20% 92%;
+    --accent-foreground: 24 10% 8%;
+    --destructive: 0 72% 48%;
     --destructive-foreground: 0 0% 100%;
-    --border: 220 13% 91%;
-    --input: 220 13% 85%;
-    --ring: 221 83% 53%;
-    --radius: 0.5rem;
-    --cf-link: 221 83% 45%;
-    --cf-orange: 25 95% 53%;
+    --border: 35 16% 87%;
+    --input: 34 13% 80%;
+    --ring: 21 90% 48%;
+    --brand: 21 90% 48%;
+    --brand-foreground: 0 0% 100%;
+    --brand-soft: 28 100% 95%;
+    --console: 240 6% 7%;
+    --radius: 0.625rem;
   }
 
   * {
@@ -34,27 +36,60 @@
 
   html {
     scroll-behavior: smooth;
-    scroll-padding-top: 4.5rem;
+    scroll-padding-top: 5rem;
+    scrollbar-width: thin;
+    scrollbar-color: hsl(34 13% 76%) transparent;
   }
 
   @media (prefers-reduced-motion: reduce) {
     html {
       scroll-behavior: auto;
     }
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+    }
   }
 
   body {
     @apply bg-background text-foreground antialiased;
     font-feature-settings: "cv11", "ss01";
+    caret-color: hsl(var(--brand));
+  }
+
+  a {
+    text-underline-offset: 3px;
   }
 
   ::selection {
-    background: hsl(221 83% 53% / 0.16);
+    background: hsl(21 90% 48% / 0.16);
+    color: hsl(var(--foreground));
   }
 
   :focus-visible {
     outline: 2px solid hsl(var(--ring));
     outline-offset: 2px;
+  }
+
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: hsl(34 13% 78%);
+    border-radius: 9999px;
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background: hsl(34 13% 65%);
   }
 }
 
@@ -65,5 +100,69 @@
 
   .text-balance {
     text-wrap: balance;
+  }
+
+  .bp-rail {
+    position: relative;
+    border-left: 1px solid hsl(var(--border));
+    border-right: 1px solid hsl(var(--border));
+  }
+
+  .bp-divider {
+    position: relative;
+    border-top: 1px solid hsl(var(--border));
+  }
+
+  .bp-crosshairs::before,
+  .bp-crosshairs::after {
+    content: "";
+    position: absolute;
+    top: -5px;
+    width: 9px;
+    height: 9px;
+    z-index: 5;
+    background-image:
+      linear-gradient(hsl(var(--brand)), hsl(var(--brand))),
+      linear-gradient(hsl(var(--brand)), hsl(var(--brand)));
+    background-size: 9px 1.25px, 1.25px 9px;
+    background-position: center;
+    background-repeat: no-repeat;
+  }
+
+  .bp-crosshairs::before {
+    left: -5px;
+  }
+
+  .bp-crosshairs::after {
+    right: -5px;
+  }
+
+  .bp-bezel-outer {
+    background: hsl(var(--secondary) / 0.68);
+    border: 1px solid hsl(var(--border));
+    border-radius: 16px;
+    padding: 6px;
+    box-shadow: 0 2px 6px -2px rgba(20, 18, 16, 0.05);
+  }
+
+  .bp-bezel-inner {
+    background: hsl(var(--card));
+    border: 1px solid hsl(var(--border));
+    border-radius: 11px;
+  }
+
+  .bp-console-frame {
+    background-color: #161412;
+    background-image: radial-gradient(circle, rgba(255, 255, 255, 0.16) 1.25px, transparent 1.5px);
+    background-size: 14px 14px;
+    border: 1px solid rgba(20, 18, 16, 0.2);
+    border-radius: 20px;
+    padding: 12px;
+    box-shadow: 0 24px 48px -24px rgba(20, 18, 16, 0.35);
+  }
+
+  .bp-dot-field {
+    background-image: radial-gradient(circle, hsl(var(--brand) / 0.35) 1.25px, transparent 1.5px);
+    background-size: 14px 14px;
   }
 }

@@ -50,13 +50,12 @@ export function LandingPage({
           isAuthenticated={isAuthenticated}
           authenticatedUser={authenticatedUser}
           dashboardUrl={dashboardUrl}
-          mcpUrl={mcpUrl}
           authError={authError}
           devLoginSlot={devLoginSlot}
         />
         <TryMcpSection mcpUrl={mcpUrl} />
         <CorePillarsSection />
-        <McpSecuritySection mcpUrl={mcpUrl} />
+        <McpSecuritySection />
         <PricingQuickstartSection />
       </main>
       <SiteFooter />

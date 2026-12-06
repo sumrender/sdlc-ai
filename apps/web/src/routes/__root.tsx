@@ -45,7 +45,15 @@ export const Route = createRootRouteWithContext<RouterContext>()({
       { name: "viewport", content: "width=device-width, initial-scale=1" },
       { title: "SDLC-AI" },
     ],
-    links: [{ rel: "icon", type: "image/svg+xml", href: "/favicon.svg" }],
+    links: [
+      { rel: "preconnect", href: "https://fonts.googleapis.com" },
+      { rel: "preconnect", href: "https://fonts.gstatic.com", crossOrigin: "anonymous" },
+      {
+        rel: "stylesheet",
+        href: "https://fonts.googleapis.com/css2?family=Doto:wght@500..800&family=JetBrains+Mono:wght@400;500;600&family=Rethink+Sans:wght@400;500;600;700&display=swap",
+      },
+      { rel: "icon", type: "image/svg+xml", href: "/favicon.svg" },
+    ],
   }),
   component: RootComponent,
 });
@@ -290,11 +298,15 @@ function Sidebar({
                     )}
                   >
                     <span className="flex min-w-0 items-center gap-2">
-                      <FolderGit2 className="h-4 w-4 shrink-0" aria-hidden />
+                      {isCurrent ? (
+                        <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-brand" aria-hidden />
+                      ) : (
+                        <FolderGit2 className="h-4 w-4 shrink-0" aria-hidden />
+                      )}
                       <span className="truncate">{p.name}</span>
                     </span>
                     <span className="flex shrink-0 items-center gap-1.5">
-                      <span className="rounded bg-background/80 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                      <span className="rounded-md border border-border bg-card px-1.5 py-0.5 font-mono text-[10px] tabular text-muted-foreground">
                         {p.activeTaskCount}/{p.maxConcurrentTasks}
                       </span>
                     </span>

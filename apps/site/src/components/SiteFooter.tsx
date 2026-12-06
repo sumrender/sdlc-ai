@@ -1,32 +1,57 @@
 import { DEMO_VIDEO_URL, GITHUB_REPO_URL, SITE_NAV_ITEMS } from "../data/site-content";
+import { BrandMark } from "./ui/BrandMark";
 
 export function SiteFooter() {
   return (
-    <footer className="bg-background py-10">
-      <div className="mx-auto flex max-w-6xl flex-col items-start justify-between gap-6 px-4 sm:flex-row sm:items-center sm:px-6">
-        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-          <span
-            aria-hidden
-            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-[#f6821f] text-[11px] font-bold text-white"
-          >
-            S
-          </span>
-          <span className="whitespace-nowrap text-sm font-semibold text-foreground">SDLC-AI</span>
-          <span className="text-xs text-muted-foreground">Autonomous software factory &amp; live preview cloud</span>
+    <footer className="mt-10 bg-[#0e0d0c] text-stone-300">
+      <div className="mx-auto max-w-6xl px-4 pb-12 pt-12 sm:px-10">
+        <div className="flex flex-wrap items-center justify-between gap-6 border-b border-white/10 pb-8">
+          <div>
+            <div className="flex items-center gap-2.5 text-white">
+              <BrandMark size="md" />
+              <span className="text-sm font-semibold tracking-tight">SDLC-AI</span>
+            </div>
+            <p className="mt-2 text-xs text-stone-400">
+              Autonomous software factory &middot; Ephemeral E2E &middot; Live branch previews
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-xs text-stone-400">
+            {SITE_NAV_ITEMS.map((item) => (
+              <a key={item.href} href={item.href} className="transition-colors hover:text-white">
+                {item.label}
+              </a>
+            ))}
+            <a href={DEMO_VIDEO_URL} target="_blank" rel="noreferrer" className="transition-colors hover:text-white">
+              Demo
+            </a>
+            <a href={GITHUB_REPO_URL} target="_blank" rel="noreferrer" className="transition-colors hover:text-white">
+              GitHub
+            </a>
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-xs text-muted-foreground">
-          {SITE_NAV_ITEMS.map((item) => (
-            <a key={item.href} href={item.href} className="transition-colors hover:text-foreground">
-              {item.label}
+        <div className="relative mt-8 overflow-hidden rounded-2xl border border-white/10 bg-[#141312] px-6 py-10 text-center">
+          <div
+            aria-hidden
+            className="pointer-events-none absolute inset-0 opacity-20"
+            style={{
+              backgroundImage: "radial-gradient(circle, rgba(234, 88, 12, 0.5) 1.25px, transparent 1.5px)",
+              backgroundSize: "14px 14px",
+            }}
+          />
+          <div className="relative z-10 flex flex-col items-center">
+            <div className="font-matrix text-4xl font-bold tracking-[0.18em] text-white/20 sm:text-6xl">
+              SDLC &middot; AI
+            </div>
+            <a
+              href="#try-mcp"
+              className="mt-5 inline-flex items-center gap-2 rounded-full border border-orange-500/40 bg-orange-500/15 px-4 py-1.5 text-xs font-medium text-orange-300 transition-colors hover:bg-orange-500/25"
+            >
+              <span className="h-1.5 w-1.5 rounded-full bg-orange-400" aria-hidden />
+              <span>Connect your coding agent via OAuth 2.1 MCP &rarr;</span>
             </a>
-          ))}
-          <a href={DEMO_VIDEO_URL} target="_blank" rel="noreferrer" className="transition-colors hover:text-foreground">
-            Demo
-          </a>
-          <a href={GITHUB_REPO_URL} target="_blank" rel="noreferrer" className="transition-colors hover:text-foreground">
-            GitHub
-          </a>
+          </div>
         </div>
       </div>
     </footer>

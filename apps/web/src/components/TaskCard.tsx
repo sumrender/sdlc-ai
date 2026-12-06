@@ -60,11 +60,11 @@ export function TaskCard({ task, start, onOpenPending, onOpen }: TaskCardProps) 
       role="article"
       tabIndex={clickable ? 0 : undefined}
       className={cn(
-        "select-none rounded-lg border border-border bg-card p-3 text-card-foreground",
-        clickable && "cursor-pointer hover:border-input hover:bg-secondary/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+        "select-none rounded-xl border border-border bg-card p-3 text-card-foreground shadow-[0_1px_2px_rgba(20,18,16,0.03)] transition-all",
+        clickable && "cursor-pointer hover:border-foreground/25 hover:shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
         waiting && "border-amber-300 bg-amber-50/60 hover:bg-amber-50 focus-visible:ring-amber-400",
         paused && "border-amber-300 bg-amber-50/40 hover:bg-amber-50/70 focus-visible:ring-amber-400",
-        task.status === "FAILED" && "border-red-300",
+        task.status === "FAILED" && "border-red-300 bg-red-50/30",
       )}
     >
       <div className="flex items-start justify-between gap-2">
@@ -75,7 +75,7 @@ export function TaskCard({ task, start, onOpenPending, onOpen }: TaskCardProps) 
       </div>
 
       {runSummary && !paused && (
-        <p className="mt-2 flex items-center gap-1.5 text-xs text-blue-700">
+        <p className="mt-2 flex items-center gap-1.5 text-xs font-medium text-brand">
           <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
           <span className="truncate">{runSummary}</span>
         </p>

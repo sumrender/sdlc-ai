@@ -330,7 +330,7 @@ function McpAccessPage() {
             <span className="font-medium text-foreground">MCP Access</span>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <h1 className="mt-1.5 text-xl font-semibold tracking-tight">Hosted Inbound MCP Server</h1>
+            <h1 className="mt-1.5 text-2xl font-medium tracking-[-0.025em]">Hosted Inbound MCP Server</h1>
             {activeOrg && (
               <Badge variant="outline" data-testid="mcp-active-org-badge" className="mt-1.5 font-mono text-[11px]">
                 Org: {activeOrg.name} ({activeOrg.slug})
@@ -478,7 +478,7 @@ function McpAccessPage() {
                 </p>
                 <CopyButton value={authSnippetMode === "oauth" ? snippets.oauthClaudeCli : snippets.claudeCli} />
               </div>
-              <pre className="min-w-0 max-w-full overflow-x-auto rounded-md border border-border bg-secondary/40 p-3 font-mono text-xs leading-relaxed">
+              <pre className="min-w-0 max-w-full overflow-x-auto rounded-xl border border-white/10 bg-console p-3.5 font-mono text-xs leading-relaxed text-stone-100">
                 {authSnippetMode === "oauth" ? snippets.oauthClaudeCli : snippets.claudeCli}
               </pre>
             </div>
@@ -489,7 +489,7 @@ function McpAccessPage() {
                 </p>
                 <CopyButton value={authSnippetMode === "oauth" ? snippets.oauthClaudeJson : snippets.claudeJson} />
               </div>
-              <pre className="min-w-0 max-w-full overflow-x-auto rounded-md border border-border bg-secondary/40 p-3 font-mono text-xs leading-relaxed">
+              <pre className="min-w-0 max-w-full overflow-x-auto rounded-xl border border-white/10 bg-console p-3.5 font-mono text-xs leading-relaxed text-stone-100">
                 {authSnippetMode === "oauth" ? snippets.oauthClaudeJson : snippets.claudeJson}
               </pre>
             </div>
@@ -505,7 +505,7 @@ function McpAccessPage() {
               </p>
               <CopyButton value={authSnippetMode === "oauth" ? snippets.oauthCursorJson : snippets.cursorJson} />
             </div>
-            <pre className="min-w-0 max-w-full overflow-x-auto rounded-md border border-border bg-secondary/40 p-3 font-mono text-xs leading-relaxed">
+            <pre className="min-w-0 max-w-full overflow-x-auto rounded-xl border border-white/10 bg-console p-3.5 font-mono text-xs leading-relaxed text-stone-100">
               {authSnippetMode === "oauth" ? snippets.oauthCursorJson : snippets.cursorJson}
             </pre>
           </div>
@@ -519,7 +519,7 @@ function McpAccessPage() {
               </p>
               <CopyButton value={authSnippetMode === "oauth" ? snippets.oauthOpencodeJson : snippets.opencodeJson} />
             </div>
-            <pre className="min-w-0 max-w-full overflow-x-auto rounded-md border border-border bg-secondary/40 p-3 font-mono text-xs leading-relaxed">
+            <pre className="min-w-0 max-w-full overflow-x-auto rounded-xl border border-white/10 bg-console p-3.5 font-mono text-xs leading-relaxed text-stone-100">
               {authSnippetMode === "oauth" ? snippets.oauthOpencodeJson : snippets.opencodeJson}
             </pre>
           </div>
@@ -531,7 +531,7 @@ function McpAccessPage() {
               <p className="text-xs font-medium text-foreground">Smoke test with curl (MCP initialize)</p>
               <CopyButton value={snippets.genericCurl} />
             </div>
-            <pre className="min-w-0 max-w-full overflow-x-auto rounded-md border border-border bg-secondary/40 p-3 font-mono text-xs leading-relaxed">
+            <pre className="min-w-0 max-w-full overflow-x-auto rounded-xl border border-white/10 bg-console p-3.5 font-mono text-xs leading-relaxed text-stone-100">
               {snippets.genericCurl}
             </pre>
           </div>

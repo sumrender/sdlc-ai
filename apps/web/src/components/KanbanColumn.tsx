@@ -32,12 +32,12 @@ export function KanbanColumn({ id, name, kind, archived, count, children }: Kanb
       data-stage-id={id}
       data-stage-kind={kind}
       data-testid={`kanban-column-${id}`}
-      className="flex min-w-[240px] flex-1 flex-col overflow-hidden rounded-lg border border-border bg-card"
+      className="flex min-w-[240px] flex-1 flex-col overflow-hidden rounded-xl border border-border bg-card shadow-[0_1px_2px_rgba(20,18,16,0.03)]"
     >
-      <header className="flex flex-col gap-1 border-b border-border bg-secondary/50 px-3 py-2">
+      <header className="flex flex-col gap-1 border-b border-border bg-secondary/50 px-3 py-2.5">
         <div className="flex items-center justify-between gap-2">
-          <h2 className="truncate text-[13px] font-medium text-foreground">{name}</h2>
-          <span className="shrink-0 rounded-md bg-secondary px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-secondary-foreground">
+          <h2 className="truncate text-[13px] font-semibold tracking-tight text-foreground">{name}</h2>
+          <span className="shrink-0 rounded-full border border-border bg-card px-2 py-0.5 font-mono text-[11px] font-medium tabular-nums text-foreground">
             {count}
           </span>
         </div>

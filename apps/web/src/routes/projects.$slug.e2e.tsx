@@ -136,7 +136,7 @@ function ProjectE2ePage() {
             <span aria-hidden>/</span>
             <span className="font-medium text-foreground">E2E Runs</span>
           </nav>
-          <h1 className="mt-1.5 text-xl font-semibold tracking-tight">Standalone Ephemeral E2E Environments</h1>
+          <h1 className="mt-1.5 text-2xl font-medium tracking-[-0.025em]">Standalone Ephemeral E2E Environments</h1>
           <p className="mt-1 text-[13px] text-muted-foreground">
             Spin up {project.owner}/{project.repo} with configured sidecars and run manifest E2E suites without creating a coding task.
           </p>

@@ -100,7 +100,7 @@ function ProjectSettingsPage() {
             <span aria-hidden>/</span>
             <span className="font-medium text-foreground">Settings</span>
           </nav>
-          <h1 className="mt-1.5 text-xl font-semibold tracking-tight">Settings</h1>
+          <h1 className="mt-1.5 text-2xl font-medium tracking-[-0.025em]">Settings</h1>
           <p className="mt-1 max-w-2xl text-[13px] text-muted-foreground">
             Project configuration (v3), pipeline stages, components, deploy targets, and encrypted secrets.
           </p>

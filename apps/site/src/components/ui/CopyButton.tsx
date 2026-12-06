@@ -5,10 +5,11 @@ import { cn } from "../../lib/utils";
 export interface CopyButtonProps {
   value: string;
   label?: string;
+  tone?: "light" | "dark";
   className?: string;
 }
 
-export function CopyButton({ value, label = "Copy", className }: CopyButtonProps) {
+export function CopyButton({ value, label = "Copy", tone = "light", className }: CopyButtonProps) {
   const [status, setStatus] = useState<"idle" | "copied" | "failed">("idle");
 
   useEffect(() => {
@@ -32,9 +33,18 @@ export function CopyButton({ value, label = "Copy", className }: CopyButtonProps
       onClick={() => void handleCopy()}
       aria-label={status === "copied" ? "Copied to clipboard" : label}
       className={cn(
-        "inline-flex h-7 items-center gap-1.5 rounded-md border border-border bg-card px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground",
-        status === "copied" && "border-emerald-200 bg-emerald-50 text-emerald-800",
-        status === "failed" && "border-red-200 bg-red-50 text-red-700",
+        "inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition-colors",
+        tone === "dark"
+          ? "border-white/15 bg-white/10 text-stone-200 hover:bg-white/20 hover:text-white"
+          : "border-border bg-card text-muted-foreground hover:bg-secondary hover:text-foreground",
+        status === "copied" &&
+          (tone === "dark"
+            ? "border-emerald-500/40 bg-emerald-500/20 text-emerald-300"
+            : "border-emerald-200 bg-emerald-50 text-emerald-800"),
+        status === "failed" &&
+          (tone === "dark"
+            ? "border-red-500/40 bg-red-500/20 text-red-300"
+            : "border-red-200 bg-red-50 text-red-700"),
         className,
       )}
     >
