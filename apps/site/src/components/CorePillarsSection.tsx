@@ -1,5 +1,5 @@
-import { Badge } from "~/components/ui/Badge";
-import { CORE_PILLARS } from "~/data/site-content";
+import { Badge } from "./ui/Badge";
+import { CORE_PILLARS } from "../data/site-content";
 
 export function CorePillarsSection() {
   return (

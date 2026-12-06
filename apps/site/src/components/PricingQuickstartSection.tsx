@@ -1,7 +1,7 @@
 import { ArrowUpRight, CheckCircle2, Play } from "lucide-react";
-import { Badge } from "~/components/ui/Badge";
-import { CopyButton } from "~/components/ui/CopyButton";
-import { DEMO_VIDEO_URL, GITHUB_REPO_URL, PRICING_TIERS, QUICKSTART_COMMANDS } from "~/data/site-content";
+import { Badge } from "./ui/Badge";
+import { CopyButton } from "./ui/CopyButton";
+import { DEMO_VIDEO_URL, GITHUB_REPO_URL, PRICING_TIERS, QUICKSTART_COMMANDS } from "../data/site-content";
 
 export function PricingQuickstartSection() {
   return (
@@ -44,7 +44,7 @@ export function PricingQuickstartSection() {
           </div>
         </div>
         <p className="mt-3 text-xs text-muted-foreground">
-          Cloud tiers and pricing are indicative roadmap targets while multi-tenancy, warm pools, and hosted MCP are in development.
+          Cloud tiers and pricing are indicative roadmap targets while warm pools and team governance roll out.
         </p>
 
         <div id="quickstart" className="mt-10 overflow-hidden rounded-lg border border-border bg-background">

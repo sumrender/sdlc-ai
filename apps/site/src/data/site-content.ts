@@ -1,5 +1,7 @@
 export const GITHUB_REPO_URL = "https://github.com/sumrender/sdlc-ai";
 export const DEMO_VIDEO_URL = "https://drive.google.com/file/d/1M68KbXx7560ukndh5eSSoWD7BRFZ_DbY/view";
+export const DEFAULT_MCP_URL = "https://sdlc.sumrender.in/mcp";
+export const DEFAULT_SIGN_IN_URL = "https://sdlc.sumrender.in/login";
 
 export interface NavItem {
   readonly label: string;
@@ -8,6 +10,7 @@ export interface NavItem {
 
 export const SITE_NAV_ITEMS: readonly NavItem[] = [
   { label: "Product", href: "#product" },
+  { label: "Try MCP", href: "#try-mcp" },
   { label: "MCP", href: "#mcp" },
   { label: "Security", href: "#security" },
   { label: "Pricing", href: "#pricing" },
@@ -155,17 +158,22 @@ export const OUTBOUND_MCP_SNIPPET = `{
   }
 }`;
 
-export const INBOUND_MCP_SNIPPET = `{
-  "mcpServers": {
-    "sdlc-ai": {
-      "type": "http",
-      "url": "https://app.sdlc-ai.dev/mcp",
-      "headers": {
-        "Authorization": "Bearer \${SDLC_AI_MCP_TOKEN}"
-      }
-    }
-  }
-}`;
+export function buildInboundMcpSnippet(mcpUrl: string = DEFAULT_MCP_URL): string {
+  return JSON.stringify(
+    {
+      mcpServers: {
+        "sdlc-ai": {
+          type: "http",
+          url: mcpUrl,
+        },
+      },
+    },
+    null,
+    2,
+  );
+}
+
+export const INBOUND_MCP_SNIPPET = buildInboundMcpSnippet();
 
 export interface CorePillar {
   readonly title: string;
@@ -205,12 +213,15 @@ export const CORE_PILLARS: readonly CorePillar[] = [
   },
 ];
 
-export const PLANNED_MCP_TOOLS: readonly string[] = [
+export const INBOUND_MCP_TOOLS: readonly string[] = [
+  "register_project",
   "create_task",
-  "run_e2e",
+  "get_task_status",
+  "steer_task",
+  "run_ephemeral_e2e",
   "start_preview",
   "tail_preview_logs",
-  "steer_task",
+  "promote_preview",
 ];
 
 export interface PricingTier {

@@ -1,27 +1,30 @@
-import { useState, type KeyboardEvent } from "react";
+import { useState, type KeyboardEvent, type ReactNode } from "react";
 import {
   ArrowRight,
   CheckCircle2,
   Clock,
   ExternalLink,
   GitBranch,
+  Github,
   Pin,
   PinOff,
   Play,
   Plug,
   Terminal,
 } from "lucide-react";
-import { Badge } from "~/components/ui/Badge";
-import { CopyButton } from "~/components/ui/CopyButton";
+import { Badge } from "./ui/Badge";
+import { CopyButton } from "./ui/CopyButton";
 import {
+  buildInboundMcpSnippet,
+  DEFAULT_MCP_URL,
+  DEFAULT_SIGN_IN_URL,
   DEMO_VIDEO_URL,
   HERO_PIPELINE_STAGES,
   HERO_PREVIEW_LOGS,
-  INBOUND_MCP_SNIPPET,
   OUTBOUND_MCP_SNIPPET,
   type PreviewLogEntry,
-} from "~/data/site-content";
-import { cn } from "~/lib/utils";
+} from "../data/site-content";
+import { cn } from "../lib/utils";
 
 type WorkbenchTabId = "pipeline" | "preview" | "mcp";
 type McpDirection = "outbound" | "inbound";
@@ -33,7 +36,27 @@ const TABS: ReadonlyArray<{ readonly id: WorkbenchTabId; readonly label: string 
   { id: "mcp", label: "Agent MCP" },
 ];
 
-export function HeroWorkbench() {
+export interface HeroWorkbenchProps {
+  signInUrl?: string;
+  githubOAuthEnabled?: boolean;
+  isAuthenticated?: boolean;
+  authenticatedUser?: { githubLogin: string; activeOrgName: string } | null;
+  dashboardUrl?: string;
+  mcpUrl?: string;
+  authError?: string | null;
+  devLoginSlot?: ReactNode;
+}
+
+export function HeroWorkbench({
+  signInUrl = DEFAULT_SIGN_IN_URL,
+  githubOAuthEnabled = true,
+  isAuthenticated = false,
+  authenticatedUser = null,
+  dashboardUrl = "/",
+  mcpUrl = DEFAULT_MCP_URL,
+  authError = null,
+  devLoginSlot,
+}: HeroWorkbenchProps) {
   const [activeTab, setActiveTab] = useState<WorkbenchTabId>("pipeline");
   const [selectedStageId, setSelectedStageId] = useState<string>(HERO_PIPELINE_STAGES[2]?.id ?? "verify");
   const [ttlMinutes, setTtlMinutes] = useState<number>(28);
@@ -42,6 +65,7 @@ export function HeroWorkbench() {
   const [mcpDirection, setMcpDirection] = useState<McpDirection>("outbound");
 
   const activeStage = HERO_PIPELINE_STAGES.find((s) => s.id === selectedStageId) ?? HERO_PIPELINE_STAGES[0];
+  const inboundSnippet = buildInboundMcpSnippet(mcpUrl);
 
   const handleTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>, idx: number) => {
     if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
@@ -58,39 +82,116 @@ export function HeroWorkbench() {
     <section id="top" className="bg-background py-12 sm:py-16">
       <div className="mx-auto grid max-w-6xl items-start gap-8 px-4 sm:px-6 lg:grid-cols-12 lg:gap-10">
         <div className="lg:col-span-5">
+          {authError && (
+            <p role="alert" className="mb-4 rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-700">
+              Could not reach control-plane API: {authError}
+            </p>
+          )}
+
+          {isAuthenticated && authenticatedUser && (
+            <div className="mb-5 flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-emerald-200 bg-emerald-50/80 px-3.5 py-2.5 text-xs text-emerald-950">
+              <p>
+                Signed in as <span className="font-mono font-semibold">@{authenticatedUser.githubLogin}</span> in{" "}
+                <span className="font-semibold">{authenticatedUser.activeOrgName}</span>.
+              </p>
+              <a
+                href={dashboardUrl}
+                className="inline-flex h-7 items-center gap-1 rounded-md bg-emerald-700 px-2.5 text-xs font-medium text-white transition-colors hover:bg-emerald-800"
+              >
+                <span>Dashboard</span>
+                <ArrowRight className="h-3 w-3" aria-hidden />
+              </a>
+            </div>
+          )}
+
           <h1 className="text-balance text-3xl font-semibold tracking-tight text-foreground sm:text-[2.2rem] lg:leading-[1.12]">
             A software factory, ephemeral E2E runner, and preview cloud for coding agents.
           </h1>
           <p className="mt-4 max-w-[65ch] text-[15px] leading-relaxed text-muted-foreground">
             Run isolated pipelines that plan, code, verify full-stack E2E suites from scratch, and launch live branch previews before
-            you merge and poll your GitHub Actions deploy. Open core to self-host today—with hosted MCP and warm cloud sandboxes on the
-            roadmap.
+            you merge and poll your GitHub Actions deploy. Open core to self-host or try free today via our hosted OAuth 2.1 MCP
+            server—with warm cloud sandboxes on the roadmap.
           </p>
 
           <div className="mt-6 flex flex-wrap items-center gap-2.5">
+            {isAuthenticated ? (
+              <>
+                <a
+                  href={dashboardUrl}
+                  className="inline-flex h-10 items-center gap-1.5 rounded-lg bg-primary px-4 text-sm font-medium text-primary-foreground shadow-sm transition-colors hover:bg-primary/90"
+                >
+                  <span>Continue to Dashboard</span>
+                  <ArrowRight className="h-4 w-4" aria-hidden />
+                </a>
+                {githubOAuthEnabled && (
+                  <a
+                    href={signInUrl}
+                    data-testid="github-oauth-login-btn"
+                    className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-input bg-card px-3.5 text-sm font-medium text-foreground shadow-sm transition-colors hover:bg-accent"
+                  >
+                    <Github className="h-4 w-4" aria-hidden />
+                    <span>Switch account</span>
+                  </a>
+                )}
+              </>
+            ) : githubOAuthEnabled ? (
+              <a
+                href={signInUrl}
+                data-testid="github-oauth-login-btn"
+                className="inline-flex h-10 items-center gap-2 rounded-lg bg-primary px-4 text-sm font-medium text-primary-foreground shadow-sm transition-colors hover:bg-primary/90"
+              >
+                <Github className="h-4 w-4" aria-hidden />
+                <span>Sign in with GitHub</span>
+              </a>
+            ) : (
+              <button
+                type="button"
+                disabled
+                className="inline-flex h-10 cursor-not-allowed items-center gap-2 rounded-lg bg-primary/50 px-4 text-sm font-medium text-primary-foreground/85"
+              >
+                <Github className="h-4 w-4" aria-hidden />
+                <span>Sign in with GitHub</span>
+              </button>
+            )}
+
             <a
-              href="#quickstart"
-              className="inline-flex h-10 items-center gap-1.5 rounded-lg bg-primary px-4 text-sm font-medium text-primary-foreground shadow-sm transition-colors hover:bg-primary/90"
+              href="#try-mcp"
+              className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-input bg-card px-3.5 text-sm font-medium text-foreground shadow-sm transition-colors hover:bg-accent"
             >
-              <span>Run locally</span>
-              <ArrowRight className="h-4 w-4" aria-hidden />
+              <Plug className="h-3.5 w-3.5 text-primary" aria-hidden />
+              <span>Try with MCP</span>
             </a>
+
             <a
               href={DEMO_VIDEO_URL}
               target="_blank"
               rel="noreferrer"
-              className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-input bg-card px-3.5 text-sm font-medium text-foreground shadow-sm transition-colors hover:bg-accent"
+              className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-input bg-card px-3 text-sm font-medium text-foreground shadow-sm transition-colors hover:bg-accent"
             >
               <Play className="h-3.5 w-3.5 text-primary" aria-hidden />
-              <span>Watch demo</span>
+              <span>Demo</span>
             </a>
+
             <a
-              href="#mcp"
-              className="inline-flex h-10 items-center px-2 text-sm font-medium text-[hsl(var(--cf-link))] transition-colors hover:underline"
+              href="#quickstart"
+              className="inline-flex h-10 items-center px-1.5 text-sm font-medium text-[hsl(var(--cf-link))] transition-colors hover:underline"
             >
-              Two-way MCP
+              Self-host
             </a>
           </div>
+
+          {!githubOAuthEnabled && (
+            <p className="mt-2.5 text-[11px] text-muted-foreground">
+              GitHub OAuth is not configured on this server (<code className="font-mono">GITHUB_OAUTH_CLIENT_ID</code> /{" "}
+              <code className="font-mono">GITHUB_OAUTH_CLIENT_SECRET</code> unset).
+            </p>
+          )}
+
+          {devLoginSlot && (
+            <div id="dev-login" className="mt-6 rounded-lg border border-border bg-card p-4">
+              {devLoginSlot}
+            </div>
+          )}
 
           <dl className="mt-8 grid grid-cols-1 gap-3 border-t border-border pt-5 text-[13px] sm:grid-cols-3">
             <div>
@@ -102,8 +203,8 @@ export function HeroWorkbench() {
               <dd className="mt-0.5 text-muted-foreground">Scoped Git, LLM &amp; MCP</dd>
             </div>
             <div>
-              <dt className="font-medium text-foreground">GitHub Actions poll</dt>
-              <dd className="mt-0.5 text-muted-foreground">Observe existing deploys</dd>
+              <dt className="font-medium text-foreground">OAuth 2.1 MCP</dt>
+              <dd className="mt-0.5 text-muted-foreground">Claude, Codex, OpenCode</dd>
             </div>
           </dl>
         </div>
@@ -342,12 +443,12 @@ export function HeroWorkbench() {
                         mcpDirection === "inbound" ? "bg-card text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground",
                       )}
                     >
-                      Inbound MCP (Cloud)
+                      Inbound MCP (Shipped)
                     </button>
                   </div>
 
                   <CopyButton
-                    value={mcpDirection === "outbound" ? OUTBOUND_MCP_SNIPPET : INBOUND_MCP_SNIPPET}
+                    value={mcpDirection === "outbound" ? OUTBOUND_MCP_SNIPPET : inboundSnippet}
                     label="Copy JSON"
                   />
                 </div>
@@ -372,10 +473,10 @@ export function HeroWorkbench() {
                         <Terminal className="h-3.5 w-3.5 text-primary" aria-hidden />
                         External agents call SDLC-AI to ship PRs, run E2E, &amp; launch previews
                       </span>
-                      <Badge variant="info">Roadmap · Cloud MCP</Badge>
+                      <Badge variant="success">Shipped · OAuth 2.1</Badge>
                     </div>
                     <pre className="overflow-x-auto rounded-md bg-secondary/50 p-3 font-mono text-[11.5px] leading-5 text-foreground">
-                      <code>{INBOUND_MCP_SNIPPET}</code>
+                      <code>{inboundSnippet}</code>
                     </pre>
                     <div className="mt-2.5 rounded-md bg-secondary/35 px-3 py-2 font-mono text-[11.5px] text-foreground">
                       <span className="text-muted-foreground">&gt; call </span>

@@ -1,4 +1,4 @@
-import { DEMO_VIDEO_URL, GITHUB_REPO_URL, SITE_NAV_ITEMS } from "~/data/site-content";
+import { DEMO_VIDEO_URL, GITHUB_REPO_URL, SITE_NAV_ITEMS } from "../data/site-content";
 
 export function SiteFooter() {
   return (
