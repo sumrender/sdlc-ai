@@ -26,12 +26,15 @@ import {
   SANDBOX_STATUSES,
   TASK_STATUSES,
   VERDICTS,
+  type E2eTriggerSource,
   type Finding,
   type PricingTier,
   type ProjectConfigV3,
   type RunCommandKind,
   type RunCommandStatus,
   type RunControlState,
+  type VerifyCaptureConfig,
+  type WorkerCommandResult,
 } from "@sdlc-ai/shared";
 
 export const taskStatusEnum = pgEnum("task_status", TASK_STATUSES);
@@ -758,6 +761,80 @@ export const mcpTokens = pgTable(
   ],
 );
 
+export const e2eRuns = pgTable(
+  "e2e_runs",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    orgId: uuid("org_id")
+      .notNull()
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    projectId: uuid("project_id").notNull(),
+    triggerSource: text("trigger_source").$type<E2eTriggerSource>().notNull().default("api"),
+    ref: text("ref").notNull(),
+    commitSha: text("commit_sha"),
+    pullRequestNumber: integer("pull_request_number"),
+    componentIds: jsonb("component_ids").$type<string[]>().notNull().default([]),
+    capture: jsonb("capture").$type<VerifyCaptureConfig>().notNull(),
+    grep: text("grep"),
+    specPaths: jsonb("spec_paths").$type<string[]>().notNull().default([]),
+    postPrComment: boolean("post_pr_comment").notNull().default(false),
+    status: runStatusEnum("status").notNull().default("QUEUED"),
+    executionRef: text("execution_ref"),
+    configHash: text("config_hash").notNull(),
+    configSnapshot: jsonb("config_snapshot").$type<ProjectConfigV3>().notNull(),
+    exitCode: integer("exit_code"),
+    passed: integer("passed"),
+    failed: integer("failed"),
+    skipped: integer("skipped"),
+    durationMs: integer("duration_ms"),
+    summaryMarkdown: text("summary_markdown"),
+    commandResults: jsonb("command_results").$type<WorkerCommandResult[]>().notNull().default([]),
+    error: text("error"),
+    timeoutSec: integer("timeout_sec").notNull().default(1800),
+    startedAt: ts("started_at"),
+    completedAt: ts("completed_at"),
+    createdAt: ts("created_at").notNull().defaultNow(),
+    updatedAt: ts("updated_at").notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("e2e_run_org_id_key").on(t.orgId, t.id),
+    index("e2e_runs_org_project_created_idx").on(t.orgId, t.projectId, t.createdAt),
+    index("e2e_runs_status_idx").on(t.status),
+    foreignKey({
+      name: "e2e_runs_org_project_fk",
+      columns: [t.orgId, t.projectId],
+      foreignColumns: [projects.orgId, projects.id],
+    }).onDelete("cascade"),
+  ],
+);
+
+export const e2eRunArtifacts = pgTable(
+  "e2e_run_artifacts",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    orgId: uuid("org_id")
+      .notNull()
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    e2eRunId: uuid("e2e_run_id").notNull(),
+    componentId: text("component_id"),
+    type: artifactTypeEnum("type").notNull(),
+    name: text("name").notNull(),
+    storageKey: text("storage_key").notNull(),
+    contentType: text("content_type").notNull().default("application/octet-stream"),
+    sizeBytes: integer("size_bytes"),
+    createdAt: ts("created_at").notNull().defaultNow(),
+  },
+  (t) => [
+    index("e2e_run_artifacts_org_run_idx").on(t.orgId, t.e2eRunId),
+    index("e2e_run_artifacts_run_idx").on(t.e2eRunId),
+    foreignKey({
+      name: "e2e_run_artifacts_org_run_fk",
+      columns: [t.orgId, t.e2eRunId],
+      foreignColumns: [e2eRuns.orgId, e2eRuns.id],
+    }).onDelete("cascade"),
+  ],
+);
+
 export type UserRow = typeof users.$inferSelect;
 export type OrganizationRow = typeof organizations.$inferSelect;
 export type OrgMemberRow = typeof orgMembers.$inferSelect;
@@ -783,3 +860,5 @@ export type TaskSandboxRow = typeof taskSandboxes.$inferSelect;
 export type NewTaskSandboxRow = typeof taskSandboxes.$inferInsert;
 export type TaskPreviewRow = typeof taskPreviews.$inferSelect;
 export type McpTokenRow = typeof mcpTokens.$inferSelect;
+export type E2eRunRow = typeof e2eRuns.$inferSelect;
+export type E2eRunArtifactRow = typeof e2eRunArtifacts.$inferSelect;

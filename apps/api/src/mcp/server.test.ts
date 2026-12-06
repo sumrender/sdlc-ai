@@ -221,10 +221,24 @@ describe("Hosted Inbound MCP Server (/mcp) and Token Management", () => {
     return { bus, executionPlane, deps, workflow, tokenStore, app, mcpRpc, callTool };
   }
 
-  async function seedProject(orgId: string, slugSuffix: string, opts?: { withPreview?: boolean }) {
+  async function seedProject(orgId: string, slugSuffix: string, opts?: { withPreview?: boolean; withVerify?: boolean }) {
     const config = ProjectConfigV3Schema.parse({
       version: 3,
-      components: [{ id: "web", name: "Web" }],
+      components: [
+        {
+          id: "web",
+          name: "Web",
+          ...(opts?.withVerify
+            ? {
+                verify: {
+                  runner: "playwright",
+                  processes: [{ name: "web", command: "pnpm dev", readyUrl: "http://127.0.0.1:5173" }],
+                  tests: [{ name: "e2e", command: "pnpm test:e2e" }],
+                },
+              }
+            : {}),
+        },
+      ],
       pipeline: [
         { id: "planning", name: "Planning", kind: "PLANNING", requireApproval: false },
         { id: "development", name: "Development", kind: "DEVELOPMENT" },
@@ -410,6 +424,9 @@ describe("Hosted Inbound MCP Server (/mcp) and Token Management", () => {
       "promote_preview",
       "tail_preview_logs",
       "run_ephemeral_e2e",
+      "get_ephemeral_e2e_status",
+      "tail_ephemeral_e2e_logs",
+      "cancel_ephemeral_e2e",
     ]) {
       assert.ok(toolNames.has(expected), `Missing tool ${expected}`);
     }
@@ -684,13 +701,62 @@ describe("Hosted Inbound MCP Server (/mcp) and Token Management", () => {
 
     // Wait briefly for fake run to settle before cleanup
     await callTool(writer.rawToken, "stop_task", { taskId: waitingTask.id });
+  });
 
-    // run_ephemeral_e2e stub returns NOT_IMPLEMENTED
-    const e2eStub = parseToolJson<{ implemented: boolean; status: string; message: string }>(
-      await callTool(writer.rawToken, "run_ephemeral_e2e", { projectId: project.slug, ref: "main" }),
+  it("launches, inspects, tails logs, and cancels standalone ephemeral E2E runs over MCP", async () => {
+    const { tokenStore, callTool } = setupHarness();
+    const { orgId } = await seedOrgAndUser("e2e-mcp");
+    const { project } = await seedProject(orgId, "e2e-mcp", { withVerify: true });
+
+    const writer = await tokenStore.createToken(orgId, {
+      name: "e2e-writer",
+      role: "write",
+      projectIds: [project.id],
+    });
+    const reader = await tokenStore.createToken(orgId, {
+      name: "e2e-reader",
+      role: "read",
+      projectIds: [project.id],
+    });
+
+    const e2eStarted = parseToolJson<{ run: { id: string; status: string; capture: { video: string; trace: string } }; uiUrl: string }>(
+      await callTool(writer.rawToken, "run_ephemeral_e2e", {
+        projectId: project.slug,
+        ref: "main",
+        capture: { video: "on", trace: "retain-on-failure", htmlReport: true },
+      }),
     );
-    assert.equal(e2eStub.implemented, false);
-    assert.equal(e2eStub.status, "NOT_IMPLEMENTED");
+    assert.ok(e2eStarted.run.id);
+    assert.equal(e2eStarted.run.capture.video, "on");
+    assert.match(e2eStarted.uiUrl, new RegExp(`/e2e-runs/${e2eStarted.run.id}$`));
+
+    const e2eDone = await waitFor(async () => {
+      const status = parseToolJson<{ run: { id: string; status: string; passed: number | null; reportUrl: string | null } }>(
+        await callTool(reader.rawToken, "get_ephemeral_e2e_status", { e2eRunId: e2eStarted.run.id }),
+      );
+      return status.run.status === "COMPLETED" ? status : null;
+    });
+    assert.equal(e2eDone.run.status, "COMPLETED");
+    assert.ok((e2eDone.run.passed ?? 0) > 0);
+    assert.ok(e2eDone.run.reportUrl);
+
+    const e2eLogs = parseToolJson<{ e2eRunId: string; status: string; lines: unknown[] }>(
+      await callTool(reader.rawToken, "tail_ephemeral_e2e_logs", { e2eRunId: e2eStarted.run.id, lines: 50 }),
+    );
+    assert.equal(e2eLogs.e2eRunId, e2eStarted.run.id);
+    assert.ok(e2eLogs.lines.length > 0);
+
+    // Read-only token cannot trigger run_ephemeral_e2e
+    const e2eReadForbidden = await callTool(reader.rawToken, "run_ephemeral_e2e", {
+      projectId: project.slug,
+      ref: "main",
+    });
+    assert.equal(e2eReadForbidden.isError, true);
+
+    const cancelRes = parseToolJson<{ run: { id: string; status: string } }>(
+      await callTool(writer.rawToken, "cancel_ephemeral_e2e", { e2eRunId: e2eStarted.run.id }),
+    );
+    assert.equal(cancelRes.run.id, e2eStarted.run.id);
   });
 
   it("manages previews, mints signed openUrl, promotes, and tails redacted logs", async () => {

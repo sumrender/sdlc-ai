@@ -461,6 +461,8 @@ export async function deleteProjectRecord(
     deps.bus.unbindTask(t.id);
   }
 
+  await workflow.e2e.stopRunsForProject(orgId, project.id, "Project deleted").catch(() => undefined);
+
   await deps.dbScope.forOrg(orgId).transaction(async (tx) => {
     await tx.delete(projects).where(and(eq(projects.orgId, orgId), eq(projects.id, project.id)));
   });

@@ -2,7 +2,7 @@ import http from "node:http";
 import { getRequestListener } from "@hono/node-server";
 import { count, inArray, isNull } from "drizzle-orm";
 import { closeDb, runMigrations } from "./db/index.js";
-import { agentRuns, projects, taskPreviews, taskSandboxes, testRuns } from "./db/schema.js";
+import { agentRuns, e2eRuns, projects, taskPreviews, taskSandboxes, testRuns } from "./db/schema.js";
 import type { DbScope } from "./db/tenant.js";
 import { env } from "./env.js";
 import { bus } from "./events/bus.js";
@@ -16,7 +16,7 @@ const DEPLOY_POLL_MS = 5_000;
 const RECONCILE_INTERVAL_MS = 10_000;
 
 async function collectActiveExecutionRefs(dbScope: DbScope): Promise<Set<string>> {
-  const [liveAgents, liveTests, livePreviews, liveSandboxes] = await dbScope.system().query((tx) =>
+  const [liveAgents, liveTests, livePreviews, liveSandboxes, liveE2eRuns] = await dbScope.system().query((tx) =>
     Promise.all([
       tx
         .select({ executionRef: agentRuns.executionRef })
@@ -34,11 +34,15 @@ async function collectActiveExecutionRefs(dbScope: DbScope): Promise<Set<string>
         .select({ executionRef: taskSandboxes.executionRef })
         .from(taskSandboxes)
         .where(inArray(taskSandboxes.status, ["STARTING", "ACTIVE", "IDLE"])),
+      tx
+        .select({ executionRef: e2eRuns.executionRef })
+        .from(e2eRuns)
+        .where(inArray(e2eRuns.status, ["QUEUED", "RUNNING"])),
     ]),
   );
 
   const refs = new Set<string>();
-  for (const row of [...liveAgents, ...liveTests, ...livePreviews, ...liveSandboxes]) {
+  for (const row of [...liveAgents, ...liveTests, ...livePreviews, ...liveSandboxes, ...liveE2eRuns]) {
     if (row.executionRef && !isControlPlaneTestRunRef(row.executionRef)) {
       refs.add(row.executionRef);
     }
@@ -172,6 +176,7 @@ async function main(): Promise<void> {
   reconcileTicker = setInterval(() => {
     void workflow.reconcileActiveRuns().catch((e) => console.error("[api] reconciler failed", e));
     void workflow.preview.reconcilePreviews().catch((e) => console.error("[api] preview reconcile failed", e));
+    void workflow.e2e.reconcileRuns().catch((e) => console.error("[api] e2e reconcile failed", e));
     void workflow.reconcileSandboxes().catch((e) => console.error("[api] sandbox reconcile failed", e));
   }, RECONCILE_INTERVAL_MS);
 }

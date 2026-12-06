@@ -95,6 +95,8 @@ const EnvBaseSchema = z.object({
   PREVIEW_HOST_PREFIX: withDefault("preview-"),
   PREVIEW_SCHEME: z.preprocess(blankToUndefined, z.enum(["http", "https"]).optional()),
   MAX_CONCURRENT_PREVIEWS: z.preprocess(blankToUndefined, z.coerce.number().int().min(1).max(20).default(3)),
+  // ---- Standalone Ephemeral E2E --------------------------------------------
+  MAX_CONCURRENT_E2E_RUNS: z.preprocess(blankToUndefined, z.coerce.number().int().min(1).max(20).default(4)),
   // Replaces Docker, GitHub and deploy providers with scripted in-memory fakes.
   SDLC_FAKES: flag(),
   // Set to false to leave seeded Tasks untouched on boot (frontend work against seed data).

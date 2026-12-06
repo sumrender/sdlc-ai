@@ -130,7 +130,7 @@ const httpUrlSchema = z
     }
   }, "URL must use http or https protocol");
 
-function validateRelativeRepoPath(rawPath: string, allowDot = false): string | null {
+export function validateRelativeRepoPath(rawPath: string, allowDot = false): string | null {
   const trimmed = rawPath.trim();
   if (trimmed.length === 0) return "path must not be empty";
   if (trimmed.includes("\0")) return `path "${rawPath}" must not contain null bytes`;
@@ -187,6 +187,18 @@ export const VerifyCoverageSchema = z.object({
 });
 export type VerifyCoverage = z.infer<typeof VerifyCoverageSchema>;
 
+export const VERIFY_CAPTURE_MODES = ["off", "retain-on-failure", "on"] as const;
+export const VerifyCaptureModeSchema = z.enum(VERIFY_CAPTURE_MODES);
+export type VerifyCaptureMode = z.infer<typeof VerifyCaptureModeSchema>;
+
+export const VerifyCaptureConfigSchema = z.object({
+  video: VerifyCaptureModeSchema.default("retain-on-failure"),
+  trace: VerifyCaptureModeSchema.default("retain-on-failure"),
+  htmlReport: z.boolean().default(true),
+});
+export type VerifyCaptureConfig = z.infer<typeof VerifyCaptureConfigSchema>;
+export type VerifyCaptureConfigInput = z.input<typeof VerifyCaptureConfigSchema>;
+
 export const VerifyConfigSchema = z.object({
   runner: z.enum(["playwright", "generic"]).default("generic"),
   prepare: z.array(CommandSpecSchema).default([]),
@@ -194,6 +206,7 @@ export const VerifyConfigSchema = z.object({
   tests: z.array(CommandSpecSchema).min(1),
   artifactsDir: relativeDirSchema(false).optional(),
   coverage: VerifyCoverageSchema.optional(),
+  capture: VerifyCaptureConfigSchema.optional(),
   includeDependencySetup: z.boolean().default(true),
   setupComponents: z.array(SlugSchema).optional(),
 });

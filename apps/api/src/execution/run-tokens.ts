@@ -37,6 +37,7 @@ export const RunTokenClaimsSchema = z.object({
   taskId: z.string().min(1),
   projectId: z.string().min(1),
   stageId: z.string().min(1),
+  runScope: z.enum(["task", "e2e"]).optional(),
   allowedBranch: z
     .string()
     .min(1)
@@ -136,6 +137,7 @@ export interface SignRunTokenInput {
   taskId: string;
   projectId: string;
   stageId: string;
+  runScope?: "task" | "e2e";
   allowedBranch: string | null;
   scopes: readonly RunTokenScope[];
   iat?: number;
@@ -156,6 +158,7 @@ export function signRunToken(input: SignRunTokenInput, secret: RunTokenSecret): 
     taskId: input.taskId,
     projectId: input.projectId,
     stageId: input.stageId,
+    ...(input.runScope ? { runScope: input.runScope } : {}),
     allowedBranch: input.allowedBranch,
     scopes: [...new Set(input.scopes)],
     iat,
@@ -256,10 +259,22 @@ const PREVIEW_SCOPES: readonly RunTokenScope[] = [
   "preview",
 ];
 
+const STANDALONE_E2E_SCOPES: readonly RunTokenScope[] = [
+  "spec",
+  "logs",
+  "artifacts",
+  "complete",
+  "control",
+  "git:read",
+];
+
 /** Returns the least-privilege scopes permitted for a stage/run kind. */
 export function scopesForStage(stageKind: StageKind, runKind?: RunKind): RunTokenScope[] {
   if (runKind === "PREVIEW") {
     return [...PREVIEW_SCOPES];
+  }
+  if (runKind === "STANDALONE_E2E") {
+    return [...STANDALONE_E2E_SCOPES];
   }
   switch (stageKind) {
     case "PLANNING":
@@ -286,6 +301,7 @@ export interface MintStageRunTokenInput {
   stageId: string;
   stageKind: StageKind;
   runKind?: RunKind;
+  runScope?: "task" | "e2e";
   allowedBranch: string | null;
   scopes?: readonly RunTokenScope[];
   iat?: number;
@@ -318,6 +334,7 @@ export function mintRunTokenForStage(input: MintStageRunTokenInput, secret: RunT
       taskId: input.taskId,
       projectId: input.projectId,
       stageId: input.stageId,
+      runScope: input.runScope,
       allowedBranch: input.allowedBranch,
       scopes,
       iat: input.iat,

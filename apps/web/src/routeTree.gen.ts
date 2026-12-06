@@ -11,12 +11,14 @@
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
 import { Route as LoginRouteImport } from './routes/login'
+import { Route as E2eRunsIdRouteImport } from './routes/e2e-runs.$id'
 import { Route as InviteTokenRouteImport } from './routes/invite.$token'
 import { Route as ProjectsNewRouteImport } from './routes/projects.new'
 import { Route as SettingsMcpRouteImport } from './routes/settings.mcp'
 import { Route as SettingsOrgRouteImport } from './routes/settings.org'
 import { Route as TasksIdRouteImport } from './routes/tasks.$id'
 import { Route as ProjectsSlugIndexRouteImport } from './routes/projects.$slug.index'
+import { Route as ProjectsSlugE2eRouteImport } from './routes/projects.$slug.e2e'
 import { Route as ProjectsSlugSettingsRouteImport } from './routes/projects.$slug.settings'
 
 const IndexRoute = IndexRouteImport.update({
@@ -27,6 +29,11 @@ const IndexRoute = IndexRouteImport.update({
 const LoginRoute = LoginRouteImport.update({
   id: '/login',
   path: '/login',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const E2eRunsIdRoute = E2eRunsIdRouteImport.update({
+  id: '/e2e-runs/$id',
+  path: '/e2e-runs/$id',
   getParentRoute: () => rootRouteImport,
 } as any)
 const InviteTokenRoute = InviteTokenRouteImport.update({
@@ -59,6 +66,11 @@ const ProjectsSlugIndexRoute = ProjectsSlugIndexRouteImport.update({
   path: '/projects/$slug/',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ProjectsSlugE2eRoute = ProjectsSlugE2eRouteImport.update({
+  id: '/projects/$slug/e2e',
+  path: '/projects/$slug/e2e',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ProjectsSlugSettingsRoute = ProjectsSlugSettingsRouteImport.update({
   id: '/projects/$slug/settings',
   path: '/projects/$slug/settings',
@@ -68,22 +80,26 @@ const ProjectsSlugSettingsRoute = ProjectsSlugSettingsRouteImport.update({
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/login': typeof LoginRoute
+  '/e2e-runs/$id': typeof E2eRunsIdRoute
   '/invite/$token': typeof InviteTokenRoute
   '/projects/new': typeof ProjectsNewRoute
   '/settings/mcp': typeof SettingsMcpRoute
   '/settings/org': typeof SettingsOrgRoute
   '/tasks/$id': typeof TasksIdRoute
+  '/projects/$slug/e2e': typeof ProjectsSlugE2eRoute
   '/projects/$slug/settings': typeof ProjectsSlugSettingsRoute
   '/projects/$slug/': typeof ProjectsSlugIndexRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/login': typeof LoginRoute
+  '/e2e-runs/$id': typeof E2eRunsIdRoute
   '/invite/$token': typeof InviteTokenRoute
   '/projects/new': typeof ProjectsNewRoute
   '/settings/mcp': typeof SettingsMcpRoute
   '/settings/org': typeof SettingsOrgRoute
   '/tasks/$id': typeof TasksIdRoute
+  '/projects/$slug/e2e': typeof ProjectsSlugE2eRoute
   '/projects/$slug/settings': typeof ProjectsSlugSettingsRoute
   '/projects/$slug': typeof ProjectsSlugIndexRoute
 }
@@ -91,11 +107,13 @@ export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
   '/login': typeof LoginRoute
+  '/e2e-runs/$id': typeof E2eRunsIdRoute
   '/invite/$token': typeof InviteTokenRoute
   '/projects/new': typeof ProjectsNewRoute
   '/settings/mcp': typeof SettingsMcpRoute
   '/settings/org': typeof SettingsOrgRoute
   '/tasks/$id': typeof TasksIdRoute
+  '/projects/$slug/e2e': typeof ProjectsSlugE2eRoute
   '/projects/$slug/settings': typeof ProjectsSlugSettingsRoute
   '/projects/$slug/': typeof ProjectsSlugIndexRoute
 }
@@ -104,33 +122,39 @@ export interface FileRouteTypes {
   fullPaths:
     | '/'
     | '/login'
+    | '/e2e-runs/$id'
     | '/invite/$token'
     | '/projects/new'
     | '/settings/mcp'
     | '/settings/org'
     | '/tasks/$id'
+    | '/projects/$slug/e2e'
     | '/projects/$slug/settings'
     | '/projects/$slug/'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
     | '/login'
+    | '/e2e-runs/$id'
     | '/invite/$token'
     | '/projects/new'
     | '/settings/mcp'
     | '/settings/org'
     | '/tasks/$id'
+    | '/projects/$slug/e2e'
     | '/projects/$slug/settings'
     | '/projects/$slug'
   id:
     | '__root__'
     | '/'
     | '/login'
+    | '/e2e-runs/$id'
     | '/invite/$token'
     | '/projects/new'
     | '/settings/mcp'
     | '/settings/org'
     | '/tasks/$id'
+    | '/projects/$slug/e2e'
     | '/projects/$slug/settings'
     | '/projects/$slug/'
   fileRoutesById: FileRoutesById
@@ -138,11 +162,13 @@ export interface FileRouteTypes {
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
   LoginRoute: typeof LoginRoute
+  E2eRunsIdRoute: typeof E2eRunsIdRoute
   InviteTokenRoute: typeof InviteTokenRoute
   ProjectsNewRoute: typeof ProjectsNewRoute
   SettingsMcpRoute: typeof SettingsMcpRoute
   SettingsOrgRoute: typeof SettingsOrgRoute
   TasksIdRoute: typeof TasksIdRoute
+  ProjectsSlugE2eRoute: typeof ProjectsSlugE2eRoute
   ProjectsSlugSettingsRoute: typeof ProjectsSlugSettingsRoute
   ProjectsSlugIndexRoute: typeof ProjectsSlugIndexRoute
 }
@@ -161,6 +187,13 @@ declare module '@tanstack/react-router' {
       path: '/login'
       fullPath: '/login'
       preLoaderRoute: typeof LoginRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/e2e-runs/$id': {
+      id: '/e2e-runs/$id'
+      path: '/e2e-runs/$id'
+      fullPath: '/e2e-runs/$id'
+      preLoaderRoute: typeof E2eRunsIdRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/invite/$token': {
@@ -205,6 +238,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ProjectsSlugIndexRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/projects/$slug/e2e': {
+      id: '/projects/$slug/e2e'
+      path: '/projects/$slug/e2e'
+      fullPath: '/projects/$slug/e2e'
+      preLoaderRoute: typeof ProjectsSlugE2eRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/projects/$slug/settings': {
       id: '/projects/$slug/settings'
       path: '/projects/$slug/settings'
@@ -218,11 +258,13 @@ declare module '@tanstack/react-router' {
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   LoginRoute: LoginRoute,
+  E2eRunsIdRoute: E2eRunsIdRoute,
   InviteTokenRoute: InviteTokenRoute,
   ProjectsNewRoute: ProjectsNewRoute,
   SettingsMcpRoute: SettingsMcpRoute,
   SettingsOrgRoute: SettingsOrgRoute,
   TasksIdRoute: TasksIdRoute,
+  ProjectsSlugE2eRoute: ProjectsSlugE2eRoute,
   ProjectsSlugSettingsRoute: ProjectsSlugSettingsRoute,
   ProjectsSlugIndexRoute: ProjectsSlugIndexRoute,
 }

@@ -71,12 +71,16 @@ export async function runVerifyComponentStage(ctx: StageContext): Promise<StageO
             tests: verify.tests,
             resolvedSecrets: spec.resolvedSecrets,
             globalEnv: spec.config.runtime.env,
+            artifactsDir: verify.artifactsDir,
+            artifactUploadUrl: spec.artifactUploadUrl,
+            runToken,
             timeoutMs,
             signal,
             log,
           });
           commandResults = generic.commandResults;
           testSummary = generic.testSummary;
+          artifacts.push(...generic.artifacts);
           return generic.passed;
         },
         {

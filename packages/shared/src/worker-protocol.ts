@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { CommandSpecSchema, ProjectConfigV3Schema, SlugSchema } from "./config";
+import { CommandSpecSchema, ProjectConfigV3Schema, SlugSchema, VerifyCaptureConfigSchema } from "./config";
 import {
   AgentRunCommandDtoSchema,
   ArtifactTypeSchema,
@@ -10,13 +10,24 @@ import {
   RunKindSchema,
   StageKindSchema,
   TokenUsageSchema,
+  WorkerCommandResultSchema,
   type Finding,
   type PlannerOutput,
   type ReviewOutput,
   type StageKind,
+  type WorkerCommandResult,
 } from "./domain";
 
-export { FindingSchema, PlannerOutputSchema, ReviewOutputSchema, type Finding, type PlannerOutput, type ReviewOutput };
+export {
+  FindingSchema,
+  PlannerOutputSchema,
+  ReviewOutputSchema,
+  WorkerCommandResultSchema,
+  type Finding,
+  type PlannerOutput,
+  type ReviewOutput,
+  type WorkerCommandResult,
+};
 
 export function stageNeedsRuntimeEnv(stageKind: StageKind): boolean {
   return stageKind !== "PLANNING" && stageKind !== "AGENT_REVIEW";
@@ -27,10 +38,19 @@ export const RunSpecRepoSchema = z.object({
   repo: z.string().min(1),
   defaultBranch: z.string().min(1),
   branchName: z.string().min(1).nullable().default(null),
+  ref: z.string().min(1).nullable().optional(),
   baseSha: z.string().optional(),
   headSha: z.string().regex(/^[0-9a-f]{40}$/i).optional(),
 });
 export type RunSpecRepo = z.infer<typeof RunSpecRepoSchema>;
+
+export const RunSpecE2eOptionsSchema = z.object({
+  componentIds: z.array(SlugSchema).min(1),
+  capture: VerifyCaptureConfigSchema,
+  grep: z.string().min(1).max(200).nullable().default(null),
+  specPaths: z.array(z.string().min(1)).max(20).default([]),
+});
+export type RunSpecE2eOptions = z.infer<typeof RunSpecE2eOptionsSchema>;
 
 export const RunSpecTaskSchema = z.object({
   title: z.string(),
@@ -86,6 +106,7 @@ export const RunSpecSchema = z
     componentIds: z.array(SlugSchema).default([]),
     commandGateCommands: z.array(CommandSpecSchema).default([]),
     verifyComponentId: SlugSchema.nullable().default(null),
+    e2eOptions: RunSpecE2eOptionsSchema.optional(),
     reviewerId: SlugSchema.nullable().default(null),
     model: z.string().nullable().default(null),
     timeoutSec: z.number().int().positive().optional(),
@@ -114,6 +135,45 @@ export const RunSpecSchema = z
           code: z.ZodIssueCode.custom,
           message: "PREVIEW run requires previewReadyUrl",
           path: ["previewReadyUrl"],
+        });
+      }
+      return;
+    }
+
+    if (spec.runKind === "STANDALONE_E2E") {
+      if (!spec.e2eOptions) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "STANDALONE_E2E run requires e2eOptions",
+          path: ["e2eOptions"],
+        });
+      } else {
+        spec.e2eOptions.componentIds.forEach((compId, idx) => {
+          const comp = spec.config.components.find((c) => c.id === compId);
+          if (!comp) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              message: `e2eOptions.componentIds[${idx}] "${compId}" does not exist in config.components`,
+              path: ["e2eOptions", "componentIds", idx],
+            });
+          } else if (!comp.verify) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              message: `Component "${compId}" has no verify config`,
+              path: ["e2eOptions", "componentIds", idx],
+            });
+          }
+        });
+      }
+      const hasTarget =
+        Boolean(spec.repo.ref && spec.repo.ref.trim().length > 0) ||
+        hasBranch ||
+        Boolean(spec.repo.headSha && spec.repo.headSha.trim().length > 0);
+      if (!hasTarget) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "STANDALONE_E2E run requires repo.ref, repo.branchName, or repo.headSha",
+          path: ["repo", "ref"],
         });
       }
       return;
@@ -315,18 +375,6 @@ export type WorkerUploadedArtifact = z.infer<typeof WorkerUploadedArtifactSchema
 
 export const WorkerCompletionStatusSchema = z.enum(["COMPLETED", "FAILED", "TIMED_OUT", "CANCELLED"]);
 export type WorkerCompletionStatus = z.infer<typeof WorkerCompletionStatusSchema>;
-
-export const WorkerCommandResultSchema = z.object({
-  name: z.string().min(1),
-  command: z.string().min(1),
-  componentId: SlugSchema.nullable().default(null),
-  exitCode: z.number().int(),
-  durationMs: z.number().int().nonnegative().nullable().default(null),
-  optional: z.boolean().default(false),
-  passed: z.boolean(),
-  error: z.string().nullable().default(null),
-});
-export type WorkerCommandResult = z.infer<typeof WorkerCommandResultSchema>;
 
 export const WorkerCompletePayloadSchema = z.object({
   runId: z.string().min(1),

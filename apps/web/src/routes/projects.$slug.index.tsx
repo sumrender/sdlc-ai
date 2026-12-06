@@ -99,6 +99,13 @@ function ProjectBoardPage() {
           <div className="mt-1.5 flex flex-wrap items-center gap-2">
             <h1 className="text-xl font-semibold tracking-tight">{project.name}</h1>
             <Link
+              to="/projects/$slug/e2e"
+              params={{ slug }}
+              className="rounded-md border border-border px-2 py-0.5 text-xs text-muted-foreground hover:bg-secondary hover:text-foreground"
+            >
+              E2E Runs
+            </Link>
+            <Link
               to="/projects/$slug/settings"
               params={{ slug }}
               className="rounded-md border border-border px-2 py-0.5 text-xs text-muted-foreground hover:bg-secondary hover:text-foreground"

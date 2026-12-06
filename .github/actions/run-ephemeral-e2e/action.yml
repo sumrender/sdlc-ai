@@ -1,0 +1,112 @@
+name: "Run SDLC-AI Ephemeral E2E"
+description: "Spin up an on-demand multi-service + sidecar E2E environment via SDLC-AI, stream logs, capture video/traces/HTML reports, and tear down cleanly."
+inputs:
+  control-plane-url:
+    description: "Base URL of the SDLC-AI control plane (e.g. https://sdlc.example.com)"
+    required: true
+  api-token:
+    description: "SDLC-AI Bearer token (write role)"
+    required: true
+  project:
+    description: "SDLC-AI project slug or UUID"
+    required: true
+  ref:
+    description: "Git branch or tag to check out (defaults to github.head_ref || github.ref_name)"
+    required: false
+    default: ""
+  commit-sha:
+    description: "40-character commit SHA to check out (defaults to github.sha)"
+    required: false
+    default: ""
+  pull-request-number:
+    description: "Optional PR number (defaults to github.event.pull_request.number when present)"
+    required: false
+    default: ""
+  component-id:
+    description: "Optional single verifiable component ID (runs all verifiable components sequentially if omitted)"
+    required: false
+    default: ""
+  component-ids:
+    description: "Optional comma-separated list of verifiable component IDs"
+    required: false
+    default: ""
+  grep:
+    description: "Optional Playwright --grep filter"
+    required: false
+    default: ""
+  spec-paths:
+    description: "Optional comma or newline-separated repo-relative spec paths"
+    required: false
+    default: ""
+  capture-video:
+    description: "Video capture mode: off | retain-on-failure | on"
+    required: false
+    default: ""
+  capture-trace:
+    description: "Playwright trace capture mode: off | retain-on-failure | on"
+    required: false
+    default: ""
+  capture-html-report:
+    description: "Whether to generate and store Playwright HTML reports (true | false)"
+    required: false
+    default: ""
+  post-pr-comment:
+    description: "Whether to post/update a summary comment on pull-request-number (true | false)"
+    required: false
+    default: "false"
+  timeout-sec:
+    description: "Run timeout in seconds (60..7200)"
+    required: false
+    default: "1800"
+  poll-interval-sec:
+    description: "Status/log polling interval in seconds"
+    required: false
+    default: "5"
+outputs:
+  run-id:
+    description: "Created standalone E2E run ID"
+    value: ${{ steps.run.outputs.run-id }}
+  status:
+    description: "Final E2E run status"
+    value: ${{ steps.run.outputs.status }}
+  passed:
+    description: "Passed test count"
+    value: ${{ steps.run.outputs.passed }}
+  failed:
+    description: "Failed test count"
+    value: ${{ steps.run.outputs.failed }}
+  skipped:
+    description: "Skipped test count"
+    value: ${{ steps.run.outputs.skipped }}
+  duration-ms:
+    description: "Execution duration in milliseconds"
+    value: ${{ steps.run.outputs.duration-ms }}
+  report-url:
+    description: "Playwright HTML report URL (if generated)"
+    value: ${{ steps.run.outputs.report-url }}
+  ui-url:
+    description: "SDLC-AI UI URL for this E2E run"
+    value: ${{ steps.run.outputs.ui-url }}
+runs:
+  using: "composite"
+  steps:
+    - id: run
+      shell: bash
+      env:
+        INPUT_CONTROL_PLANE_URL: ${{ inputs.control-plane-url }}
+        INPUT_API_TOKEN: ${{ inputs.api-token }}
+        INPUT_PROJECT: ${{ inputs.project }}
+        INPUT_REF: ${{ inputs.ref || github.head_ref || github.ref_name }}
+        INPUT_COMMIT_SHA: ${{ inputs.commit-sha || github.sha }}
+        INPUT_PULL_REQUEST_NUMBER: ${{ inputs.pull-request-number || github.event.pull_request.number }}
+        INPUT_COMPONENT_ID: ${{ inputs.component-id }}
+        INPUT_COMPONENT_IDS: ${{ inputs.component-ids }}
+        INPUT_GREP: ${{ inputs.grep }}
+        INPUT_SPEC_PATHS: ${{ inputs.spec-paths }}
+        INPUT_CAPTURE_VIDEO: ${{ inputs.capture-video }}
+        INPUT_CAPTURE_TRACE: ${{ inputs.capture-trace }}
+        INPUT_CAPTURE_HTML_REPORT: ${{ inputs.capture-html-report }}
+        INPUT_POST_PR_COMMENT: ${{ inputs.post-pr-comment }}
+        INPUT_TIMEOUT_SEC: ${{ inputs.timeout-sec }}
+        INPUT_POLL_INTERVAL_SEC: ${{ inputs.poll-interval-sec }}
+      run: node "${{ github.action_path }}/index.mjs"

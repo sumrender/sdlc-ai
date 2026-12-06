@@ -341,6 +341,16 @@ function SettingsView({
                     {github.error}
                   </pre>
                 )}
+                {!githubInstallation && (
+                  <p className="mt-1.5 text-xs text-muted-foreground">
+                    Click <span className="font-medium text-foreground">Edit Project</span> to connect a GitHub App
+                    installation, or install the GitHub App in{" "}
+                    <Link to="/settings/org" className="text-blue-700 hover:underline">
+                      Organization Settings
+                    </Link>
+                    .
+                  </p>
+                )}
               </>
             )}
           </div>

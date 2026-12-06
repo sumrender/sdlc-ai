@@ -6,11 +6,11 @@ import {
   Check,
   CheckCircle2,
   Copy,
-  Eye,
-  EyeOff,
   Github,
   KeyRound,
+  Loader2,
   Plus,
+  RefreshCw,
   Sparkles,
   Trash2,
   Wand2,
@@ -39,6 +39,7 @@ import { Button } from "~/components/ui/button";
 import { Input } from "~/components/ui/input";
 import { Label } from "~/components/ui/label";
 import { Textarea } from "~/components/ui/textarea";
+import { useApi } from "~/lib/api-context";
 import { useAuthMe } from "~/lib/auth-query";
 import { partitionModelsByTier, type PartitionedModels } from "~/lib/models";
 import { useGitHubInstallationRepos, useGitHubInstallations, useOrgSecrets } from "~/lib/org-query";
@@ -122,12 +123,11 @@ export function ProjectForm(props: ProjectFormProps) {
     String(initialProject?.maxConcurrentTasks ?? DEFAULT_MAX_CONCURRENT_TASKS),
   );
 
-  const [githubToken, setGithubToken] = useState("");
-  const [showGithubToken, setShowGithubToken] = useState(false);
   const [githubInstallationId, setGithubInstallationId] = useState<string | null>(
     initialProject?.githubInstallationId ?? null,
   );
-  const [manualRepoMode, setManualRepoMode] = useState<boolean>(false);
+  const [connectingInstall, setConnectingInstall] = useState(false);
+  const [connectInstallError, setConnectInstallError] = useState<string | null>(null);
 
   const [configJson, setConfigJson] = useState<string>(() =>
     initialProject ? JSON.stringify(initialProject.config, null, 2) : "",
@@ -145,15 +145,35 @@ export function ProjectForm(props: ProjectFormProps) {
     setHydrated(true);
   }, []);
 
+  const { client } = useApi();
   const authMe = useAuthMe();
   const activeOrgId = authMe.data?.activeOrg.id;
-  const installationsQuery = useGitHubInstallations(activeOrgId, Boolean(activeOrgId));
+  const githubAppEnabled = authMe.data?.githubAppEnabled ?? false;
+  const activeRole = authMe.data?.activeOrg.role;
+  const isOrgAdmin = activeRole === "owner" || activeRole === "admin";
+
+  const installationsQuery = useGitHubInstallations(activeOrgId, Boolean(activeOrgId && githubAppEnabled));
   const installations = installationsQuery.data ?? [];
-  const activeInstallations = installations.filter((inst) => inst.suspendedAt === null);
+  const activeInstallations = useMemo(
+    () => installations.filter((inst) => inst.suspendedAt === null),
+    [installations],
+  );
+  const selectedInstallation = useMemo(
+    () => installations.find((inst) => inst.id === githubInstallationId) ?? null,
+    [installations, githubInstallationId],
+  );
+  const selectedInstallationSuspended = Boolean(selectedInstallation?.suspendedAt);
+
+  useEffect(() => {
+    if (!isEdit && githubAppEnabled && !githubInstallationId && activeInstallations.length > 0) {
+      setGithubInstallationId(activeInstallations[0]!.id);
+    }
+  }, [isEdit, githubAppEnabled, githubInstallationId, activeInstallations]);
+
   const reposQuery = useGitHubInstallationRepos(
     activeOrgId,
     githubInstallationId ?? undefined,
-    Boolean(activeOrgId && githubInstallationId && !manualRepoMode),
+    Boolean(activeOrgId && githubInstallationId && !selectedInstallationSuspended),
   );
   const orgSecretsQuery = useOrgSecrets(activeOrgId, Boolean(activeOrgId) && !isEdit);
 
@@ -167,7 +187,6 @@ export function ProjectForm(props: ProjectFormProps) {
   const existingSecrets: SecretMeta[] = isEdit ? props.initial.secrets : [];
   const orgSecrets: SecretMeta[] = isEdit ? props.initial.orgSecrets : (orgSecretsQuery.data?.secrets ?? []);
   const orgSecretNames = useMemo(() => new Set(orgSecrets.map((s) => s.name)), [orgSecrets]);
-  const hasSavedGithubToken = existingSecrets.some((s) => s.name === "GITHUB_TOKEN");
 
   const configResult = useMemo(() => parseConfigJson(configJson), [configJson]);
 
@@ -191,17 +210,18 @@ export function ProjectForm(props: ProjectFormProps) {
     const names = new Set<string>(existingSecrets.map((s) => s.name));
     for (const s of orgSecrets) names.add(s.name);
     for (const row of draftSecrets) names.add(row.name);
-    if (githubToken.trim()) names.add("GITHUB_TOKEN");
     return names;
-  }, [existingSecrets, orgSecrets, draftSecrets, githubToken]);
+  }, [existingSecrets, orgSecrets, draftSecrets]);
 
   const missingSecretRefs = useMemo(
     () => referencedSecrets.filter((ref) => !configuredSecretNames.has(ref)),
     [referencedSecrets, configuredSecretNames],
   );
 
+  const requiresInstallation = githubAppEnabled && !isEdit;
   const canSubmit =
     !props.submitting &&
+    (!requiresInstallation || Boolean(githubInstallationId)) &&
     Boolean(owner.trim()) &&
     Boolean(repo.trim()) &&
     Boolean(defaultBranch.trim()) &&
@@ -209,8 +229,22 @@ export function ProjectForm(props: ProjectFormProps) {
     configResult.ok &&
     (slugValidation === null || slugValidation.success);
 
-  const stagedGithubToken =
-    githubToken.trim() || (!isEdit ? (draftSecrets.find((r) => r.name === "GITHUB_TOKEN")?.value.trim() ?? "") : "");
+  const handleInstallGitHubApp = async () => {
+    if (!activeOrgId) return;
+    setConnectingInstall(true);
+    setConnectInstallError(null);
+    const returnTo =
+      isEdit && initialProject
+        ? `/projects/${initialProject.slug}/settings`
+        : "/projects/new?github_app=connected";
+    try {
+      const res = await client.getGitHubAppInstallUrl(activeOrgId, returnTo);
+      window.location.assign(res.url);
+    } catch (err) {
+      setConnectInstallError(err instanceof Error ? err.message : String(err));
+      setConnectingInstall(false);
+    }
+  };
 
   const handleRepoChange = (nextRepo: string) => {
     setRepo(nextRepo);
@@ -307,6 +341,10 @@ export function ProjectForm(props: ProjectFormProps) {
     e.preventDefault();
     setValidationError(null);
 
+    if (requiresInstallation && !githubInstallationId) {
+      setValidationError("Select a GitHub App installation and repository.");
+      return;
+    }
     if (!owner.trim() || !repo.trim() || !defaultBranch.trim()) {
       setValidationError("Repository owner, repo, and default branch are required.");
       return;
@@ -331,9 +369,6 @@ export function ProjectForm(props: ProjectFormProps) {
     const secretsMap: Record<string, string> = {};
     if (!isEdit) {
       for (const row of draftSecrets) secretsMap[row.name] = row.value;
-    }
-    if (githubToken.trim()) {
-      secretsMap.GITHUB_TOKEN = githubToken.trim();
     }
 
     const repository = {
@@ -365,6 +400,78 @@ export function ProjectForm(props: ProjectFormProps) {
     });
   };
 
+  const selectedRepoFullName = owner && repo ? `${owner}/${repo}` : "";
+  const fetchedRepos = reposQuery.data?.repos ?? [];
+  const hasSelectedRepoInList = Boolean(
+    selectedRepoFullName && fetchedRepos.some((r) => r.fullName === selectedRepoFullName),
+  );
+
+  const testConnectionSection = (
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <div className="min-w-0 text-xs">
+        {testConn.data ? (
+          <div
+            className={cn(
+              "flex items-center gap-1.5",
+              testConn.data.ok ? "text-emerald-700" : "text-red-600",
+            )}
+          >
+            {testConn.data.ok ? (
+              <>
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                <span>Connected as {testConn.data.login ?? "unknown"}</span>
+              </>
+            ) : (
+              <>
+                <XCircle className="h-3.5 w-3.5 shrink-0" />
+                <span>{testConn.data.error ?? "Connection failed"}</span>
+              </>
+            )}
+          </div>
+        ) : testConn.isError ? (
+          <p className="text-red-600">{testConn.error.message}</p>
+        ) : githubAppEnabled ? (
+          <p className="text-[11px] text-muted-foreground">
+            {selectedRepoFullName ? (
+              <>
+                Selected: <span className="font-mono text-foreground">{selectedRepoFullName}</span>
+              </>
+            ) : (
+              "Don't see your repository? Grant access via Configure GitHub App."
+            )}
+          </p>
+        ) : (
+          <p className="text-[11px] text-muted-foreground">
+            Verify repository connectivity with the configured GitHub integration.
+          </p>
+        )}
+      </div>
+
+      <Button
+        type="button"
+        variant="outline"
+        size="sm"
+        data-testid="project-test-connection-btn"
+        disabled={
+          !owner.trim() ||
+          !repo.trim() ||
+          (githubAppEnabled && !githubInstallationId && !initialProject) ||
+          testConn.isPending
+        }
+        onClick={() =>
+          testConn.mutate({
+            owner: owner.trim(),
+            repo: repo.trim(),
+            ...(githubInstallationId ? { githubInstallationId } : {}),
+            ...(initialProject ? { projectId: initialProject.id } : {}),
+          })
+        }
+      >
+        {testConn.isPending ? "Testing…" : "Test GitHub Connection"}
+      </Button>
+    </div>
+  );
+
   return (
     <form
       onSubmit={handleSubmit}
@@ -374,13 +481,252 @@ export function ProjectForm(props: ProjectFormProps) {
     >
       <Section title="Repository & Identity">
         <div className="grid gap-4 sm:grid-cols-2">
-          <Field label="Display name" htmlFor="pf-name" hint="Optional. Defaults to owner/repo.">
+          {githubAppEnabled && (
+            <div className="sm:col-span-2 rounded-lg border border-border bg-secondary/30 p-3.5">
+              {installationsQuery.isPending ? (
+                <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
+                  <span>Loading GitHub App installations…</span>
+                </div>
+              ) : installationsQuery.isError ? (
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-red-600">
+                  <span>Could not load GitHub App installations: {installationsQuery.error.message}</span>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => void installationsQuery.refetch()}
+                  >
+                    Retry
+                  </Button>
+                </div>
+              ) : activeInstallations.length === 0 ? (
+                <div className="flex flex-col gap-3">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
+                        <Github className="h-3.5 w-3.5" aria-hidden />
+                        <span>Connect GitHub App</span>
+                      </div>
+                      {installations.length > 0 ? (
+                        <p className="mt-1 text-xs text-amber-800">
+                          Your organization&apos;s GitHub App installation is suspended. Unsuspend it in GitHub or manage
+                          installations in{" "}
+                          <Link to="/settings/org" className="font-medium text-blue-700 hover:underline">
+                            Organization Settings
+                          </Link>
+                          .
+                        </p>
+                      ) : (
+                        <p className="mt-1 text-xs text-muted-foreground">
+                          Install the SDLC-AI GitHub App on your GitHub account or organization to select repositories —
+                          no Personal Access Tokens required.
+                        </p>
+                      )}
+                      {!isOrgAdmin && installations.length === 0 && (
+                        <p className="mt-1 text-xs text-muted-foreground">
+                          Ask an organization admin to install the GitHub App in{" "}
+                          <Link to="/settings/org" className="font-medium text-blue-700 hover:underline">
+                            Organization Settings
+                          </Link>
+                          .
+                        </p>
+                      )}
+                    </div>
+                    {isOrgAdmin && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        data-testid="project-install-github-app-btn"
+                        disabled={connectingInstall}
+                        onClick={() => void handleInstallGitHubApp()}
+                      >
+                        <Github className="h-3.5 w-3.5" aria-hidden />
+                        {connectingInstall ? "Redirecting…" : "Install GitHub App"}
+                      </Button>
+                    )}
+                  </div>
+                  {isEdit && selectedRepoFullName && (
+                    <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                      <span>Current repository:</span>
+                      <Badge variant="outline" className="font-mono text-[11px]">
+                        {selectedRepoFullName}
+                      </Badge>
+                    </div>
+                  )}
+                  {connectInstallError && (
+                    <p role="alert" className="text-xs text-red-600">
+                      {connectInstallError}
+                    </p>
+                  )}
+                </div>
+              ) : (
+                <div className="flex flex-col gap-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
+                      <Github className="h-3.5 w-3.5" aria-hidden />
+                      <span>GitHub Repository</span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      {githubInstallationId && !selectedInstallationSuspended && (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          className="h-7 px-2 text-[11px]"
+                          onClick={() => void reposQuery.refetch()}
+                          disabled={reposQuery.isFetching}
+                        >
+                          <RefreshCw
+                            className={cn("h-3 w-3", reposQuery.isFetching && "animate-spin")}
+                            aria-hidden
+                          />
+                          Refresh
+                        </Button>
+                      )}
+                      {isOrgAdmin ? (
+                        <button
+                          type="button"
+                          disabled={connectingInstall}
+                          onClick={() => void handleInstallGitHubApp()}
+                          className="text-[11px] font-medium text-blue-700 hover:underline disabled:opacity-50"
+                        >
+                          {connectingInstall ? "Redirecting…" : "Configure GitHub App"}
+                        </button>
+                      ) : (
+                        <Link to="/settings/org" className="text-[11px] font-medium text-blue-700 hover:underline">
+                          Manage installations
+                        </Link>
+                      )}
+                    </div>
+                  </div>
+
+                  {isEdit && !githubInstallationId && (
+                    <div
+                      role="status"
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900"
+                    >
+                      <span>
+                        This project is not yet linked to a GitHub App installation. Select an installation below to
+                        enable automatic short-lived GitHub tokens.
+                      </span>
+                      {selectedRepoFullName && (
+                        <Badge variant="outline" className="bg-white font-mono text-[11px]">
+                          {selectedRepoFullName}
+                        </Badge>
+                      )}
+                    </div>
+                  )}
+
+                  {selectedInstallationSuspended && (
+                    <div
+                      role="alert"
+                      className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700"
+                    >
+                      The currently linked GitHub App installation ({selectedInstallation?.accountLogin}) is suspended.
+                      Select an active installation below or unsuspend it on GitHub.
+                    </div>
+                  )}
+
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <Field label="Installation" htmlFor="pf-gh-installation" required={!isEdit}>
+                      <select
+                        id="pf-gh-installation"
+                        data-testid="project-github-installation-select"
+                        value={githubInstallationId ?? ""}
+                        onChange={(e) => {
+                          const nextId = e.target.value || null;
+                          setGithubInstallationId(nextId);
+                          setValidationError(null);
+                          testConn.reset();
+                          if (!isEdit) {
+                            setOwner("");
+                            handleRepoChange("");
+                          }
+                        }}
+                        className="h-9 w-full rounded-md border border-input bg-background px-3 text-xs shadow-xs focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                      >
+                        {isEdit && !githubInstallationId && (
+                          <option value="" disabled>
+                            Select an installation…
+                          </option>
+                        )}
+                        {selectedInstallationSuspended && selectedInstallation && (
+                          <option value={selectedInstallation.id} disabled>
+                            {selectedInstallation.accountLogin} ({selectedInstallation.accountType} — Suspended)
+                          </option>
+                        )}
+                        {activeInstallations.map((inst) => (
+                          <option key={inst.id} value={inst.id}>
+                            {inst.accountLogin} ({inst.accountType})
+                          </option>
+                        ))}
+                      </select>
+                    </Field>
+
+                    <Field label="Repository" htmlFor="pf-gh-repo-picker" required={!isEdit}>
+                      <select
+                        id="pf-gh-repo-picker"
+                        data-testid="project-github-repo-select"
+                        disabled={!githubInstallationId || selectedInstallationSuspended || reposQuery.isPending}
+                        value={selectedRepoFullName}
+                        onChange={(e) => {
+                          const picked = fetchedRepos.find((r) => r.fullName === e.target.value);
+                          if (!picked) return;
+                          setOwner(picked.owner);
+                          handleRepoChange(picked.repo);
+                          setDefaultBranch(picked.defaultBranch);
+                          testConn.reset();
+                        }}
+                        className="h-9 w-full rounded-md border border-input bg-background px-3 font-mono text-xs shadow-xs focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
+                      >
+                        <option value="">
+                          {!githubInstallationId
+                            ? "Select an installation first…"
+                            : reposQuery.isPending
+                              ? "Loading repositories…"
+                              : "Select a repository…"}
+                        </option>
+                        {isEdit && selectedRepoFullName && !hasSelectedRepoInList && (
+                          <option value={selectedRepoFullName}>
+                            {selectedRepoFullName} ({defaultBranch})
+                          </option>
+                        )}
+                        {fetchedRepos.map((r) => (
+                          <option key={r.id} value={r.fullName}>
+                            {r.fullName} ({r.defaultBranch})
+                          </option>
+                        ))}
+                      </select>
+                      {reposQuery.isError && (
+                        <p className="mt-1 text-xs text-red-600">{reposQuery.error.message}</p>
+                      )}
+                    </Field>
+                  </div>
+
+                  {connectInstallError && (
+                    <p role="alert" className="text-xs text-red-600">
+                      {connectInstallError}
+                    </p>
+                  )}
+
+                  <div className="border-t border-border/70 pt-2.5">{testConnectionSection}</div>
+                </div>
+              )}
+            </div>
+          )}
+
+          <Field
+            label="Display name"
+            htmlFor="pf-name"
+            hint="Optional. Defaults to owner/repo."
+          >
             <Input
               id="pf-name"
               data-testid="project-name-input"
               value={name}
               onChange={(e) => setName(e.target.value)}
-              placeholder="My SaaS App"
+              placeholder={selectedRepoFullName || "My SaaS App"}
             />
           </Field>
           <Field
@@ -405,106 +751,31 @@ export function ProjectForm(props: ProjectFormProps) {
             )}
           </Field>
 
-          {activeInstallations.length > 0 && (
-            <div className="sm:col-span-2 rounded-lg border border-border bg-secondary/30 p-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
-                  <Github className="h-3.5 w-3.5" aria-hidden />
-                  <span>GitHub App Installation</span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const nextManual = !manualRepoMode;
-                    setManualRepoMode(nextManual);
-                    if (nextManual) {
-                      setGithubInstallationId(null);
-                    }
-                  }}
-                  className="text-[11px] font-medium text-blue-700 hover:underline"
-                >
-                  {manualRepoMode ? "Use GitHub App picker" : "Enter owner/repo & PAT manually"}
-                </button>
-              </div>
-
-              {!manualRepoMode && (
-                <div className="mt-2.5 grid gap-3 sm:grid-cols-2">
-                  <Field label="Installation" htmlFor="pf-gh-installation">
-                    <select
-                      id="pf-gh-installation"
-                      data-testid="project-github-installation-select"
-                      value={githubInstallationId ?? ""}
-                      onChange={(e) => setGithubInstallationId(e.target.value || null)}
-                      className="h-9 w-full rounded-md border border-input bg-background px-3 text-xs shadow-xs focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                    >
-                      <option value="">None (use PAT / manual)</option>
-                      {activeInstallations.map((inst) => (
-                        <option key={inst.id} value={inst.id}>
-                          {inst.accountLogin} ({inst.accountType})
-                        </option>
-                      ))}
-                    </select>
-                  </Field>
-
-                  {githubInstallationId && (
-                    <Field label="Repository from GitHub App" htmlFor="pf-gh-repo-picker">
-                      <select
-                        id="pf-gh-repo-picker"
-                        data-testid="project-github-repo-select"
-                        disabled={reposQuery.isPending}
-                        value={owner && repo ? `${owner}/${repo}` : ""}
-                        onChange={(e) => {
-                          const picked = (reposQuery.data?.repos ?? []).find(
-                            (r) => r.fullName === e.target.value,
-                          );
-                          if (!picked) return;
-                          setOwner(picked.owner);
-                          handleRepoChange(picked.repo);
-                          setDefaultBranch(picked.defaultBranch);
-                        }}
-                        className="h-9 w-full rounded-md border border-input bg-background px-3 font-mono text-xs shadow-xs focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
-                      >
-                        <option value="">
-                          {reposQuery.isPending
-                            ? "Loading repositories…"
-                            : "Select a repository…"}
-                        </option>
-                        {(reposQuery.data?.repos ?? []).map((r) => (
-                          <option key={r.id} value={r.fullName}>
-                            {r.fullName} ({r.defaultBranch})
-                          </option>
-                        ))}
-                      </select>
-                      {reposQuery.isError && (
-                        <p className="mt-1 text-xs text-red-600">{reposQuery.error.message}</p>
-                      )}
-                    </Field>
-                  )}
-                </div>
-              )}
-            </div>
+          {!githubAppEnabled && (
+            <>
+              <Field label="GitHub owner" htmlFor="pf-owner" required>
+                <Input
+                  id="pf-owner"
+                  data-testid="project-owner-input"
+                  value={owner}
+                  onChange={(e) => setOwner(e.target.value)}
+                  placeholder="octocat"
+                  className="font-mono text-xs"
+                />
+              </Field>
+              <Field label="GitHub repo" htmlFor="pf-repo" required>
+                <Input
+                  id="pf-repo"
+                  data-testid="project-repo-input"
+                  value={repo}
+                  onChange={(e) => handleRepoChange(e.target.value)}
+                  placeholder="hello-world"
+                  className="font-mono text-xs"
+                />
+              </Field>
+            </>
           )}
 
-          <Field label="GitHub owner" htmlFor="pf-owner" required>
-            <Input
-              id="pf-owner"
-              data-testid="project-owner-input"
-              value={owner}
-              onChange={(e) => setOwner(e.target.value)}
-              placeholder="octocat"
-              className="font-mono text-xs"
-            />
-          </Field>
-          <Field label="GitHub repo" htmlFor="pf-repo" required>
-            <Input
-              id="pf-repo"
-              data-testid="project-repo-input"
-              value={repo}
-              onChange={(e) => handleRepoChange(e.target.value)}
-              placeholder="hello-world"
-              className="font-mono text-xs"
-            />
-          </Field>
           <Field label="Default branch" htmlFor="pf-branch" required>
             <Input
               id="pf-branch"
@@ -527,77 +798,11 @@ export function ProjectForm(props: ProjectFormProps) {
             />
           </Field>
 
-          <Field
-            label="GitHub token (GITHUB_TOKEN)"
-            htmlFor="pf-gh-token"
-            className="sm:col-span-2"
-            hint={
-              githubInstallationId
-                ? "Optional — the selected GitHub App installation issues short-lived tokens automatically. Provide a PAT only if you want to override it."
-                : isEdit && hasSavedGithubToken
-                  ? "Encrypted in DB. Leave blank to keep the existing token, or paste a replacement."
-                  : "Encrypted at rest in DB. Optional if the organization vault or GitHub App provides access."
-            }
-          >
-            <div className="flex flex-wrap gap-2">
-              <div className="relative min-w-[14rem] flex-1">
-                <Input
-                  id="pf-gh-token"
-                  data-testid="project-github-token-input"
-                  type={showGithubToken ? "text" : "password"}
-                  autoComplete="off"
-                  value={githubToken}
-                  onChange={(e) => setGithubToken(e.target.value)}
-                  placeholder={hasSavedGithubToken ? "Saved (leave blank to keep)" : "ghp_... / github_pat_..."}
-                  className="pr-9 font-mono text-xs"
-                />
-                <button
-                  type="button"
-                  aria-label={showGithubToken ? "Hide token" : "Show token"}
-                  onClick={() => setShowGithubToken((v) => !v)}
-                  className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
-                >
-                  {showGithubToken ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-                </button>
-              </div>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                data-testid="project-test-connection-btn"
-                disabled={!owner.trim() || !repo.trim() || testConn.isPending}
-                onClick={() =>
-                  testConn.mutate({
-                    owner: owner.trim(),
-                    repo: repo.trim(),
-                    ...(stagedGithubToken ? { token: stagedGithubToken } : {}),
-                    ...(githubInstallationId ? { githubInstallationId } : {}),
-                    ...(initialProject ? { projectId: initialProject.id } : {}),
-                  })
-                }
-              >
-                {testConn.isPending ? "Testing…" : "Test GitHub Connection"}
-              </Button>
-              {/* TODO: Add a built-in Onboarding Agent later to inspect the repo and generate ProjectConfigV3 automatically. */}
+          {!githubAppEnabled && (
+            <div className="sm:col-span-2 rounded-lg border border-border bg-secondary/30 p-3">
+              {testConnectionSection}
             </div>
-
-            {testConn.data && (
-              <div className={cn("mt-1.5 flex items-center gap-1.5 text-xs", testConn.data.ok ? "text-emerald-700" : "text-red-600")}>
-                {testConn.data.ok ? (
-                  <>
-                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-                    <span>Connected as {testConn.data.login ?? "unknown"}</span>
-                  </>
-                ) : (
-                  <>
-                    <XCircle className="h-3.5 w-3.5 shrink-0" />
-                    <span>{testConn.data.error ?? "Connection failed"}</span>
-                  </>
-                )}
-              </div>
-            )}
-            {testConn.isError && <p className="mt-1 text-xs text-red-600">{testConn.error.message}</p>}
-          </Field>
+          )}
         </div>
       </Section>
 

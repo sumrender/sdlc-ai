@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { cors } from "hono/cors";
 import { API_PATHS, redactSecrets, type AuthMode } from "@sdlc-ai/shared";
+import { TenantArtifactStore } from "../artifacts/store.js";
 import { createCsrfMiddleware } from "../auth/csrf.js";
 import { createAuthMiddleware, getAuth } from "../auth/middleware.js";
 import { sessionCookieName } from "../auth/session.js";
@@ -21,6 +22,7 @@ import type { WorkflowService } from "../pipeline/workflow.js";
 import { assertSafeOutboundUrl, type OutboundDnsLookupFn } from "../security/outbound-url.js";
 import { authRoutes } from "./auth.js";
 import { parseBody, readJson } from "./body.js";
+import { e2eRoutes } from "./e2e.js";
 import { eventRoutes } from "./events.js";
 import { githubAppProtectedRoutes, githubAppPublicRoutes } from "./github-app.js";
 import {
@@ -68,20 +70,63 @@ export function createApp(workflow: WorkflowService, options: CreateAppOptions =
   if (deps.executionPlane instanceof FakeExecutionPlane) {
     deps.executionPlane.setCallbacks({
       getRunSpec: async (runId) =>
-        (await workflow.getRunSpec(runId)) ?? (await workflow.preview.getRunSpecForPreview(runId)),
+        (await workflow.getRunSpec(runId)) ??
+        (await workflow.preview.getRunSpecForPreview(runId)) ??
+        (await workflow.e2e.getRunSpec(runId)),
       onLogs: async (runId, batch) =>
         (await workflow.preview.isPreviewRun(runId))
           ? workflow.preview.onPreviewLogs(runId, batch)
-          : workflow.onWorkerLogs(runId, batch),
+          : (await workflow.e2e.isE2eRun(runId))
+            ? workflow.e2e.onLogs(runId, batch)
+            : workflow.onWorkerLogs(runId, batch),
       onComplete: async (runId, payload) =>
         (await workflow.preview.isPreviewRun(runId))
           ? workflow.preview.onPreviewComplete(runId, payload)
-          : workflow.onWorkerComplete(runId, payload),
+          : (await workflow.e2e.isE2eRun(runId))
+            ? workflow.e2e.onComplete(runId, payload)
+            : workflow.onWorkerComplete(runId, payload),
       getRunControl: async (runId) =>
-        (await workflow.getWorkerControl(runId)) ?? (await workflow.preview.getPreviewControl(runId)),
+        (await workflow.getWorkerControl(runId)) ??
+        (await workflow.preview.getPreviewControl(runId)) ??
+        (await workflow.e2e.getControl(runId)),
       onRunState: (runId, report) => workflow.handleWorkerState(runId, report),
       onProxyUsage: (runId, delta) => workflow.recordProxyUsage(runId, delta),
       onPreviewReady: (runId, payload) => workflow.preview.onPreviewReady(runId, payload),
+      uploadArtifact: async (input) => {
+        const keyPrefix = input.runScope === "e2e" ? `e2e-runs/${input.runId}` : `tasks/${input.taskId}/runs/${input.runId}`;
+        const stored = await TenantArtifactStore.forOrg(deps.artifacts, input.orgId).put(
+          `${keyPrefix}/${input.name}`,
+          input.body,
+          input.contentType,
+        );
+        if (input.runScope === "e2e") {
+          await workflow.e2e.recordArtifact({
+            orgId: input.orgId,
+            runId: input.runId,
+            taskId: input.taskId,
+            projectId: input.projectId,
+            stageId: input.stageId,
+            runScope: "e2e",
+            type: input.type,
+            name: input.name,
+            storageKey: stored.storageKey,
+            contentType: stored.contentType,
+            sizeBytes: stored.sizeBytes,
+          });
+        } else {
+          await workflow.recordArtifact({
+            runId: input.runId,
+            taskId: input.taskId,
+            projectId: input.projectId,
+            stageId: input.stageId,
+            type: input.type,
+            name: input.name,
+            storageKey: stored.storageKey,
+            contentType: stored.contentType,
+            sizeBytes: stored.sizeBytes,
+          });
+        }
+      },
     });
   }
 
@@ -160,19 +205,30 @@ export function createApp(workflow: WorkflowService, options: CreateAppOptions =
     lookupFn: options.lookupFn,
     fetch: options.fetchFn,
     getRunSpec: async (runId) =>
-      (await workflow.getRunSpec(runId)) ?? (await workflow.preview.getRunSpecForPreview(runId)),
+      (await workflow.getRunSpec(runId)) ??
+      (await workflow.preview.getRunSpecForPreview(runId)) ??
+      (await workflow.e2e.getRunSpec(runId)),
     getSecretsForRun: (orgId, projectId, runId) => workflow.getSecretsForRun(orgId, projectId, runId),
     onLogs: async (runId, batch) =>
       (await workflow.preview.isPreviewRun(runId))
         ? workflow.preview.onPreviewLogs(runId, batch)
-        : workflow.onWorkerLogs(runId, batch),
-    recordArtifact: (input) => workflow.recordArtifact(input),
+        : (await workflow.e2e.isE2eRun(runId))
+          ? workflow.e2e.onLogs(runId, batch)
+          : workflow.onWorkerLogs(runId, batch),
+    recordArtifact: async (input) =>
+      input.runScope === "e2e" || (await workflow.e2e.isE2eRun(input.runId))
+        ? workflow.e2e.recordArtifact(input)
+        : workflow.recordArtifact(input),
     onComplete: async (runId, payload) =>
       (await workflow.preview.isPreviewRun(runId))
         ? workflow.preview.onPreviewComplete(runId, payload)
-        : workflow.onWorkerComplete(runId, payload),
+        : (await workflow.e2e.isE2eRun(runId))
+          ? workflow.e2e.onComplete(runId, payload)
+          : workflow.onWorkerComplete(runId, payload),
     getRunControl: async (runId) =>
-      (await workflow.getWorkerControl(runId)) ?? (await workflow.preview.getPreviewControl(runId)),
+      (await workflow.getWorkerControl(runId)) ??
+      (await workflow.preview.getPreviewControl(runId)) ??
+      (await workflow.e2e.getControl(runId)),
     onRunState: (runId, report) => workflow.handleWorkerState(runId, report),
     onProxyUsage: (runId, delta) => workflow.recordProxyUsage(runId, delta),
     onPreviewReady: (runId, payload) => workflow.preview.onPreviewReady(runId, payload),
@@ -226,6 +282,7 @@ export function createApp(workflow: WorkflowService, options: CreateAppOptions =
     authMode,
     controlPlaneUrl,
     sessionTtlDays: env.SESSION_TTL_DAYS,
+    tokenStore,
   });
 
   const apiRouter = new Hono();
@@ -347,6 +404,7 @@ export function createApp(workflow: WorkflowService, options: CreateAppOptions =
   );
   protectedApi.route(API_PATHS.tasks, taskRoutes(deps, workflow));
   protectedApi.route(API_PATHS.projects, projectsRoutes(deps, workflow));
+  protectedApi.route(API_PATHS.e2eRuns, e2eRoutes(deps, workflow));
   protectedApi.route(API_PATHS.mcpTokens, mcpTokensRoutes(tokenStore));
   protectedApi.route(API_PATHS.events, eventRoutes(deps.bus, deps.dbScope));
 

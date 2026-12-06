@@ -306,4 +306,69 @@ describe("git secret scanning and commitAndPush", () => {
       fs.rmSync(base, { recursive: true, force: true });
     }
   });
+
+  it("checks out arbitrary branches, tags, and commit SHAs via checkoutMode 'ref'", async () => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "sdlc-git-ref-"));
+    const bare = path.join(base, "remote.git");
+    const seed = path.join(base, "seed");
+    const dest = path.join(base, "dest");
+    try {
+      execFileSync("git", ["init", "--bare", "-q", bare]);
+      execFileSync("git", ["clone", "-q", bare, seed]);
+      execFileSync("git", ["config", "user.name", "Test"], { cwd: seed });
+      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: seed });
+      fs.writeFileSync(path.join(seed, "v.txt"), "v1\n");
+      execFileSync("git", ["add", "v.txt"], { cwd: seed });
+      execFileSync("git", ["commit", "-q", "-m", "v1"], { cwd: seed });
+      const v1Sha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: seed, encoding: "utf8" }).trim();
+      execFileSync("git", ["tag", "v1.0.0"], { cwd: seed });
+      execFileSync("git", ["push", "-q", "origin", "HEAD:refs/heads/main", "refs/tags/v1.0.0"], { cwd: seed });
+
+      execFileSync("git", ["checkout", "-q", "-b", "feat/e2e"], { cwd: seed });
+      fs.writeFileSync(path.join(seed, "v.txt"), "v2\n");
+      execFileSync("git", ["add", "v.txt"], { cwd: seed });
+      execFileSync("git", ["commit", "-q", "-m", "v2"], { cwd: seed });
+      execFileSync("git", ["push", "-q", "origin", "HEAD:refs/heads/feat/e2e"], { cwd: seed });
+
+      // Checkout branch ref
+      await setupRepo({
+        gitProxyUrl: bare,
+        runToken: "tok",
+        defaultBranch: "main",
+        branchName: null,
+        ref: "feat/e2e",
+        checkoutMode: "ref",
+        cwd: dest,
+      });
+      assert.equal(fs.readFileSync(path.join(dest, "v.txt"), "utf8"), "v2\n");
+
+      // Checkout tag ref
+      await setupRepo({
+        gitProxyUrl: bare,
+        runToken: "tok",
+        defaultBranch: "main",
+        branchName: null,
+        ref: "v1.0.0",
+        checkoutMode: "ref",
+        cwd: dest,
+      });
+      assert.equal(await getHeadSha(dest), v1Sha);
+      assert.equal(fs.readFileSync(path.join(dest, "v.txt"), "utf8"), "v1\n");
+
+      // Checkout explicit commitSha
+      await setupRepo({
+        gitProxyUrl: bare,
+        runToken: "tok",
+        defaultBranch: "main",
+        branchName: null,
+        ref: "feat/e2e",
+        commitSha: v1Sha,
+        checkoutMode: "ref",
+        cwd: dest,
+      });
+      assert.equal(await getHeadSha(dest), v1Sha);
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
 });

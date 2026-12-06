@@ -5,10 +5,12 @@ import {
   type Component,
   type WorkerCommandResult,
   type WorkerTestSummary,
+  type WorkerUploadedArtifact,
 } from "@sdlc-ai/shared";
 import type { LogFn } from "../client.js";
 import { resolveSafeRepoPath } from "../env-files.js";
 import { runShell, tailText } from "../shell.js";
+import { collectAndUploadArtifactsFromDirs } from "./playwright.js";
 
 export interface GenericVerifyOptions {
   repoDir: string;
@@ -16,6 +18,10 @@ export interface GenericVerifyOptions {
   tests: readonly CommandSpec[];
   resolvedSecrets: Record<string, string>;
   globalEnv: Record<string, string>;
+  artifactsDir?: string;
+  artifactUploadUrl?: string;
+  runToken?: string;
+  artifactPrefix?: string;
   timeoutMs?: number;
   signal?: AbortSignal;
   log: LogFn;
@@ -25,6 +31,7 @@ export interface GenericVerifyResult {
   passed: boolean;
   commandResults: WorkerCommandResult[];
   testSummary: WorkerTestSummary;
+  artifacts: WorkerUploadedArtifact[];
 }
 
 export async function runGenericVerify(options: GenericVerifyOptions): Promise<GenericVerifyResult> {
@@ -97,6 +104,18 @@ export async function runGenericVerify(options: GenericVerifyOptions): Promise<G
     ),
   ];
 
+  const artifacts =
+    options.artifactsDir && options.artifactUploadUrl && options.runToken
+      ? await collectAndUploadArtifactsFromDirs(
+          options.repoDir,
+          [resolveSafeRepoPath(options.repoDir, options.artifactsDir)],
+          options.artifactUploadUrl,
+          options.runToken,
+          options.log,
+          { artifactPrefix: options.artifactPrefix },
+        )
+      : [];
+
   return {
     passed: allPassed,
     commandResults,
@@ -108,5 +127,6 @@ export async function runGenericVerify(options: GenericVerifyOptions): Promise<G
       coverageChecked: false,
       generatedSpecPath: null,
     },
+    artifacts,
   };
 }

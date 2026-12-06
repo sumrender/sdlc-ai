@@ -292,7 +292,7 @@ export class ProjectRegistry {
     }
 
     if (!token) {
-      return { ok: false, error: "Provide a GitHub token to test the connection." };
+      return { ok: false, error: "Select a GitHub App installation to test the connection." };
     }
     return this.liveVcs.testConnection({ owner: input.owner, repo: input.repo }, token);
   }

@@ -7,13 +7,15 @@ import { resolveSafeRepoPath } from "./env-files.js";
 import { cleanupSdlcOpenCodeFiles } from "./harness/opencode.js";
 import { runCommand } from "./shell.js";
 
-export type CheckoutMode = "default" | "branch";
+export type CheckoutMode = "default" | "branch" | "ref";
 
 export interface SetupRepoOptions {
   gitProxyUrl: string;
   runToken: string;
   defaultBranch: string;
   branchName: string | null;
+  ref?: string | null;
+  commitSha?: string | null;
   checkoutMode: CheckoutMode;
   cwd: string;
   signal?: AbortSignal;
@@ -103,10 +105,18 @@ async function gitRefExists(cwd: string, ref: string): Promise<boolean> {
 }
 
 export async function setupRepo(options: SetupRepoOptions): Promise<void> {
-  const { gitProxyUrl, runToken, defaultBranch, branchName, checkoutMode, cwd, signal } = options;
+  const { gitProxyUrl, runToken, defaultBranch, branchName, ref, commitSha, checkoutMode, cwd, signal } = options;
 
   if (checkoutMode === "branch" && (!branchName || branchName.trim().length === 0)) {
     throw new Error('setupRepo with checkoutMode "branch" requires branchName');
+  }
+  if (
+    checkoutMode === "ref" &&
+    (!ref || ref.trim().length === 0) &&
+    (!branchName || branchName.trim().length === 0) &&
+    (!commitSha || commitSha.trim().length === 0)
+  ) {
+    throw new Error('setupRepo with checkoutMode "ref" requires ref, branchName, or commitSha');
   }
 
   fs.mkdirSync(cwd, { recursive: true });
@@ -148,6 +158,36 @@ export async function setupRepo(options: SetupRepoOptions): Promise<void> {
         signal,
       ).catch(() => undefined);
     }
+
+    if (checkoutMode === "ref") {
+      const targetRef = ref?.trim() || branchName?.trim() || null;
+      if (commitSha?.trim()) {
+        await runGit(["fetch", "--quiet", "origin", commitSha.trim()], cwd, gitEnv, signal).catch(() => undefined);
+      }
+      if (targetRef) {
+        if (targetRef.startsWith("refs/")) {
+          await runGit(
+            ["fetch", "--quiet", "origin", `+${targetRef}:refs/remotes/origin/sdlc-e2e-target`],
+            cwd,
+            gitEnv,
+            signal,
+          ).catch(() => undefined);
+        } else {
+          await runGit(
+            ["fetch", "--quiet", "origin", `+refs/heads/${targetRef}:refs/remotes/origin/${targetRef}`],
+            cwd,
+            gitEnv,
+            signal,
+          ).catch(() => undefined);
+          await runGit(
+            ["fetch", "--quiet", "origin", `+refs/tags/${targetRef}:refs/tags/${targetRef}`],
+            cwd,
+            gitEnv,
+            signal,
+          ).catch(() => undefined);
+        }
+      }
+    }
   });
 
   // Ensure no stale auth config remains in .git/config.
@@ -170,6 +210,36 @@ export async function setupRepo(options: SetupRepoOptions): Promise<void> {
       : await runGit(["checkout", "-q", defaultBranch], cwd, undefined, signal);
     if (checkout.exitCode !== 0) {
       throw new Error(`git checkout ${defaultBranch} failed: ${checkout.stderr.trim()}`);
+    }
+    return;
+  }
+
+  if (checkoutMode === "ref") {
+    const targetRef = ref?.trim() || branchName?.trim() || null;
+    const shaCandidate = commitSha?.trim() || null;
+    let resolvedTarget: string | null = null;
+
+    if (shaCandidate && (await gitRefExists(cwd, `${shaCandidate}^{commit}`))) {
+      resolvedTarget = shaCandidate;
+    } else if (targetRef) {
+      if (targetRef.startsWith("refs/") && (await gitRefExists(cwd, "refs/remotes/origin/sdlc-e2e-target"))) {
+        resolvedTarget = "refs/remotes/origin/sdlc-e2e-target";
+      } else if (await gitRefExists(cwd, `refs/remotes/origin/${targetRef}`)) {
+        resolvedTarget = `origin/${targetRef}`;
+      } else if (await gitRefExists(cwd, `refs/tags/${targetRef}`)) {
+        resolvedTarget = `refs/tags/${targetRef}`;
+      } else if (await gitRefExists(cwd, `${targetRef}^{commit}`)) {
+        resolvedTarget = targetRef;
+      }
+    }
+
+    if (!resolvedTarget) {
+      throw new Error(`Failed to resolve git ref "${shaCandidate ?? targetRef ?? ""}"`);
+    }
+
+    const checkout = await runGit(["checkout", "--detach", "--force", "-q", resolvedTarget], cwd, undefined, signal);
+    if (checkout.exitCode !== 0) {
+      throw new Error(`git checkout ${resolvedTarget} failed: ${checkout.stderr.trim()}`);
     }
     return;
   }

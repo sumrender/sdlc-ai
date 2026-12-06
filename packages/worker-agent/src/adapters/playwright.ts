@@ -7,6 +7,7 @@ import {
   resolveSecretRefsOrThrow,
   type ArtifactType,
   type Component,
+  type VerifyCaptureConfig,
   type VerifyConfig,
   type WorkerCommandResult,
   type WorkerTestSummary,
@@ -154,8 +155,130 @@ export function appendCliArg(command: string, arg: string): string {
   return NEEDS_ARG_SEPARATOR.test(command) ? `${command} -- ${arg}` : `${command} ${arg}`;
 }
 
+export function shellSingleQuote(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
 function isPlaywrightInvocation(command: string): boolean {
   return /playwright|test:e2e/i.test(command);
+}
+
+const PLAYWRIGHT_CONFIG_FILENAMES = [
+  "playwright.config.ts",
+  "playwright.config.mts",
+  "playwright.config.cts",
+  "playwright.config.js",
+  "playwright.config.mjs",
+  "playwright.config.cjs",
+] as const;
+
+export function findPlaywrightConfig(searchDirs: readonly string[]): string | null {
+  for (const dir of searchDirs) {
+    for (const filename of PLAYWRIGHT_CONFIG_FILENAMES) {
+      const candidate = path.join(dir, filename);
+      if (fs.existsSync(candidate)) {
+        return candidate;
+      }
+    }
+  }
+  return null;
+}
+
+function ensureGitExcludeEntry(repoDir: string, entry: string): void {
+  const infoDir = path.join(repoDir, ".git", "info");
+  if (!fs.existsSync(infoDir)) return;
+  const excludePath = path.join(infoDir, "exclude");
+  try {
+    const existing = fs.existsSync(excludePath) ? fs.readFileSync(excludePath, "utf8") : "";
+    const lines = existing.split(/\r?\n/);
+    if (!lines.includes(entry)) {
+      const prefix = existing.length > 0 && !existing.endsWith("\n") ? "\n" : "";
+      fs.appendFileSync(excludePath, `${prefix}${entry}\n`, "utf8");
+    }
+  } catch {
+    // Non-fatal; overlay file is removed in finally.
+  }
+}
+
+export async function withPlaywrightCaptureOverlay<T>(
+  repoDir: string,
+  searchDirs: readonly string[],
+  capture: VerifyCaptureConfig,
+  command: string,
+  log: LogFn,
+  fn: (effectiveCommand: string) => Promise<T>,
+): Promise<T> {
+  if (
+    !isPlaywrightInvocation(command) ||
+    /--config(?:=|\s)|(?:^|\s)-c(?:\s|=)/.test(command) ||
+    /[;&|]/.test(command)
+  ) {
+    return fn(command);
+  }
+
+  const baseConfigPath = findPlaywrightConfig(searchDirs);
+  if (!baseConfigPath) {
+    return fn(command);
+  }
+
+  const configDir = path.dirname(baseConfigPath);
+  const baseName = path.basename(baseConfigPath);
+  const ext = path.extname(baseConfigPath).toLowerCase();
+  const isTs = ext === ".ts" || ext === ".mts" || ext === ".cts";
+  const overlayExt = isTs ? ".ts" : ".mjs";
+  const overlayName = `.sdlc-pw-overlay-${randomUUID().slice(0, 8)}.config${overlayExt}`;
+  const overlayPath = path.join(configDir, overlayName);
+  const importTarget = `./${baseName}`;
+
+  const overlayContent =
+    ext === ".cjs"
+      ? [
+          'import { createRequire } from "node:module";',
+          "const require = createRequire(import.meta.url);",
+          `const raw = require(${JSON.stringify(importTarget)});`,
+          "const base = (raw && typeof raw === 'object' && 'default' in raw ? raw.default : raw) ?? {};",
+          "export default {",
+          "  ...base,",
+          "  use: {",
+          "    ...(base.use ?? {}),",
+          `    video: ${JSON.stringify(capture.video)},`,
+          `    trace: ${JSON.stringify(capture.trace)},`,
+          "  },",
+          "};",
+          "",
+        ].join("\n")
+      : [
+          `import rawBase from ${JSON.stringify(importTarget)};`,
+          "const base = (rawBase && typeof rawBase === 'object' && 'default' in rawBase ? rawBase.default : rawBase) ?? {};",
+          "export default {",
+          "  ...base,",
+          "  use: {",
+          "    ...(base.use ?? {}),",
+          `    video: ${JSON.stringify(capture.video)},`,
+          `    trace: ${JSON.stringify(capture.trace)},`,
+          "  },",
+          "};",
+          "",
+        ].join("\n");
+
+  const relExclude = path.relative(path.resolve(repoDir), overlayPath).split(path.sep).join("/");
+  if (relExclude && !relExclude.startsWith("..")) {
+    ensureGitExcludeEntry(repoDir, relExclude);
+  }
+
+  fs.writeFileSync(overlayPath, overlayContent, "utf8");
+  const nextCommand = appendCliArg(command, `--config=${shellSingleQuote(overlayPath)}`);
+  log(`[capture] Playwright overlay config applied (video=${capture.video}, trace=${capture.trace})`, "system");
+
+  try {
+    return await fn(nextCommand);
+  } finally {
+    try {
+      fs.unlinkSync(overlayPath);
+    } catch {
+      // Ignore already-deleted overlay file.
+    }
+  }
 }
 
 function classifyArtifact(filePath: string): { type: ArtifactType; contentType: string } {
@@ -210,33 +333,21 @@ function walkArtifactFiles(rootDir: string, currentDir: string, out: Array<{ abs
   }
 }
 
-export async function collectAndUploadPlaywrightArtifacts(
+export interface CollectArtifactsOptions {
+  artifactPrefix?: string;
+}
+
+export async function collectAndUploadArtifactsFromDirs(
   repoDir: string,
-  component: Component,
-  verify: VerifyConfig,
+  candidateDirs: Iterable<string>,
   artifactUploadUrl: string,
   runToken: string,
   log: LogFn,
+  options: CollectArtifactsOptions = {},
 ): Promise<WorkerUploadedArtifact[]> {
-  const candidateDirs = new Set<string>();
-  if (verify.artifactsDir) {
-    candidateDirs.add(resolveSafeRepoPath(repoDir, verify.artifactsDir));
-  }
-  const compRoot = resolveSafeRepoPath(repoDir, component.dir);
-  candidateDirs.add(path.join(compRoot, "test-results"));
-  candidateDirs.add(path.join(compRoot, "playwright-report"));
-  for (const testCmd of verify.tests) {
-    if (testCmd.cwd) {
-      const cwdRoot = resolveSafeRepoPath(repoDir, testCmd.cwd);
-      candidateDirs.add(path.join(cwdRoot, "test-results"));
-      candidateDirs.add(path.join(cwdRoot, "playwright-report"));
-    }
-  }
-  candidateDirs.add(path.join(path.resolve(repoDir), "test-results"));
-  candidateDirs.add(path.join(path.resolve(repoDir), "playwright-report"));
-
   const uploaded: WorkerUploadedArtifact[] = [];
   const uploadedAbs = new Set<string>();
+  const prefix = options.artifactPrefix?.trim().replace(/^\/+|\/+$/g, "") || "";
 
   for (const dir of candidateDirs) {
     if (!fs.existsSync(dir)) continue;
@@ -254,7 +365,7 @@ export async function collectAndUploadPlaywrightArtifacts(
       }
       const data = fs.readFileSync(file.absPath);
       const { type, contentType } = classifyArtifact(file.absPath);
-      const artifactName = `${dirBase}/${file.relName}`;
+      const artifactName = prefix ? `${prefix}/${dirBase}/${file.relName}` : `${dirBase}/${file.relName}`;
       try {
         const res = await uploadArtifact({ artifactUploadUrl }, { name: artifactName, type, contentType, data }, runToken);
         uploaded.push(res);
@@ -267,6 +378,36 @@ export async function collectAndUploadPlaywrightArtifacts(
   return uploaded;
 }
 
+export async function collectAndUploadPlaywrightArtifacts(
+  repoDir: string,
+  component: Component,
+  verify: VerifyConfig,
+  artifactUploadUrl: string,
+  runToken: string,
+  log: LogFn,
+  options: CollectArtifactsOptions & { includeHtmlReport?: boolean } = {},
+): Promise<WorkerUploadedArtifact[]> {
+  const includeHtml = options.includeHtmlReport ?? true;
+  const candidateDirs = new Set<string>();
+  if (verify.artifactsDir) {
+    candidateDirs.add(resolveSafeRepoPath(repoDir, verify.artifactsDir));
+  }
+  const compRoot = resolveSafeRepoPath(repoDir, component.dir);
+  candidateDirs.add(path.join(compRoot, "test-results"));
+  if (includeHtml) candidateDirs.add(path.join(compRoot, "playwright-report"));
+  for (const testCmd of verify.tests) {
+    if (testCmd.cwd) {
+      const cwdRoot = resolveSafeRepoPath(repoDir, testCmd.cwd);
+      candidateDirs.add(path.join(cwdRoot, "test-results"));
+      if (includeHtml) candidateDirs.add(path.join(cwdRoot, "playwright-report"));
+    }
+  }
+  candidateDirs.add(path.join(path.resolve(repoDir), "test-results"));
+  if (includeHtml) candidateDirs.add(path.join(path.resolve(repoDir), "playwright-report"));
+
+  return collectAndUploadArtifactsFromDirs(repoDir, candidateDirs, artifactUploadUrl, runToken, log, options);
+}
+
 export interface PlaywrightVerifyOptions {
   runId: string;
   repoDir: string;
@@ -276,6 +417,10 @@ export interface PlaywrightVerifyOptions {
   globalEnv: Record<string, string>;
   artifactUploadUrl: string;
   runToken: string;
+  capture?: VerifyCaptureConfig;
+  grep?: string | null;
+  specPaths?: readonly string[];
+  artifactPrefix?: string;
   timeoutMs?: number;
   signal?: AbortSignal;
   log: LogFn;
@@ -293,6 +438,13 @@ export async function runPlaywrightVerify(options: PlaywrightVerifyOptions): Pro
   const commandResults: WorkerCommandResult[] = [];
   const hasExternalProcesses = options.verify.processes.length > 0;
   const deadline = options.timeoutMs ? Date.now() + options.timeoutMs : null;
+  const effectiveCapture: VerifyCaptureConfig = options.capture ??
+    options.verify.capture ?? {
+      video: "retain-on-failure",
+      trace: "retain-on-failure",
+      htmlReport: true,
+    };
+  const compRoot = resolveSafeRepoPath(options.repoDir, options.component.dir);
 
   let totalPassed: number | null = null;
   let totalFailed: number | null = null;
@@ -309,12 +461,21 @@ export async function runPlaywrightVerify(options: PlaywrightVerifyOptions): Pro
       `sdlc-pw-results-${options.runId.replace(/[^A-Za-z0-9_-]+/g, "-")}-${idx}-${randomUUID().slice(0, 6)}.json`,
     );
 
+    const cwd = testCmd.cwd ? resolveSafeRepoPath(options.repoDir, testCmd.cwd) : path.resolve(options.repoDir);
+    const htmlOutputDir = path.join(cwd, "playwright-report");
+
     const mergedEnv: Record<string, string | undefined> = {
       ...resolvedGlobalEnv,
       ...cmdEnv,
       // Do not implicitly force CI=1 (especially when supervised processes exist).
       CI: cmdEnv.CI ?? resolvedGlobalEnv.CI,
       PLAYWRIGHT_JSON_OUTPUT_NAME: jsonOutputPath,
+      ...(effectiveCapture.htmlReport
+        ? {
+            PLAYWRIGHT_HTML_OPEN: "never",
+            PLAYWRIGHT_HTML_OUTPUT_DIR: htmlOutputDir,
+          }
+        : {}),
       ...(hasExternalProcesses
         ? {
             SDLC_EXTERNAL_SERVER: "1",
@@ -323,31 +484,55 @@ export async function runPlaywrightVerify(options: PlaywrightVerifyOptions): Pro
         : {}),
     };
 
-    let effectiveCommand = testCmd.command;
+    let baseCommand = testCmd.command;
     if (
-      isPlaywrightInvocation(effectiveCommand) &&
-      !/--reporter(?:=|\s)/.test(effectiveCommand) &&
-      !/[;&|]/.test(effectiveCommand)
+      isPlaywrightInvocation(baseCommand) &&
+      !/--reporter(?:=|\s)/.test(baseCommand) &&
+      !/[;&|]/.test(baseCommand)
     ) {
-      effectiveCommand = appendCliArg(effectiveCommand, "--reporter=list,json");
+      baseCommand = appendCliArg(
+        baseCommand,
+        effectiveCapture.htmlReport ? "--reporter=list,json,html" : "--reporter=list,json",
+      );
+    }
+    if (options.grep && isPlaywrightInvocation(baseCommand) && !/[;&|]/.test(baseCommand)) {
+      baseCommand = appendCliArg(baseCommand, `--grep=${shellSingleQuote(options.grep)}`);
+    }
+    if (
+      options.specPaths &&
+      options.specPaths.length > 0 &&
+      isPlaywrightInvocation(baseCommand) &&
+      !/[;&|]/.test(baseCommand)
+    ) {
+      for (const specPath of options.specPaths) {
+        baseCommand = appendCliArg(baseCommand, shellSingleQuote(specPath));
+      }
     }
 
-    const cwd = testCmd.cwd ? resolveSafeRepoPath(options.repoDir, testCmd.cwd) : path.resolve(options.repoDir);
     const remaining = deadline !== null ? Math.max(1000, deadline - Date.now()) : undefined;
     const cmdTimeout = testCmd.timeoutSec ? testCmd.timeoutSec * 1000 : remaining;
 
-    options.log(`$ ${effectiveCommand} (playwright: ${testCmd.name})`, "system");
     let combinedOutput = "";
-    const res = await runShell(effectiveCommand, {
-      cwd,
-      env: mergedEnv,
-      timeoutMs: cmdTimeout,
-      signal: options.signal,
-      onLine: (line, stream) => {
-        combinedOutput += `${line}\n`;
-        options.log(line, stream);
+    const res = await withPlaywrightCaptureOverlay(
+      options.repoDir,
+      [cwd, compRoot],
+      effectiveCapture,
+      baseCommand,
+      options.log,
+      async (effectiveCommand) => {
+        options.log(`$ ${effectiveCommand} (playwright: ${testCmd.name})`, "system");
+        return runShell(effectiveCommand, {
+          cwd,
+          env: mergedEnv,
+          timeoutMs: cmdTimeout,
+          signal: options.signal,
+          onLine: (line, stream) => {
+            combinedOutput += `${line}\n`;
+            options.log(line, stream);
+          },
+        });
       },
-    });
+    );
     totalDurationMs += res.durationMs;
 
     let counts: ParsedPlaywrightCounts | null = null;
@@ -405,6 +590,10 @@ export async function runPlaywrightVerify(options: PlaywrightVerifyOptions): Pro
     options.artifactUploadUrl,
     options.runToken,
     options.log,
+    {
+      artifactPrefix: options.artifactPrefix,
+      includeHtmlReport: effectiveCapture.htmlReport,
+    },
   );
 
   const allPassed = commandResults.every((r) => r.passed);

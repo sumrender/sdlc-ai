@@ -1,10 +1,11 @@
 import { and, asc, eq } from "drizzle-orm";
 import type { Context, MiddlewareHandler } from "hono";
-import type { AuthMode, OrgMemberRole } from "@sdlc-ai/shared";
+import type { AuthMode, McpTokenRole, OrgMemberRole } from "@sdlc-ai/shared";
 import type { TenantVault } from "../crypto/vault.js";
 import { orgMembers, organizations, users, type OrganizationRow, type UserRow } from "../db/schema.js";
 import type { DbScope } from "../db/tenant.js";
 import { HttpError } from "../errors.js";
+import { hasMcpRole, type McpTokenStore } from "../mcp/tokens.js";
 import { parseCookies, resolveSession, sessionCookieName } from "./session.js";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -21,7 +22,9 @@ export interface AuthContext {
   orgId: string;
   role: OrgMemberRole;
   sessionId: string | null;
-  authMethod: "session" | "dev";
+  authMethod: "session" | "dev" | "token";
+  tokenRole?: McpTokenRole;
+  tokenProjectIds?: readonly string[] | null;
   verifiedEmails: readonly string[];
 }
 
@@ -31,6 +34,7 @@ export interface AuthMiddlewareDeps {
   authMode: AuthMode;
   controlPlaneUrl: string;
   sessionTtlDays?: number;
+  tokenStore?: McpTokenStore;
 }
 
 const AUTH_CONTEXT_KEY = "auth";
@@ -184,10 +188,58 @@ function verifiedEmailsForUser(user: UserRow): readonly string[] {
 }
 
 export async function resolveRequestAuth(c: Context, deps: AuthMiddlewareDeps): Promise<AuthContext> {
+  const requestedOrgId = requestedOrgIdFromContext(c);
+
+  const authHeader = c.req.header("authorization")?.trim();
+  if (authHeader && /^Bearer\s+/i.test(authHeader)) {
+    const rawBearer = authHeader.replace(/^Bearer\s+/i, "").trim();
+    const token = rawBearer && deps.tokenStore ? await deps.tokenStore.authenticate(rawBearer) : null;
+    if (!token) {
+      throw new HttpError(401, "Invalid or expired API bearer token");
+    }
+    if (requestedOrgId && requestedOrgId !== token.orgId) {
+      throw new HttpError(403, "Bearer token does not have access to this organization");
+    }
+    const org = await deps.dbScope.forOrg(token.orgId).query(async (tx) => {
+      const [row] = await tx
+        .select()
+        .from(organizations)
+        .where(eq(organizations.id, token.orgId))
+        .limit(1);
+      return row ?? null;
+    });
+    if (!org) {
+      throw new HttpError(401, "Organization for bearer token not found");
+    }
+    const now = new Date();
+    const syntheticUser: UserRow = {
+      id: token.id,
+      githubId: `mcp-token:${token.id}`,
+      githubLogin: `token:${token.name}`,
+      name: token.name,
+      email: null,
+      verifiedEmails: [],
+      avatarUrl: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const role: OrgMemberRole = token.role === "admin" ? "admin" : "member";
+    return {
+      user: syntheticUser,
+      org,
+      orgId: org.id,
+      role,
+      sessionId: null,
+      authMethod: "token",
+      tokenRole: token.role,
+      tokenProjectIds: token.projectIds,
+      verifiedEmails: [],
+    };
+  }
+
   const cookieName = sessionCookieName(deps.controlPlaneUrl);
   const cookies = parseCookies(c.req.header("cookie"));
   const rawToken = cookies.get(cookieName);
-  const requestedOrgId = requestedOrgIdFromContext(c);
 
   if (rawToken) {
     const resolved = await resolveSession(deps.dbScope, rawToken, {
@@ -280,6 +332,22 @@ export function getAuth(c: Context): AuthContext {
 
 export function hasOrgRole(actual: OrgMemberRole, minimum: OrgMemberRole): boolean {
   return ROLE_RANK[actual] >= ROLE_RANK[minimum];
+}
+
+export function assertApiAccess(auth: AuthContext, requiredRole: McpTokenRole, projectId?: string): void {
+  if (auth.authMethod !== "token") return;
+  const actualRole = auth.tokenRole ?? "read";
+  if (!hasMcpRole(actualRole, requiredRole)) {
+    throw new HttpError(403, `API token lacks required "${requiredRole}" role`);
+  }
+  if (
+    projectId &&
+    auth.tokenProjectIds !== null &&
+    auth.tokenProjectIds !== undefined &&
+    !auth.tokenProjectIds.includes(projectId)
+  ) {
+    throw new HttpError(403, `API token does not have access to project ${projectId}`);
+  }
 }
 
 export function requireOrgRole(minRole: OrgMemberRole): MiddlewareHandler {

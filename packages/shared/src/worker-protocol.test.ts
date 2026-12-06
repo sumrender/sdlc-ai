@@ -324,4 +324,54 @@ describe("worker-protocol schemas", () => {
       false,
     );
   });
+
+  it("validates RunSpecSchema for STANDALONE_E2E runs", () => {
+    const validE2e = RunSpecSchema.parse({
+      runId: "e2e-1",
+      runKind: "STANDALONE_E2E",
+      taskId: "e2e-1",
+      projectId: "proj-1",
+      stageId: "standalone-e2e",
+      stageKind: "VERIFY_COMPONENT",
+      stageVisit: 1,
+      attempt: 1,
+      repo: { owner: "org", repo: "app", defaultBranch: "main", ref: "feature/login" },
+      task: { title: "Standalone E2E (feature/login)", description: "" },
+      config,
+      gitProxyUrl: "http://host.docker.internal:4000/internal/runs/e2e-1/git",
+      llmProxyUrl: "http://host.docker.internal:4000/internal/runs/e2e-1/llm",
+      artifactUploadUrl: "http://host.docker.internal:4000/internal/runs/e2e-1/artifacts",
+      logUrl: "http://host.docker.internal:4000/internal/runs/e2e-1/logs",
+      completeUrl: "http://host.docker.internal:4000/internal/runs/e2e-1/complete",
+      e2eOptions: {
+        componentIds: ["web"],
+        capture: { video: "on", trace: "retain-on-failure", htmlReport: true },
+        grep: "@smoke",
+        specPaths: ["apps/web/e2e/login.spec.ts"],
+      },
+    });
+    assert.equal(validE2e.runKind, "STANDALONE_E2E");
+    assert.equal(validE2e.e2eOptions?.capture.video, "on");
+
+    // Rejects component without verify config
+    assert.equal(
+      RunSpecSchema.safeParse({
+        ...validE2e,
+        e2eOptions: {
+          componentIds: ["api"],
+          capture: { video: "off", trace: "off", htmlReport: false },
+        },
+      }).success,
+      false,
+    );
+
+    // Rejects missing e2eOptions
+    assert.equal(
+      RunSpecSchema.safeParse({
+        ...validE2e,
+        e2eOptions: undefined,
+      }).success,
+      false,
+    );
+  });
 });

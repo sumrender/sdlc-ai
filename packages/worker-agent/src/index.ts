@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { stageNeedsRuntimeEnv, type Component, type RunSpec, type WorkerCompletePayload } from "@sdlc-ai/shared";
+import { stageNeedsRuntimeEnv, topologicalSortComponents, type Component, type RunSpec, type WorkerCompletePayload } from "@sdlc-ai/shared";
 import { fetchRunSpec, LogBatcher, postComplete } from "./client.js";
 import { RunControlMonitor } from "./control.js";
 import { runSandboxDaemon } from "./daemon.js";
@@ -168,20 +168,39 @@ async function main(): Promise<number> {
     }
 
     if (restoredSetupIds === null) {
-      const checkoutMode = spec.stageKind === "PLANNING" ? "default" : "branch";
-      batcher.push(
-        `Setting up repository (${spec.repo.owner}/${spec.repo.repo}, mode=${checkoutMode})`,
-        "system",
-      );
-      await setupRepo({
-        gitProxyUrl: spec.gitProxyUrl,
-        runToken,
-        defaultBranch: spec.repo.defaultBranch,
-        branchName: spec.repo.branchName,
-        checkoutMode,
-        cwd: repoDir,
-        signal: controller.signal,
-      });
+      if (spec.runKind === "STANDALONE_E2E") {
+        const targetRef = spec.repo.ref ?? spec.repo.branchName ?? spec.repo.defaultBranch;
+        batcher.push(
+          `Setting up repository (${spec.repo.owner}/${spec.repo.repo}, ref=${targetRef}${spec.repo.headSha ? `, sha=${spec.repo.headSha.slice(0, 8)}` : ""})`,
+          "system",
+        );
+        await setupRepo({
+          gitProxyUrl: spec.gitProxyUrl,
+          runToken,
+          defaultBranch: spec.repo.defaultBranch,
+          branchName: spec.repo.branchName,
+          ref: targetRef,
+          commitSha: spec.repo.headSha ?? null,
+          checkoutMode: "ref",
+          cwd: repoDir,
+          signal: controller.signal,
+        });
+      } else {
+        const checkoutMode = spec.stageKind === "PLANNING" ? "default" : "branch";
+        batcher.push(
+          `Setting up repository (${spec.repo.owner}/${spec.repo.repo}, mode=${checkoutMode})`,
+          "system",
+        );
+        await setupRepo({
+          gitProxyUrl: spec.gitProxyUrl,
+          runToken,
+          defaultBranch: spec.repo.defaultBranch,
+          branchName: spec.repo.branchName,
+          checkoutMode,
+          cwd: repoDir,
+          signal: controller.signal,
+        });
+      }
     }
 
     let executedSetupComponents: Component[] = [];
@@ -189,9 +208,19 @@ async function main(): Promise<number> {
       const setupComponents =
         spec.runKind === "PREVIEW"
           ? resolvePreviewComponents(spec.config)
-          : spec.stageKind === "VERIFY_COMPONENT" && spec.verifyComponentId
-            ? resolveVerifyComponents(spec.config, spec.verifyComponentId)
-            : resolveComponentsWithDeps(spec.config, spec.componentIds);
+          : spec.runKind === "STANDALONE_E2E"
+            ? (() => {
+                const neededIds = new Set<string>();
+                for (const targetId of spec.e2eOptions?.componentIds ?? []) {
+                  for (const comp of resolveVerifyComponents(spec.config, targetId)) {
+                    neededIds.add(comp.id);
+                  }
+                }
+                return topologicalSortComponents(spec.config.components).filter((c) => neededIds.has(c.id));
+              })()
+            : spec.stageKind === "VERIFY_COMPONENT" && spec.verifyComponentId
+              ? resolveVerifyComponents(spec.config, spec.verifyComponentId)
+              : resolveComponentsWithDeps(spec.config, spec.componentIds);
 
       if (restoredSetupIds !== null) {
         const covered = new Set(restoredSetupIds);

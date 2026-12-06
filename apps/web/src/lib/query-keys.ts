@@ -30,3 +30,7 @@ export const modelsQueryKey = (projectId?: string) =>
 export const mcpTokensQueryKey = ["mcp-tokens"] as const;
 export const scopedMcpTokensQueryKey = (orgId?: string) =>
   orgId ? (["mcp-tokens", orgId] as const) : mcpTokensQueryKey;
+
+export const projectE2eRunsQueryKey = (projectId: string) => ["project-e2e-runs", projectId] as const;
+export const e2eRunQueryKey = (runId: string) => ["e2e-run", runId] as const;
+export const e2eRunLogsQueryKey = (runId: string) => ["e2e-run-logs", runId] as const;

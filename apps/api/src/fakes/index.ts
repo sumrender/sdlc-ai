@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import type {
+  ArtifactType,
   DeployProviderKind,
   DeployTargetConfig,
   GitHubWorkflowSummary,
@@ -324,6 +325,18 @@ export interface FakeExecutionCallbacks {
   onRunState?(runId: string, report: WorkerStateReport): Promise<void>;
   onProxyUsage?(runId: string, delta: ProxyUsageDelta): Promise<void>;
   onPreviewReady?(runId: string, payload: { targetPort: number; bridgePort: number }): Promise<void>;
+  uploadArtifact?(input: {
+    orgId: string;
+    runId: string;
+    taskId: string;
+    projectId: string;
+    stageId: string;
+    runScope?: "task" | "e2e";
+    type: ArtifactType;
+    name: string;
+    contentType: string;
+    body: Buffer | string;
+  }): Promise<void>;
 }
 
 interface FakeRunEntry {
@@ -685,6 +698,54 @@ export class FakeExecutionPlane implements ExecutionPlane {
       if (entry.cancelled) return;
       if (this.manualStageKeys.has(`${spec.taskId}:${spec.stageId}`)) return;
 
+      if (spec.runKind === "STANDALONE_E2E" && cb.uploadArtifact && spec.e2eOptions) {
+        const shouldFail = spec.e2eOptions.grep === "FORCE_FAIL";
+        const capture = spec.e2eOptions.capture;
+        const prefix = spec.e2eOptions.componentIds.length > 1 ? `${spec.e2eOptions.componentIds[0]}/` : "";
+        if (capture.htmlReport) {
+          await cb.uploadArtifact({
+            orgId: req.orgId,
+            runId: spec.runId,
+            taskId: spec.taskId,
+            projectId: spec.projectId,
+            stageId: spec.stageId,
+            runScope: "e2e",
+            type: "REPORT",
+            name: `${prefix}playwright-report/index.html`,
+            contentType: "text/html; charset=utf-8",
+            body: `<html><body><h1>Fake Playwright Report (${spec.repo.ref ?? spec.repo.defaultBranch})</h1></body></html>`,
+          });
+        }
+        if (capture.video === "on" || (capture.video === "retain-on-failure" && shouldFail)) {
+          await cb.uploadArtifact({
+            orgId: req.orgId,
+            runId: spec.runId,
+            taskId: spec.taskId,
+            projectId: spec.projectId,
+            stageId: spec.stageId,
+            runScope: "e2e",
+            type: "VIDEO",
+            name: `${prefix}test-results/smoke/video.webm`,
+            contentType: "video/webm",
+            body: Buffer.from("fake-webm-video"),
+          });
+        }
+        if (capture.trace === "on" || (capture.trace === "retain-on-failure" && shouldFail)) {
+          await cb.uploadArtifact({
+            orgId: req.orgId,
+            runId: spec.runId,
+            taskId: spec.taskId,
+            projectId: spec.projectId,
+            stageId: spec.stageId,
+            runScope: "e2e",
+            type: "TRACE",
+            name: `${prefix}test-results/smoke/trace.zip`,
+            contentType: "application/zip",
+            body: Buffer.from("fake-trace-zip"),
+          });
+        }
+      }
+
       const payload = this.buildFakeCompletePayload(spec, isLlmRun ? totalUsage : null);
       entry.state = "EXITED";
       entry.exitCode = payload.exitCode ?? 0;
@@ -721,6 +782,47 @@ export class FakeExecutionPlane implements ExecutionPlane {
     const sampleFile =
       defaultComp && defaultComp.dir !== "." ? `${defaultComp.dir}/src/index.ts` : "src/index.ts";
     const changedFiles = [sampleFile];
+
+    if (spec.runKind === "STANDALONE_E2E") {
+      const targetIds = spec.e2eOptions?.componentIds ?? [];
+      const shouldFail = spec.e2eOptions?.grep === "FORCE_FAIL";
+      const commandResults: WorkerCommandResult[] = targetIds.flatMap((cid) => {
+        const comp = spec.config.components.find((c) => c.id === cid);
+        return (comp?.verify?.tests ?? []).map((cmd, idx) => ({
+          name: cmd.name,
+          command: cmd.command,
+          componentId: cid,
+          exitCode: shouldFail && idx === 0 ? 1 : 0,
+          durationMs: 120,
+          optional: cmd.optional ?? false,
+          passed: !(shouldFail && idx === 0),
+          error: shouldFail && idx === 0 ? "Simulated E2E failure (FORCE_FAIL)" : null,
+        }));
+      });
+      return {
+        runId: spec.runId,
+        status: shouldFail ? "FAILED" : "COMPLETED",
+        exitCode: shouldFail ? 1 : 0,
+        error: shouldFail ? "Simulated E2E failure (FORCE_FAIL)" : null,
+        opencodeSessionId: null,
+        durationMs: this.stepDelayMs,
+        planner: null,
+        review: null,
+        testSummary: {
+          passed: shouldFail ? 2 : 3 * Math.max(1, targetIds.length),
+          failed: shouldFail ? 1 : 0,
+          skipped: 0,
+          summaryMarkdown: `### Standalone E2E (${targetIds.join(", ")})\n\n${shouldFail ? "2 passed, 1 failed" : `${3 * Math.max(1, targetIds.length)} passed`}`,
+          coverageChecked: false,
+          generatedSpecPath: null,
+        },
+        commandResults,
+        commitSha: spec.repo.headSha ?? fakeSha(),
+        changedFiles: [],
+        artifacts: [],
+        usage: null,
+      };
+    }
 
     switch (spec.stageKind) {
       case "PLANNING": {

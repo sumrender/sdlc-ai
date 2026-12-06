@@ -1,17 +1,28 @@
 import { Download, ExternalLink } from "lucide-react";
-import type { ArtifactDto } from "@sdlc-ai/shared";
+import type { ArtifactType } from "@sdlc-ai/shared";
 import { Button } from "~/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "~/components/ui/dialog";
 import { useApi } from "~/lib/api-context";
 import { formatBytes, formatDateTime, safeAppUrl } from "~/lib/task-detail";
 
+export interface ViewableArtifact {
+  id: string;
+  type: ArtifactType;
+  name: string;
+  storageKey: string;
+  sizeBytes: number | null;
+  createdAt: string;
+  testRunId?: string | null;
+}
+
 export interface ArtifactViewerProps {
-  taskId: string;
-  artifact: ArtifactDto | null;
+  taskId?: string;
+  e2eRunId?: string;
+  artifact: ViewableArtifact | null;
   onClose: () => void;
 }
 
-const isHtml = (a: ArtifactDto) => /\.html?$/i.test(a.name);
+const isHtml = (a: ViewableArtifact) => /\.html?$/i.test(a.name);
 
 /**
  * The path of a Playwright-report Artifact within the copied report directory,
@@ -24,15 +35,31 @@ export function reportRelativePath(name: string): string | null {
   return segments.slice(reportIndex + 1).join("/");
 }
 
-/** Opens a Test Run Artifact: the HTML report in a frame, screenshots and videos inline, anything else as a download. */
-export function ArtifactViewer({ taskId, artifact, onClose }: ArtifactViewerProps) {
+/** Opens a Test Run or Standalone E2E Artifact: the HTML report in a frame, screenshots and videos inline, anything else as a download. */
+export function ArtifactViewer({ taskId, e2eRunId, artifact, onClose }: ArtifactViewerProps) {
   const { client } = useApi();
-  const url = artifact ? safeAppUrl(client.artifactContentUrl(taskId, artifact.id)) : null;
+  const url = artifact
+    ? safeAppUrl(
+        e2eRunId
+          ? client.e2eRunArtifactContentUrl(e2eRunId, artifact.id)
+          : taskId
+            ? client.artifactContentUrl(taskId, artifact.id)
+            : "",
+      )
+    : null;
   const reportPath = artifact && artifact.type === "REPORT" && isHtml(artifact) ? reportRelativePath(artifact.name) : null;
-  const frameUrl =
-    artifact && artifact.testRunId && reportPath !== null
-      ? safeAppUrl(client.testRunReportUrl(taskId, artifact.testRunId, reportPath))
-      : url;
+  const frameUrl = (() => {
+    if (!artifact) return null;
+    if (e2eRunId && reportPath !== null) {
+      const idx = artifact.name.lastIndexOf("playwright-report/");
+      const prefix = idx > 0 ? artifact.name.slice(0, idx) : "";
+      return safeAppUrl(client.e2eRunReportUrl(e2eRunId, `${prefix}playwright-report/${reportPath}`));
+    }
+    if (taskId && artifact.testRunId && reportPath !== null) {
+      return safeAppUrl(client.testRunReportUrl(taskId, artifact.testRunId, reportPath));
+    }
+    return url;
+  })();
 
   return (
     <Dialog open={artifact !== null} onOpenChange={(open) => !open && onClose()}>

@@ -4,6 +4,7 @@ import type { StageContext, StageOutcome } from "./common.js";
 import { runDevelopmentStage } from "./development.js";
 import { runPlanningStage } from "./planning.js";
 import { runPreviewStage } from "./preview.js";
+import { runStandaloneE2eStage } from "./standalone-e2e.js";
 import { runTestWriterStage } from "./test-writer.js";
 import { runVerifyComponentStage } from "./verify-component.js";
 
@@ -11,6 +12,9 @@ export async function executeStage(ctx: StageContext): Promise<StageOutcome> {
   const { spec } = ctx;
   if (spec.runKind === "PREVIEW") {
     return runPreviewStage(ctx);
+  }
+  if (spec.runKind === "STANDALONE_E2E") {
+    return runStandaloneE2eStage(ctx);
   }
   switch (spec.stageKind) {
     case "PLANNING":

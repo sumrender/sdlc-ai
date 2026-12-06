@@ -11,8 +11,12 @@ import {
   RepositorySchema,
   SecretMetaSchema,
   SecretsWriteMapSchema,
+  SlugSchema,
+  VerifyCaptureModeSchema,
+  validateRelativeRepoPath,
 } from "./config";
 import {
+  E2eLogLineSchema,
   FindingSchema,
   GitHubInstallationDtoSchema,
   GitHubRepoOptionSchema,
@@ -304,7 +308,70 @@ export type UpdateProjectSettingsInput = z.infer<typeof UpdateProjectSettingsSch
 
 export const MAX_CONCURRENT_TASKS_ERROR_CODE = "MAX_CONCURRENT_TASKS" as const;
 export const MAX_CONCURRENT_PREVIEWS_ERROR_CODE = "MAX_CONCURRENT_PREVIEWS" as const;
+export const MAX_CONCURRENT_E2E_RUNS_ERROR_CODE = "MAX_CONCURRENT_E2E_RUNS" as const;
 export const DUPLICATE_TASK_ERROR_CODE = "DUPLICATE_TASK" as const;
+
+export const StartE2eRunSchema = z.object({
+  ref: z
+    .string()
+    .trim()
+    .min(1)
+    .max(255)
+    .refine(
+      (v) => !/[\s\0~^:?*[\]\\]/.test(v) && !v.includes("..") && !v.startsWith("-"),
+      "Invalid git ref",
+    )
+    .optional(),
+  commitSha: z
+    .string()
+    .trim()
+    .regex(/^[0-9a-f]{40}$/i, "commitSha must be a 40-char hex SHA")
+    .optional(),
+  pullRequestNumber: z.number().int().positive().optional(),
+  componentId: SlugSchema.optional(),
+  componentIds: z.array(SlugSchema).min(1).max(20).optional(),
+  grep: z
+    .string()
+    .trim()
+    .min(1)
+    .max(200)
+    .refine((v) => !/[\r\n\0]/.test(v), "grep must not contain newlines or NUL characters")
+    .optional(),
+  specPaths: z
+    .array(
+      z
+        .string()
+        .trim()
+        .min(1)
+        .max(300)
+        .refine(
+          (v) =>
+            validateRelativeRepoPath(v, false) === null &&
+            !v.startsWith("-") &&
+            !/[\r\n\0$`\\;&|<>]/.test(v),
+          "specPath must be a safe repo-relative path",
+        ),
+    )
+    .max(20)
+    .optional(),
+  capture: z
+    .object({
+      video: VerifyCaptureModeSchema.optional(),
+      trace: VerifyCaptureModeSchema.optional(),
+      htmlReport: z.boolean().optional(),
+    })
+    .optional(),
+  postPrComment: z.boolean().default(false),
+  timeoutSec: z.number().int().min(60).max(7200).default(1800),
+});
+export type StartE2eRunInput = z.output<typeof StartE2eRunSchema>;
+export type StartE2eRunInputRaw = z.input<typeof StartE2eRunSchema>;
+
+export const E2eLogsResponseSchema = z.object({
+  status: z.string(),
+  lines: z.array(E2eLogLineSchema),
+});
+export type E2eLogsResponse = z.infer<typeof E2eLogsResponseSchema>;
 
 export const StartPreviewSchema = z
   .object({
@@ -463,6 +530,15 @@ export const API_PATHS = {
     `/projects/${encodeURIComponent(projectId)}/secrets/${encodeURIComponent(name)}`,
   deleteProjectSecret: (projectId: string, name: string) =>
     `/projects/${encodeURIComponent(projectId)}/secrets/${encodeURIComponent(name)}`,
+  projectE2eRuns: (projectId: string) => `/projects/${encodeURIComponent(projectId)}/e2e-runs`,
+  e2eRuns: "/e2e-runs",
+  e2eRun: (runId: string) => `/e2e-runs/${encodeURIComponent(runId)}`,
+  cancelE2eRun: (runId: string) => `/e2e-runs/${encodeURIComponent(runId)}/cancel`,
+  e2eRunLogs: (runId: string) => `/e2e-runs/${encodeURIComponent(runId)}/logs`,
+  e2eRunArtifactContent: (runId: string, artifactId: string) =>
+    `/e2e-runs/${encodeURIComponent(runId)}/artifacts/${encodeURIComponent(artifactId)}/content`,
+  e2eRunReport: (runId: string, filePath: string) =>
+    `/e2e-runs/${encodeURIComponent(runId)}/report/${filePath}`,
   mcp: "/mcp",
   mcpTokens: "/mcp-tokens",
   mcpToken: (tokenId: string) => `/mcp-tokens/${encodeURIComponent(tokenId)}`,

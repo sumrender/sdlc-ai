@@ -10,6 +10,9 @@ import {
   CreateMcpTokenResponseSchema,
   DeleteProjectResultSchema,
   DeleteTaskResultSchema,
+  E2eLogsResponseSchema,
+  E2eRunDetailDtoSchema,
+  E2eRunSummaryDtoSchema,
   GitHubConnectionSchema,
   GitHubInstallationDtoSchema,
   GitHubInstallationReposResponseSchema,
@@ -50,6 +53,9 @@ import {
   type DeleteTaskInput,
   type DeleteTaskResult,
   type DevLoginInput,
+  type E2eLogsResponse,
+  type E2eRunDetailDto,
+  type E2eRunSummaryDto,
   type ExtendPreviewInput,
   type GitHubConnection,
   type GitHubInstallationDto,
@@ -74,6 +80,7 @@ import {
   type SandboxImageStatus,
   type SecretMeta,
   type SendReviewBackInput,
+  type StartE2eRunInputRaw,
   type StartPreviewInput,
   type SteerTaskInput,
   type SwitchOrgInput,
@@ -214,6 +221,13 @@ export interface ApiClient {
   createMcpToken(input: CreateMcpTokenInputRaw): Promise<CreateMcpTokenResponse>;
   revokeMcpToken(tokenId: string): Promise<McpTokenDto>;
   deleteMcpToken(tokenId: string): Promise<void>;
+  listProjectE2eRuns(projectId: string, limit?: number): Promise<E2eRunSummaryDto[]>;
+  startProjectE2eRun(projectId: string, input: StartE2eRunInputRaw): Promise<E2eRunDetailDto>;
+  getE2eRun(runId: string): Promise<E2eRunDetailDto>;
+  cancelE2eRun(runId: string): Promise<E2eRunDetailDto>;
+  getE2eRunLogs(runId: string, lines?: number): Promise<E2eLogsResponse>;
+  e2eRunArtifactContentUrl(runId: string, artifactId: string): string;
+  e2eRunReportUrl(runId: string, filePath: string): string;
 }
 
 export interface ApiClientOptions {
@@ -375,7 +389,28 @@ export function createApiClient({ origin, fetch = globalThis.fetch }: ApiClientO
     deleteMcpToken: async (tokenId) => {
       await request(API_PATHS.mcpToken(tokenId), OkResponseSchema, { method: "DELETE" });
     },
+    listProjectE2eRuns: (projectId, limit) => {
+      const qs = limit ? `?limit=${limit}` : "";
+      return request(`${API_PATHS.projectE2eRuns(projectId)}${qs}`, z.array(E2eRunSummaryDtoSchema));
+    },
+    startProjectE2eRun: (projectId, input) => post(API_PATHS.projectE2eRuns(projectId), E2eRunDetailDtoSchema, input),
+    getE2eRun: (runId) => request(API_PATHS.e2eRun(runId), E2eRunDetailDtoSchema),
+    cancelE2eRun: (runId) => post(API_PATHS.cancelE2eRun(runId), E2eRunDetailDtoSchema),
+    getE2eRunLogs: (runId, lines = 300) =>
+      request(`${API_PATHS.e2eRunLogs(runId)}?lines=${lines}`, E2eLogsResponseSchema),
+    e2eRunArtifactContentUrl: (runId, artifactId) =>
+      `${baseOrigin}${API_PATHS.e2eRunArtifactContent(runId, artifactId)}`,
+    e2eRunReportUrl: (runId, filePath) => `${baseOrigin}${e2eRunReportPath(runId, filePath)}`,
   };
+}
+
+function e2eRunReportPath(runId: string, filePath: string): string {
+  const encoded = filePath
+    .split("/")
+    .filter((s) => s.length > 0)
+    .map(encodeURIComponent)
+    .join("/");
+  return `/e2e-runs/${encodeURIComponent(runId)}/report/${encoded}`;
 }
 
 /**

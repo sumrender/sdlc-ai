@@ -400,13 +400,16 @@ export async function uploadProcessLogs(
   logPaths: readonly string[],
   runToken: string,
   log: LogFn,
+  prefix?: string,
 ): Promise<WorkerUploadedArtifact[]> {
   const uploaded: WorkerUploadedArtifact[] = [];
+  const cleanPrefix = prefix?.trim().replace(/^\/+|\/+$/g, "") || "";
   for (const logPath of logPaths) {
     if (!fs.existsSync(logPath)) continue;
     try {
       const data = fs.readFileSync(logPath);
-      const name = `process-logs/${path.basename(logPath)}`;
+      const baseName = `process-logs/${path.basename(logPath)}`;
+      const name = cleanPrefix ? `${cleanPrefix}/${baseName}` : baseName;
       const artifact = await uploadArtifact(
         { artifactUploadUrl },
         { name, type: "LOG", contentType: "text/plain", data },

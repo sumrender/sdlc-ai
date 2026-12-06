@@ -425,22 +425,14 @@ function OrgSecretsSection({ orgId, isAdmin }: { orgId: string; isAdmin: boolean
             className="rounded bg-secondary px-1 py-0.5 font-mono text-[11px] hover:text-foreground"
           >
             ANTHROPIC_API_KEY
-          </button>
-          ,{" "}
+          </button>{" "}
+          or{" "}
           <button
             type="button"
             onClick={() => isAdmin && setName("OPENCODE_API_KEY")}
             className="rounded bg-secondary px-1 py-0.5 font-mono text-[11px] hover:text-foreground"
           >
             OPENCODE_API_KEY
-          </button>
-          , or{" "}
-          <button
-            type="button"
-            onClick={() => isAdmin && setName("GITHUB_TOKEN")}
-            className="rounded bg-secondary px-1 py-0.5 font-mono text-[11px] hover:text-foreground"
-          >
-            GITHUB_TOKEN
           </button>
           ) once for your organization. Individual projects can override any key in Project Settings.
         </p>
@@ -910,8 +902,8 @@ function GitHubAppSection({
         {!githubAppEnabled && (
           <p className="text-xs text-muted-foreground">
             GitHub App integration is not configured on this server (<code className="font-mono">GITHUB_APP_ID</code> /{" "}
-            <code className="font-mono">GITHUB_APP_SLUG</code> unset). Projects can still connect using an org or project{" "}
-            <code className="font-mono">GITHUB_TOKEN</code> PAT.
+            <code className="font-mono">GITHUB_APP_SLUG</code> unset). Configure GitHub App credentials on the server to
+            connect repositories.
           </p>
         )}
 

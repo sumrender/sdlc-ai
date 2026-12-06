@@ -1,5 +1,5 @@
 import type { WorkerCommandResult } from "@sdlc-ai/shared";
-import type { ArtifactRow, TaskRow, TestRunRow } from "../db/schema.js";
+import type { ArtifactRow, E2eRunArtifactRow, E2eRunRow, TaskRow, TestRunRow } from "../db/schema.js";
 
 export interface VerificationReportInput {
   stageName: string;
@@ -170,4 +170,66 @@ export function formatPipelineVerificationSummary(
 
 function escapeCell(val: string): string {
   return val.replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
+}
+
+export interface StandaloneE2eCommentInput {
+  run: E2eRunRow;
+  artifacts: readonly E2eRunArtifactRow[];
+  controlPlaneUrl: string;
+}
+
+export function renderStandaloneE2eComment(input: StandaloneE2eCommentInput): string {
+  const { run, artifacts, controlPlaneUrl } = input;
+  const base = controlPlaneUrl.replace(/\/+$/, "");
+  const passed = run.status === "COMPLETED" && run.exitCode === 0;
+  const badge = passed ? "PASSED" : run.status;
+  const lines: string[] = [
+    "<!-- sdlc-ai-e2e -->",
+    `### Standalone E2E (\`${run.componentIds.join(", ")}\`) — **${badge}**`,
+    "",
+  ];
+
+  const stats: string[] = [];
+  if (run.passed != null) stats.push(`${run.passed} passed`);
+  if (run.failed != null) stats.push(`${run.failed} failed`);
+  if (run.skipped != null) stats.push(`${run.skipped} skipped`);
+  if (run.durationMs != null) stats.push(`${(run.durationMs / 1000).toFixed(1)}s`);
+  if (stats.length > 0) {
+    lines.push(`**Summary:** ${stats.join(" · ")}`);
+  }
+  lines.push(
+    `**Ref:** \`${run.ref}\`${run.commitSha ? ` (\`${run.commitSha.slice(0, 8)}\`)` : ""} · [View E2E Run](${base}/e2e-runs/${run.id})`,
+    "",
+  );
+
+  if (run.summaryMarkdown) {
+    lines.push(run.summaryMarkdown, "");
+  }
+
+  if (run.commandResults.length > 0) {
+    lines.push("| Suite | Command | Exit | Duration | Result |");
+    lines.push("| --- | --- | --- | --- | --- |");
+    for (const cmd of run.commandResults) {
+      const dur = cmd.durationMs != null ? `${(cmd.durationMs / 1000).toFixed(1)}s` : "—";
+      const res = cmd.passed ? "PASS" : cmd.optional ? "WARN (optional)" : "FAIL";
+      lines.push(`| ${escapeCell(cmd.name)} | \`${escapeCell(cmd.command)}\` | ${cmd.exitCode} | ${dur} | ${res} |`);
+    }
+    lines.push("");
+  }
+
+  const reportArtifact = artifacts.find((a) => a.type === "REPORT" && /playwright-report\/index\.html$/i.test(a.name));
+  if (reportArtifact) {
+    const idx = reportArtifact.name.lastIndexOf("playwright-report/");
+    const prefix = idx > 0 ? reportArtifact.name.slice(0, idx) : "";
+    lines.push(`- [Playwright HTML Report](${base}/api/e2e-runs/${run.id}/report/${prefix}playwright-report/index.html)`);
+  }
+  for (const art of artifacts.filter((a) => a.type === "VIDEO" || a.type === "TRACE").slice(0, 10)) {
+    lines.push(`- [${art.name}](${base}/api/e2e-runs/${run.id}/artifacts/${art.id}/content) (${art.type})`);
+  }
+
+  if (run.error && !passed) {
+    lines.push("", `**Error:** ${run.error}`);
+  }
+
+  return lines.join("\n").trim();
 }

@@ -6,17 +6,19 @@ import {
   GitHubWorkflowsResponseSchema,
   McpServerTestResultSchema,
   ProjectConfigV3Schema,
+  StartE2eRunSchema,
   TaskStageKindSchema,
   TestConnectionSchema,
   UpdateProjectSchema,
   UpdateProjectSettingsSchema,
   UpsertSecretSchema,
+  type E2eTriggerSource,
   type ProjectDetail,
   type ProjectSettings,
   type ProjectSummary,
   type SandboxImageStatus,
 } from "@sdlc-ai/shared";
-import { getAuth } from "../auth/middleware.js";
+import { assertApiAccess, getAuth } from "../auth/middleware.js";
 import { organizations } from "../db/schema.js";
 import { env } from "../env.js";
 import { errorMessage, HttpError } from "../errors.js";
@@ -192,7 +194,7 @@ export function projectsRoutes(deps: Deps, workflow: WorkflowService) {
       return c.json(
         GitHubWorkflowsResponseSchema.parse({
           workflows: [],
-          error: "GITHUB_TOKEN is not configured",
+          error: "GitHub App installation is not connected for this project",
         }),
       );
     }
@@ -269,6 +271,35 @@ export function projectsRoutes(deps: Deps, workflow: WorkflowService) {
         }),
       );
     }
+  });
+
+  r.get("/:projectId/e2e-runs", async (c) => {
+    const auth = getAuth(c);
+    const projectId = c.req.param("projectId");
+    const project = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireProject(auth.orgId, projectId, tx));
+    assertApiAccess(auth, "read", project.id);
+    const rawLimit = Number(c.req.query("limit") ?? "30");
+    const limit = Number.isFinite(rawLimit) ? rawLimit : 30;
+    return c.json(await workflow.e2e.listRuns(auth.orgId, project.id, limit));
+  });
+
+  r.post("/:projectId/e2e-runs", async (c) => {
+    const auth = getAuth(c);
+    const projectId = c.req.param("projectId");
+    const project = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireProject(auth.orgId, projectId, tx));
+    assertApiAccess(auth, "write", project.id);
+    const input = await parseBody(c.req.raw, StartE2eRunSchema);
+    const rawTrigger = c.req.header("x-sdlc-trigger-source")?.trim().toLowerCase();
+    const triggerSource: E2eTriggerSource =
+      rawTrigger === "github_actions"
+        ? "github_actions"
+        : rawTrigger === "mcp"
+          ? "mcp"
+          : auth.authMethod === "token"
+            ? "api"
+            : "ui";
+    const run = await workflow.e2e.startRun(auth.orgId, project.id, input, triggerSource);
+    return c.json(run, 201);
   });
 
   return r;

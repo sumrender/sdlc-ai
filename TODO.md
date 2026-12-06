@@ -10,7 +10,7 @@ Planned capabilities to evolve SDLC-AI from a single-tenant open-core control pl
 ## 2. Hosted Inbound MCP Server (Agent-First Wedge)
 - [ ] Public authenticated Control-Plane MCP endpoint (`/mcp`) with workspace-scoped Bearer tokens
 - [ ] Self-serve user/agent registration flow issuing copyable MCP config for Claude Code, Cursor, OpenCode, and other MCP clients
-- [ ] Exposed inbound MCP tools:
+- [x] Exposed inbound MCP tools:
   - `register_project` — onboard a GitHub repository and generate `ProjectConfigV3`
   - `create_task` — queue a factory task from a prompt, GitHub issue, or existing PR
   - `get_task_status` — inspect stage, exit gate status, PR URL, and reviewer findings
@@ -23,8 +23,8 @@ Planned capabilities to evolve SDLC-AI from a single-tenant open-core control pl
 - [ ] Shared dependency layer caches (`pnpm`, `mise`, Playwright browsers) and fast pre-seeded database snapshots to eliminate cold Fargate boot delays
 
 ## 4. Ephemeral On-Demand E2E Environments (Standalone / CI-Callable)
-- [ ] First-class workflow to spin up an entire multi-service architecture + sidecars (Postgres, Redis, etc.), run Playwright or custom E2E suites, capture video/HTML reports, and tear down cleanly—without polluting shared dev/staging environments or maintaining dedicated E2E infrastructure
-- [ ] Triggerable directly via API, GitHub Actions, or Inbound MCP without requiring a full coding task
+- [x] First-class workflow to spin up an entire multi-service architecture + sidecars (Postgres, Redis, etc.), run Playwright or custom E2E suites, capture video/HTML reports, and tear down cleanly—without polluting shared dev/staging environments or maintaining dedicated E2E infrastructure
+- [x] Triggerable directly via API, GitHub Actions, or Inbound MCP without requiring a full coding task
 
 ## 5. Zero-Config Wildcard Previews & Stakeholder Loop
 - [ ] Managed wildcard HTTPS routing (`*.preview.<domain>`) with automatic TLS

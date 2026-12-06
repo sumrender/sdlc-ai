@@ -191,7 +191,7 @@ export class GitHubVcsProvider implements VcsProvider {
 
   private client(token: string): Octokit {
     if (!token || token.trim().length === 0) {
-      throw new Error("Missing GitHub token. Add GITHUB_TOKEN in Project Settings.");
+      throw new Error("Missing GitHub credentials. Connect a GitHub App installation in Project Settings.");
     }
     return this.createOctokit(token);
   }

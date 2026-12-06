@@ -66,6 +66,7 @@ export interface RecordArtifactInput {
   taskId: string;
   projectId: string;
   stageId: string;
+  runScope?: "task" | "e2e";
   type: ArtifactType;
   name: string;
   storageKey: string;
@@ -706,7 +707,10 @@ export function createInternalRouter(deps: InternalRouterDeps): Hono {
       throw err;
     }
 
-    const storageKey = `tasks/${auth.claims.taskId}/runs/${runId}/${artifactName}`;
+    const storageKey =
+      auth.claims.runScope === "e2e"
+        ? `e2e-runs/${runId}/${artifactName}`
+        : `tasks/${auth.claims.taskId}/runs/${runId}/${artifactName}`;
     const stored = await TenantArtifactStore.forOrg(deps.artifacts, auth.claims.orgId).put(
       storageKey,
       bodyBuffer,
@@ -719,6 +723,7 @@ export function createInternalRouter(deps: InternalRouterDeps): Hono {
       taskId: auth.claims.taskId,
       projectId: auth.claims.projectId,
       stageId: auth.claims.stageId,
+      runScope: auth.claims.runScope,
       type: artifactType,
       name: artifactName,
       storageKey: stored.storageKey,

@@ -12,6 +12,7 @@ import {
   McpTokenDtoSchema,
   OrgSecretsListResponseSchema,
   ProjectSettingsSchema,
+  StartE2eRunSchema,
   SwitchOrgSchema,
   TestConnectionSchema,
   UpdateOrgMemberRoleSchema,
@@ -186,5 +187,30 @@ describe("multi-tenant auth & organization contracts", () => {
     assert.equal(API_PATHS.authMe, "/auth/me");
     assert.equal(API_PATHS.orgGitHubAppInstallUrl("org/1"), "/orgs/org%2F1/github-app/install-url");
     assert.equal(API_PATHS.acceptInvitation("tok/1"), "/invitations/tok%2F1/accept");
+    assert.equal(API_PATHS.projectE2eRuns("my-proj"), "/projects/my-proj/e2e-runs");
+    assert.equal(API_PATHS.e2eRun("run-1"), "/e2e-runs/run-1");
+  });
+
+  it("validates StartE2eRunSchema and rejects unsafe refs/specPaths", () => {
+    const parsed = StartE2eRunSchema.parse({
+      ref: "feature/checkout",
+      componentId: "web",
+      grep: "@smoke",
+      specPaths: ["e2e/checkout.spec.ts"],
+      capture: { video: "on", trace: "off", htmlReport: true },
+      postPrComment: true,
+      timeoutSec: 900,
+    });
+    assert.equal(parsed.ref, "feature/checkout");
+    assert.equal(parsed.capture?.video, "on");
+
+    assert.equal(StartE2eRunSchema.safeParse({ ref: "main; rm -rf /" }).success, false);
+    assert.equal(StartE2eRunSchema.safeParse({ ref: "-rf" }).success, false);
+    assert.equal(StartE2eRunSchema.safeParse({ commitSha: "not-a-sha" }).success, false);
+    assert.equal(StartE2eRunSchema.safeParse({ specPaths: ["../secrets.txt"] }).success, false);
+    assert.equal(StartE2eRunSchema.safeParse({ specPaths: ["/etc/passwd"] }).success, false);
+    assert.equal(StartE2eRunSchema.safeParse({ specPaths: ["--config=evil.ts"] }).success, false);
+    assert.equal(StartE2eRunSchema.safeParse({ specPaths: ["a.spec.ts; id"] }).success, false);
+    assert.equal(StartE2eRunSchema.safeParse({ grep: "foo\nbar" }).success, false);
   });
 });

@@ -76,13 +76,14 @@ test.describe("Project onboarding, config validation, secrets, and deletion", ()
     const slug = `e2e-proj-${suffix}`;
     const name = `E2E Project ${suffix}`;
     const recreatedName = `E2E Recreated ${suffix}`;
-    const secretValue = "ghp_e2e_secret_token_9876";
+    const secretValue = "sk-e2e-secret-token-9876";
 
     await page.goto("/projects/new");
     await expect(page.getByRole("heading", { level: 1, name: "New Project" })).toBeVisible();
     const form = page.getByTestId("project-form");
     await expect(form).toBeVisible();
     await expect(form).toHaveAttribute("data-hydrated", "true");
+    await expect(page.getByTestId("project-github-token-input")).toHaveCount(0);
 
     // Starts empty with coding-agent prompt helper and Config required status
     const editor = page.getByTestId("project-config-editor");
@@ -119,8 +120,8 @@ test.describe("Project onboarding, config validation, secrets, and deletion", ()
     await page.getByTestId("project-repo-input").fill(slug);
     await page.getByTestId("project-slug-input").fill(slug);
 
-    // Stage encrypted secret GITHUB_TOKEN
-    await page.getByTestId("project-secret-name-input").fill("GITHUB_TOKEN");
+    // Stage encrypted secret OPENAI_API_KEY
+    await page.getByTestId("project-secret-name-input").fill("OPENAI_API_KEY");
     await page.getByTestId("project-secret-value-input").fill(secretValue);
     await page.getByTestId("project-secret-save-btn").click();
     await expect(page.getByTestId("project-form").getByText("••••9876")).toBeVisible();
@@ -151,7 +152,7 @@ test.describe("Project onboarding, config validation, secrets, and deletion", ()
         .locator("section", { has: page.getByRole("heading", { level: 2, name: "Reviewers" }) })
         .getByText("3 configured"),
     ).toBeVisible();
-    await expect(page.getByRole("cell", { name: "GITHUB_TOKEN" })).toBeVisible();
+    await expect(page.getByRole("cell", { name: "OPENAI_API_KEY" })).toBeVisible();
     await expect(page.getByRole("cell", { name: "••••9876" })).toBeVisible();
     await expect(page.locator("body")).not.toContainText(secretValue);
 
@@ -192,6 +193,113 @@ test.describe("Project onboarding, config validation, secrets, and deletion", ()
     await expect(page).not.toHaveURL(new RegExp(`/projects/${slug}`));
     await expect(page.locator("aside").getByRole("link", { name: recreatedName })).toHaveCount(0);
     await expect(page.getByRole("alert")).toHaveCount(0);
+
+    monitor.assertNoErrors();
+  });
+
+  test("guides GitHub App installation and repository selection without PAT fields when githubAppEnabled is true", async ({
+    page,
+  }) => {
+    const monitor = attachRuntimeErrorMonitor(page);
+    const installationId = "44444444-4444-4444-8444-444444444444";
+    let installationsPayload: Array<{
+      id: string;
+      orgId: string;
+      installationId: string;
+      accountLogin: string;
+      accountType: string;
+      accountAvatarUrl: string | null;
+      repositorySelection: string;
+      suspendedAt: string | null;
+      createdAt: string;
+    }> = [];
+    let capturedOrgId = "00000000-0000-0000-0000-000000000001";
+
+    await page.route("**/api/auth/me", async (route) => {
+      const response = await route.fetch();
+      const body = (await response.json()) as {
+        activeOrg?: { id?: string };
+        githubAppEnabled?: boolean;
+      };
+      if (body.activeOrg?.id) {
+        capturedOrgId = body.activeOrg.id;
+      }
+      await route.fulfill({
+        response,
+        json: {
+          ...body,
+          githubAppEnabled: true,
+        },
+      });
+    });
+
+    await page.route("**/api/orgs/*/github-installations", async (route) => {
+      await route.fulfill({ json: installationsPayload });
+    });
+
+    await page.route(`**/api/orgs/*/github-installations/${installationId}/repos`, async (route) => {
+      await route.fulfill({
+        json: {
+          repos: [
+            {
+              id: 1,
+              fullName: "acme-org/fitness",
+              owner: "acme-org",
+              repo: "fitness",
+              defaultBranch: "main",
+              private: true,
+            },
+          ],
+        },
+      });
+    });
+
+    // 1. Empty-installation state
+    await page.goto("/projects/new");
+    const form = page.getByTestId("project-form");
+    await expect(form).toBeVisible();
+    await expect(form).toHaveAttribute("data-hydrated", "true");
+    await expect(page.getByTestId("project-install-github-app-btn")).toBeVisible();
+    await expect(page.getByTestId("project-github-token-input")).toHaveCount(0);
+    await expect(page.getByTestId("project-owner-input")).toHaveCount(0);
+    await expect(page.getByTestId("project-repo-input")).toHaveCount(0);
+    await expect(page.getByTestId("project-submit-btn")).toBeDisabled();
+
+    // 2. Active-installation picker state after returning from GitHub App installation
+    installationsPayload = [
+      {
+        id: installationId,
+        orgId: capturedOrgId,
+        installationId: "99001122",
+        accountLogin: "acme-org",
+        accountType: "Organization",
+        accountAvatarUrl: null,
+        repositorySelection: "selected",
+        suspendedAt: null,
+        createdAt: "2026-12-06T00:00:00.000Z",
+      },
+    ];
+
+    await page.goto("/projects/new?github_app=connected");
+    await expect(form).toBeVisible();
+    await expect(form).toHaveAttribute("data-hydrated", "true");
+    await expect(page.getByText(/GitHub App installation connected/i)).toBeVisible();
+
+    const installationSelect = page.getByTestId("project-github-installation-select");
+    await expect(installationSelect).toHaveValue(installationId);
+    await expect(installationSelect).not.toContainText("None (use PAT / manual)");
+    await expect(page.getByText("Enter owner/repo & PAT manually")).toHaveCount(0);
+    await expect(page.getByTestId("project-github-token-input")).toHaveCount(0);
+    await expect(page.getByTestId("project-owner-input")).toHaveCount(0);
+    await expect(page.getByTestId("project-repo-input")).toHaveCount(0);
+
+    const repoSelect = page.getByTestId("project-github-repo-select");
+    await expect(repoSelect).toBeEnabled();
+    await repoSelect.selectOption("acme-org/fitness");
+
+    await expect(page.getByTestId("project-slug-input")).toHaveValue("fitness");
+    await expect(page.getByTestId("project-branch-input")).toHaveValue("main");
+    await expect(page.getByTestId("project-test-connection-btn")).toBeEnabled();
 
     monitor.assertNoErrors();
   });

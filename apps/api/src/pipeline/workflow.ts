@@ -85,6 +85,7 @@ import { classifyPricingTier, computeCostUsd, getCachedModelPricing } from "../i
 import type { ProjectRuntime } from "../integrations/project-registry.js";
 import type { RecordArtifactInput } from "../routes/internal.js";
 import type { ProxyUsageDelta } from "../routes/llm-usage-tap.js";
+import { EphemeralE2EService } from "../e2e/service.js";
 import { PreviewService } from "../preview/service.js";
 import { TIMEOUTS, type Deps } from "./deps.js";
 import { isTerminalDeployment, pollDeploymentsForStage } from "./deployments.js";
@@ -281,6 +282,7 @@ export class WorkflowService {
   readonly deps: Deps;
   readonly sandboxManager: TaskSandboxManager;
   readonly preview: PreviewService;
+  readonly e2e: EphemeralE2EService;
   private readonly chains = new Map<string, Promise<void>>();
   private readonly activeRunSpecs = new Map<string, RunSpec>();
   private readonly runOrgIds = new Map<string, string>();
@@ -322,6 +324,10 @@ export class WorkflowService {
       controlPlanePublicUrl: this.controlPlanePublicUrl,
       reconcileGraceMs: this.reconcileGraceMs,
       sandboxManager: this.sandboxManager,
+    });
+    this.e2e = new EphemeralE2EService(deps, {
+      controlPlanePublicUrl: this.controlPlanePublicUrl,
+      reconcileGraceMs: this.reconcileGraceMs,
     });
   }
 
@@ -2148,7 +2154,7 @@ export class WorkflowService {
       await orgDb.query((tx) =>
         failTask(
           activeTask.id,
-          "GITHUB_CHECKS requires GitHub App installation or GITHUB_TOKEN in Project Settings",
+          "GITHUB_CHECKS requires a connected GitHub App installation in Project Settings",
           tx,
           this.deps.bus,
           { stageId: stage.id, stageVisit: activeTask.stageVisit },
@@ -2339,7 +2345,7 @@ export class WorkflowService {
 
     const token = (await runtime.resolveVcsToken().catch(() => "")) || (env.SDLC_FAKES ? "fake-token" : "");
     if (!token) {
-      const msg = "GITHUB_CHECKS requires GitHub App installation or GITHUB_TOKEN in Project Settings";
+      const msg = "GITHUB_CHECKS requires a connected GitHub App installation in Project Settings";
       await orgDb.query(async (tx) => {
         await tx
           .update(testRuns)
@@ -3417,7 +3423,7 @@ export class WorkflowService {
     if (env.SDLC_FAKES) return "fake-token";
     throw new HttpError(
       422,
-      `Missing GitHub App installation or GITHUB_TOKEN secret for ${runtime.project.owner}/${runtime.project.repo}. Add it in Project Settings.`,
+      `Missing GitHub App installation for ${runtime.project.owner}/${runtime.project.repo}. Connect one in Project Settings.`,
     );
   }
 

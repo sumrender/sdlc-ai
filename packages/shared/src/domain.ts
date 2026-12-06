@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { MaxConcurrentTasksSchema, ProjectConfigV3Schema } from "./config";
+import { MaxConcurrentTasksSchema, ProjectConfigV3Schema, SlugSchema, VerifyCaptureConfigSchema } from "./config";
 
 export const SYSTEM_STAGES = ["TODO", "DONE"] as const;
 export const SystemStageSchema = z.enum(SYSTEM_STAGES);
@@ -31,9 +31,14 @@ export const RUN_KINDS = [
   "COMMAND_GATE",
   "GITHUB_CHECKS",
   "PREVIEW",
+  "STANDALONE_E2E",
 ] as const;
 export const RunKindSchema = z.enum(RUN_KINDS);
 export type RunKind = z.infer<typeof RunKindSchema>;
+
+export const E2E_TRIGGER_SOURCES = ["api", "github_actions", "mcp", "ui"] as const;
+export const E2eTriggerSourceSchema = z.enum(E2E_TRIGGER_SOURCES);
+export type E2eTriggerSource = z.infer<typeof E2eTriggerSourceSchema>;
 
 export const PREVIEW_STATUSES = ["STARTING", "RUNNING", "STOPPING", "STOPPED", "FAILED"] as const;
 export const PreviewStatusSchema = z.enum(PREVIEW_STATUSES);
@@ -559,6 +564,79 @@ export const TaskDetailSchema = TaskSummarySchema.extend({
   events: z.array(EventDtoSchema),
 });
 export type TaskDetail = z.infer<typeof TaskDetailSchema>;
+
+export const WorkerCommandResultSchema = z.object({
+  name: z.string().min(1),
+  command: z.string().min(1),
+  componentId: SlugSchema.nullable().default(null),
+  exitCode: z.number().int(),
+  durationMs: z.number().int().nonnegative().nullable().default(null),
+  optional: z.boolean().default(false),
+  passed: z.boolean(),
+  error: z.string().nullable().default(null),
+});
+export type WorkerCommandResult = z.infer<typeof WorkerCommandResultSchema>;
+
+export const E2eRunArtifactDtoSchema = z.object({
+  id: z.string(),
+  e2eRunId: z.string(),
+  componentId: z.string().nullable(),
+  type: ArtifactTypeSchema,
+  name: z.string(),
+  storageKey: z.string(),
+  contentType: z.string(),
+  sizeBytes: z.number().int().nullable(),
+  createdAt: iso,
+});
+export type E2eRunArtifactDto = z.infer<typeof E2eRunArtifactDtoSchema>;
+
+export const E2eRunSummaryDtoSchema = z.object({
+  id: z.string(),
+  orgId: z.string(),
+  projectId: z.string(),
+  projectSlug: z.string().optional(),
+  triggerSource: E2eTriggerSourceSchema,
+  ref: z.string(),
+  commitSha: z.string().nullable(),
+  pullRequestNumber: z.number().int().nullable(),
+  componentIds: z.array(z.string()),
+  capture: VerifyCaptureConfigSchema,
+  grep: z.string().nullable(),
+  specPaths: z.array(z.string()),
+  postPrComment: z.boolean(),
+  status: RunStatusSchema,
+  executionRef: z.string().nullable(),
+  exitCode: z.number().int().nullable(),
+  passed: z.number().int().nullable(),
+  failed: z.number().int().nullable(),
+  skipped: z.number().int().nullable(),
+  durationMs: z.number().int().nullable(),
+  summaryMarkdown: z.string().nullable(),
+  error: z.string().nullable(),
+  timeoutSec: z.number().int(),
+  reportUrl: z.string().nullable(),
+  uiUrl: z.string().nullable(),
+  startedAt: iso.nullable(),
+  completedAt: iso.nullable(),
+  createdAt: iso,
+  updatedAt: iso,
+});
+export type E2eRunSummaryDto = z.infer<typeof E2eRunSummaryDtoSchema>;
+
+export const E2eRunDetailDtoSchema = E2eRunSummaryDtoSchema.extend({
+  commandResults: z.array(WorkerCommandResultSchema).default([]),
+  artifacts: z.array(E2eRunArtifactDtoSchema).default([]),
+});
+export type E2eRunDetailDto = z.infer<typeof E2eRunDetailDtoSchema>;
+
+export const E2eLogLineSchema = z.object({
+  seq: z.number().int().nonnegative(),
+  stream: z.enum(["stdout", "stderr", "system"]),
+  source: z.string().optional(),
+  line: z.string(),
+  at: iso,
+});
+export type E2eLogLine = z.infer<typeof E2eLogLineSchema>;
 
 export const SseMessageSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("event"), orgId: z.string(), projectId: z.string(), event: EventDtoSchema }),

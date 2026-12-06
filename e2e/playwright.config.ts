@@ -59,6 +59,10 @@ export default defineConfig({
               ALLOW_PLATFORM_LLM_FALLBACK: "true",
               MODEL_DEVELOPER: "opencode/deepseek-v4.1-flash-free",
               MODEL_FAST: "opencode/deepseek-v4.1-flash-free",
+              GITHUB_APP_ID: "",
+              GITHUB_APP_SLUG: "",
+              GITHUB_APP_PRIVATE_KEY: "",
+              GITHUB_APP_WEBHOOK_SECRET: "",
             },
           },
           {
