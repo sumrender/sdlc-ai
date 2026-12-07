@@ -661,4 +661,103 @@ describe("PreviewProxy HTTP and WebSocket forwarding", () => {
       assert.equal(res.headers.location, "/");
     }
   });
+
+  it("proxies standalone project previews (taskId: null) without crashing on headers and routes project_main", async () => {
+    const upstream = http.createServer((req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, path: req.url }));
+    });
+    const upstreamPort = await listenServer(upstream);
+
+    const row = makePreviewRow({
+      taskId: null,
+      slug: "stnd1234",
+      branchName: "main",
+      isMain: true,
+      status: "RUNNING",
+      exposePath: "/",
+      upstreamHost: "127.0.0.1",
+      upstreamPort,
+      targetPort: upstreamPort,
+    });
+
+    const proxy = new PreviewProxy({
+      resolvePreviewHost: async (slug): Promise<ResolvedPreviewTarget | null> => {
+        if (slug === "my-app") {
+          return {
+            kind: "project_main",
+            orgId: row.orgId,
+            hostSlug: "my-app",
+            project: { id: row.projectId, orgId: row.orgId, slug: "my-app", previewSlug: "my-app", name: "My App" },
+            preview: row,
+          };
+        }
+        if (slug === row.slug) {
+          return { kind: "task", orgId: row.orgId, hostSlug: row.slug, preview: row };
+        }
+        return null;
+      },
+      runTokenSecret: SECRET,
+      controlPlaneUrl: "https://sdlc.example.com",
+      hostConfig: { baseDomain: "example.com", hostPrefix: "preview-", scheme: "https" },
+    });
+
+    const proxyServer = http.createServer((req, res) => {
+      void proxy.handleHttp(req, res);
+    });
+    const proxyPort = await listenServer(proxyServer);
+
+    const httpReq = (host: string, reqPath: string, headers: Record<string, string> = {}) =>
+      new Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }>((resolve, reject) => {
+        const r = http.request(
+          {
+            host: "127.0.0.1",
+            port: proxyPort,
+            path: reqPath,
+            method: "GET",
+            headers: { Host: host, Connection: "close", ...headers },
+          },
+          (res) => {
+            let body = "";
+            res.setEncoding("utf8");
+            res.on("data", (chunk) => {
+              body += chunk;
+            });
+            res.on("end", () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body }));
+          },
+        );
+        r.on("error", reject);
+        r.end();
+      });
+
+    // Unauthenticated 401 should point back to the project URL (not /tasks/null)
+    const unauth = await httpReq("preview-my-app.example.com", "/");
+    assert.equal(unauth.status, 401);
+    assert.ok(unauth.body.includes("https://sdlc.example.com/projects/my-app"));
+    assert.equal(unauth.body.includes("/tasks/null"), false);
+
+    // Exchange ticket with taskId: null
+    const signingKey = derivePreviewSigningKey(SECRET);
+    const ticket = signPreviewTicket(signingKey, {
+      orgId: row.orgId,
+      previewId: row.id,
+      slug: "my-app",
+      taskId: null,
+    });
+    const authRes = await httpReq(
+      "preview-my-app.example.com",
+      `/__sdlc_preview_auth?ticket=${encodeURIComponent(ticket)}`,
+    );
+    assert.equal(authRes.status, 302);
+    const rawSetCookie = authRes.headers["set-cookie"];
+    const cookiePair = (Array.isArray(rawSetCookie) ? rawSetCookie[0] ?? "" : rawSetCookie ?? "").split(";")[0]!;
+
+    // Forwarded request includes x-sdlc-preview-id and omits x-sdlc-preview-task
+    const proxied = await httpReq("preview-my-app.example.com", "/hello", { Cookie: cookiePair });
+    assert.equal(proxied.status, 200);
+    assert.equal(proxied.headers["x-sdlc-preview-id"], row.id);
+    assert.equal(proxied.headers["x-sdlc-preview-task"], undefined);
+    assert.equal(proxied.headers["x-sdlc-preview-mode"], "project_main");
+    assert.deepEqual(JSON.parse(proxied.body), { ok: true, path: "/hello" });
+  });
 });

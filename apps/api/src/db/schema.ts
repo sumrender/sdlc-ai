@@ -697,7 +697,7 @@ export const taskPreviews = pgTable(
     orgId: uuid("org_id")
       .notNull()
       .references(() => organizations.id, { onDelete: "cascade" }),
-    taskId: uuid("task_id").notNull(),
+    taskId: uuid("task_id"),
     projectId: uuid("project_id").notNull(),
     slug: text("slug").notNull().unique(),
     status: previewStatusEnum("status").notNull().default("STARTING"),
@@ -722,6 +722,7 @@ export const taskPreviews = pgTable(
   },
   (t) => [
     index("task_previews_org_task_created_idx").on(t.orgId, t.taskId, t.createdAt),
+    index("task_previews_org_project_created_idx").on(t.orgId, t.projectId, t.createdAt),
     index("task_previews_task_created_idx").on(t.taskId, t.createdAt),
     index("task_previews_status_expires_idx").on(t.status, t.expiresAt),
     uniqueIndex("task_previews_project_main_key")

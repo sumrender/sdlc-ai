@@ -114,4 +114,32 @@ describe("preview tokens and host parsing", () => {
       "http://preview-a1b2c3d4.localhost:3998/app",
     );
   });
+
+  it("signs and verifies tickets and session cookies for standalone previews (taskId: null)", () => {
+    const now = 1_750_000_000_000;
+    const ticket = signPreviewTicket(key, {
+      orgId: "org-standalone",
+      previewId: "prev-standalone",
+      slug: "stnd1234",
+      taskId: null,
+      ttlSec: 60,
+      nowMs: now,
+    });
+    const okTicket = verifyPreviewTicket(key, ticket, now + 10_000);
+    assert.equal(okTicket?.orgId, "org-standalone");
+    assert.equal(okTicket?.previewId, "prev-standalone");
+    assert.equal(okTicket?.taskId, null);
+
+    const cookie = signPreviewCookie(key, {
+      orgId: "org-standalone",
+      previewId: "prev-standalone",
+      slug: "stnd1234",
+      taskId: null,
+      expSec: Math.floor(now / 1000) + 1800,
+    });
+    const okCookie = verifyPreviewCookie(key, cookie, now + 60_000);
+    assert.equal(okCookie?.orgId, "org-standalone");
+    assert.equal(okCookie?.previewId, "prev-standalone");
+    assert.equal(okCookie?.taskId, null);
+  });
 });

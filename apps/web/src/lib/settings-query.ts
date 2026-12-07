@@ -1,9 +1,13 @@
 import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import type {
   BoardTask,
+  CreatePreviewSessionInput,
   CreateProjectInputRaw,
+  ExtendPreviewInput,
   ProjectSettings,
   ProjectSummary,
+  StartProjectPreviewInputRaw,
+  StopProjectPreviewInput,
   TestConnectionInput,
   UpdateProjectInputRaw,
   UpdateProjectSettingsInput,
@@ -15,13 +19,14 @@ import {
   allTasksQueryKey,
   modelsQueryKey,
   projectGitHubWorkflowsQueryKey,
+  projectPreviewQueryKey,
   projectSettingsQueryKey,
   projectsQueryKey,
   taskQueryKey,
   tasksQueryKey,
 } from "./query-keys";
 
-export { modelsQueryKey, projectSettingsQueryKey, projectsQueryKey };
+export { modelsQueryKey, projectPreviewQueryKey, projectSettingsQueryKey, projectsQueryKey };
 
 function cacheProjectSettings(
   queryClient: QueryClient,
@@ -54,6 +59,7 @@ export function cleanupDeletedProjectCaches(
     }
   }
   queryClient.removeQueries({ queryKey: tasksQueryKey(projectId), ...filter });
+  queryClient.removeQueries({ queryKey: projectPreviewQueryKey(projectId), ...filter });
   queryClient.removeQueries({ queryKey: projectSettingsQueryKey(projectId), ...filter });
   if (resolvedSlug) {
     queryClient.removeQueries({ queryKey: projectSettingsQueryKey(resolvedSlug), ...filter });
@@ -262,6 +268,89 @@ export function useDemoteProjectMainPreviewMutation(projectId: string) {
   return useMutation({
     mutationFn: () => client.demoteProjectMainPreview(projectId),
     onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["project-settings"] });
+      void queryClient.invalidateQueries({ queryKey: projectPreviewQueryKey(projectId) });
+      void queryClient.invalidateQueries({ queryKey: ["task"] });
+    },
+  });
+}
+
+/** GET /projects/:projectId/preview: latest standalone project preview (no task required). */
+export function useProjectPreview(projectId: string | undefined, enabled = true) {
+  const { client } = useApi();
+  return useQuery({
+    queryKey: projectPreviewQueryKey(projectId ?? ""),
+    queryFn: () => client.getProjectPreview(projectId!),
+    enabled: Boolean(projectId) && enabled,
+    refetchInterval: (query) => {
+      const status = query.state.data?.status;
+      if (status === "STARTING" || status === "STOPPING") return 2_000;
+      if (status === "RUNNING") return 15_000;
+      return false;
+    },
+  });
+}
+
+/** POST /projects/:projectId/preview/start */
+export function useStartProjectPreviewMutation(projectId: string) {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: StartProjectPreviewInputRaw = {}) => client.startProjectPreview(projectId, input),
+    onSuccess: (preview) => {
+      queryClient.setQueryData(projectPreviewQueryKey(projectId), preview);
+      void queryClient.invalidateQueries({ queryKey: projectPreviewQueryKey(projectId) });
+      void queryClient.invalidateQueries({ queryKey: ["project-settings"] });
+    },
+  });
+}
+
+/** POST /projects/:projectId/preview/stop */
+export function useStopProjectPreviewMutation(projectId: string) {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: StopProjectPreviewInput = {}) => client.stopProjectPreview(projectId, input),
+    onSuccess: (preview) => {
+      queryClient.setQueryData(projectPreviewQueryKey(projectId), preview);
+      void queryClient.invalidateQueries({ queryKey: projectPreviewQueryKey(projectId) });
+      void queryClient.invalidateQueries({ queryKey: ["project-settings"] });
+    },
+  });
+}
+
+/** POST /projects/:projectId/preview/extend */
+export function useExtendProjectPreviewMutation(projectId: string) {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: ExtendPreviewInput = { minutes: 30 }) => client.extendProjectPreview(projectId, input),
+    onSuccess: (preview) => {
+      queryClient.setQueryData(projectPreviewQueryKey(projectId), preview);
+      void queryClient.invalidateQueries({ queryKey: projectPreviewQueryKey(projectId) });
+      void queryClient.invalidateQueries({ queryKey: ["project-settings"] });
+    },
+  });
+}
+
+/** POST /projects/:projectId/preview/session */
+export function useOpenProjectPreviewMutation(projectId: string) {
+  const { client } = useApi();
+  return useMutation({
+    mutationFn: (input: CreatePreviewSessionInput = { target: "task" }) =>
+      client.createProjectPreviewSession(projectId, input),
+  });
+}
+
+/** POST /projects/:projectId/preview/promote */
+export function usePromoteProjectPreviewMutation(projectId: string) {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: () => client.promoteProjectPreview(projectId),
+    onSuccess: (preview) => {
+      queryClient.setQueryData(projectPreviewQueryKey(projectId), preview);
+      void queryClient.invalidateQueries({ queryKey: projectPreviewQueryKey(projectId) });
       void queryClient.invalidateQueries({ queryKey: ["project-settings"] });
       void queryClient.invalidateQueries({ queryKey: ["task"] });
     },

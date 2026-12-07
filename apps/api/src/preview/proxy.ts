@@ -202,8 +202,18 @@ export class PreviewProxy {
     return parsePreviewSlugFromHost(hostHeader, this.hostConfig);
   }
 
-  private taskUrl(taskId: string | undefined): string {
+  private taskUrl(taskId: string | null | undefined): string {
     return taskId ? `${this.controlPlaneUrl}/tasks/${encodeURIComponent(taskId)}` : this.controlPlaneUrl;
+  }
+
+  private backUrl(target: ResolvedPreviewTarget | null, preview: TaskPreviewRow | null): string {
+    if (preview?.taskId) {
+      return this.taskUrl(preview.taskId);
+    }
+    if (target?.kind === "project_main") {
+      return `${this.controlPlaneUrl}/projects/${encodeURIComponent(target.project.slug)}`;
+    }
+    return this.controlPlaneUrl;
   }
 
   async handleHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -256,7 +266,7 @@ export class PreviewProxy {
           503,
           "Preview Starting",
           "The preview container is still booting up. This page will refresh automatically.",
-          { backUrl: this.taskUrl(preview.taskId), refreshSec: 3 },
+          { backUrl: this.backUrl(target, preview), refreshSec: 3 },
         );
         return;
       }
@@ -266,7 +276,7 @@ export class PreviewProxy {
           404,
           "Preview Unavailable",
           preview.error || "This preview is no longer running.",
-          { backUrl: this.taskUrl(preview.taskId) },
+          { backUrl: this.backUrl(target, preview) },
         );
         return;
       }
@@ -304,7 +314,7 @@ export class PreviewProxy {
         res,
         404,
         "Preview Not Running",
-        "This ephemeral feature preview has stopped or expired. You can start a new preview from the task page.",
+        "This ephemeral feature preview has stopped or expired. You can start a new preview from SDLC-AI.",
         { backUrl: this.controlPlaneUrl },
       );
       return;
@@ -327,8 +337,8 @@ export class PreviewProxy {
       const msg =
         preview?.status === "FAILED" && preview.error
           ? `Preview failed: ${preview.error}`
-          : "This ephemeral feature preview has stopped or expired. You can start a new preview from the task page.";
-      sendHtml(res, 404, "Preview Not Running", msg, { backUrl: this.taskUrl(preview?.taskId) });
+          : "This ephemeral feature preview has stopped or expired. You can start a new preview from SDLC-AI.";
+      sendHtml(res, 404, "Preview Not Running", msg, { backUrl: this.backUrl(target, preview) });
       return;
     }
 
@@ -339,7 +349,7 @@ export class PreviewProxy {
         503,
         "Preview Starting…",
         "Your preview environment is starting up. This page will refresh automatically once ready.",
-        { backUrl: this.taskUrl(preview.taskId), refreshSec: 3 },
+        { backUrl: this.backUrl(target, preview), refreshSec: 3 },
       );
       return;
     }
@@ -350,8 +360,8 @@ export class PreviewProxy {
         res,
         404,
         "Preview Expired",
-        "This preview has reached its TTL limit. Restart it from the SDLC-AI task page if needed.",
-        { backUrl: this.taskUrl(preview.taskId) },
+        "This preview has reached its TTL limit. Restart it from SDLC-AI if needed.",
+        { backUrl: this.backUrl(target, preview) },
       );
       return;
     }
@@ -378,8 +388,11 @@ export class PreviewProxy {
           res,
           401,
           "Main Preview Updated",
-          "This Main Preview URL now points to a different task. Open the Main Preview from SDLC-AI to switch sessions.",
-          { backUrl: this.taskUrl(preview.taskId), backLabel: "Open Current Main Task →" },
+          "This Main Preview URL now points to a different preview. Open the Main Preview from SDLC-AI to switch sessions.",
+          {
+            backUrl: this.backUrl(target, preview),
+            backLabel: preview.taskId ? "Open Current Main Task →" : "Open Project in SDLC-AI →",
+          },
         );
         return;
       }
@@ -387,8 +400,15 @@ export class PreviewProxy {
         res,
         401,
         "Preview Session Required",
-        "Please open this feature preview using the Open Preview button on the SDLC-AI task page.",
-        { backUrl: this.taskUrl(preview.taskId), backLabel: "Open Task in SDLC-AI →" },
+        "Please open this feature preview using the Open Preview button in SDLC-AI.",
+        {
+          backUrl: this.backUrl(target, preview),
+          backLabel: preview.taskId
+            ? "Open Task in SDLC-AI →"
+            : target.kind === "project_main"
+              ? "Open Project in SDLC-AI →"
+              : "Open SDLC-AI →",
+        },
       );
       return;
     }
@@ -400,7 +420,7 @@ export class PreviewProxy {
         502,
         "Preview Upstream Unavailable",
         "The preview container has not published an upstream address yet.",
-        { backUrl: this.taskUrl(preview.taskId) },
+        { backUrl: this.backUrl(target, preview) },
       );
       return;
     }
@@ -443,7 +463,10 @@ export class PreviewProxy {
               responseHeaders[key] = val;
             }
           }
-          responseHeaders["x-sdlc-preview-task"] = preview.taskId;
+          responseHeaders["x-sdlc-preview-id"] = preview.id;
+          if (preview.taskId) {
+            responseHeaders["x-sdlc-preview-task"] = preview.taskId;
+          }
           responseHeaders["x-sdlc-preview-mode"] = target.kind;
 
           res.writeHead(upstreamRes.statusCode ?? 502, responseHeaders);
@@ -463,7 +486,7 @@ export class PreviewProxy {
             502,
             "Preview Connection Failed",
             `Could not connect to the preview server (${err.message}). Wait a moment or check the preview logs in SDLC-AI.`,
-            { backUrl: this.taskUrl(preview.taskId) },
+            { backUrl: this.backUrl(target, preview) },
           );
         } else if (!res.writableEnded) {
           res.destroy();

@@ -21,7 +21,7 @@ import { EventBus } from "../events/bus.js";
 import { FakeExecutionPlane } from "../fakes/index.js";
 import { ProjectRegistry } from "../integrations/project-registry.js";
 import { createDeps } from "../pipeline/deps.js";
-import { createProjectRecord } from "../pipeline/projects-service.js";
+import { createProjectRecord, deleteProjectRecord } from "../pipeline/projects-service.js";
 import { WorkflowService } from "../pipeline/workflow.js";
 import { PreviewService } from "./service.js";
 
@@ -723,5 +723,110 @@ describe("PreviewService lifecycle", () => {
     assert.equal(workflow.preview.getBufferedServiceLogs(activeCtx.preview!.id).length, 0);
 
     await workflow.preview.stopPreview(orgId, task!.id);
+  });
+
+  it("starts, opens, extends, promotes, logs, reconciles, and deletes standalone project previews without any task", async () => {
+    const { executionPlane, deps, workflow, config } = setupHarness();
+    const { orgId, orgSlug } = await seedOrg("prev-standalone");
+    const slug = `standalone-${Date.now().toString(36)}`;
+    const project = await createProjectRecord(deps, orgId, orgSlug, {
+      slug,
+      name: "Standalone Preview Project",
+      repository: { owner: "acme", repo: "standalone-app", defaultBranch: "main" },
+      config,
+      maxConcurrentTasks: 3,
+    });
+
+    // Zero tasks exist for this project; start standalone preview on defaultBranch
+    const started = await workflow.preview.startProjectPreview(orgId, project.id, {});
+    assert.equal(started.taskId, null);
+    assert.equal(started.projectId, project.id);
+    assert.equal(started.branchName, "main");
+    assert.equal(started.status, "STARTING");
+
+    // Idempotent for same project + branch while active
+    const dup = await workflow.preview.startProjectPreview(orgId, project.id, { branchName: "main" });
+    assert.equal(dup.id, started.id);
+
+    // Clear in-memory RunSpec cache to verify DB fallback reconstruction for taskId === null
+    (workflow.preview as unknown as { activeRunSpecs: Map<string, unknown> }).activeRunSpecs.delete(started.id);
+    const rebuiltSpec = await workflow.preview.getRunSpecForPreview(started.id);
+    assert.ok(rebuiltSpec);
+    assert.equal(rebuiltSpec.runKind, "PREVIEW");
+    assert.equal(rebuiltSpec.repo.branchName, "main");
+
+    // Wait for FakeExecutionPlane -> RUNNING
+    const running = await waitFor(async () => {
+      const p = await workflow.preview.getLatestStandaloneForProject(orgId, project.id);
+      return p?.status === "RUNNING" ? p : null;
+    });
+    assert.equal(running.taskId, null);
+
+    // Create signed session URL for standalone preview
+    const session = await workflow.preview.createStandaloneOpenSessionForProject(orgId, project.id, "task");
+    assert.ok(session.url.includes("/__sdlc_preview_auth?ticket="));
+
+    // Extend TTL
+    const extended = await workflow.preview.extendStandalonePreviewForProject(orgId, project.id, 45);
+    assert.ok(Date.parse(extended.expiresAt) > Date.parse(running.expiresAt));
+
+    // Promote standalone preview to Main Preview
+    const promoted = await workflow.preview.promoteStandalonePreviewForProject(orgId, project.id);
+    assert.equal(promoted.isMain, true);
+    assert.ok(promoted.mainUrl);
+
+    const mainInfo = await workflow.preview.getProjectMainPreview(orgId, project.id);
+    assert.equal(mainInfo.preview?.id, started.id);
+    assert.equal(mainInfo.preview?.taskId, null);
+    assert.equal(mainInfo.taskTitle, null);
+
+    // Logs context & buffered service logs work for standalone preview
+    await workflow.preview.onPreviewLogs(started.id, {
+      runId: started.id,
+      entries: [{ seq: 0, source: "web", stream: "stdout", line: "Standalone boot ok", at: new Date().toISOString() }],
+    });
+    const logCtx = await workflow.preview.getProjectPreviewLogsContext(orgId, project.id);
+    assert.equal(logCtx.preview?.id, started.id);
+    assert.deepEqual(logCtx.services, ["web"]);
+    assert.ok(
+      workflow.preview.getBufferedServiceLogs(started.id).some((l) => l.line.includes("Standalone boot ok")),
+    );
+
+    // Starting a second standalone preview on a feature branch works independently
+    const branchPreview = await workflow.preview.startProjectPreview(orgId, project.id, {
+      branchName: "feat/no-task",
+    });
+    assert.notEqual(branchPreview.id, started.id);
+    assert.equal(branchPreview.branchName, "feat/no-task");
+    await waitFor(async () => {
+      const p = await workflow.preview.getById(orgId, branchPreview.id);
+      return p?.status === "RUNNING" ? p : null;
+    });
+
+    const list = await workflow.preview.listStandaloneForProject(orgId, project.id);
+    assert.equal(list.length, 2);
+
+    // Reconcile expired standalone preview (taskId === null) without EventBus FK crash
+    await db
+      .update(taskPreviews)
+      .set({ expiresAt: new Date(Date.now() - 1_000) })
+      .where(eq(taskPreviews.id, branchPreview.id));
+    await workflow.preview.reconcilePreviews();
+    const expiredAfter = await workflow.preview.getById(orgId, branchPreview.id);
+    assert.equal(expiredAfter?.status, "STOPPED");
+
+    // Deleting the project cleanly stops any remaining active standalone previews
+    const mainExecRef = (
+      await db
+        .select({ executionRef: taskPreviews.executionRef })
+        .from(taskPreviews)
+        .where(eq(taskPreviews.id, started.id))
+        .limit(1)
+    )[0]?.executionRef;
+    await deleteProjectRecord(deps, workflow, orgId, project.id);
+    if (mainExecRef) {
+      const inspected = await executionPlane.inspect(mainExecRef);
+      assert.notEqual(inspected.state, "RUNNING");
+    }
   });
 });

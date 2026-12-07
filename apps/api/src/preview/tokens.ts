@@ -30,7 +30,7 @@ export const PreviewTicketClaimsSchema = z.object({
   orgId: z.string().min(1),
   previewId: z.string().min(1),
   slug: z.string().min(1).max(MAX_DNS_LABEL_LENGTH).regex(PREVIEW_HOST_SLUG_RE),
-  taskId: z.string().min(1),
+  taskId: z.string().min(1).nullable(),
   exp: z.number().int().positive(),
 });
 export type PreviewTicketClaims = z.infer<typeof PreviewTicketClaimsSchema>;
@@ -40,7 +40,7 @@ export const PreviewCookieClaimsSchema = z.object({
   orgId: z.string().min(1),
   previewId: z.string().min(1),
   slug: z.string().min(1).max(MAX_DNS_LABEL_LENGTH).regex(PREVIEW_HOST_SLUG_RE),
-  taskId: z.string().min(1),
+  taskId: z.string().min(1).nullable(),
   exp: z.number().int().positive(),
 });
 export type PreviewCookieClaims = z.infer<typeof PreviewCookieClaimsSchema>;
@@ -113,7 +113,7 @@ function verifyClaims(
 
 export function signPreviewTicket(
   signingKey: Buffer,
-  input: { orgId: string; previewId: string; slug: string; taskId: string; ttlSec?: number; nowMs?: number },
+  input: { orgId: string; previewId: string; slug: string; taskId: string | null; ttlSec?: number; nowMs?: number },
 ): string {
   const nowSec = Math.floor((input.nowMs ?? Date.now()) / 1000);
   return signClaims(signingKey, {
@@ -136,7 +136,7 @@ export function verifyPreviewTicket(
 
 export function signPreviewCookie(
   signingKey: Buffer,
-  input: { orgId: string; previewId: string; slug: string; taskId: string; expSec: number },
+  input: { orgId: string; previewId: string; slug: string; taskId: string | null; expSec: number },
 ): string {
   return signClaims(signingKey, {
     kind: "session",

@@ -942,7 +942,7 @@ export class TaskSandboxManager {
         {
           orgId,
           runId: previewRow.id,
-          taskId: previewRow.taskId,
+          taskId: previewRow.taskId ?? previewRow.id,
           projectId: previewRow.projectId,
           stageId: "preview",
           stageKind: "HUMAN_REVIEW",

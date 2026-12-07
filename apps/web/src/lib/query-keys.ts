@@ -14,6 +14,7 @@ export const projectsQueryKey = ["projects"] as const;
 export const scopedProjectsQueryKey = (orgId?: string) =>
   orgId ? (["projects", orgId] as const) : projectsQueryKey;
 export const projectSettingsQueryKey = (projectId: string) => ["project-settings", projectId] as const;
+export const projectPreviewQueryKey = (projectId: string) => ["project-preview", projectId] as const;
 export const projectGitHubWorkflowsQueryKey = (projectId: string) =>
   ["project-github-workflows", projectId] as const;
 

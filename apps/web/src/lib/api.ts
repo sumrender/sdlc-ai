@@ -89,7 +89,9 @@ import {
   type SendReviewBackInput,
   type StartE2eRunInputRaw,
   type StartPreviewInput,
+  type StartProjectPreviewInputRaw,
   type SteerTaskInput,
+  type StopProjectPreviewInput,
   type SwitchOrgInput,
   type TaskDetail,
   type TaskPreviewDto,
@@ -224,6 +226,13 @@ export interface ApiClient {
   getProjectMainPreview(projectId: string): Promise<ProjectMainPreview>;
   createProjectMainPreviewSession(projectId: string): Promise<PreviewSessionResponse>;
   demoteProjectMainPreview(projectId: string): Promise<ProjectMainPreview>;
+  projectPreviewLogsUrl(projectId: string, branchName?: string): string;
+  getProjectPreview(projectId: string, branchName?: string): Promise<TaskPreviewDto | null>;
+  startProjectPreview(projectId: string, input?: StartProjectPreviewInputRaw): Promise<TaskPreviewDto>;
+  stopProjectPreview(projectId: string, input?: StopProjectPreviewInput): Promise<TaskPreviewDto | null>;
+  extendProjectPreview(projectId: string, input?: ExtendPreviewInput): Promise<TaskPreviewDto>;
+  createProjectPreviewSession(projectId: string, input?: CreatePreviewSessionInput): Promise<PreviewSessionResponse>;
+  promoteProjectPreview(projectId: string): Promise<TaskPreviewDto>;
   listMcpTokens(): Promise<McpTokensListResponse>;
   createMcpToken(input: CreateMcpTokenInputRaw): Promise<CreateMcpTokenResponse>;
   revokeMcpToken(tokenId: string): Promise<McpTokenDto>;
@@ -394,6 +403,23 @@ export function createApiClient({ origin, fetch = globalThis.fetch }: ApiClientO
       post(API_PATHS.projectMainPreviewSession(projectId), PreviewSessionResponseSchema),
     demoteProjectMainPreview: (projectId) =>
       post(API_PATHS.demoteProjectMainPreview(projectId), ProjectMainPreviewSchema),
+    projectPreviewLogsUrl: (projectId, branchName) => {
+      const qs = branchName ? `?branchName=${encodeURIComponent(branchName)}` : "";
+      return `${baseOrigin}${API_PATHS.projectPreviewLogs(projectId)}${qs}`;
+    },
+    getProjectPreview: (projectId, branchName) => {
+      const qs = branchName ? `?branchName=${encodeURIComponent(branchName)}` : "";
+      return request(`${API_PATHS.projectPreview(projectId)}${qs}`, TaskPreviewDtoSchema.nullable());
+    },
+    startProjectPreview: (projectId, input = {}) =>
+      post(API_PATHS.startProjectPreview(projectId), TaskPreviewDtoSchema, input),
+    stopProjectPreview: (projectId, input = {}) =>
+      post(API_PATHS.stopProjectPreview(projectId), TaskPreviewDtoSchema.nullable(), input),
+    extendProjectPreview: (projectId, input = { minutes: 30 }) =>
+      post(API_PATHS.extendProjectPreview(projectId), TaskPreviewDtoSchema, input),
+    createProjectPreviewSession: (projectId, input = { target: "task" }) =>
+      post(API_PATHS.projectPreviewSession(projectId), PreviewSessionResponseSchema, input),
+    promoteProjectPreview: (projectId) => post(API_PATHS.promoteProjectPreview(projectId), TaskPreviewDtoSchema),
     listMcpTokens: () => request(API_PATHS.mcpTokens, McpTokensListResponseSchema),
     createMcpToken: (input) => post(API_PATHS.mcpTokens, CreateMcpTokenResponseSchema, input),
     revokeMcpToken: (tokenId) => post(API_PATHS.revokeMcpToken(tokenId), McpTokenDtoSchema),

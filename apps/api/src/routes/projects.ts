@@ -1,12 +1,16 @@
 import { eq } from "drizzle-orm";
 import { Hono } from "hono";
 import {
+  CreatePreviewSessionSchema,
   CreateProjectSchema,
+  ExtendPreviewSchema,
   GitHubInstallationDtoSchema,
   GitHubWorkflowsResponseSchema,
   McpServerTestResultSchema,
   ProjectConfigV3Schema,
   StartE2eRunSchema,
+  StartProjectPreviewSchema,
+  StopProjectPreviewSchema,
   TaskStageKindSchema,
   TestConnectionSchema,
   UpdateProjectSchema,
@@ -42,6 +46,7 @@ import {
 } from "../pipeline/tasks.js";
 import type { WorkflowService } from "../pipeline/workflow.js";
 import { parseBody } from "./body.js";
+import { streamPreviewLogsResponse } from "./preview-logs.js";
 
 export function projectsRoutes(deps: Deps, workflow: WorkflowService) {
   const r = new Hono();
@@ -162,6 +167,98 @@ export function projectsRoutes(deps: Deps, workflow: WorkflowService) {
       config: ProjectConfigV3Schema.parse(project.config),
       configHash: project.configHash,
       updatedAt: project.updatedAt.toISOString(),
+    });
+  });
+
+  r.get("/:projectId/preview", async (c) => {
+    const auth = getAuth(c);
+    const projectId = c.req.param("projectId");
+    const project = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireProject(auth.orgId, projectId, tx));
+    assertApiAccess(auth, "read", project.id);
+    const branchName = c.req.query("branchName")?.trim() || undefined;
+    return c.json(await workflow.preview.getLatestStandaloneForProject(auth.orgId, project.id, branchName));
+  });
+
+  r.get("/:projectId/previews", async (c) => {
+    const auth = getAuth(c);
+    const projectId = c.req.param("projectId");
+    const project = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireProject(auth.orgId, projectId, tx));
+    assertApiAccess(auth, "read", project.id);
+    const rawLimit = Number(c.req.query("limit") ?? "20");
+    const limit = Number.isFinite(rawLimit) ? rawLimit : 20;
+    return c.json(await workflow.preview.listStandaloneForProject(auth.orgId, project.id, limit));
+  });
+
+  r.post("/:projectId/preview/start", async (c) => {
+    const auth = getAuth(c);
+    const projectId = c.req.param("projectId");
+    const project = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireProject(auth.orgId, projectId, tx));
+    assertApiAccess(auth, "write", project.id);
+    const input = await parseBody(c.req.raw, StartProjectPreviewSchema);
+    return c.json(await workflow.preview.startProjectPreview(auth.orgId, project.id, input), 201);
+  });
+
+  r.post("/:projectId/preview/stop", async (c) => {
+    const auth = getAuth(c);
+    const projectId = c.req.param("projectId");
+    const project = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireProject(auth.orgId, projectId, tx));
+    assertApiAccess(auth, "write", project.id);
+    const input = await parseBody(c.req.raw, StopProjectPreviewSchema);
+    return c.json(await workflow.preview.stopStandalonePreviewForProject(auth.orgId, project.id, input.branchName));
+  });
+
+  r.post("/:projectId/preview/extend", async (c) => {
+    const auth = getAuth(c);
+    const projectId = c.req.param("projectId");
+    const project = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireProject(auth.orgId, projectId, tx));
+    assertApiAccess(auth, "write", project.id);
+    const input = await parseBody(c.req.raw, ExtendPreviewSchema);
+    const branchName = c.req.query("branchName")?.trim() || undefined;
+    return c.json(
+      await workflow.preview.extendStandalonePreviewForProject(auth.orgId, project.id, input.minutes, branchName),
+    );
+  });
+
+  r.post("/:projectId/preview/session", async (c) => {
+    const auth = getAuth(c);
+    const projectId = c.req.param("projectId");
+    const project = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireProject(auth.orgId, projectId, tx));
+    assertApiAccess(auth, "read", project.id);
+    const input = await parseBody(c.req.raw, CreatePreviewSessionSchema);
+    const branchName = c.req.query("branchName")?.trim() || undefined;
+    return c.json(
+      await workflow.preview.createStandaloneOpenSessionForProject(auth.orgId, project.id, input.target, branchName),
+    );
+  });
+
+  r.post("/:projectId/preview/promote", async (c) => {
+    const auth = getAuth(c);
+    const projectId = c.req.param("projectId");
+    const project = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireProject(auth.orgId, projectId, tx));
+    assertApiAccess(auth, "write", project.id);
+    const branchName = c.req.query("branchName")?.trim() || undefined;
+    return c.json(await workflow.preview.promoteStandalonePreviewForProject(auth.orgId, project.id, branchName));
+  });
+
+  r.get("/:projectId/preview/logs", async (c) => {
+    const auth = getAuth(c);
+    const projectId = c.req.param("projectId");
+    const project = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireProject(auth.orgId, projectId, tx));
+    assertApiAccess(auth, "read", project.id);
+    const branchName = c.req.query("branchName")?.trim() || undefined;
+    const { preview, services, sidecars, secretValues } = await workflow.preview.getProjectPreviewLogsContext(
+      auth.orgId,
+      project.id,
+      branchName,
+    );
+    if (!preview) {
+      throw new HttpError(404, "No preview found for this project");
+    }
+    return streamPreviewLogsResponse(c, deps, workflow, {
+      preview,
+      services,
+      sidecars,
+      secretValues,
     });
   });
 

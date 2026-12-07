@@ -558,7 +558,7 @@ export type EventDto = z.infer<typeof EventDtoSchema>;
 export const TaskPreviewDtoSchema = z.object({
   id: z.string(),
   orgId: z.string(),
-  taskId: z.string(),
+  taskId: z.string().nullable(),
   projectId: z.string(),
   slug: z.string(),
   status: PreviewStatusSchema,

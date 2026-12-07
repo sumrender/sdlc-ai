@@ -212,7 +212,7 @@ export function buildMcpProjectOnboardingPrompt(repo?: McpOnboardingRepoContext)
     "   - All non-default runtimes (`pnpm`, `python`, `uv`, `go`, `dotnet`, `rust`, etc.) are declared in `runtime.toolchains` / `runtime.requireBins`.",
     "   - End-to-end verification (`verify`) and live feature `preview` are configured when the repo has an E2E suite or runnable dev/preview servers.",
     "   - External API keys/secrets use `${{ secrets.SECRET_NAME }}` and are NEVER passed in tool parameters.",
-    "4. Call `register_project` (or `update_project`), then inspect `missingSecrets` and `links` in the response. Share `links.githubAppUrl`, `links.secretsUrl`, and the exact secret names the user needs to enter in the browser.",
+    "4. Call `register_project` (or `update_project`), then inspect `missingSecrets` and `links` in the response. Share `links.githubAppUrl`, `links.secretsUrl`, and the exact secret names the user needs to enter in the browser. Once the GitHub App and secrets are configured, you can immediately verify the setup with `start_preview({ projectId })` without creating a task.",
   ].join("\n");
 }
 
@@ -228,7 +228,7 @@ export function buildMcpSetupPrompt(options: McpSetupPromptOptions): string {
     "- **DEVELOPMENT**: Implements the plan inside the sandbox, runs each affected component's `setup`, `checks`, and `unitTests` (with automatic fix loops), and pushes commits + opens a GitHub PR via a branch-locked Git proxy.",
     "- **VERIFY_COMPONENT / COMMAND_GATE / GITHUB_CHECKS**: Boots the project's full-stack runtime (app processes + `runtime.sidecars[]` + DB migrations), runs deterministic Playwright/E2E suites or command gates, and archives HTML reports, traces, and videos.",
     "- **AGENT_REVIEW**: Runs configured specialist reviewers (`backend`, `frontend`, `security`, `general`) in parallel against the PR diff and produces structured findings + verdicts.",
-    "- **HUMAN_REVIEW & Live Feature Previews**: Humans inspect the plan, PR diff, E2E artifacts, reviewer findings, and an optional live ephemeral full-stack preview (`start_preview`, `promote_preview`, `tail_preview_logs`), then approve/merge or reject back to development.",
+    "- **HUMAN_REVIEW & Live Feature Previews**: Humans inspect the plan, PR diff, E2E artifacts, reviewer findings, and an optional live ephemeral full-stack preview (`start_preview`, `promote_preview`, `tail_preview_logs`), then approve/merge or reject back to development. You can also call `start_preview({ projectId })` directly without a task (e.g. to verify GitHub App, secrets, sidecars, and preview configuration on the default branch or any branch).",
     "- **Standalone Ephemeral E2E (`run_ephemeral_e2e`)**: Spin up the full stack + sidecars on demand for any branch, commit, or PR without creating a coding task.",
     "- **Browser-Only Governance Boundaries**: Secrets (`links.secretsUrl`), GitHub App installation (`links.githubAppUrl`), and `HUMAN_REVIEW` approvals / PR merges (`links.decisionUrl`) are strictly browser-only. Never ask the user to paste secrets into chat or pass `secrets` over MCP — always share the clickable browser links returned by `register_project`, `update_project`, `get_project`, `get_task_status`, or `get_action_links`.",
     "",

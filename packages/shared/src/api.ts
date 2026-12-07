@@ -385,6 +385,37 @@ export const StartPreviewSchema = z
   .default({});
 export type StartPreviewInput = z.infer<typeof StartPreviewSchema>;
 
+export const StartProjectPreviewSchema = z
+  .object({
+    branchName: z
+      .string()
+      .trim()
+      .min(1)
+      .max(255)
+      .refine(
+        (v) => !/[\s\0~^:?*[\]\\]/.test(v) && !v.includes("..") && !v.startsWith("-"),
+        "Invalid git branch name",
+      )
+      .optional(),
+    commitSha: z
+      .string()
+      .trim()
+      .regex(/^[0-9a-f]{40}$/i, "commitSha must be a 40-char hex SHA")
+      .optional(),
+    ttlMinutes: z.number().int().min(MIN_PREVIEW_TTL_MINUTES).max(MAX_PREVIEW_TTL_MINUTES).optional(),
+    promoteToMain: z.boolean().optional(),
+  })
+  .default({});
+export type StartProjectPreviewInput = z.output<typeof StartProjectPreviewSchema>;
+export type StartProjectPreviewInputRaw = z.input<typeof StartProjectPreviewSchema>;
+
+export const StopProjectPreviewSchema = z
+  .object({
+    branchName: z.string().trim().min(1).max(255).optional(),
+  })
+  .default({});
+export type StopProjectPreviewInput = z.infer<typeof StopProjectPreviewSchema>;
+
 export const ExtendPreviewSchema = z
   .object({
     minutes: z.number().int().min(5).max(120).default(30),
@@ -525,6 +556,14 @@ export const API_PATHS = {
   restoreProject: (projectId: string) => `/projects/${encodeURIComponent(projectId)}/restore`,
   updateProjectSettings: (projectId: string) => `/projects/${encodeURIComponent(projectId)}/settings`,
   projectConfig: (projectId: string) => `/projects/${encodeURIComponent(projectId)}/config`,
+  projectPreview: (projectId: string) => `/projects/${encodeURIComponent(projectId)}/preview`,
+  projectPreviews: (projectId: string) => `/projects/${encodeURIComponent(projectId)}/previews`,
+  startProjectPreview: (projectId: string) => `/projects/${encodeURIComponent(projectId)}/preview/start`,
+  stopProjectPreview: (projectId: string) => `/projects/${encodeURIComponent(projectId)}/preview/stop`,
+  extendProjectPreview: (projectId: string) => `/projects/${encodeURIComponent(projectId)}/preview/extend`,
+  projectPreviewSession: (projectId: string) => `/projects/${encodeURIComponent(projectId)}/preview/session`,
+  promoteProjectPreview: (projectId: string) => `/projects/${encodeURIComponent(projectId)}/preview/promote`,
+  projectPreviewLogs: (projectId: string) => `/projects/${encodeURIComponent(projectId)}/preview/logs`,
   projectMainPreview: (projectId: string) => `/projects/${encodeURIComponent(projectId)}/preview/main`,
   projectMainPreviewSession: (projectId: string) => `/projects/${encodeURIComponent(projectId)}/preview/main/session`,
   demoteProjectMainPreview: (projectId: string) => `/projects/${encodeURIComponent(projectId)}/preview/main/demote`,

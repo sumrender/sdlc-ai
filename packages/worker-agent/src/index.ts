@@ -168,7 +168,7 @@ async function main(): Promise<number> {
     }
 
     if (restoredSetupIds === null) {
-      if (spec.runKind === "STANDALONE_E2E") {
+      if (spec.runKind === "STANDALONE_E2E" || (spec.runKind === "PREVIEW" && spec.repo.ref)) {
         const targetRef = spec.repo.ref ?? spec.repo.branchName ?? spec.repo.defaultBranch;
         batcher.push(
           `Setting up repository (${spec.repo.owner}/${spec.repo.repo}, ref=${targetRef}${spec.repo.headSha ? `, sha=${spec.repo.headSha.slice(0, 8)}` : ""})`,

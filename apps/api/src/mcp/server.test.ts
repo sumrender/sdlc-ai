@@ -954,6 +954,108 @@ describe("Hosted Inbound MCP Server (/mcp) and Token Management", () => {
     assert.equal(stopped.preview.status, "STOPPED");
   });
 
+  it("supports standalone preview lifecycle via MCP without any task", async () => {
+    const { deps, workflow, tokenStore, callTool } = setupHarness();
+    const { orgId } = await seedOrgAndUser("prev-standalone-mcp");
+    const { project } = await seedProject(orgId, "prev-standalone-mcp", { withPreview: true });
+
+    const secretVal = "standalone_secret_abc_789";
+    await dbScope.forOrg(orgId).transaction(async (tx) => {
+      const encrypted = await defaultTenantVault.encryptSecret(
+        orgId,
+        `project:${project.id}`,
+        "API_SECRET",
+        secretVal,
+        tx,
+      );
+      await tx.insert(projectSecrets).values({
+        orgId,
+        projectId: project.id,
+        name: "API_SECRET",
+        ciphertext: encrypted.ciphertext,
+        hint: encrypted.hint,
+        dekVersion: encrypted.dekVersion,
+      });
+    });
+
+    const writer = await tokenStore.createToken(orgId, {
+      name: "standalone-preview-writer",
+      role: "write",
+      projectIds: [project.id],
+    });
+
+    // Validation: must provide exactly one of taskId or projectId
+    const missingBoth = await callTool(writer.rawToken, "start_preview", {});
+    assert.equal(missingBoth.isError, true);
+
+    const started = parseToolJson<{
+      preview: { id: string; taskId: string | null; branchName: string; status: string };
+      projectUrl: string;
+    }>(await callTool(writer.rawToken, "start_preview", { projectId: project.slug }));
+    assert.equal(started.preview.taskId, null);
+    assert.equal(started.preview.branchName, "main");
+    assert.equal(started.preview.status, "STARTING");
+    assert.ok(started.projectUrl.includes(`/projects/${project.slug}`));
+
+    await waitFor(async () => {
+      const p = await workflow.preview.getById(orgId, started.preview.id);
+      return p?.status === "RUNNING" ? p : null;
+    });
+
+    const gotByProject = parseToolJson<{
+      preview: { id: string; status: string; taskId: string | null };
+      openUrl: string | null;
+      projectUrl: string;
+    }>(await callTool(writer.rawToken, "get_preview", { projectId: project.slug }));
+    assert.equal(gotByProject.preview.id, started.preview.id);
+    assert.equal(gotByProject.preview.status, "RUNNING");
+    assert.equal(gotByProject.preview.taskId, null);
+    assert.ok(gotByProject.openUrl && gotByProject.openUrl.includes("?ticket="));
+
+    const gotById = parseToolJson<{
+      preview: { id: string; status: string };
+      openUrl: string | null;
+    }>(await callTool(writer.rawToken, "get_preview", { previewId: started.preview.id }));
+    assert.equal(gotById.preview.id, started.preview.id);
+    assert.ok(gotById.openUrl);
+
+    const promoted = parseToolJson<{
+      preview: { isMain: boolean };
+      mainOpenUrl: string | null;
+    }>(await callTool(writer.rawToken, "promote_preview", { projectId: project.slug }));
+    assert.equal(promoted.preview.isMain, true);
+    assert.ok(promoted.mainOpenUrl && promoted.mainOpenUrl.includes("?ticket="));
+
+    const extended = parseToolJson<{ preview: { expiresAt: string } }>(
+      await callTool(writer.rawToken, "extend_preview", { previewId: started.preview.id, minutes: 45 }),
+    );
+    assert.ok(Date.parse(extended.preview.expiresAt) > Date.now());
+
+    await workflow.preview.onPreviewLogs(started.preview.id, {
+      runId: started.preview.id,
+      entries: [
+        { seq: 0, source: "web", stream: "stdout", line: `Booted with ${secretVal}`, at: new Date().toISOString() },
+      ],
+    });
+    const tailed = parseToolJson<{ lines: Array<{ service: string; line: string }>; totalReturned: number }>(
+      await callTool(writer.rawToken, "tail_preview_logs", { projectId: project.slug, service: "web", lines: 10 }),
+    );
+    assert.ok(tailed.totalReturned >= 1);
+    assert.equal(tailed.lines.some((l) => l.line.includes("<REDACTED>")), true);
+    assert.equal(tailed.lines.some((l) => l.line.includes(secretVal)), false);
+
+    const demoted = parseToolJson<{ preview: { isMain: boolean } }>(
+      await callTool(writer.rawToken, "demote_preview", { previewId: started.preview.id }),
+    );
+    assert.equal(demoted.preview.isMain, false);
+
+    const stopped = parseToolJson<{ preview: { status: string } }>(
+      await callTool(writer.rawToken, "stop_preview", { projectId: project.slug }),
+    );
+    assert.equal(stopped.preview.status, "STOPPED");
+    deps.registry.invalidateProject(project.id);
+  });
+
   it("supports Bucket 2 project/task/review tools and returns browser deep-links", async () => {
     const { tokenStore, callTool } = setupHarness();
     const { orgId } = await seedOrgAndUser("bucket2");

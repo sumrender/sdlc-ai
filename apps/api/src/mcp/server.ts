@@ -25,6 +25,7 @@ import {
   SendReviewBackSchema,
   SlugSchema,
   StartE2eRunSchema,
+  StartProjectPreviewSchema,
   TaskStageKindSchema,
   UpdateProjectSettingsSchema,
   VerdictSchema,
@@ -110,10 +111,10 @@ export const STARTER_PROJECT_CONFIG_V3: ProjectConfigV3Input = {
 };
 
 const MCP_SERVER_INSTRUCTIONS = [
-  "SDLC-AI is an autonomous software delivery control plane that executes repository tasks inside isolated container sandboxes with full-stack sidecars (PLANNING -> DEVELOPMENT -> VERIFY_COMPONENT / COMMAND_GATE / GITHUB_CHECKS -> AGENT_REVIEW -> HUMAN_REVIEW -> optional DEPLOY), plus standalone ephemeral E2E runs (`run_ephemeral_e2e`) and live branch previews (`start_preview`).",
+  "SDLC-AI is an autonomous software delivery control plane that executes repository tasks inside isolated container sandboxes with full-stack sidecars (PLANNING -> DEVELOPMENT -> VERIFY_COMPONENT / COMMAND_GATE / GITHUB_CHECKS -> AGENT_REVIEW -> HUMAN_REVIEW -> optional DEPLOY), plus standalone ephemeral E2E runs (`run_ephemeral_e2e`) and live previews (`start_preview` on either a `taskId` or standalone on a `projectId` / `branchName` without starting a task).",
   "MANDATORY ONBOARDING RULE: Before calling `register_project` or `update_project`, ALWAYS call `get_project_config_schema` (or read `sdlc://schemas/project-config-v3`) AND audit the entire repository (`docker-compose*`, `compose.*`, `Dockerfile*`, `.env*`, ORM/migration configs like Prisma/Drizzle/Alembic/TypeORM/EF Core, `package.json`/startup scripts) for ALL local dependencies and backing services.",
   "Never register only frontend/backend components and omit databases, caches, queues, or emulators: declare every required service (PostgreSQL, MySQL, MongoDB, Redis, RabbitMQ, MinIO, etc.) in `runtime.sidecars[]`, wire connection strings into `runtime.env` / `components[].envFiles`, and put DB migration/seed commands in `verify.prepare` / `preview.prepare`. Sidecars share 127.0.0.1 loopback and resolve by sidecar name; never put `pg_isready` in `sidecars[].readyCmd`.",
-  "SECURITY & GOVERNANCE BOUNDARY: Secrets (`links.secretsUrl`), GitHub App installation (`links.githubAppUrl`), and HUMAN_REVIEW approvals/PR merges (`links.decisionUrl`) are strictly browser-only. Never ask for or pass raw secrets over MCP; always share the returned browser deep-links.",
+  "SECURITY & GOVERNANCE BOUNDARY: Secrets (`links.secretsUrl`), GitHub App installation (`links.githubAppUrl`), and HUMAN_REVIEW approvals/PR merges (`links.decisionUrl`) are strictly browser-only. Never ask for or pass raw secrets over MCP; always share the returned browser deep-links. Once GitHub App and secrets are configured, call `start_preview({ projectId })` to verify the setup live without needing to start a task.",
 ].join("\n\n");
 
 const PROJECT_CONFIG_GUIDE = {
@@ -500,11 +501,12 @@ function createConfiguredMcpServer(auth: AuthenticatedMcpToken, opts: InboundMcp
             "No `runtime.sidecars` were configured. Double-check `docker-compose*`, `.env*`, ORM/migration configs, and startup scripts to verify whether this repository needs a local database (Postgres, MySQL, MongoDB), cache (Redis), queue, or emulator; if so, call `update_project` now to add `runtime.sidecars[]`, connection env vars, and DB migration/seed steps.",
           );
         }
+        const verifyHint = ` Once configured, you can verify the setup immediately by calling start_preview({ projectId: "${created.id}" }) without starting a task.`;
         const nextStep = !created.githubInstallationId
-          ? `Open ${links.githubAppUrl} to attach a GitHub App installation, and open ${links.secretsUrl} to enter any required secrets${missingSecrets.length > 0 ? ` (${missingSecrets.join(", ")})` : ""}.`
+          ? `Open ${links.githubAppUrl} to attach a GitHub App installation, and open ${links.secretsUrl} to enter any required secrets${missingSecrets.length > 0 ? ` (${missingSecrets.join(", ")})` : ""}.${verifyHint}`
           : missingSecrets.length > 0
-            ? `GitHub App installation auto-linked. Open ${links.secretsUrl} to enter required secrets (${missingSecrets.join(", ")}).`
-            : `GitHub App installation auto-linked. Project is ready at ${links.settingsUrl}.`;
+            ? `GitHub App installation auto-linked. Open ${links.secretsUrl} to enter required secrets (${missingSecrets.join(", ")}).${verifyHint}`
+            : `GitHub App installation auto-linked. Project is ready at ${links.settingsUrl}.${verifyHint}`;
         return {
           project: {
             id: created.id,
@@ -1258,17 +1260,31 @@ function createConfiguredMcpServer(auth: AuthenticatedMcpToken, opts: InboundMcp
     "demote_preview",
     {
       title: "Demote Preview",
-      description: "Remove a promoted preview from the project's fixed Main Preview URL (pass taskId or projectId).",
+      description:
+        "Remove a promoted preview from the project's fixed Main Preview URL (pass previewId, taskId, or projectId).",
       inputSchema: {
+        previewId: z.string().min(1).optional().describe("Preview UUID to demote."),
         taskId: z.string().min(1).optional().describe("Task UUID whose preview should be demoted."),
         projectId: z.string().min(1).optional().describe("Project UUID or slug whose Main Preview should be cleared."),
       },
     },
-    async ({ taskId, projectId }) =>
+    async ({ previewId, taskId, projectId }) =>
       runMcpTool(async () => {
         assertMcpRole(auth, "write");
-        if (!taskId && !projectId) {
-          throw new HttpError(400, "Provide either taskId or projectId");
+        if (!previewId && !taskId && !projectId) {
+          throw new HttpError(400, "Provide previewId, taskId, or projectId");
+        }
+        if (previewId) {
+          const existing = await workflow.preview.getById(auth.orgId, previewId);
+          if (!existing) throw new HttpError(404, "Preview not found");
+          assertProjectAccess(auth, existing.projectId);
+          const preview = await workflow.preview.demotePreviewById(auth.orgId, existing.id);
+          return {
+            preview,
+            ...(existing.taskId
+              ? { links: buildTaskLinks(controlPlaneUrl, existing.taskId) }
+              : {}),
+          };
         }
         if (taskId) {
           const existing = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireTask(auth.orgId, taskId, tx, deps.bus));
@@ -1393,9 +1409,27 @@ function createConfiguredMcpServer(auth: AuthenticatedMcpToken, opts: InboundMcp
     {
       title: "Start Preview",
       description:
-        "Launch an ephemeral full-stack preview for a task's feature branch (non-blocking; returns immediately while the sandbox boots).",
+        "Launch an ephemeral full-stack preview either for a task's feature branch (`taskId`) OR standalone for a project (`projectId`, defaulting to the project's `defaultBranch`—no task required). Non-blocking; returns immediately while the sandbox boots.",
       inputSchema: {
-        taskId: z.string().min(1).describe("Task UUID."),
+        taskId: z.string().min(1).optional().describe("Task UUID (omit to start a standalone project preview)."),
+        projectId: z
+          .string()
+          .min(1)
+          .optional()
+          .describe("Project UUID or slug for a standalone preview without a task."),
+        branchName: z
+          .string()
+          .trim()
+          .min(1)
+          .max(255)
+          .optional()
+          .describe("Optional Git branch for standalone project previews (defaults to project defaultBranch)."),
+        commitSha: z
+          .string()
+          .trim()
+          .regex(/^[0-9a-f]{40}$/i)
+          .optional()
+          .describe("Optional 40-char commit SHA for standalone project previews."),
         ttlMinutes: z
           .number()
           .int()
@@ -1403,18 +1437,50 @@ function createConfiguredMcpServer(auth: AuthenticatedMcpToken, opts: InboundMcp
           .max(MAX_PREVIEW_TTL_MINUTES)
           .optional()
           .describe("Preview lifetime in minutes (10..240)."),
+        promoteToMain: z
+          .boolean()
+          .optional()
+          .describe("Optional: pin standalone preview to the project's stable Main Preview URL immediately."),
       },
     },
-    async ({ taskId, ttlMinutes }) =>
+    async ({ taskId, projectId, branchName, commitSha, ttlMinutes, promoteToMain }) =>
       runMcpTool(async () => {
         assertMcpRole(auth, "write");
-        const existing = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireTask(auth.orgId, taskId, tx, deps.bus));
-        assertProjectAccess(auth, existing.projectId);
-        const preview = await workflow.preview.startPreview(auth.orgId, existing.id, { ttlMinutes });
+        if ((taskId && projectId) || (!taskId && !projectId)) {
+          throw new HttpError(400, "Provide exactly one of taskId or projectId.");
+        }
+        if (taskId) {
+          if (branchName !== undefined || commitSha !== undefined || promoteToMain !== undefined) {
+            throw new HttpError(
+              400,
+              "branchName, commitSha, and promoteToMain are only supported for standalone project previews (use projectId without taskId).",
+            );
+          }
+          const existing = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireTask(auth.orgId, taskId, tx, deps.bus));
+          assertProjectAccess(auth, existing.projectId);
+          const preview = await workflow.preview.startPreview(auth.orgId, existing.id, { ttlMinutes });
+          return {
+            preview,
+            taskUrl: taskUiUrl(controlPlaneUrl, existing.id),
+            note: "Preview is booting asynchronously. Call get_preview or tail_preview_logs to check readiness and obtain a signed openUrl.",
+          };
+        }
+
+        const project = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireProject(auth.orgId, projectId!, tx));
+        assertProjectAccess(auth, project.id);
+        const parsed = StartProjectPreviewSchema.parse({
+          branchName,
+          commitSha,
+          ttlMinutes,
+          promoteToMain,
+        });
+        const preview = await workflow.preview.startProjectPreview(auth.orgId, project.id, parsed);
+        const links = buildProjectLinks(controlPlaneUrl, project.slug);
         return {
           preview,
-          taskUrl: taskUiUrl(controlPlaneUrl, existing.id),
-          note: "Preview is booting asynchronously. Call get_preview or tail_preview_logs to check readiness and obtain a signed openUrl.",
+          projectUrl: links.projectUrl,
+          links,
+          note: `Standalone preview is booting asynchronously on branch "${preview.branchName}". Call get_preview({ previewId: "${preview.id}" }) or tail_preview_logs({ previewId: "${preview.id}" }) to check readiness and obtain a signed openUrl.`,
         };
       }),
   );
@@ -1424,29 +1490,63 @@ function createConfiguredMcpServer(auth: AuthenticatedMcpToken, opts: InboundMcp
     {
       title: "Get Preview",
       description:
-        "Get the latest preview status for a task along with a short-lived signed openUrl when the preview is active.",
+        "Get preview status along with a short-lived signed openUrl when the preview is active (pass previewId, taskId, or projectId).",
       inputSchema: {
-        taskId: z.string().min(1).describe("Task UUID."),
+        previewId: z.string().min(1).optional().describe("Preview UUID."),
+        taskId: z.string().min(1).optional().describe("Task UUID."),
+        projectId: z.string().min(1).optional().describe("Project UUID or slug (resolves latest standalone preview)."),
+        branchName: z.string().trim().min(1).max(255).optional().describe("Optional branch filter when querying by projectId."),
       },
     },
-    async ({ taskId }) =>
+    async ({ previewId, taskId, projectId, branchName }) =>
       runMcpTool(async () => {
         assertMcpRole(auth, "read");
-        const existing = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireTask(auth.orgId, taskId, tx, deps.bus));
-        assertProjectAccess(auth, existing.projectId);
-        const preview = await workflow.preview.getLatestForTask(auth.orgId, existing.id);
+        if (!previewId && !taskId && !projectId) {
+          throw new HttpError(400, "Provide previewId, taskId, or projectId.");
+        }
+
+        let preview = null;
+        let taskUrl: string | undefined;
+        let projectUrl: string | undefined;
+
+        if (previewId) {
+          preview = await workflow.preview.getById(auth.orgId, previewId);
+          if (!preview) {
+            throw new HttpError(404, "Preview not found");
+          }
+          assertProjectAccess(auth, preview.projectId);
+          if (preview.taskId) {
+            taskUrl = taskUiUrl(controlPlaneUrl, preview.taskId);
+          } else {
+            const proj = await deps.dbScope
+              .forOrg(auth.orgId)
+              .query((tx) => requireProject(auth.orgId, preview!.projectId, tx));
+            projectUrl = buildProjectLinks(controlPlaneUrl, proj.slug).projectUrl;
+          }
+        } else if (taskId) {
+          const existing = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireTask(auth.orgId, taskId, tx, deps.bus));
+          assertProjectAccess(auth, existing.projectId);
+          preview = await workflow.preview.getLatestForTask(auth.orgId, existing.id);
+          taskUrl = taskUiUrl(controlPlaneUrl, existing.id);
+        } else {
+          const proj = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireProject(auth.orgId, projectId!, tx));
+          assertProjectAccess(auth, proj.id);
+          preview = await workflow.preview.getLatestStandaloneForProject(auth.orgId, proj.id, branchName);
+          projectUrl = buildProjectLinks(controlPlaneUrl, proj.slug).projectUrl;
+        }
+
         let openUrl: string | null = null;
         let openUrlExpiresAt: string | null = null;
         let mainOpenUrl: string | null = null;
 
         if (preview && (preview.status === "STARTING" || preview.status === "RUNNING")) {
-          const taskSession = await workflow.preview.createOpenSession(auth.orgId, existing.id, "task").catch(() => null);
+          const taskSession = await workflow.preview.createOpenSessionById(auth.orgId, preview.id, "task").catch(() => null);
           if (taskSession) {
             openUrl = taskSession.url;
             openUrlExpiresAt = taskSession.expiresAt;
           }
           if (preview.isMain) {
-            const mainSession = await workflow.preview.createOpenSession(auth.orgId, existing.id, "main").catch(() => null);
+            const mainSession = await workflow.preview.createOpenSessionById(auth.orgId, preview.id, "main").catch(() => null);
             if (mainSession) {
               mainOpenUrl = mainSession.url;
             }
@@ -1458,7 +1558,8 @@ function createConfiguredMcpServer(auth: AuthenticatedMcpToken, opts: InboundMcp
           openUrl,
           openUrlExpiresAt,
           mainOpenUrl,
-          taskUrl: taskUiUrl(controlPlaneUrl, existing.id),
+          ...(taskUrl ? { taskUrl } : {}),
+          ...(projectUrl ? { projectUrl } : {}),
         };
       }),
   );
@@ -1467,20 +1568,45 @@ function createConfiguredMcpServer(auth: AuthenticatedMcpToken, opts: InboundMcp
     "stop_preview",
     {
       title: "Stop Preview",
-      description: "Stop an active preview for a task.",
+      description: "Stop an active preview (pass previewId, taskId, or projectId).",
       inputSchema: {
-        taskId: z.string().min(1).describe("Task UUID."),
+        previewId: z.string().min(1).optional().describe("Preview UUID."),
+        taskId: z.string().min(1).optional().describe("Task UUID."),
+        projectId: z.string().min(1).optional().describe("Project UUID or slug (stops standalone project preview)."),
+        branchName: z.string().trim().min(1).max(255).optional().describe("Optional branch filter when stopping by projectId."),
       },
     },
-    async ({ taskId }) =>
+    async ({ previewId, taskId, projectId, branchName }) =>
       runMcpTool(async () => {
         assertMcpRole(auth, "write");
-        const existing = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireTask(auth.orgId, taskId, tx, deps.bus));
-        assertProjectAccess(auth, existing.projectId);
-        const preview = await workflow.preview.stopPreview(auth.orgId, existing.id);
+        if (!previewId && !taskId && !projectId) {
+          throw new HttpError(400, "Provide previewId, taskId, or projectId.");
+        }
+        if (previewId) {
+          const existing = await workflow.preview.getById(auth.orgId, previewId);
+          if (!existing) throw new HttpError(404, "Preview not found");
+          assertProjectAccess(auth, existing.projectId);
+          const preview = await workflow.preview.stopPreviewById(auth.orgId, existing.id);
+          return {
+            preview,
+            ...(existing.taskId ? { taskUrl: taskUiUrl(controlPlaneUrl, existing.taskId) } : {}),
+          };
+        }
+        if (taskId) {
+          const existing = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireTask(auth.orgId, taskId, tx, deps.bus));
+          assertProjectAccess(auth, existing.projectId);
+          const preview = await workflow.preview.stopPreview(auth.orgId, existing.id);
+          return {
+            preview,
+            taskUrl: taskUiUrl(controlPlaneUrl, existing.id),
+          };
+        }
+        const project = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireProject(auth.orgId, projectId!, tx));
+        assertProjectAccess(auth, project.id);
+        const preview = await workflow.preview.stopStandalonePreviewForProject(auth.orgId, project.id, branchName);
         return {
           preview,
-          taskUrl: taskUiUrl(controlPlaneUrl, existing.id),
+          projectUrl: buildProjectLinks(controlPlaneUrl, project.slug).projectUrl,
         };
       }),
   );
@@ -1489,22 +1615,52 @@ function createConfiguredMcpServer(auth: AuthenticatedMcpToken, opts: InboundMcp
     "extend_preview",
     {
       title: "Extend Preview",
-      description: "Extend the TTL of an active preview.",
+      description: "Extend the TTL of an active preview (pass previewId, taskId, or projectId).",
       inputSchema: {
-        taskId: z.string().min(1).describe("Task UUID."),
+        previewId: z.string().min(1).optional().describe("Preview UUID."),
+        taskId: z.string().min(1).optional().describe("Task UUID."),
+        projectId: z.string().min(1).optional().describe("Project UUID or slug (extends active standalone project preview)."),
+        branchName: z.string().trim().min(1).max(255).optional().describe("Optional branch filter when extending by projectId."),
         minutes: z.number().int().min(5).max(120).optional().describe("Minutes to extend by (5..120, default 30)."),
       },
     },
-    async ({ taskId, minutes }) =>
+    async ({ previewId, taskId, projectId, branchName, minutes }) =>
       runMcpTool(async () => {
         assertMcpRole(auth, "write");
-        const existing = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireTask(auth.orgId, taskId, tx, deps.bus));
-        assertProjectAccess(auth, existing.projectId);
+        if (!previewId && !taskId && !projectId) {
+          throw new HttpError(400, "Provide previewId, taskId, or projectId.");
+        }
         const parsed = ExtendPreviewSchema.parse({ minutes });
-        const preview = await workflow.preview.extendPreview(auth.orgId, existing.id, parsed.minutes);
+        if (previewId) {
+          const existing = await workflow.preview.getById(auth.orgId, previewId);
+          if (!existing) throw new HttpError(404, "Preview not found");
+          assertProjectAccess(auth, existing.projectId);
+          const preview = await workflow.preview.extendPreviewById(auth.orgId, existing.id, parsed.minutes);
+          return {
+            preview,
+            ...(existing.taskId ? { taskUrl: taskUiUrl(controlPlaneUrl, existing.taskId) } : {}),
+          };
+        }
+        if (taskId) {
+          const existing = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireTask(auth.orgId, taskId, tx, deps.bus));
+          assertProjectAccess(auth, existing.projectId);
+          const preview = await workflow.preview.extendPreview(auth.orgId, existing.id, parsed.minutes);
+          return {
+            preview,
+            taskUrl: taskUiUrl(controlPlaneUrl, existing.id),
+          };
+        }
+        const project = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireProject(auth.orgId, projectId!, tx));
+        assertProjectAccess(auth, project.id);
+        const preview = await workflow.preview.extendStandalonePreviewForProject(
+          auth.orgId,
+          project.id,
+          parsed.minutes,
+          branchName,
+        );
         return {
           preview,
-          taskUrl: taskUiUrl(controlPlaneUrl, existing.id),
+          projectUrl: buildProjectLinks(controlPlaneUrl, project.slug).projectUrl,
         };
       }),
   );
@@ -1513,23 +1669,50 @@ function createConfiguredMcpServer(auth: AuthenticatedMcpToken, opts: InboundMcp
     "promote_preview",
     {
       title: "Promote Preview",
-      description: "Promote an active task preview to the project's stable Main Preview URL.",
+      description:
+        "Promote an active preview to the project's stable Main Preview URL (pass previewId, taskId, or projectId).",
       inputSchema: {
-        taskId: z.string().min(1).describe("Task UUID."),
+        previewId: z.string().min(1).optional().describe("Preview UUID."),
+        taskId: z.string().min(1).optional().describe("Task UUID."),
+        projectId: z.string().min(1).optional().describe("Project UUID or slug (promotes active standalone preview)."),
+        branchName: z.string().trim().min(1).max(255).optional().describe("Optional branch filter when promoting by projectId."),
       },
     },
-    async ({ taskId }) =>
+    async ({ previewId, taskId, projectId, branchName }) =>
       runMcpTool(async () => {
         assertMcpRole(auth, "write");
-        const existing = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireTask(auth.orgId, taskId, tx, deps.bus));
-        assertProjectAccess(auth, existing.projectId);
-        const preview = await workflow.preview.promotePreview(auth.orgId, existing.id);
-        const mainSession = await workflow.preview.createOpenSession(auth.orgId, existing.id, "main").catch(() => null);
+        if (!previewId && !taskId && !projectId) {
+          throw new HttpError(400, "Provide previewId, taskId, or projectId.");
+        }
+        let preview;
+        let taskUrl: string | undefined;
+        let projectUrl: string | undefined;
+        if (previewId) {
+          const existing = await workflow.preview.getById(auth.orgId, previewId);
+          if (!existing) throw new HttpError(404, "Preview not found");
+          assertProjectAccess(auth, existing.projectId);
+          preview = await workflow.preview.promotePreviewById(auth.orgId, existing.id);
+          if (existing.taskId) {
+            taskUrl = taskUiUrl(controlPlaneUrl, existing.taskId);
+          }
+        } else if (taskId) {
+          const existing = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireTask(auth.orgId, taskId, tx, deps.bus));
+          assertProjectAccess(auth, existing.projectId);
+          preview = await workflow.preview.promotePreview(auth.orgId, existing.id);
+          taskUrl = taskUiUrl(controlPlaneUrl, existing.id);
+        } else {
+          const project = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireProject(auth.orgId, projectId!, tx));
+          assertProjectAccess(auth, project.id);
+          preview = await workflow.preview.promoteStandalonePreviewForProject(auth.orgId, project.id, branchName);
+          projectUrl = buildProjectLinks(controlPlaneUrl, project.slug).projectUrl;
+        }
+        const mainSession = await workflow.preview.createOpenSessionById(auth.orgId, preview.id, "main").catch(() => null);
         return {
           preview,
           mainOpenUrl: mainSession?.url ?? null,
           mainOpenUrlExpiresAt: mainSession?.expiresAt ?? null,
-          taskUrl: taskUiUrl(controlPlaneUrl, existing.id),
+          ...(taskUrl ? { taskUrl } : {}),
+          ...(projectUrl ? { projectUrl } : {}),
         };
       }),
   );
@@ -1539,19 +1722,29 @@ function createConfiguredMcpServer(auth: AuthenticatedMcpToken, opts: InboundMcp
     {
       title: "Tail Preview Logs",
       description:
-        "Return a redacted snapshot of the latest service and sidecar log lines from a task's preview (combining in-memory buffer and CloudWatch backfill).",
+        "Return a redacted snapshot of the latest service and sidecar log lines from a preview (pass previewId, taskId, or projectId).",
       inputSchema: {
-        taskId: z.string().min(1).describe("Task UUID."),
+        previewId: z.string().min(1).optional().describe("Preview UUID."),
+        taskId: z.string().min(1).optional().describe("Task UUID."),
+        projectId: z.string().min(1).optional().describe("Project UUID or slug (tails latest standalone preview)."),
+        branchName: z.string().trim().min(1).max(255).optional().describe("Optional branch filter when tailing by projectId."),
         lines: z.number().int().min(1).max(500).optional().describe("Number of trailing lines to return (default 100, max 500)."),
         service: z.string().trim().min(1).optional().describe("Optional service or sidecar name filter."),
       },
     },
-    async ({ taskId, lines, service }) =>
+    async ({ previewId, taskId, projectId, branchName, lines, service }) =>
       runMcpTool(async () => {
         assertMcpRole(auth, "read");
-        const ctx = await workflow.preview.getPreviewLogsContext(auth.orgId, taskId);
+        if (!previewId && !taskId && !projectId) {
+          throw new HttpError(400, "Provide previewId, taskId, or projectId.");
+        }
+        const ctx = previewId
+          ? await workflow.preview.getPreviewLogsContextById(auth.orgId, previewId)
+          : taskId
+            ? await workflow.preview.getPreviewLogsContext(auth.orgId, taskId)
+            : await workflow.preview.getProjectPreviewLogsContext(auth.orgId, projectId!, branchName);
         if (!ctx.preview) {
-          throw new HttpError(404, "No preview found for this task");
+          throw new HttpError(404, "No preview found");
         }
         assertProjectAccess(auth, ctx.preview.projectId);
 
