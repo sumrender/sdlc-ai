@@ -35,6 +35,7 @@ import {
 import { DeleteProjectDialog } from "~/components/DeleteProjectDialog";
 import { STAGE_KIND_BADGE } from "~/components/KanbanColumn";
 import { ProjectForm } from "~/components/ProjectForm";
+import { ProjectNavTabs } from "~/components/ProjectNavTabs";
 import { Section } from "~/components/Section";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
@@ -124,6 +125,7 @@ function ProjectSettingsPage() {
           </Button>
         </div>
       </header>
+      <ProjectNavTabs slug={slug} active="settings" />
 
       {query.isPending && <p className="text-sm text-muted-foreground">Reading Project "{slug}"…</p>}
       {query.isError && (

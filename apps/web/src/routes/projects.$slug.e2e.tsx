@@ -1,7 +1,8 @@
-import { useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import type { RunStatus, VerifyCaptureMode } from "@sdlc-ai/shared";
 import { ExternalLink, FileVideo, Loader2, Play, Terminal } from "lucide-react";
+import { ProjectNavTabs } from "~/components/ProjectNavTabs";
 import { Section } from "~/components/Section";
 import { Badge, type BadgeProps } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
@@ -18,6 +19,7 @@ import { Label } from "~/components/ui/label";
 import { useProjectE2eRuns, useStartE2eRunMutation } from "~/lib/e2e-query";
 import { useProjectSettings } from "~/lib/settings-query";
 import { formatDateTime, formatDuration } from "~/lib/task-detail";
+import { LAST_PROJECT_STORAGE_KEY } from "./index";
 
 const RUN_BADGE_VARIANT: Record<RunStatus, NonNullable<BadgeProps["variant"]>> = {
   QUEUED: "secondary",
@@ -30,11 +32,15 @@ const RUN_BADGE_VARIANT: Record<RunStatus, NonNullable<BadgeProps["variant"]>> =
 };
 
 export const Route = createFileRoute("/projects/$slug/e2e")({
+  validateSearch: (search: Record<string, unknown>): { launch?: boolean } => ({
+    launch: search.launch === true || search.launch === "1" || search.launch === "true" ? true : undefined,
+  }),
   component: ProjectE2ePage,
 });
 
 function ProjectE2ePage() {
   const { slug } = Route.useParams();
+  const { launch } = Route.useSearch();
   const navigate = useNavigate();
   const settings = useProjectSettings(slug);
   const projectId = settings.data?.project.id ?? "";
@@ -58,6 +64,40 @@ function ProjectE2ePage() {
   const [postPrComment, setPostPrComment] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
+  useEffect(() => {
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem(LAST_PROJECT_STORAGE_KEY, slug);
+    }
+  }, [slug]);
+
+  const defaultBranch = settings.data?.project.defaultBranch;
+  const archivedAt = settings.data?.project.archivedAt ?? null;
+
+  const openRunDialog = useCallback(
+    (branch: string) => {
+      setRef(branch);
+      setSelectedComponents([]);
+      setGrep("");
+      setSpecPathsRaw("");
+      setVideoMode("retain-on-failure");
+      setTraceMode("retain-on-failure");
+      setHtmlReport(true);
+      setPrNumberRaw("");
+      setPostPrComment(false);
+      setFormError(null);
+      setDialogOpen(true);
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!launch || !defaultBranch) return;
+    if (verifiableComponents.length > 0 && archivedAt === null) {
+      openRunDialog(defaultBranch);
+    }
+    void navigate({ to: "/projects/$slug/e2e", params: { slug }, search: {}, replace: true });
+  }, [launch, defaultBranch, verifiableComponents.length, archivedAt, openRunDialog, navigate, slug]);
+
   if (settings.isPending) {
     return <p className="p-6 text-sm text-muted-foreground">Loading {slug}…</p>;
   }
@@ -72,20 +112,6 @@ function ProjectE2ePage() {
   }
 
   const { project } = settings.data;
-
-  const openRunDialog = () => {
-    setRef(project.defaultBranch);
-    setSelectedComponents([]);
-    setGrep("");
-    setSpecPathsRaw("");
-    setVideoMode("retain-on-failure");
-    setTraceMode("retain-on-failure");
-    setHtmlReport(true);
-    setPrNumberRaw("");
-    setPostPrComment(false);
-    setFormError(null);
-    setDialogOpen(true);
-  };
 
   const toggleComponent = (id: string) => {
     setSelectedComponents((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
@@ -126,25 +152,30 @@ function ProjectE2ePage() {
   };
 
   return (
-    <div className="mx-auto flex max-w-6xl flex-col gap-5 p-4 lg:p-6">
+    <div className="flex flex-col gap-3 p-4 lg:p-6">
       <header className="flex flex-wrap items-end justify-between gap-3">
         <div>
           <nav aria-label="Breadcrumb" className="flex items-center gap-1.5 text-[13px] text-muted-foreground">
-            <Link to="/projects/$slug" params={{ slug }} className="hover:text-foreground">
+            <Link to="/projects/$slug" params={{ slug }} className="hover:text-foreground hover:underline">
               {project.name}
             </Link>
             <span aria-hidden>/</span>
             <span className="font-medium text-foreground">E2E Runs</span>
           </nav>
-          <h1 className="mt-1.5 text-2xl font-medium tracking-[-0.025em]">Standalone Ephemeral E2E Environments</h1>
+          <h1 className="mt-1.5 text-2xl font-medium tracking-[-0.025em]">E2E Runs</h1>
           <p className="mt-1 text-[13px] text-muted-foreground">
             Spin up {project.owner}/{project.repo} with configured sidecars and run manifest E2E suites without creating a coding task.
           </p>
         </div>
-        <Button onClick={openRunDialog} disabled={verifiableComponents.length === 0 || project.archivedAt !== null}>
-          <Play className="h-4 w-4" /> Run Ephemeral E2E
+        <Button
+          size="sm"
+          onClick={() => openRunDialog(project.defaultBranch)}
+          disabled={verifiableComponents.length === 0 || project.archivedAt !== null}
+        >
+          <Play className="h-3.5 w-3.5" aria-hidden /> Run Ephemeral E2E
         </Button>
       </header>
+      <ProjectNavTabs slug={slug} active="e2e" />
 
       {verifiableComponents.length === 0 && (
         <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">

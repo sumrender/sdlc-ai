@@ -53,8 +53,12 @@ function E2eRunDetailPage() {
           <nav aria-label="Breadcrumb" className="flex items-center gap-1.5 text-[13px] text-muted-foreground">
             {run.projectSlug ? (
               <>
-                <Link to="/projects/$slug/e2e" params={{ slug: run.projectSlug }} className="hover:text-foreground">
-                  {run.projectSlug} / E2E Runs
+                <Link to="/projects/$slug" params={{ slug: run.projectSlug }} className="hover:text-foreground hover:underline">
+                  {run.projectSlug}
+                </Link>
+                <span aria-hidden>/</span>
+                <Link to="/projects/$slug/e2e" params={{ slug: run.projectSlug }} className="hover:text-foreground hover:underline">
+                  E2E Runs
                 </Link>
                 <span aria-hidden>/</span>
               </>

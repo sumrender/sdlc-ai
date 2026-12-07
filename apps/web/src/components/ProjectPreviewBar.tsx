@@ -3,7 +3,6 @@ import { Link } from "@tanstack/react-router";
 import {
   ArrowDown,
   Check,
-  ChevronRight,
   Clock,
   Copy,
   ExternalLink,
@@ -14,6 +13,7 @@ import {
   Play,
   RotateCcw,
   Square,
+  Terminal,
 } from "lucide-react";
 import {
   PreviewLogLineSchema,
@@ -83,6 +83,20 @@ function formatLogTime(iso: string): string {
   return Number.isNaN(date.getTime()) ? iso : date.toLocaleTimeString(undefined, { hour12: false });
 }
 
+function CopyOriginButton({ copied, onClick }: { copied: boolean; onClick: () => void }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-label="Copy Main Preview origin"
+      title={copied ? "Copied origin" : "Copy Main Preview origin"}
+      className="inline-flex h-6 w-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
+    >
+      {copied ? <Check className="h-3.5 w-3.5 text-emerald-600" aria-hidden /> : <Copy className="h-3.5 w-3.5" aria-hidden />}
+    </button>
+  );
+}
+
 export interface ProjectPreviewBarProps {
   project: ProjectDetail;
   mainPreview: ProjectMainPreview | null;
@@ -104,6 +118,7 @@ export function ProjectPreviewBar({ project, mainPreview }: ProjectPreviewBarPro
 
   const [branchInput, setBranchInput] = useState(project.defaultBranch);
   const [copiedOrigin, setCopiedOrigin] = useState(false);
+  const [showStandaloneLauncher, setShowStandaloneLauncher] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [logsOpen, setLogsOpen] = useState(false);
   const [logLines, setLogLines] = useState<PreviewLogLine[]>([]);
@@ -114,6 +129,7 @@ export function ProjectPreviewBar({ project, mainPreview }: ProjectPreviewBarPro
 
   useEffect(() => {
     setBranchInput(project.defaultBranch);
+    setShowStandaloneLauncher(false);
   }, [project.id, project.defaultBranch]);
 
   const preview = previewQuery.data ?? null;
@@ -219,6 +235,10 @@ export function ProjectPreviewBar({ project, mainPreview }: ProjectPreviewBarPro
 
   const mainUrl = mainPreview?.mainUrl ?? null;
   const pinnedPreview = mainPreview?.preview ?? null;
+  const isStandaloneMain = Boolean(
+    preview && (preview.isMain || (pinnedPreview && pinnedPreview.id === preview.id)),
+  );
+  const hasTaskMainPreview = Boolean(pinnedPreview && !isStandaloneMain);
 
   const busy =
     startMutation.isPending ||
@@ -274,85 +294,103 @@ export function ProjectPreviewBar({ project, mainPreview }: ProjectPreviewBarPro
   };
 
   const archived = project.archivedAt !== null;
+  const showStandaloneRow = !hasTaskMainPreview || Boolean(preview) || showStandaloneLauncher;
+  const ttlMinutes = previewConfig?.ttlMinutes ?? 30;
+
+  const logsToggleButton = preview ? (
+    <Button
+      type="button"
+      size="sm"
+      variant={logsOpen ? "secondary" : "outline"}
+      onClick={() => setLogsOpen((v) => !v)}
+      aria-expanded={logsOpen}
+    >
+      <Terminal className="h-3.5 w-3.5" aria-hidden />
+      Logs
+    </Button>
+  ) : null;
 
   return (
-    <div className="flex flex-col gap-2">
-      {mainUrl && (
+    <div
+      data-testid="project-preview-bar"
+      className="overflow-hidden rounded-xl border border-border bg-card text-sm"
+    >
+      {hasTaskMainPreview && mainUrl && pinnedPreview && (
         <div
           data-testid="project-main-preview-bar"
-          className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-card px-4 py-2.5 text-sm"
+          className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5"
         >
-          <div className="flex flex-wrap items-center gap-2.5">
-            <Badge variant={pinnedPreview ? "info" : "secondary"} className="gap-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <Badge variant="info" className="gap-1">
               <Pin className="h-3 w-3" aria-hidden />
               Main Preview
             </Badge>
             <span className="font-mono text-xs text-foreground" title={mainUrl}>
               {formatHost(mainUrl)}
             </span>
-            {pinnedPreview ? (
-              <span className="text-xs text-muted-foreground">
-                pinned to{" "}
-                {pinnedPreview.taskId ? (
-                  <Link
-                    to="/tasks/$id"
-                    params={{ id: pinnedPreview.taskId }}
-                    className="font-medium text-foreground underline-offset-2 hover:underline"
-                  >
-                    {mainPreview?.taskTitle ?? pinnedPreview.branchName}
-                  </Link>
-                ) : (
-                  <span className="font-medium text-foreground">
-                    branch {pinnedPreview.branchName} (standalone)
-                  </span>
-                )}
-                {pinnedPreview.status === "STARTING" ? " (starting…)" : ""}
-              </span>
-            ) : (
-              <span className="text-xs text-muted-foreground">
-                Not pinned — start a project preview or promote any active task preview to serve it here
-              </span>
-            )}
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            {pinnedPreview ? (
-              <>
-                {pinnedPreview.status === "RUNNING" && (
-                  <Button size="sm" onClick={() => void handleOpen("main")} disabled={busy}>
-                    {openMainMutation.isPending ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
-                    ) : (
-                      <ExternalLink className="h-3.5 w-3.5" aria-hidden />
-                    )}
-                    Open Main Preview
-                  </Button>
-                )}
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() => demoteMainMutation.mutate()}
-                  disabled={busy}
+            <CopyOriginButton copied={copiedOrigin} onClick={() => void handleCopyOrigin()} />
+            <span className="text-xs text-muted-foreground">
+              pinned to{" "}
+              {pinnedPreview.taskId ? (
+                <Link
+                  to="/tasks/$id"
+                  params={{ id: pinnedPreview.taskId }}
+                  className="font-medium text-foreground underline-offset-2 hover:underline"
                 >
-                  <PinOff className="h-3.5 w-3.5" aria-hidden />
-                  Unpin
-                </Button>
-              </>
-            ) : (
-              <Button size="sm" variant="outline" onClick={() => void handleCopyOrigin()}>
-                {copiedOrigin ? <Check className="h-3.5 w-3.5" aria-hidden /> : <Copy className="h-3.5 w-3.5" aria-hidden />}
-                {copiedOrigin ? "Copied Origin" : "Copy Origin"}
+                  {mainPreview?.taskTitle ?? pinnedPreview.branchName}
+                </Link>
+              ) : (
+                <span className="font-medium text-foreground">branch {pinnedPreview.branchName}</span>
+              )}
+              {pinnedPreview.status === "STARTING" ? " (starting…)" : ""}
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {pinnedPreview.status === "RUNNING" && (
+              <Button size="sm" onClick={() => void handleOpen("main")} disabled={busy}>
+                {openMainMutation.isPending ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
+                ) : (
+                  <ExternalLink className="h-3.5 w-3.5" aria-hidden />
+                )}
+                Open Main
+              </Button>
+            )}
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => demoteMainMutation.mutate()}
+              disabled={busy}
+            >
+              <PinOff className="h-3.5 w-3.5" aria-hidden />
+              Unpin
+            </Button>
+            {!preview && (
+              <Button
+                type="button"
+                size="sm"
+                variant={showStandaloneLauncher ? "secondary" : "outline"}
+                onClick={() => setShowStandaloneLauncher((v) => !v)}
+                aria-expanded={showStandaloneLauncher}
+              >
+                <Play className="h-3.5 w-3.5" aria-hidden />
+                Branch preview
               </Button>
             )}
           </div>
         </div>
       )}
 
-      <div
-        data-testid="project-standalone-preview-bar"
-        className="flex flex-col gap-2.5 rounded-lg border border-border bg-card px-4 py-2.5 text-sm"
-      >
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-2.5">
+      {showStandaloneRow && (
+        <div
+          data-testid="project-standalone-preview-bar"
+          className={cn(
+            "flex flex-wrap items-center justify-between gap-3 px-4 py-2.5",
+            hasTaskMainPreview && mainUrl && "border-t border-border bg-secondary/20",
+          )}
+        >
+          <div className="flex flex-wrap items-center gap-2">
             {preview ? (
               <>
                 <Badge variant={VARIANT[preview.status]} className="gap-1">
@@ -361,12 +399,37 @@ export function ProjectPreviewBar({ project, mainPreview }: ProjectPreviewBarPro
                   )}
                   {LABEL[preview.status]}
                 </Badge>
-                <span className="font-mono text-xs text-foreground" title={preview.url}>
-                  {formatHost(preview.url)}
-                </span>
+                {isStandaloneMain && (
+                  <Badge variant="info" className="gap-1">
+                    <Pin className="h-3 w-3" aria-hidden />
+                    Main
+                  </Badge>
+                )}
+                {isStandaloneMain && mainUrl ? (
+                  <>
+                    <span className="font-mono text-xs text-foreground" title={mainUrl}>
+                      {formatHost(mainUrl)}
+                    </span>
+                    <CopyOriginButton copied={copiedOrigin} onClick={() => void handleCopyOrigin()} />
+                  </>
+                ) : preview.status === "RUNNING" || preview.status === "STARTING" ? (
+                  <>
+                    <span className="font-mono text-xs text-foreground" title={preview.url}>
+                      {formatHost(preview.url)}
+                    </span>
+                    {mainUrl && <CopyOriginButton copied={copiedOrigin} onClick={() => void handleCopyOrigin()} />}
+                  </>
+                ) : mainUrl ? (
+                  <>
+                    <span className="font-mono text-xs text-foreground" title={mainUrl}>
+                      {formatHost(mainUrl)}
+                    </span>
+                    <CopyOriginButton copied={copiedOrigin} onClick={() => void handleCopyOrigin()} />
+                  </>
+                ) : null}
                 <span className="text-xs text-muted-foreground">
-                  standalone · branch <code className="font-mono">{preview.branchName}</code> · port{" "}
-                  {preview.targetPort}
+                  branch <code className="font-mono text-foreground">{preview.branchName}</code>
+                  {(preview.status === "RUNNING" || preview.status === "STARTING") && ` · port ${preview.targetPort}`}
                 </span>
                 {preview.status === "RUNNING" && (
                   <span className="inline-flex items-center gap-1 rounded-full border border-border bg-secondary/60 px-2 py-0.5 text-xs text-muted-foreground">
@@ -378,8 +441,16 @@ export function ProjectPreviewBar({ project, mainPreview }: ProjectPreviewBarPro
             ) : (
               <>
                 <Badge variant="secondary">Preview</Badge>
+                {!hasTaskMainPreview && mainUrl && (
+                  <>
+                    <span className="font-mono text-xs text-foreground" title={mainUrl}>
+                      {formatHost(mainUrl)}
+                    </span>
+                    <CopyOriginButton copied={copiedOrigin} onClick={() => void handleCopyOrigin()} />
+                  </>
+                )}
                 <span className="text-xs text-muted-foreground">
-                  Launch a live full-stack preview without starting a task ({previewConfig?.ttlMinutes ?? 30}m TTL)
+                  {hasTaskMainPreview ? `Start a separate branch preview · ${ttlMinutes}m TTL` : `Idle · ${ttlMinutes}m TTL`}
                 </span>
               </>
             )}
@@ -388,29 +459,45 @@ export function ProjectPreviewBar({ project, mainPreview }: ProjectPreviewBarPro
           <div className="flex flex-wrap items-center gap-2">
             {preview?.status === "RUNNING" && (
               <>
-                <Button size="sm" onClick={() => void handleOpen("task")} disabled={busy}>
-                  {openMutation.isPending ? (
+                <Button
+                  size="sm"
+                  onClick={() => void handleOpen(isStandaloneMain ? "main" : "task")}
+                  disabled={busy}
+                >
+                  {openMutation.isPending || openMainMutation.isPending ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
                   ) : (
                     <ExternalLink className="h-3.5 w-3.5" aria-hidden />
                   )}
                   Open Preview
                 </Button>
-                {mainUrl && !preview.isMain && (
+                {isStandaloneMain ? (
                   <Button
                     variant="outline"
                     size="sm"
-                    onClick={() => promoteMutation.mutate()}
+                    onClick={() => demoteMainMutation.mutate()}
                     disabled={busy}
-                    title={`Pin to ${formatHost(mainUrl)}`}
                   >
-                    {promoteMutation.isPending ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
-                    ) : (
-                      <Pin className="h-3.5 w-3.5" aria-hidden />
-                    )}
-                    Promote to Main
+                    <PinOff className="h-3.5 w-3.5" aria-hidden />
+                    Unpin
                   </Button>
+                ) : (
+                  mainUrl && (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => promoteMutation.mutate()}
+                      disabled={busy}
+                      title={`Pin to ${formatHost(mainUrl)}`}
+                    >
+                      {promoteMutation.isPending ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
+                      ) : (
+                        <Pin className="h-3.5 w-3.5" aria-hidden />
+                      )}
+                      Pin to Main
+                    </Button>
+                  )
                 )}
                 <Button
                   variant="outline"
@@ -421,6 +508,7 @@ export function ProjectPreviewBar({ project, mainPreview }: ProjectPreviewBarPro
                 >
                   +30m
                 </Button>
+                {logsToggleButton}
                 <Button
                   variant="outline"
                   size="sm"
@@ -434,18 +522,31 @@ export function ProjectPreviewBar({ project, mainPreview }: ProjectPreviewBarPro
 
             {preview?.status === "STARTING" && (
               <>
-                {mainUrl && !preview.isMain && (
+                {isStandaloneMain ? (
                   <Button
                     variant="outline"
                     size="sm"
-                    onClick={() => promoteMutation.mutate()}
+                    onClick={() => demoteMainMutation.mutate()}
                     disabled={busy}
-                    title={`Pin to ${formatHost(mainUrl)}`}
                   >
-                    <Pin className="h-3.5 w-3.5" aria-hidden />
-                    Promote to Main
+                    <PinOff className="h-3.5 w-3.5" aria-hidden />
+                    Unpin
                   </Button>
+                ) : (
+                  mainUrl && (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => promoteMutation.mutate()}
+                      disabled={busy}
+                      title={`Pin to ${formatHost(mainUrl)}`}
+                    >
+                      <Pin className="h-3.5 w-3.5" aria-hidden />
+                      Pin to Main
+                    </Button>
+                  )
                 )}
+                {logsToggleButton}
                 <Button
                   variant="outline"
                   size="sm"
@@ -467,15 +568,10 @@ export function ProjectPreviewBar({ project, mainPreview }: ProjectPreviewBarPro
                     onChange={(e) => setBranchInput(e.target.value)}
                     placeholder={project.defaultBranch}
                     disabled={busy || archived}
-                    className="h-8 w-40 pl-7 font-mono text-xs"
+                    className="h-8 w-36 pl-7 font-mono text-xs"
                   />
                 </div>
-                <Button
-                  size="sm"
-                  variant={preview?.status === "FAILED" ? "outline" : "default"}
-                  onClick={handleStart}
-                  disabled={busy || archived}
-                >
+                <Button size="sm" variant="outline" onClick={handleStart} disabled={busy || archived}>
                   {startMutation.isPending ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
                   ) : preview?.status === "FAILED" || preview?.status === "STOPPED" ? (
@@ -489,144 +585,124 @@ export function ProjectPreviewBar({ project, mainPreview }: ProjectPreviewBarPro
                       ? "Restart Preview"
                       : "Start Preview"}
                 </Button>
+                {logsToggleButton}
               </>
             )}
           </div>
         </div>
+      )}
 
-        {preview?.status === "FAILED" && preview.error && (
-          <p role="alert" className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
-            {preview.error}
-          </p>
-        )}
-        {preview?.status === "STOPPED" && preview.error && (
-          <p className="text-xs text-muted-foreground">{preview.error}</p>
-        )}
+      {preview?.status === "FAILED" && preview.error && (
+        <p role="alert" className="border-t border-red-200 bg-red-50 px-4 py-2 text-xs text-red-700">
+          {preview.error}
+        </p>
+      )}
+      {preview?.status === "STOPPED" && preview.error && (
+        <p className="border-t border-border bg-secondary/30 px-4 py-2 text-xs text-muted-foreground">
+          {preview.error}
+        </p>
+      )}
+      {activeError && (
+        <p role="alert" className="border-t border-red-200 bg-red-50 px-4 py-2 text-xs text-red-700">
+          {activeError.message}
+        </p>
+      )}
 
-        {preview && (
-          <div className="rounded-lg border border-border bg-card">
-            <button
-              type="button"
-              onClick={() => setLogsOpen((v) => !v)}
-              aria-expanded={logsOpen}
-              className="flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-xs font-medium text-foreground hover:bg-secondary/60"
-            >
-              <span className="flex items-center gap-2">
-                <ChevronRight
+      {preview && logsOpen && (
+        <div className="relative border-t border-border bg-[#121214] text-zinc-100">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 px-3.5 py-2">
+            {logLines.length > 0 ? (
+              <div role="group" aria-label="Filter preview logs by service" className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setServiceFilter("all")}
+                  aria-pressed={activeServiceFilter === "all"}
                   className={cn(
-                    "h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform",
-                    logsOpen && "rotate-90",
+                    "rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors",
+                    activeServiceFilter === "all"
+                      ? "bg-zinc-100 text-zinc-950"
+                      : "bg-zinc-900 text-zinc-400 hover:text-zinc-100",
                   )}
-                  aria-hidden
-                />
-                <span>See logs of preview</span>
-              </span>
-              {logsOpen && (
-                <span className="text-[11px] font-normal text-muted-foreground">
-                  {streamState === "connecting"
-                    ? "Connecting…"
-                    : streamState === "live"
-                      ? "Live"
-                      : streamState === "ended"
-                        ? "Ended"
-                        : streamState === "error"
-                          ? "Reconnecting…"
-                          : null}
-                </span>
-              )}
-            </button>
-
-            {logsOpen && (
-              <div className="relative">
-                {logLines.length > 0 && (
-                  <div
-                    role="group"
-                    aria-label="Filter preview logs by service"
-                    className="flex flex-wrap items-center gap-1.5 border-t border-border bg-secondary/20 px-3 py-1.5"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => setServiceFilter("all")}
-                      aria-pressed={activeServiceFilter === "all"}
-                      className={cn(
-                        "rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors",
-                        activeServiceFilter === "all"
-                          ? "bg-foreground text-background"
-                          : "bg-secondary text-muted-foreground hover:text-foreground",
-                      )}
-                    >
-                      All ({logLines.length})
-                    </button>
-                    {distinctServices.map((svc) => (
-                      <button
-                        key={svc}
-                        type="button"
-                        onClick={() => setServiceFilter(svc)}
-                        aria-pressed={activeServiceFilter === svc}
-                        className={cn(
-                          "rounded-md px-2 py-0.5 font-mono text-[11px] font-medium transition-colors",
-                          activeServiceFilter === svc
-                            ? "bg-blue-700 text-white"
-                            : "bg-secondary text-muted-foreground hover:text-foreground",
-                        )}
-                      >
-                        {svc} ({serviceCounts.get(svc) ?? 0})
-                      </button>
-                    ))}
-                  </div>
-                )}
-                <div
-                  ref={paneRef}
-                  onScroll={handleScroll}
-                  role="log"
-                  aria-live="polite"
-                  aria-label="Project preview service logs"
-                  className="h-64 overflow-auto border-t border-border bg-secondary/40 px-3 py-2.5 font-mono text-[12px] leading-5"
                 >
-                  {visibleLines.length === 0 ? (
-                    <p className="text-muted-foreground">
-                      {streamState === "ended"
-                        ? "No service log lines recorded for this preview."
-                        : "Waiting for service logs…"}
-                    </p>
-                  ) : (
-                    visibleLines.map((entry, idx) => (
-                      <div
-                        key={`${entry.at}-${entry.service}-${idx}`}
-                        className={cn(
-                          "flex gap-2 whitespace-pre-wrap break-words",
-                          entry.stream === "stderr" ? "text-red-700" : "text-foreground",
-                        )}
-                      >
-                        <span className="shrink-0 select-none text-muted-foreground">{formatLogTime(entry.at)}</span>
-                        <span className="shrink-0 font-medium text-blue-700">[{entry.service}]</span>
-                        <span className="min-w-0 flex-1">{entry.line}</span>
-                      </div>
-                    ))
-                  )}
-                </div>
-                {!pinnedToBottom && visibleLines.length > 0 && (
-                  <Button
+                  All ({logLines.length})
+                </button>
+                {distinctServices.map((svc) => (
+                  <button
+                    key={svc}
                     type="button"
-                    size="sm"
-                    variant="secondary"
-                    onClick={jumpToLatest}
-                    className="absolute bottom-3 right-4 h-7 gap-1 px-2 text-xs shadow-sm"
+                    onClick={() => setServiceFilter(svc)}
+                    aria-pressed={activeServiceFilter === svc}
+                    className={cn(
+                      "rounded-md px-2 py-0.5 font-mono text-[11px] font-medium transition-colors",
+                      activeServiceFilter === svc
+                        ? "bg-brand text-brand-foreground"
+                        : "bg-zinc-900 text-zinc-400 hover:text-zinc-100",
+                    )}
                   >
-                    <ArrowDown className="h-3 w-3" aria-hidden /> Jump to latest
-                  </Button>
-                )}
+                    {svc} ({serviceCounts.get(svc) ?? 0})
+                  </button>
+                ))}
               </div>
+            ) : (
+              <span className="font-mono text-[11px] text-zinc-400">Preview service logs</span>
+            )}
+            <span className="font-mono text-[11px] text-zinc-400">
+              {streamState === "connecting"
+                ? "Connecting…"
+                : streamState === "live"
+                  ? "Live"
+                  : streamState === "ended"
+                    ? "Ended"
+                    : streamState === "error"
+                      ? "Reconnecting…"
+                      : null}
+            </span>
+          </div>
+
+          <div
+            ref={paneRef}
+            onScroll={handleScroll}
+            role="log"
+            aria-live="polite"
+            aria-label="Project preview service logs"
+            className="h-64 overflow-auto px-3.5 py-2.5 font-mono text-[12px] leading-5"
+          >
+            {visibleLines.length === 0 ? (
+              <p className="text-zinc-400">
+                {streamState === "ended"
+                  ? "No service log lines recorded for this preview."
+                  : "Waiting for service logs…"}
+              </p>
+            ) : (
+              visibleLines.map((entry, idx) => (
+                <div
+                  key={`${entry.at}-${entry.service}-${idx}`}
+                  className={cn(
+                    "flex gap-2 whitespace-pre-wrap break-words",
+                    entry.stream === "stderr" ? "text-red-400" : "text-zinc-100",
+                  )}
+                >
+                  <span className="shrink-0 select-none text-zinc-500">{formatLogTime(entry.at)}</span>
+                  <span className="shrink-0 font-medium text-orange-400">[{entry.service}]</span>
+                  <span className="min-w-0 flex-1">{entry.line}</span>
+                </div>
+              ))
             )}
           </div>
-        )}
 
-        {activeError && (
-          <p role="alert" className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
-            {activeError.message}
-          </p>
-        )}
-      </div>
+          {!pinnedToBottom && visibleLines.length > 0 && (
+            <Button
+              type="button"
+              size="sm"
+              variant="secondary"
+              onClick={jumpToLatest}
+              className="absolute bottom-3 right-4 h-7 gap-1 border border-zinc-700 bg-zinc-900 px-2 text-xs text-zinc-100 shadow-sm hover:bg-zinc-800"
+            >
+              <ArrowDown className="h-3 w-3" aria-hidden /> Jump to latest
+            </Button>
+          )}
+        </div>
+      )}
     </div>
   );
 }

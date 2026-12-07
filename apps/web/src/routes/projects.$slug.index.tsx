@@ -1,7 +1,10 @@
 import { useEffect } from "react";
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
+import { Play } from "lucide-react";
 import { KanbanBoard } from "~/components/KanbanBoard";
+import { ProjectNavTabs } from "~/components/ProjectNavTabs";
 import { ProjectPreviewBar } from "~/components/ProjectPreviewBar";
+import { Button } from "~/components/ui/button";
 import { useProjectSettings } from "~/lib/settings-query";
 import { LAST_PROJECT_STORAGE_KEY } from "./index";
 
@@ -48,26 +51,21 @@ function ProjectBoardPage() {
             <span aria-hidden>/</span>
             <span className="font-medium text-foreground">Board</span>
           </nav>
-          <div className="mt-1.5 flex flex-wrap items-center gap-2">
-            <h1 className="text-2xl font-medium tracking-[-0.025em]">{project.name}</h1>
-            <Link
-              to="/projects/$slug/e2e"
-              params={{ slug }}
-              className="rounded-md border border-border px-2 py-0.5 text-xs text-muted-foreground hover:bg-secondary hover:text-foreground"
-            >
-              E2E Runs
-            </Link>
-            <Link
-              to="/projects/$slug/settings"
-              params={{ slug }}
-              className="rounded-md border border-border px-2 py-0.5 text-xs text-muted-foreground hover:bg-secondary hover:text-foreground"
-            >
-              Settings
-            </Link>
-          </div>
+          <h1 className="mt-1.5 text-2xl font-medium tracking-[-0.025em]">{project.name}</h1>
           <p className="mt-1 text-[13px] text-muted-foreground">{subtitle}</p>
         </div>
+        {project.archivedAt === null && (
+          <div className="flex flex-wrap items-center gap-2">
+            <Button asChild variant="outline" size="sm">
+              <Link to="/projects/$slug/e2e" params={{ slug }} search={{ launch: true }}>
+                <Play className="h-3.5 w-3.5" aria-hidden />
+                Run E2E
+              </Link>
+            </Button>
+          </div>
+        )}
       </header>
+      <ProjectNavTabs slug={slug} active="board" />
       {project.archivedAt !== null && (
         <div role="status" className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-4 py-2.5 text-sm text-amber-900">
           <span>This project is archived. New tasks cannot be created or started until you restore it.</span>

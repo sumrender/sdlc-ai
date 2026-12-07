@@ -16,6 +16,7 @@ function getHeaderSectionLabel(pathname: string): string {
 
 function isProjectOrTaskPath(pathname: string): boolean {
   if (pathname.startsWith("/tasks/")) return true;
+  if (pathname.startsWith("/e2e-runs/")) return true;
   if (pathname === "/projects/new" || pathname === "/projects/new/") return false;
   return pathname.startsWith("/projects/");
 }

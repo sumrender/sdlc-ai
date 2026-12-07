@@ -37,7 +37,21 @@ test.describe("Smoke navigation and dynamic project boards", () => {
     await expect(page.getByRole("heading", { level: 1, name: "SDLC-AI Platform" })).toBeVisible();
     await expect(page.getByText(/example\/sdlc-ai \(main\).*5 pipeline stages/)).toBeVisible();
 
+    await expect(sidebar.getByRole("link", { name: "Board", exact: true })).toBeVisible();
+    await expect(sidebar.getByRole("link", { name: "E2E Runs", exact: true })).toBeVisible();
+    await expect(sidebar.getByRole("link", { name: "Settings", exact: true })).toBeVisible();
+
     const main = page.locator("main");
+    const projectTabs = main.getByTestId("project-nav-tabs");
+    await expect(projectTabs.getByRole("link", { name: "Board", exact: true })).toBeVisible();
+    await expect(projectTabs.getByRole("link", { name: "E2E Runs", exact: true })).toBeVisible();
+    await expect(projectTabs.getByRole("link", { name: "Settings", exact: true })).toBeVisible();
+
+    await projectTabs.getByRole("link", { name: "E2E Runs", exact: true }).click();
+    await expect(page).toHaveURL(/\/projects\/sdlc-ai\/e2e\/?$/);
+    await expect(page.getByRole("heading", { level: 1, name: "E2E Runs" })).toBeVisible();
+    await projectTabs.getByRole("link", { name: "Board", exact: true }).click();
+    await expect(page).toHaveURL(/\/projects\/sdlc-ai\/?$/);
     await assertBoardColumns(main, [
       { id: "TODO", name: "To Do", kind: "TODO" },
       { id: "planning", name: "Planning", kind: "PLANNING" },
