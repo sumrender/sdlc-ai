@@ -11,6 +11,7 @@ import {
   type RunSpec,
   type SandboxBootstrapSpec,
   type SandboxCommand,
+  type WorkerChatBatch,
   type WorkerCompletePayload,
   type WorkerLogBatch,
 } from "@sdlc-ai/shared";
@@ -118,6 +119,7 @@ function buildReceivePackBody(commands: string[]): Uint8Array<ArrayBuffer> {
 
 interface HarnessState {
   logs: Array<{ runId: string; batch: WorkerLogBatch }>;
+  chats: Array<{ runId: string; batch: WorkerChatBatch }>;
   artifactsRecorded: Array<RecordArtifactInput & { orgId: string }>;
   completions: Array<{ runId: string; payload: WorkerCompletePayload }>;
   upstreamCalls: Array<{ url: string; method: string; headers: Headers; body: Buffer }>;
@@ -127,6 +129,7 @@ function createTestRouter(overrides: Partial<InternalRouterDeps> = {}) {
   const store = makeTempStore();
   const state: HarnessState = {
     logs: [],
+    chats: [],
     artifactsRecorded: [],
     completions: [],
     upstreamCalls: [],
@@ -159,6 +162,9 @@ function createTestRouter(overrides: Partial<InternalRouterDeps> = {}) {
     },
     async onLogs(runId, batch) {
       state.logs.push({ runId, batch });
+    },
+    async onChat(runId, batch) {
+      state.chats.push({ runId, batch });
     },
     async recordArtifact(input) {
       state.artifactsRecorded.push(input);
@@ -1615,5 +1621,77 @@ describe("multi-tenant LLM provider & SSRF hardening", () => {
       ).status,
       200,
     );
+  });
+
+  it("validates WorkerChatBatchSchema and redacts secrets on POST /internal/runs/:runId/chat", async () => {
+    const { router, state } = createTestRouter();
+    const logsToken = signRunToken(
+      {
+        runId: "run-1",
+        orgId: ORG_ID,
+        taskId: "task-1",
+        projectId: "proj-1",
+        stageId: "dev",
+        allowedBranch: "task/1-widget",
+        scopes: ["logs"],
+      },
+      SECRET,
+      300,
+    );
+    const completeOnlyToken = signRunToken(
+      {
+        runId: "run-1",
+        orgId: ORG_ID,
+        taskId: "task-1",
+        projectId: "proj-1",
+        stageId: "dev",
+        allowedBranch: "task/1-widget",
+        scopes: ["complete"],
+      },
+      SECRET,
+      300,
+    );
+
+    const wrongScopeRes = await router.request("/internal/runs/run-1/chat", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${completeOnlyToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ events: [] }),
+    });
+    assert.equal(wrongScopeRes.status, 403);
+
+    const res = await router.request("/internal/runs/run-1/chat", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${logsToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        runId: "run-1",
+        events: [
+          {
+            seq: 1,
+            itemKey: "tool-secret",
+            kind: "tool",
+            role: "assistant",
+            text: "Running with super-secret-db-password",
+            toolName: "bash",
+            toolStatus: "completed",
+            toolInput: { env: { DB_PASS: "super-secret-db-password" } },
+            toolOutput: "connected using super-secret-db-password",
+            durationMs: 42,
+            at: "2026-01-01T00:00:00.000Z",
+          },
+        ],
+      }),
+    });
+    assert.equal(res.status, 200);
+    assert.equal(state.chats.length, 1);
+    const stored = state.chats[0]!.batch.events[0]!;
+    assert.equal(stored.text, "Running with <REDACTED>");
+    assert.deepEqual(stored.toolInput, { env: { DB_PASS: "<REDACTED>" } });
+    assert.equal(stored.toolOutput, "connected using <REDACTED>");
   });
 });

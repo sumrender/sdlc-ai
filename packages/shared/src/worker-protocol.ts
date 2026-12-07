@@ -1,8 +1,14 @@
 import { z } from "zod";
 import { CommandSpecSchema, ProjectConfigV3Schema, SlugSchema, VerifyCaptureConfigSchema } from "./config";
 import {
+  AgentChatItemKindSchema,
+  AgentChatRoleSchema,
+  AgentChatToolStatusSchema,
   AgentRunCommandDtoSchema,
+  AgentSkillDtoSchema,
+  AgentSkillKindSchema,
   ArtifactTypeSchema,
+  ChatDeliveryModeSchema,
   FindingSchema,
   PlannerOutputSchema,
   ReviewOutputSchema,
@@ -92,6 +98,7 @@ export const RunSpecSchema = z
     mcpProxyUrl: workerHttpUrlSchema.optional(),
     artifactUploadUrl: workerHttpUrlSchema,
     logUrl: workerHttpUrlSchema,
+    chatUrl: workerHttpUrlSchema.optional(),
     completeUrl: workerHttpUrlSchema,
     controlUrl: workerHttpUrlSchema.optional(),
     stateUrl: workerHttpUrlSchema.optional(),
@@ -354,6 +361,29 @@ export const WorkerLogBatchSchema = z.object({
 });
 export type WorkerLogBatch = z.infer<typeof WorkerLogBatchSchema>;
 
+export const WorkerChatEventInputSchema = z.object({
+  seq: z.number().int().nonnegative(),
+  itemKey: z.string().min(1).max(200).nullable().optional(),
+  kind: AgentChatItemKindSchema,
+  role: AgentChatRoleSchema.default("assistant"),
+  text: z.string().default(""),
+  toolName: z.string().nullable().optional(),
+  toolStatus: AgentChatToolStatusSchema.nullable().optional(),
+  toolInput: z.record(z.unknown()).nullable().optional(),
+  toolOutput: z.string().nullable().optional(),
+  durationMs: z.number().int().nonnegative().nullable().optional(),
+  delivery: ChatDeliveryModeSchema.nullable().optional(),
+  skillName: z.string().nullable().optional(),
+  at: z.string(),
+});
+export type WorkerChatEventInput = z.infer<typeof WorkerChatEventInputSchema>;
+
+export const WorkerChatBatchSchema = z.object({
+  runId: z.string().min(1),
+  events: z.array(WorkerChatEventInputSchema).min(1),
+});
+export type WorkerChatBatch = z.infer<typeof WorkerChatBatchSchema>;
+
 export const WorkerTestSummarySchema = z.object({
   passed: z.number().int().nonnegative().nullable().default(null),
   failed: z.number().int().nonnegative().nullable().default(null),
@@ -441,6 +471,7 @@ export const SandboxReadyPayloadSchema = z.object({
   sandboxId: z.string().min(1),
   workspaceHeadSha: z.string().nullable().optional(),
   setupComponentIds: z.array(z.string()).default([]),
+  availableSkills: z.array(AgentSkillDtoSchema).default([]),
 });
 export type SandboxReadyPayload = z.infer<typeof SandboxReadyPayloadSchema>;
 
@@ -474,6 +505,9 @@ export const SandboxCommandSchema = z.discriminatedUnion("type", [
     commandId: z.string().min(1).optional(),
     kind: SandboxRunControlKindSchema,
     message: z.string().nullable().optional(),
+    delivery: ChatDeliveryModeSchema.nullable().optional(),
+    skillName: z.string().nullable().optional(),
+    skillKind: AgentSkillKindSchema.nullable().optional(),
   }),
   z.object({
     type: z.literal("SHUTDOWN"),

@@ -11,7 +11,12 @@ export type EventSourceLike = Pick<EventSource, "readyState" | "onopen" | "onerr
 };
 
 /** The named SSE messages the API sends that carry an `SseMessage` payload. */
-export const SSE_MESSAGE_KINDS = ["event", "agent_output", "agent_usage"] as const satisfies readonly SseMessage["kind"][];
+export const SSE_MESSAGE_KINDS = [
+  "event",
+  "agent_output",
+  "agent_usage",
+  "agent_chat",
+] as const satisfies readonly SseMessage["kind"][];
 
 const CLOSED = 2;
 

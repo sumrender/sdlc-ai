@@ -71,7 +71,7 @@ function normalizeSpecPath(
 }
 
 export async function runTestWriterStage(ctx: StageContext): Promise<StageOutcome> {
-  const { spec, runToken, repoDir, harness, log, signal, control } = ctx;
+  const { spec, runToken, repoDir, harness, log, onChatEvent, signal, control } = ctx;
   const branchName = spec.repo.branchName;
   if (!branchName) {
     return {
@@ -124,6 +124,7 @@ export async function runTestWriterStage(ctx: StageContext): Promise<StageOutcom
       signal,
       control,
       onLine: log,
+      onChatEvent,
     });
   });
 

@@ -15,7 +15,7 @@ import type {
 import { useApi } from "./api-context";
 import { connectEventStream, type EventStreamStatus } from "./event-stream";
 import { projectsQueryKey, taskQueryKey, tasksQueryKey } from "./query-keys";
-import { appendActivity, applyEventToDetail, type ActivityLine } from "./task-detail";
+import { appendActivity, applyEventToDetail, upsertChatItem, type ActivityLine } from "./task-detail";
 
 export { taskQueryKey };
 
@@ -263,6 +263,18 @@ export function useTaskLive(taskId: string): TaskLive {
             ),
           };
         });
+        return;
+      }
+      if (message.kind === "agent_chat") {
+        if (message.taskId !== taskId) return;
+        queryClient.setQueryData<TaskDetail>(key, (current) => {
+          if (!current) return current;
+          return {
+            ...current,
+            chatItems: upsertChatItem(current.chatItems, message.item),
+          };
+        });
+        if (message.truncated) reconcile();
         return;
       }
       if (message.event.taskId !== taskId) return;

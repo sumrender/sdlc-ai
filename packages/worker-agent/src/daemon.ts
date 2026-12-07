@@ -9,6 +9,9 @@ import {
   SandboxReadyPayloadSchema,
   SandboxTokenRefreshResponseSchema,
   stageNeedsRuntimeEnv,
+  type AgentSkillDto,
+  type AgentSkillKind,
+  type ChatDeliveryMode,
   type Component,
   type ProjectConfigV3,
   type RunSpec,
@@ -17,7 +20,7 @@ import {
   type WorkerCompletePayload,
 } from "@sdlc-ai/shared";
 import { z } from "zod";
-import { fetchRunSpec, LogBatcher, postComplete, type LogFn } from "./client.js";
+import { ChatBatcher, fetchRunSpec, LogBatcher, postComplete, type LogFn } from "./client.js";
 import { RunControlMonitor } from "./control.js";
 import {
   ensureDetachedWorktree,
@@ -28,6 +31,7 @@ import {
 } from "./git.js";
 import { cleanupSdlcOpenCodeFiles } from "./harness/opencode.js";
 import { OpenCodeServerHarness, OpenCodeServerManager } from "./harness/opencode-server.js";
+import { discoverRepoSkills } from "./harness/skills.js";
 import type { AgentHarness, HarnessMcpServerEntry, HarnessProviderEntry } from "./harness/types.js";
 import { LocalProxy } from "./local-proxy.js";
 import { runPreflight } from "./preflight.js";
@@ -243,7 +247,14 @@ export async function runSandboxDaemon(
   const activeRuns = new Map<string, ActiveRunEntry>();
   const earlyCommands = new Map<
     string,
-    Array<{ id?: string; kind: "PAUSE" | "RESUME" | "STEER" | "PAUSE_AND_STEER" | "CANCEL"; message?: string | null }>
+    Array<{
+      id?: string;
+      kind: "PAUSE" | "RESUME" | "STEER" | "PAUSE_AND_STEER" | "CANCEL";
+      message?: string | null;
+      delivery?: ChatDeliveryMode | null;
+      skillName?: string | null;
+      skillKind?: AgentSkillKind | null;
+    }>
   >();
   const completedRunIds = new Set<string>();
   const installedSetupIds = new Set<string>();
@@ -514,6 +525,15 @@ export async function runSandboxDaemon(
         runToken: currentRunToken,
         secrets: Object.values(spec.resolvedSecrets),
       });
+      const chatBatcher = spec.chatUrl
+        ? new ChatBatcher({
+            runId: spec.runId,
+            chatUrl: spec.chatUrl,
+            runToken: currentRunToken,
+            secrets: Object.values(spec.resolvedSecrets),
+            fetchImpl,
+          })
+        : null;
       const runControl = new RunControlMonitor({
         runId: spec.runId,
         controlUrl: spec.controlUrl,
@@ -563,6 +583,7 @@ export async function runSandboxDaemon(
               currentRunToken = parsed.data.token;
               localProxy.updateRunToken(spec.runId, currentRunToken);
               batcher.updateRunToken(currentRunToken);
+              chatBatcher?.updateRunToken(currentRunToken);
               runControl.updateRunToken(currentRunToken);
             }
           } catch {
@@ -606,6 +627,7 @@ export async function runSandboxDaemon(
               repoDir: wt.path,
               harness,
               log: batcher.log,
+              onChatEvent: chatBatcher?.onChatEvent,
               signal: controller.signal,
               control: runControl,
             });
@@ -667,6 +689,7 @@ export async function runSandboxDaemon(
               repoDir,
               harness,
               log: batcher.log,
+              onChatEvent: chatBatcher?.onChatEvent,
               signal: controller.signal,
               control: runControl,
             });
@@ -722,6 +745,7 @@ export async function runSandboxDaemon(
         runControl.stop();
         localProxy.unregisterRun(spec.runId);
         await cleanupSdlcOpenCodeFiles(repoDir).catch(() => undefined);
+        await chatBatcher?.close();
         await batcher.close();
 
         const usageFromMonitor = runControl.getTotalUsage();
@@ -834,11 +858,16 @@ export async function runSandboxDaemon(
     }
   }
 
-  // Send ready notification to API
+  // Discover skills/commands and send ready notification to API
+  const availableSkills: AgentSkillDto[] = openCodeManager
+    ? await openCodeManager.listSkillsAndCommands(repoDir).catch(() => discoverRepoSkills(repoDir))
+    : discoverRepoSkills(repoDir);
+
   const readyPayload = SandboxReadyPayloadSchema.parse({
     sandboxId,
     workspaceHeadSha,
     setupComponentIds: [...installedSetupIds],
+    availableSkills,
   });
   await fetchImpl(bootstrap.readyUrl, {
     method: "POST",
@@ -900,6 +929,9 @@ export async function runSandboxDaemon(
           id: cmd.commandId,
           kind: cmd.kind,
           message: cmd.message,
+          delivery: cmd.delivery,
+          skillName: cmd.skillName,
+          skillKind: cmd.skillKind,
         };
         if (active.batcher === null) {
           const list = earlyCommands.get(cmd.runId) ?? [];

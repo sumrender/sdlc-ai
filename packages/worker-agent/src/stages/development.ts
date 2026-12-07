@@ -27,7 +27,7 @@ Rules:
 `;
 
 export async function runDevelopmentStage(ctx: StageContext): Promise<StageOutcome> {
-  const { spec, runToken, repoDir, harness, log, signal, control } = ctx;
+  const { spec, runToken, repoDir, harness, log, onChatEvent, signal, control } = ctx;
   const branchName = spec.repo.branchName;
   if (!branchName) {
     return {
@@ -83,6 +83,7 @@ export async function runDevelopmentStage(ctx: StageContext): Promise<StageOutco
         signal,
         control,
         onLine: log,
+        onChatEvent,
       });
       sessionId = devResult.sessionId;
       totalUsage = mergeTokenUsage(totalUsage, devResult.usage);
@@ -144,6 +145,7 @@ export async function runDevelopmentStage(ctx: StageContext): Promise<StageOutco
             signal,
             control,
             onLine: log,
+            onChatEvent,
           });
           sessionId = devResult.sessionId ?? sessionId;
           totalUsage = mergeTokenUsage(totalUsage, devResult.usage);
@@ -238,6 +240,7 @@ export async function runDevelopmentStage(ctx: StageContext): Promise<StageOutco
             signal,
             control,
             onLine: log,
+            onChatEvent,
           });
           sessionId = devResult.sessionId ?? sessionId;
           totalUsage = mergeTokenUsage(totalUsage, devResult.usage);
@@ -290,6 +293,7 @@ export async function runDevelopmentStage(ctx: StageContext): Promise<StageOutco
             signal,
             control,
             onLine: log,
+            onChatEvent,
           });
           sessionId = devResult.sessionId ?? sessionId;
           totalUsage = mergeTokenUsage(totalUsage, devResult.usage);
@@ -340,6 +344,7 @@ export async function runDevelopmentStage(ctx: StageContext): Promise<StageOutco
           signal,
           control,
           onLine: log,
+          onChatEvent,
         });
         sessionId = devResult.sessionId ?? sessionId;
         totalUsage = mergeTokenUsage(totalUsage, devResult.usage);

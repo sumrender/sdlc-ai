@@ -39,7 +39,7 @@ function parsePlannerOutput(text: string): PlannerOutput | null {
 }
 
 export async function runPlanningStage(ctx: StageContext): Promise<StageOutcome> {
-  const { spec, runToken, repoDir, harness, log, signal, control } = ctx;
+  const { spec, runToken, repoDir, harness, log, onChatEvent, signal, control } = ctx;
   const contextText = await loadContextText(repoDir, spec.config.contextFiles, spec.config.components);
   const mcpServers = resolveStageMcpServers(spec, "PLANNING");
   const mcpHint = formatMcpToolsPromptHint(mcpServers);
@@ -68,6 +68,7 @@ export async function runPlanningStage(ctx: StageContext): Promise<StageOutcome>
     signal,
     control,
     onLine: log,
+    onChatEvent,
   });
 
   let totalUsage = result.usage ?? null;
@@ -123,6 +124,7 @@ export async function runPlanningStage(ctx: StageContext): Promise<StageOutcome>
       signal,
       control,
       onLine: log,
+      onChatEvent,
     });
     totalUsage = mergeTokenUsage(totalUsage, result.usage);
     if (result.timedOut) {

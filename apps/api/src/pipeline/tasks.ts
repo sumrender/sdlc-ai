@@ -3,8 +3,10 @@ import {
   ProjectConfigV3Schema,
   RunKindSchema,
   TaskStageKindSchema,
+  type AgentChatItemDto,
   type AgentRunCommandDto,
   type AgentRunDto,
+  type AgentSkillDto,
   type ApprovalDto,
   type ArtifactDto,
   type DeploymentDto,
@@ -41,6 +43,7 @@ import {
   reviews,
   tasks,
   testRuns,
+  type AgentChatItemRow,
   type AgentRunCommandRow,
   type AgentRunRow,
   type ApprovalRow,
@@ -636,10 +639,35 @@ export function toAgentRunCommandDto(row: AgentRunCommandRow): AgentRunCommandDt
     seq: row.seq,
     kind: row.kind,
     message: row.message,
+    delivery: row.delivery ?? null,
+    skillName: row.skillName ?? null,
+    skillKind: row.skillKind ?? null,
     status: row.status,
     createdAt: row.createdAt.toISOString(),
     ackedAt: row.ackedAt ? row.ackedAt.toISOString() : null,
     appliedAt: row.appliedAt ? row.appliedAt.toISOString() : null,
+  };
+}
+
+export function toAgentChatItemDto(row: AgentChatItemRow): AgentChatItemDto {
+  return {
+    id: row.id,
+    taskId: row.taskId,
+    agentRunId: row.agentRunId,
+    seq: row.seq,
+    itemKey: row.itemKey ?? null,
+    kind: row.kind,
+    role: row.role,
+    text: row.text,
+    toolName: row.toolName ?? null,
+    toolStatus: row.toolStatus ?? null,
+    toolInput: row.toolInput ?? null,
+    toolOutput: row.toolOutput ?? null,
+    durationMs: row.durationMs ?? null,
+    delivery: row.delivery ?? null,
+    skillName: row.skillName ?? null,
+    createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString(),
   };
 }
 
@@ -776,6 +804,8 @@ export function buildTaskDetailDto(
   relations: {
     agentRuns: AgentRunRow[];
     runCommands?: AgentRunCommandRow[];
+    chatItems?: AgentChatItemRow[];
+    availableSkills?: AgentSkillDto[];
     testRuns: TestRunRow[];
     questions: QuestionRow[];
     reviews: ReviewRow[];
@@ -791,6 +821,8 @@ export function buildTaskDetailDto(
     configSnapshot: parseSnapshotConfig(task.configSnapshot),
     agentRuns: relations.agentRuns.map(toAgentRunDto),
     runCommands: (relations.runCommands ?? []).map(toAgentRunCommandDto),
+    chatItems: (relations.chatItems ?? []).map(toAgentChatItemDto),
+    availableSkills: relations.availableSkills ?? [],
     testRuns: relations.testRuns.map(toTestRunDto),
     questions: relations.questions.map(toQuestionDto),
     reviews: relations.reviews.map(toReviewDto),

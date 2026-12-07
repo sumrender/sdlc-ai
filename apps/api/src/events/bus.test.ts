@@ -80,6 +80,43 @@ describe("serializeForNotify", () => {
     assert.match(parsed.line, /\[truncated\]$/);
     assert.ok(parsed.line.startsWith('😀"\\'));
   });
+
+  it("compacts oversized agent_chat payloads with truncated: true below 8000 bytes", () => {
+    const msg: SseMessage = {
+      kind: "agent_chat",
+      orgId: ORG_1,
+      projectId: PROJ_1,
+      taskId: TASK_1,
+      item: {
+        id: "chat-1",
+        taskId: TASK_1,
+        agentRunId: "run-1",
+        seq: 1,
+        itemKey: "tool-1",
+        kind: "tool",
+        role: "assistant",
+        text: "Run verification " + "a".repeat(12_000),
+        toolName: "bash",
+        toolStatus: "completed",
+        toolInput: { command: "pnpm test", extra: "b".repeat(8_000) },
+        toolOutput: "ok\n".repeat(10_000),
+        durationMs: 250,
+        delivery: null,
+        skillName: null,
+        createdAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+      },
+    };
+
+    const payload = serializeForNotify(msg);
+    const byteLen = Buffer.byteLength(payload, "utf8");
+    assert.ok(byteLen <= MAX_PG_NOTIFY_BYTES, `expected <= ${MAX_PG_NOTIFY_BYTES}, got ${byteLen}`);
+    const parsed = JSON.parse(payload) as Extract<SseMessage, { kind: "agent_chat" }>;
+    assert.equal(parsed.truncated, true);
+    assert.equal(parsed.item.toolOutput, null);
+    assert.equal(parsed.item.toolInput, null);
+    assert.match(parsed.item.text ?? "", /\[truncated\]$/);
+  });
 });
 
 describe("EventBus LISTEN/NOTIFY and org-scoped isolation", () => {

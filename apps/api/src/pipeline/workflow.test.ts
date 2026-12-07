@@ -1367,4 +1367,108 @@ describe("WorkflowService & App v3 pipeline engine", () => {
     const remainingOrgB = await db.select().from(organizations).where(eq(organizations.id, orgB.orgId));
     assert.equal(remainingOrgB.length, 0);
   });
+
+  it("upserts agent_chat_items on (agentRunId, itemKey) and persists steering delivery + skill metadata", async () => {
+    const project = await createTestProject({
+      pipeline: [{ id: "planning", name: "Planning", kind: "PLANNING", requireApproval: true }],
+    });
+    const created = await workflow.createTask(defaultOrgId, {
+      projectId: project.id,
+      title: "Interactive chat upsert & steer test",
+      description: "FAKE_PAUSEABLE",
+    });
+
+    const chatEvents: Array<{ kind: string; itemKey: string | null; skillName: string | null; delivery: string | null }> = [];
+    const unsub = workflow.deps.bus.subscribe((msg) => {
+      if (msg.kind === "agent_chat" && msg.taskId === created.id) {
+        chatEvents.push({
+          kind: msg.item.kind,
+          itemKey: msg.item.itemKey,
+          skillName: msg.item.skillName,
+          delivery: msg.item.delivery,
+        });
+      }
+    });
+
+    try {
+      await workflow.start(defaultOrgId, created.id);
+      const runningDetail = await waitFor(async () => {
+        const d = await workflow.taskDetail(defaultOrgId, created.id);
+        return d.status === "RUNNING" && d.agentRuns.some((r) => r.status === "RUNNING") ? d : null;
+      });
+      const activeRunId = runningDetail.agentRuns[0]!.id;
+
+      // Post same itemKey twice: running -> completed should upsert a single row
+      await workflow.onWorkerChat(activeRunId, {
+        runId: activeRunId,
+        events: [
+          {
+            seq: 1,
+            itemKey: "tool-call-1",
+            kind: "tool",
+            role: "assistant",
+            text: "Read src/index.ts",
+            toolName: "read",
+            toolStatus: "running",
+            toolInput: { filePath: "src/index.ts" },
+            at: new Date().toISOString(),
+          },
+        ],
+      });
+      await workflow.onWorkerChat(activeRunId, {
+        runId: activeRunId,
+        events: [
+          {
+            seq: 2,
+            itemKey: "tool-call-1",
+            kind: "tool",
+            role: "assistant",
+            text: "Read src/index.ts (lines 1-42)",
+            toolName: "read",
+            toolStatus: "completed",
+            toolInput: { filePath: "src/index.ts" },
+            toolOutput: "export const ok = true;",
+            durationMs: 18,
+            at: new Date().toISOString(),
+          },
+        ],
+      });
+
+      // Steer mid-turn with explicit delivery="steer" and skill="tdd"
+      await workflow.steerTask(defaultOrgId, created.id, {
+        message: "Use red-green-refactor",
+        delivery: "steer",
+        skill: "tdd",
+        skillKind: "skill",
+      });
+
+      const afterDetail = await workflow.taskDetail(defaultOrgId, created.id);
+      const steerCmd = afterDetail.runCommands.find(
+        (c) => c.kind === "STEER" && c.message === "Use red-green-refactor",
+      );
+      assert.ok(steerCmd, "expected persisted STEER command");
+      assert.equal(steerCmd.delivery, "steer");
+      assert.equal(steerCmd.skillName, "tdd");
+      assert.equal(steerCmd.skillKind, "skill");
+      const toolRows = afterDetail.chatItems.filter((c) => c.itemKey === "tool-call-1");
+      assert.equal(toolRows.length, 1);
+      assert.equal(toolRows[0]!.toolStatus, "completed");
+      assert.equal(toolRows[0]!.text, "Read src/index.ts (lines 1-42)");
+      assert.equal(toolRows[0]!.durationMs, 18);
+
+      const userRows = afterDetail.chatItems.filter((c) => c.kind === "user");
+      assert.ok(
+        userRows.some(
+          (u) =>
+            u.text === "Use red-green-refactor" &&
+            u.delivery === "steer" &&
+            u.skillName === "tdd",
+        ),
+      );
+      assert.ok(chatEvents.some((e) => e.kind === "user" && e.skillName === "tdd" && e.delivery === "steer"));
+    } finally {
+      unsub();
+      await workflow.stop(defaultOrgId, created.id).catch(() => undefined);
+    }
+  });
 });

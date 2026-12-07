@@ -88,6 +88,30 @@ export type RunCommandKind = z.infer<typeof RunCommandKindSchema>;
 export const RunCommandStatusSchema = z.enum(["PENDING", "ACKED", "APPLIED", "SUPERSEDED"]);
 export type RunCommandStatus = z.infer<typeof RunCommandStatusSchema>;
 
+export const ChatDeliveryModeSchema = z.enum(["steer", "queue", "interrupt"]);
+export type ChatDeliveryMode = z.infer<typeof ChatDeliveryModeSchema>;
+
+export const AgentSkillKindSchema = z.enum(["skill", "command"]);
+export type AgentSkillKind = z.infer<typeof AgentSkillKindSchema>;
+
+export const AgentSkillDtoSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  description: z.string().default(""),
+  kind: AgentSkillKindSchema.default("skill"),
+  source: z.string().optional(),
+});
+export type AgentSkillDto = z.infer<typeof AgentSkillDtoSchema>;
+
+export const AgentChatItemKindSchema = z.enum(["user", "assistant", "thinking", "tool", "system", "error"]);
+export type AgentChatItemKind = z.infer<typeof AgentChatItemKindSchema>;
+
+export const AgentChatRoleSchema = z.enum(["user", "assistant", "system"]);
+export type AgentChatRole = z.infer<typeof AgentChatRoleSchema>;
+
+export const AgentChatToolStatusSchema = z.enum(["running", "completed", "failed"]);
+export type AgentChatToolStatus = z.infer<typeof AgentChatToolStatusSchema>;
+
 export const QUESTION_STATUSES = ["PENDING", "ANSWERED"] as const;
 export const QuestionStatusSchema = z.enum(QUESTION_STATUSES);
 export type QuestionStatus = z.infer<typeof QuestionStatusSchema>;
@@ -387,12 +411,36 @@ export const AgentRunCommandDtoSchema = z.object({
   seq: z.number().int().nonnegative(),
   kind: RunCommandKindSchema,
   message: z.string().nullable().default(null),
+  delivery: ChatDeliveryModeSchema.nullable().default(null),
+  skillName: z.string().nullable().default(null),
+  skillKind: AgentSkillKindSchema.nullable().default(null),
   status: RunCommandStatusSchema,
   createdAt: iso,
   ackedAt: iso.nullable().default(null),
   appliedAt: iso.nullable().default(null),
 });
 export type AgentRunCommandDto = z.infer<typeof AgentRunCommandDtoSchema>;
+
+export const AgentChatItemDtoSchema = z.object({
+  id: z.string(),
+  taskId: z.string(),
+  agentRunId: z.string(),
+  seq: z.number().int().nonnegative(),
+  itemKey: z.string().nullable().default(null),
+  kind: AgentChatItemKindSchema,
+  role: AgentChatRoleSchema.default("assistant"),
+  text: z.string().default(""),
+  toolName: z.string().nullable().default(null),
+  toolStatus: AgentChatToolStatusSchema.nullable().default(null),
+  toolInput: z.record(z.unknown()).nullable().default(null),
+  toolOutput: z.string().nullable().default(null),
+  durationMs: z.number().int().nonnegative().nullable().default(null),
+  delivery: ChatDeliveryModeSchema.nullable().default(null),
+  skillName: z.string().nullable().default(null),
+  createdAt: iso,
+  updatedAt: iso,
+});
+export type AgentChatItemDto = z.infer<typeof AgentChatItemDtoSchema>;
 
 export const TestRunDtoSchema = z.object({
   id: z.string(),
@@ -554,6 +602,8 @@ export const TaskDetailSchema = TaskSummarySchema.extend({
   configSnapshot: ProjectConfigV3Schema.nullable(),
   agentRuns: z.array(AgentRunDtoSchema),
   runCommands: z.array(AgentRunCommandDtoSchema).default([]),
+  chatItems: z.array(AgentChatItemDtoSchema).default([]),
+  availableSkills: z.array(AgentSkillDtoSchema).default([]),
   testRuns: z.array(TestRunDtoSchema),
   questions: z.array(QuestionDtoSchema),
   reviews: z.array(ReviewDtoSchema),
@@ -658,6 +708,14 @@ export const SseMessageSchema = z.discriminatedUnion("kind", [
     agentRunId: z.string(),
     usage: TokenUsageSchema,
     at: iso,
+  }),
+  z.object({
+    kind: z.literal("agent_chat"),
+    orgId: z.string(),
+    projectId: z.string(),
+    taskId: z.string(),
+    item: AgentChatItemDtoSchema,
+    truncated: z.boolean().optional(),
   }),
 ]);
 export type SseMessage = z.infer<typeof SseMessageSchema>;

@@ -16,6 +16,8 @@ import {
   validateRelativeRepoPath,
 } from "./config";
 import {
+  AgentSkillKindSchema,
+  ChatDeliveryModeSchema,
   E2eLogLineSchema,
   FindingSchema,
   GitHubInstallationDtoSchema,
@@ -230,6 +232,9 @@ export const SteerTaskSchema = z.object({
   message: z.string().trim().min(1).max(4_000),
   agentRunId: z.string().min(1).optional(),
   pauseFirst: z.boolean().optional(),
+  delivery: ChatDeliveryModeSchema.optional(),
+  skill: z.string().trim().min(1).max(120).optional(),
+  skillKind: AgentSkillKindSchema.optional(),
 });
 export type SteerTaskInput = z.infer<typeof SteerTaskSchema>;
 

@@ -21,6 +21,7 @@ import {
   steerAvailability,
   stopAvailability,
   type BoardTask,
+  type ChatDeliveryMode,
   type CreateTaskInput,
   type DecideReviewInput,
   type DeleteTaskInput,
@@ -42,6 +43,7 @@ import {
   type TokenUsage,
   type UpdateReviewInput,
   type Verdict,
+  type WorkerChatBatch,
   type WorkerCommandResult,
   type WorkerCompletePayload,
   type WorkerControlResponse,
@@ -49,6 +51,7 @@ import {
   type WorkerStateReport,
 } from "@sdlc-ai/shared";
 import {
+  agentChatItems,
   agentRunCommands,
   agentRuns,
   approvals,
@@ -60,8 +63,10 @@ import {
   questions,
   reviews,
   taskPreviews,
+  taskSandboxes,
   tasks,
   testRuns,
+  type AgentChatItemRow,
   type AgentRunCommandRow,
   type AgentRunRow,
   type ApprovalRow,
@@ -120,6 +125,7 @@ import {
   reviewsForLatestReviewCycle,
   setStatus,
   tail,
+  toAgentChatItemDto,
   toAgentRunCommandDto,
   toQuestionDto,
   toTaskSummary,
@@ -494,6 +500,122 @@ export class WorkflowService {
           buf.bytes += formatted.length;
         }
       }
+    }
+  }
+
+  async onWorkerChat(runId: string, batch: WorkerChatBatch): Promise<void> {
+    if (!isUuid(runId) || batch.events.length === 0) return;
+    const spec = await this.getRunSpec(runId);
+    if (!spec) return;
+    const orgId = this.runOrgIds.get(runId) ?? (await this.resolveOrgIdForProject(spec.projectId));
+    if (!orgId) return;
+
+    const runtime = await this.deps.registry.forProject(orgId, spec.projectId).catch(() => null);
+    const secretValues = runtime ? Object.values(runtime.secrets) : [];
+    const redactVal = (val: unknown): unknown => {
+      if (typeof val === "string") return redactSecrets(val, secretValues);
+      if (Array.isArray(val)) return val.map(redactVal);
+      if (val !== null && typeof val === "object") {
+        const out: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+          out[k] = redactVal(v);
+        }
+        return out;
+      }
+      return val;
+    };
+    const capText = (s: string, maxChars: number): string =>
+      s.length <= maxChars ? s : `${s.slice(0, maxChars)}\n… [truncated]`;
+
+    const persistedRows: AgentChatItemRow[] = [];
+    await this.deps.dbScope.forOrg(orgId).transaction(async (tx) => {
+      await acquireTaskLock(tx, spec.taskId);
+      for (const ev of batch.events) {
+        const safeText = capText(redactSecrets(ev.text, secretValues), 64_000);
+        const safeOutput =
+          ev.toolOutput !== undefined && ev.toolOutput !== null
+            ? capText(redactSecrets(ev.toolOutput, secretValues), 64_000)
+            : null;
+        const safeInput =
+          ev.toolInput !== undefined && ev.toolInput !== null
+            ? (redactVal(ev.toolInput) as Record<string, unknown>)
+            : null;
+        const now = new Date();
+        const createdAt = Number.isFinite(Date.parse(ev.at)) ? new Date(ev.at) : now;
+        const itemKey = ev.itemKey ?? null;
+
+        if (itemKey) {
+          const [row] = await tx
+            .insert(agentChatItems)
+            .values({
+              orgId,
+              taskId: spec.taskId,
+              agentRunId: runId,
+              seq: ev.seq,
+              itemKey,
+              kind: ev.kind,
+              role: ev.role,
+              text: safeText,
+              toolName: ev.toolName ?? null,
+              toolStatus: ev.toolStatus ?? null,
+              toolInput: safeInput,
+              toolOutput: safeOutput,
+              durationMs: ev.durationMs ?? null,
+              delivery: ev.delivery ?? null,
+              skillName: ev.skillName ?? null,
+              createdAt,
+              updatedAt: now,
+            })
+            .onConflictDoUpdate({
+              target: [agentChatItems.agentRunId, agentChatItems.itemKey],
+              targetWhere: sql`${agentChatItems.itemKey} is not null`,
+              set: {
+                seq: ev.seq,
+                kind: ev.kind,
+                text: safeText,
+                ...(ev.toolName !== undefined ? { toolName: ev.toolName } : {}),
+                ...(ev.toolStatus !== undefined ? { toolStatus: ev.toolStatus } : {}),
+                ...(ev.toolInput !== undefined ? { toolInput: safeInput } : {}),
+                ...(ev.toolOutput !== undefined ? { toolOutput: safeOutput } : {}),
+                ...(ev.durationMs !== undefined ? { durationMs: ev.durationMs } : {}),
+                updatedAt: now,
+              },
+            })
+            .returning();
+          if (row) persistedRows.push(row);
+        } else {
+          const [row] = await tx
+            .insert(agentChatItems)
+            .values({
+              orgId,
+              taskId: spec.taskId,
+              agentRunId: runId,
+              seq: ev.seq,
+              itemKey: null,
+              kind: ev.kind,
+              role: ev.role,
+              text: safeText,
+              toolName: ev.toolName ?? null,
+              toolStatus: ev.toolStatus ?? null,
+              toolInput: safeInput,
+              toolOutput: safeOutput,
+              durationMs: ev.durationMs ?? null,
+              delivery: ev.delivery ?? null,
+              skillName: ev.skillName ?? null,
+              createdAt,
+              updatedAt: now,
+            })
+            .returning();
+          if (row) persistedRows.push(row);
+        }
+      }
+    });
+
+    const scope = { orgId, projectId: spec.projectId };
+    for (const row of persistedRows) {
+      const dto = toAgentChatItemDto(row);
+      const isLarge = Boolean((dto.toolOutput && dto.toolOutput.length > 2000) || dto.text.length > 4000);
+      this.deps.bus.chat(spec.taskId, dto, scope, isLarge);
     }
   }
 
@@ -3253,6 +3375,7 @@ export class WorkflowService {
       mcpProxyUrl: `${base}/internal/proxy/mcp`,
       artifactUploadUrl: `${base}/internal/runs/${input.runId}/artifacts`,
       logUrl: `${base}/internal/runs/${input.runId}/logs`,
+      chatUrl: `${base}/internal/runs/${input.runId}/chat`,
       completeUrl: `${base}/internal/runs/${input.runId}/complete`,
       controlUrl: `${base}/internal/runs/${input.runId}/control`,
       stateUrl: `${base}/internal/runs/${input.runId}/state`,
@@ -4392,11 +4515,25 @@ export class WorkflowService {
         runId: string;
         commandId: string;
         kind: "STEER" | "PAUSE_AND_STEER";
+        delivery: ChatDeliveryMode;
+        skillName: string | null;
+        skillKind: "skill" | "command" | null;
         sandboxId: string | null;
+        chatRow: AgentChatItemRow | null;
       }> = [];
       for (const run of targets) {
+        const delivery: ChatDeliveryMode = input.delivery
+          ? input.delivery
+          : input.pauseFirst || run.status !== "PAUSED"
+            ? "interrupt"
+            : "steer";
         const kind =
-          input.pauseFirst || run.status !== "PAUSED" ? ("PAUSE_AND_STEER" as const) : ("STEER" as const);
+          delivery === "interrupt" && (input.pauseFirst || run.status !== "PAUSED")
+            ? ("PAUSE_AND_STEER" as const)
+            : ("STEER" as const);
+        const skillName = input.skill ?? null;
+        const skillKind = skillName ? (input.skillKind ?? "skill") : null;
+
         const [seqRow] = await tx
           .select({ maxSeq: sql<number>`coalesce(max(${agentRunCommands.seq}), 0)` })
           .from(agentRunCommands)
@@ -4411,7 +4548,31 @@ export class WorkflowService {
             seq: nextSeq,
             kind,
             message: input.message,
+            delivery,
+            skillName,
+            skillKind,
             status: "PENDING",
+          })
+          .returning();
+
+        const [chatSeqRow] = await tx
+          .select({ maxSeq: sql<number>`coalesce(max(${agentChatItems.seq}), 0)` })
+          .from(agentChatItems)
+          .where(eq(agentChatItems.agentRunId, run.id));
+        const nextChatSeq = Number(chatSeqRow?.maxSeq ?? 0) + 1;
+        const [chatRow] = await tx
+          .insert(agentChatItems)
+          .values({
+            orgId,
+            taskId,
+            agentRunId: run.id,
+            seq: nextChatSeq,
+            itemKey: null,
+            kind: "user",
+            role: "user",
+            text: input.message,
+            delivery,
+            skillName,
           })
           .returning();
 
@@ -4432,7 +4593,18 @@ export class WorkflowService {
             .where(eq(agentRuns.id, run.id));
         }
 
-        if (cmd) createdCommands.push({ runId: run.id, commandId: cmd.id, kind, sandboxId: run.sandboxId });
+        if (cmd) {
+          createdCommands.push({
+            runId: run.id,
+            commandId: cmd.id,
+            kind,
+            delivery,
+            skillName,
+            skillKind,
+            sandboxId: run.sandboxId,
+            chatRow: chatRow ?? null,
+          });
+        }
       }
 
       return { task, createdCommands };
@@ -4440,6 +4612,9 @@ export class WorkflowService {
 
     const scope = { orgId, projectId: result.task.projectId };
     for (const item of result.createdCommands) {
+      if (item.chatRow) {
+        this.deps.bus.chat(taskId, toAgentChatItemDto(item.chatRow), scope);
+      }
       if (item.sandboxId) {
         void this.sandboxManager.sendRunControl(item.sandboxId, {
           type: "RUN_CONTROL",
@@ -4447,6 +4622,9 @@ export class WorkflowService {
           commandId: item.commandId,
           kind: item.kind,
           message: input.message,
+          delivery: item.delivery,
+          skillName: item.skillName,
+          skillKind: item.skillKind,
         });
       }
       await this.deps.bus.emit(
@@ -4456,6 +4634,8 @@ export class WorkflowService {
           agentRunId: item.runId,
           commandId: item.commandId,
           kind: item.kind,
+          delivery: item.delivery,
+          skillName: item.skillName,
           message: input.message,
         },
         scope,
@@ -5858,12 +6038,14 @@ export class WorkflowService {
 
   async taskDetail(orgId: string, taskId: string): Promise<TaskDetail> {
     const orgDb = this.deps.dbScope.forOrg(orgId);
-    const [{ task, runs, commands, tests, qs, rvs, aps, deps, arts, evs }, preview] = await Promise.all([
+    const [{ task, runs, commands, chatItems, availableSkills, tests, qs, rvs, aps, deps, arts, evs }, preview] = await Promise.all([
       orgDb.query(async (tx) => {
         const taskRow = await requireTask(orgId, taskId, tx, this.deps.bus);
         const [
           agentRunRows,
           commandRows,
+          chatRows,
+          sandboxRows,
           testRunRows,
           questionRows,
           reviewRows,
@@ -5878,6 +6060,18 @@ export class WorkflowService {
             .from(agentRunCommands)
             .where(eq(agentRunCommands.taskId, taskId))
             .orderBy(asc(agentRunCommands.seq)),
+          tx
+            .select()
+            .from(agentChatItems)
+            .where(eq(agentChatItems.taskId, taskId))
+            .orderBy(asc(agentChatItems.createdAt), asc(agentChatItems.seq))
+            .limit(500),
+          tx
+            .select({ availableSkills: taskSandboxes.availableSkills })
+            .from(taskSandboxes)
+            .where(eq(taskSandboxes.taskId, taskId))
+            .orderBy(desc(taskSandboxes.startedAt))
+            .limit(1),
           tx.select().from(testRuns).where(eq(testRuns.taskId, taskId)).orderBy(asc(testRuns.createdAt)),
           tx.select().from(questions).where(eq(questions.taskId, taskId)).orderBy(asc(questions.createdAt)),
           tx.select().from(reviews).where(eq(reviews.taskId, taskId)).orderBy(asc(reviews.createdAt)),
@@ -5890,6 +6084,8 @@ export class WorkflowService {
           task: taskRow,
           runs: agentRunRows,
           commands: commandRows,
+          chatItems: chatRows,
+          availableSkills: sandboxRows[0]?.availableSkills ?? [],
           tests: testRunRows,
           qs: questionRows,
           rvs: reviewRows,
@@ -5905,6 +6101,8 @@ export class WorkflowService {
     return buildTaskDetailDto(task, {
       agentRuns: runs,
       runCommands: commands,
+      chatItems,
+      availableSkills,
       testRuns: tests,
       questions: qs,
       reviews: rvs,

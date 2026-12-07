@@ -17,6 +17,7 @@ import {
   OrgSecretsListResponseSchema,
   ProjectSettingsSchema,
   StartE2eRunSchema,
+  SteerTaskSchema,
   SwitchOrgSchema,
   TestConnectionSchema,
   UpdateOrgMemberRoleSchema,
@@ -261,5 +262,38 @@ describe("multi-tenant auth & organization contracts", () => {
     assert.equal(StartE2eRunSchema.safeParse({ specPaths: ["--config=evil.ts"] }).success, false);
     assert.equal(StartE2eRunSchema.safeParse({ specPaths: ["a.spec.ts; id"] }).success, false);
     assert.equal(StartE2eRunSchema.safeParse({ grep: "foo\nbar" }).success, false);
+  });
+
+  it("validates SteerTaskSchema delivery/skill options and agent_chat SSE messages", () => {
+    const legacySteer = SteerTaskSchema.parse({ message: "Fix lint", pauseFirst: true });
+    assert.equal(legacySteer.delivery, undefined);
+
+    const chatSteer = SteerTaskSchema.parse({
+      message: "Use TDD",
+      delivery: "steer",
+      skill: "tdd",
+      skillKind: "skill",
+    });
+    assert.equal(chatSteer.delivery, "steer");
+    assert.equal(chatSteer.skill, "tdd");
+
+    const sse = SseMessageSchema.parse({
+      kind: "agent_chat",
+      orgId: sampleOrg.id,
+      projectId: "proj-1",
+      taskId: "task-1",
+      item: {
+        id: "item-1",
+        taskId: "task-1",
+        agentRunId: "run-1",
+        seq: 1,
+        kind: "assistant",
+        text: "Working on it",
+        createdAt: "2026-12-07T00:00:00Z",
+        updatedAt: "2026-12-07T00:00:00Z",
+      },
+      truncated: false,
+    });
+    assert.equal(sse.kind, "agent_chat");
   });
 });

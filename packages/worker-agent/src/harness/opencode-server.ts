@@ -4,10 +4,17 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { redactSecrets, type TokenUsage, type WorkerLogStream } from "@sdlc-ai/shared";
-import { emptyTokenUsage } from "../control.js";
+import {
+  redactSecrets,
+  type AgentSkillDto,
+  type AgentSkillKind,
+  type TokenUsage,
+  type WorkerLogStream,
+} from "@sdlc-ai/shared";
+import { emptyTokenUsage, type QueuedSteer } from "../control.js";
 import { runCommand } from "../shell.js";
 import { relativizeRepoPath, type StepUsage } from "./event-formatter.js";
+import { discoverRepoSkills, mergeDiscoveredSkills } from "./skills.js";
 import {
   buildAgentMarkdown,
   buildFallbackContextPrompt,
@@ -531,6 +538,47 @@ export class OpenCodeServerManager {
     }
   }
 
+  async listSkillsAndCommands(repoDir: string): Promise<AgentSkillDto[]> {
+    const repoSkills = discoverRepoSkills(repoDir);
+    const qs = `location[directory]=${encodeURIComponent(path.resolve(repoDir))}`;
+    const [skillsRes, commandsRes] = await Promise.all([
+      this.requestJson<{ data?: Array<{ id?: string; name?: string; description?: string }> }>(
+        "GET",
+        `/api/skill?${qs}`,
+        undefined,
+        5000,
+      ).catch(() => ({ data: [] })),
+      this.requestJson<{ data?: Array<{ name?: string; description?: string }> }>(
+        "GET",
+        `/api/command?${qs}`,
+        undefined,
+        5000,
+      ).catch(() => ({ data: [] })),
+    ]);
+
+    const serverSkills: AgentSkillDto[] = (skillsRes.data ?? [])
+      .filter((s) => Boolean(s.name || s.id))
+      .map((s) => ({
+        id: (s.id ?? s.name)!,
+        name: (s.name ?? s.id)!,
+        description: s.description ?? "",
+        kind: "skill",
+        source: "opencode",
+      }));
+
+    const serverCommands: AgentSkillDto[] = (commandsRes.data ?? [])
+      .filter((c) => Boolean(c.name))
+      .map((c) => ({
+        id: c.name!,
+        name: c.name!,
+        description: c.description ?? "",
+        kind: "command",
+        source: "opencode",
+      }));
+
+    return mergeDiscoveredSkills(serverSkills, serverCommands, repoSkills);
+  }
+
   async stop(): Promise<void> {
     this.stopping = true;
     this.sseAbort?.abort();
@@ -632,6 +680,23 @@ export class OpenCodeServerHarness implements AgentHarness {
       ...mcpSecrets,
     ].filter((s) => s.length > 0);
     const scrub = (s: string): string => (secrets.length > 0 ? redactSecrets(s, secrets) : s);
+    const scrubValue = (val: unknown): unknown => {
+      if (typeof val === "string") return scrub(val);
+      if (Array.isArray(val)) return val.map(scrubValue);
+      if (val !== null && typeof val === "object") {
+        const out: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+          out[k] = scrubValue(v);
+        }
+        return out;
+      }
+      return val;
+    };
+    const capOutput = (raw: string | null): string | null => {
+      if (!raw) return null;
+      const clean = scrub(raw);
+      return clean.length <= 32_768 ? clean : `${clean.slice(0, 32_768)}\n… [truncated]`;
+    };
 
     const totalUsage: TokenUsage = emptyTokenUsage();
     const recordStepUsage = (step: StepUsage): void => {
@@ -676,6 +741,7 @@ export class OpenCodeServerHarness implements AgentHarness {
       promptText: string,
       timeoutMs: number,
       signal: AbortSignal | undefined,
+      promptSkill?: { skillName: string; skillKind: AgentSkillKind | null } | null,
     ): Promise<{
       text: string;
       exitCode: number;
@@ -722,6 +788,7 @@ export class OpenCodeServerHarness implements AgentHarness {
         let unsubscribe: (() => void) | null = null;
 
         const cleanup = (): void => {
+          options.control?.setLiveSteerHandler(null);
           if (timer) {
             clearTimeout(timer);
             timer = null;
@@ -840,7 +907,14 @@ export class OpenCodeServerHarness implements AgentHarness {
               const delta = asString(data.delta);
               if (delta) {
                 emitCompletedLines(partKey, delta);
-                completedTextParts.set(partKey, `${completedTextParts.get(partKey) ?? ""}${delta}`);
+                const nextFull = `${completedTextParts.get(partKey) ?? ""}${delta}`;
+                completedTextParts.set(partKey, nextFull);
+                options.onChatEvent?.({
+                  itemKey: `text:${partKey}`,
+                  kind: "assistant",
+                  role: "assistant",
+                  text: scrub(nextFull),
+                });
               }
               return;
             }
@@ -852,6 +926,14 @@ export class OpenCodeServerHarness implements AgentHarness {
               }
               if (full !== null) {
                 completedTextParts.set(partKey, full);
+                if (full.trim().length > 0) {
+                  options.onChatEvent?.({
+                    itemKey: `text:${partKey}`,
+                    kind: "assistant",
+                    role: "assistant",
+                    text: scrub(full),
+                  });
+                }
               }
               flushTextKey(partKey);
               return;
@@ -860,7 +942,16 @@ export class OpenCodeServerHarness implements AgentHarness {
             if (type === "session.reasoning.delta") {
               const delta = asString(data.delta);
               if (delta) {
-                reasoningBuffers.set(partKey, `${reasoningBuffers.get(partKey) ?? ""}${delta}`);
+                const nextReasoning = `${reasoningBuffers.get(partKey) ?? ""}${delta}`;
+                reasoningBuffers.set(partKey, nextReasoning);
+                if (nextReasoning.trim().length > 0) {
+                  options.onChatEvent?.({
+                    itemKey: `thinking:${partKey}`,
+                    kind: "thinking",
+                    role: "assistant",
+                    text: scrub(nextReasoning.trim()),
+                  });
+                }
               }
               return;
             }
@@ -871,6 +962,12 @@ export class OpenCodeServerHarness implements AgentHarness {
               const cleaned = full.trim();
               if (cleaned.length > 0) {
                 options.onLine(scrub(`Thinking: ${cleaned}`), "stdout");
+                options.onChatEvent?.({
+                  itemKey: `thinking:${partKey}`,
+                  kind: "thinking",
+                  role: "assistant",
+                  text: scrub(cleaned),
+                });
               }
               return;
             }
@@ -880,6 +977,14 @@ export class OpenCodeServerHarness implements AgentHarness {
               const name = asString(data.name) ?? "tool";
               if (id) {
                 toolCalls.set(id, { name, startedAt: Date.now() });
+                options.onChatEvent?.({
+                  itemKey: `tool:${id}`,
+                  kind: "tool",
+                  role: "assistant",
+                  text: `Tool ${name}`,
+                  toolName: name,
+                  toolStatus: "running",
+                });
               }
               return;
             }
@@ -890,6 +995,16 @@ export class OpenCodeServerHarness implements AgentHarness {
               if (id) {
                 const prev = toolCalls.get(id) ?? { name: asString(data.name) ?? "tool", startedAt: Date.now() };
                 toolCalls.set(id, { ...prev, input });
+                const runningSummary = formatToolSummaryLine(prev.name, input, resolvedRepo, null, null);
+                options.onChatEvent?.({
+                  itemKey: `tool:${id}`,
+                  kind: "tool",
+                  role: "assistant",
+                  text: scrub(runningSummary.text),
+                  toolName: prev.name,
+                  toolStatus: "running",
+                  toolInput: input ? (scrubValue(input) as Record<string, unknown>) : null,
+                });
               }
               return;
             }
@@ -904,14 +1019,31 @@ export class OpenCodeServerHarness implements AgentHarness {
                 type === "session.tool.failed"
                   ? (asString(errObj?.message) ?? asString(data.error) ?? "tool failed")
                   : null;
+              const toolName = info?.name ?? asString(data.name) ?? "tool";
+              const toolInput = info?.input ?? asObject(data.input) ?? undefined;
               const formatted = formatToolSummaryLine(
-                info?.name ?? asString(data.name) ?? "tool",
-                info?.input ?? asObject(data.input) ?? undefined,
+                toolName,
+                toolInput,
                 resolvedRepo,
                 dur,
                 errMsg,
               );
               options.onLine(scrub(formatted.text), formatted.stream);
+              const rawOut =
+                asString(data.output) ??
+                asString(asObject(data.metadata)?.diff) ??
+                errMsg;
+              options.onChatEvent?.({
+                itemKey: id ? `tool:${id}` : null,
+                kind: "tool",
+                role: "assistant",
+                text: scrub(formatted.text),
+                toolName,
+                toolStatus: type === "session.tool.failed" ? "failed" : "completed",
+                toolInput: toolInput ? (scrubValue(toolInput) as Record<string, unknown>) : null,
+                toolOutput: capOutput(rawOut),
+                durationMs: dur !== null ? Math.max(0, Math.round(dur)) : null,
+              });
               return;
             }
 
@@ -961,6 +1093,11 @@ export class OpenCodeServerHarness implements AgentHarness {
               const errObj = asObject(data.error);
               const errMsg = asString(errObj?.message) ?? asString(data.message) ?? "OpenCode execution failed";
               options.onLine(scrub(`[stderr] ${errMsg}`), "stderr");
+              options.onChatEvent?.({
+                kind: "error",
+                role: "system",
+                text: scrub(errMsg),
+              });
               serverFailed = true;
               finish(1);
             }
@@ -996,14 +1133,59 @@ export class OpenCodeServerHarness implements AgentHarness {
         }, 15_000);
         reconcilePollTimer.unref?.();
 
+        options.control?.setLiveSteerHandler(async (steer: QueuedSteer) => {
+          if (settled || cancelled || timedOut) return false;
+          const delivery = steer.delivery === "queue" ? "queue" : "steer";
+          try {
+            if (steer.skillKind === "command" && steer.skillName) {
+              await this.server.requestJson(
+                "POST",
+                `/api/session/${encodeURIComponent(sessionId)}/command`,
+                {
+                  name: steer.skillName,
+                  text: steer.message,
+                  delivery,
+                },
+                10_000,
+                signal,
+              );
+            } else {
+              await this.server.requestJson(
+                "POST",
+                `/api/session/${encodeURIComponent(sessionId)}/prompt`,
+                {
+                  text: steer.message,
+                  delivery,
+                  ...(steer.skillName ? { skills: [{ id: steer.skillName }] } : {}),
+                },
+                10_000,
+                signal,
+              );
+            }
+            options.onLine(scrub(formatSteerLogSummary([steer.message])), "system");
+            return true;
+          } catch {
+            return false;
+          }
+        });
+
         const promptTimeoutMs = Math.min(Math.max(timeoutMs, 15_000), 300_000);
+        const promptEndpoint =
+          promptSkill?.skillKind === "command" && promptSkill.skillName
+            ? `/api/session/${encodeURIComponent(sessionId)}/command`
+            : `/api/session/${encodeURIComponent(sessionId)}/prompt`;
+        const promptBody =
+          promptSkill?.skillKind === "command" && promptSkill.skillName
+            ? { name: promptSkill.skillName, text: promptText }
+            : {
+                text: promptText,
+                ...(promptSkill?.skillName ? { skills: [{ id: promptSkill.skillName }] } : {}),
+              };
         void this.server
           .requestJson(
             "POST",
-            `/api/session/${encodeURIComponent(sessionId)}/prompt`,
-            {
-              text: promptText,
-            },
+            promptEndpoint,
+            promptBody,
             promptTimeoutMs,
             signal,
           )
@@ -1022,6 +1204,7 @@ export class OpenCodeServerHarness implements AgentHarness {
       const MAX_SERVER_CRASH_RETRIES = 1;
       let currentSessionId = options.sessionId ?? null;
       let currentPrompt = options.prompt;
+      let currentSkill: { skillName: string; skillKind: AgentSkillKind | null } | null = null;
       let accumulatedProse = "";
       const accumulatedSteers: string[] = [];
 
@@ -1064,34 +1247,64 @@ export class OpenCodeServerHarness implements AgentHarness {
 
       const handleControlInterruption = async (
         sessionId: string | null,
-      ): Promise<{ cancelled: boolean; nextPrompt: string }> => {
+      ): Promise<{
+        cancelled: boolean;
+        nextPrompt: string;
+        nextSkill: { skillName: string; skillKind: AgentSkillKind | null } | null;
+      }> => {
         const control = options.control;
-        if (!control) return { cancelled: false, nextPrompt: currentPrompt };
+        if (!control) return { cancelled: false, nextPrompt: currentPrompt, nextSkill: null };
 
         if (control.isPauseRequested()) {
           options.onLine("[control] Run paused; waiting for resume…", "system");
+          options.onChatEvent?.({
+            kind: "system",
+            role: "system",
+            text: "Run paused; waiting for resume…",
+          });
           const waitRes = await control.waitWhilePaused();
           if (waitRes.action === "cancel") {
-            return { cancelled: true, nextPrompt: currentPrompt };
+            return { cancelled: true, nextPrompt: currentPrompt, nextSkill: null };
           }
+          const steersAfterPause = control.getLastConsumedSteers();
+          const lastSteer = steersAfterPause[steersAfterPause.length - 1];
           if (waitRes.steerMessages.length > 0) {
             accumulatedSteers.push(...waitRes.steerMessages);
             options.onLine(scrub(formatSteerLogSummary(waitRes.steerMessages)), "system");
           } else {
             options.onLine("[control] Resuming run", "system");
+            options.onChatEvent?.({
+              kind: "system",
+              role: "system",
+              text: "Resumed run",
+            });
           }
-          return { cancelled: false, nextPrompt: await buildResumePrompt(sessionId, waitRes.steerMessages) };
+          return {
+            cancelled: false,
+            nextPrompt: await buildResumePrompt(sessionId, waitRes.steerMessages),
+            nextSkill: lastSteer?.skillName
+              ? { skillName: lastSteer.skillName, skillKind: lastSteer.skillKind ?? "skill" }
+              : null,
+          };
         }
 
-        const steers = control.consumeSteerMessages();
+        const steerItems = control.consumeSteers();
+        const steers = steerItems.map((s) => s.message);
         if (steers.length > 0) {
           accumulatedSteers.push(...steers);
           options.onLine(scrub(formatSteerLogSummary(steers)), "system");
           await control.reportState("RUNNING");
-          return { cancelled: false, nextPrompt: await buildResumePrompt(sessionId, steers) };
+          const lastSteer = steerItems[steerItems.length - 1];
+          return {
+            cancelled: false,
+            nextPrompt: await buildResumePrompt(sessionId, steers),
+            nextSkill: lastSteer?.skillName
+              ? { skillName: lastSteer.skillName, skillKind: lastSteer.skillKind ?? "skill" }
+              : null,
+          };
         }
 
-        return { cancelled: false, nextPrompt: await buildResumePrompt(sessionId, []) };
+        return { cancelled: false, nextPrompt: await buildResumePrompt(sessionId, []), nextSkill: null };
       };
 
       while (true) {
@@ -1119,6 +1332,8 @@ export class OpenCodeServerHarness implements AgentHarness {
             };
           }
           currentPrompt = ctrlOutcome.nextPrompt;
+          currentSkill = ctrlOutcome.nextSkill;
+          currentSkill = ctrlOutcome.nextSkill;
         }
 
         const segSignal = options.control ? options.control.beginSegment(options.signal) : options.signal;
@@ -1130,7 +1345,9 @@ export class OpenCodeServerHarness implements AgentHarness {
             currentPrompt,
             Math.max(1000, remainingTimeoutMs),
             segSignal,
+            currentSkill,
           );
+          currentSkill = null;
         } finally {
           options.control?.endSegment();
         }
@@ -1172,6 +1389,7 @@ export class OpenCodeServerHarness implements AgentHarness {
             };
           }
           currentPrompt = ctrlOutcome.nextPrompt;
+          currentSkill = ctrlOutcome.nextSkill;
 
           if (remainingTimeoutMs <= 0) {
             return {

@@ -7,6 +7,7 @@ import {
   TaskStageKindSchema,
   TaskStatusChangedPayloadSchema,
   VerifyCoverageDecidedPayloadSchema,
+  type AgentChatItemDto,
   type AgentRunDto,
   type ApprovalDto,
   type ArtifactDto,
@@ -367,6 +368,32 @@ export function appendActivity(
 
 export function linesForRun(lines: readonly ActivityLine[], run: Run): ActivityLine[] {
   return lines.filter((l) => (run.kind === "agent" ? l.agentRunId === run.run.id : l.testRunId === run.run.id));
+}
+
+export function upsertChatItem(
+  items: readonly AgentChatItemDto[],
+  incoming: AgentChatItemDto,
+): AgentChatItemDto[] {
+  const idx = items.findIndex((existing) =>
+    incoming.itemKey
+      ? existing.agentRunId === incoming.agentRunId && existing.itemKey === incoming.itemKey
+      : existing.id === incoming.id,
+  );
+  const next =
+    idx >= 0
+      ? items.map((existing, i) => (i === idx ? incoming : existing))
+      : [...items, incoming];
+  if (next.length > 500) {
+    return next.slice(-500);
+  }
+  return next;
+}
+
+export function chatItemsForRun(
+  items: readonly AgentChatItemDto[],
+  agentRunId: string,
+): AgentChatItemDto[] {
+  return items.filter((item) => item.agentRunId === agentRunId);
 }
 
 // ---- Applying Events to the cached detail ---------------------------------

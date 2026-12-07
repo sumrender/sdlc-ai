@@ -1,7 +1,14 @@
 import { EventEmitter } from "node:events";
 import { eq } from "drizzle-orm";
 import postgres from "postgres";
-import { EventTypeSchema, SseMessageSchema, type EventType, type SseMessage, type TokenUsage } from "@sdlc-ai/shared";
+import {
+  EventTypeSchema,
+  SseMessageSchema,
+  type AgentChatItemDto,
+  type EventType,
+  type SseMessage,
+  type TokenUsage,
+} from "@sdlc-ai/shared";
 import { events, tasks, type EventRow } from "../db/schema.js";
 import type { DbScope } from "../db/tenant.js";
 
@@ -78,6 +85,61 @@ export function serializeForNotify(message: SseMessage, maxBytes = MAX_PG_NOTIFY
 
   if (message.kind === "agent_usage") {
     return full;
+  }
+
+  if (message.kind === "agent_chat") {
+    const strippedToolOutput: SseMessage = {
+      ...message,
+      truncated: true,
+      item: {
+        ...message.item,
+        toolOutput: null,
+      },
+    };
+    const out1 = JSON.stringify(strippedToolOutput);
+    if (Buffer.byteLength(out1, "utf8") <= maxBytes) {
+      return out1;
+    }
+
+    const strippedToolInput: SseMessage = {
+      ...strippedToolOutput,
+      item: {
+        ...strippedToolOutput.item,
+        toolInput: null,
+      },
+    };
+    const out2 = JSON.stringify(strippedToolInput);
+    if (Buffer.byteLength(out2, "utf8") <= maxBytes) {
+      return out2;
+    }
+
+    const emptyEnvelope = JSON.stringify({
+      ...strippedToolInput,
+      item: {
+        ...strippedToolInput.item,
+        text: "",
+      },
+    });
+    const emptyEnvelopeBytes = Buffer.byteLength(emptyEnvelope, "utf8");
+    const textBudget = Math.max(2, maxBytes - emptyEnvelopeBytes + 2);
+    const compacted: SseMessage = {
+      ...strippedToolInput,
+      item: {
+        ...strippedToolInput.item,
+        text: truncateForJsonBytes(strippedToolInput.item.text, textBudget),
+      },
+    };
+    const out3 = JSON.stringify(compacted);
+    if (Buffer.byteLength(out3, "utf8") <= maxBytes) {
+      return out3;
+    }
+    return JSON.stringify({
+      ...strippedToolInput,
+      item: {
+        ...strippedToolInput.item,
+        text: "[truncated]",
+      },
+    });
   }
 
   if (message.kind === "agent_output") {
@@ -345,6 +407,27 @@ export class EventBus {
       agentRunId,
       usage,
       at: new Date().toISOString(),
+    };
+    void this.publish(msg).catch(() => undefined);
+  }
+
+  chat(
+    taskId: string,
+    item: AgentChatItemDto,
+    scope?: Partial<TaskEventScope>,
+    truncated?: boolean,
+  ): void {
+    const cached = this.taskScope.get(taskId);
+    const orgId = scope?.orgId ?? cached?.orgId ?? "";
+    if (!orgId) return;
+    const projectId = scope?.projectId ?? cached?.projectId ?? "";
+    const msg: SseMessage = {
+      kind: "agent_chat",
+      orgId,
+      projectId,
+      taskId,
+      item,
+      ...(truncated ? { truncated: true } : {}),
     };
     void this.publish(msg).catch(() => undefined);
   }

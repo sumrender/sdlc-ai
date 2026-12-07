@@ -6,6 +6,8 @@ import type {
   GitHubWorkflowSummary,
   RunSpec,
   TokenUsage,
+  WorkerChatBatch,
+  WorkerChatEventInput,
   WorkerCommandResult,
   WorkerCompletePayload,
   WorkerControlResponse,
@@ -320,6 +322,7 @@ export class FakeDeployProvider implements DeployProvider {
 export interface FakeExecutionCallbacks {
   getRunSpec(runId: string): Promise<RunSpec | null>;
   onLogs(runId: string, batch: WorkerLogBatch): Promise<void>;
+  onChat?(runId: string, batch: WorkerChatBatch): Promise<void>;
   onComplete(runId: string, payload: WorkerCompletePayload): Promise<void>;
   getRunControl?(runId: string): Promise<WorkerControlResponse | null>;
   onRunState?(runId: string, report: WorkerStateReport): Promise<void>;
@@ -537,11 +540,19 @@ export class FakeExecutionPlane implements ExecutionPlane {
         (spec.task.description.includes("FAKE_PAUSEABLE") || Boolean(spec.agentPrompt?.includes("FAKE_PAUSEABLE")));
 
       let seq = 0;
+      let chatSeq = 0;
       const emitLine = async (line: string, stream: "stdout" | "system" = "stdout") => {
         await cb.onLogs(req.runId, {
           runId: req.runId,
           entries: [{ seq: seq++, stream, line, at: new Date().toISOString() }],
         });
+      };
+      const emitChat = async (event: Omit<WorkerChatEventInput, "seq" | "at">) => {
+        if (!cb.onChat || !isLlmRun) return;
+        await cb.onChat(req.runId, {
+          runId: req.runId,
+          events: [{ ...event, seq: chatSeq++, at: new Date().toISOString() }],
+        }).catch(() => undefined);
       };
 
       let totalUsage: TokenUsage = {
@@ -564,9 +575,64 @@ export class FakeExecutionPlane implements ExecutionPlane {
           if (entry.cancelled) return;
 
           if (step < scriptedLines.length) {
-            await emitLine(scriptedLines[step]!);
+            const line = scriptedLines[step]!;
+            await emitLine(line);
+            if (line.startsWith("Read ")) {
+              await emitChat({
+                itemKey: "fake-read-1",
+                kind: "tool",
+                role: "assistant",
+                text: line,
+                toolName: "read",
+                toolStatus: "completed",
+                toolInput: { filePath: "src/index.ts", offset: 1, limit: 42 },
+                toolOutput: "export const ready = true;",
+                durationMs: 18,
+              });
+            } else if (line.startsWith("Thinking: ")) {
+              await emitChat({
+                itemKey: "fake-think-1",
+                kind: "thinking",
+                role: "assistant",
+                text: line.slice("Thinking: ".length),
+              });
+            } else if (line.startsWith("Edit ")) {
+              await emitChat({
+                itemKey: "fake-edit-1",
+                kind: "tool",
+                role: "assistant",
+                text: line,
+                toolName: "edit",
+                toolStatus: "completed",
+                toolInput: { filePath: "src/index.ts" },
+                toolOutput: "+ export const updated = true;",
+                durationMs: 45,
+              });
+            } else if (line.startsWith("$ ")) {
+              await emitChat({
+                itemKey: "fake-bash-1",
+                kind: "tool",
+                role: "assistant",
+                text: line,
+                toolName: "bash",
+                toolStatus: "completed",
+                toolInput: { command: "pnpm typecheck" },
+                toolOutput: "Done in 140ms",
+                durationMs: 140,
+              });
+            }
           } else if (step % 3 === 0) {
             await emitLine(`Edit src/feature.ts (+${step + 1}/-2)`);
+            await emitChat({
+              itemKey: `fake-edit-${step}`,
+              kind: "tool",
+              role: "assistant",
+              text: `Edit src/feature.ts (+${step + 1}/-2)`,
+              toolName: "edit",
+              toolStatus: "completed",
+              toolInput: { filePath: "src/feature.ts" },
+              durationMs: 30,
+            });
           }
 
           if (cb.onProxyUsage) {
@@ -605,6 +671,11 @@ export class FakeExecutionPlane implements ExecutionPlane {
               shouldPause = false;
               immediateApplyIds.push(cmd.id);
               await emitLine(`[control] Applied steer: ${cmd.message ?? ""}`, "system");
+              await emitChat({
+                kind: "system",
+                role: "system",
+                text: `Applied ${cmd.delivery ?? "steer"} guidance: ${cmd.message ?? ""}`,
+              });
             } else if (cmd.kind === "RESUME") {
               shouldPause = false;
               immediateApplyIds.push(cmd.id);
@@ -624,6 +695,11 @@ export class FakeExecutionPlane implements ExecutionPlane {
 
           if (shouldPause) {
             await emitLine("[control] Run paused; waiting for resume…", "system");
+            await emitChat({
+              kind: "system",
+              role: "system",
+              text: "Run paused; waiting for resume…",
+            });
             await cb.onRunState?.(req.runId, {
               runId: req.runId,
               state: "PAUSED",
@@ -675,6 +751,53 @@ export class FakeExecutionPlane implements ExecutionPlane {
           runId: req.runId,
           entries: logLines.map((line, idx) => ({ seq: idx, stream: "stdout", line, at: nowIso() })),
         });
+        if (isLlmRun && cb.onChat) {
+          await cb.onChat(req.runId, {
+            runId: req.runId,
+            events: [
+              {
+                seq: 0,
+                itemKey: "fake-read-1",
+                kind: "tool",
+                role: "assistant",
+                text: "Read src/index.ts (lines 1-42)",
+                toolName: "read",
+                toolStatus: "completed",
+                toolInput: { filePath: "src/index.ts", offset: 1, limit: 42 },
+                durationMs: 18,
+                at: nowIso(),
+              },
+              {
+                seq: 1,
+                itemKey: "fake-think-1",
+                kind: "thinking",
+                role: "assistant",
+                text: `Reviewing ${spec.repo.owner}/${spec.repo.repo} (${spec.repo.branchName ?? spec.repo.defaultBranch})`,
+                at: nowIso(),
+              },
+              {
+                seq: 2,
+                itemKey: "fake-edit-1",
+                kind: "tool",
+                role: "assistant",
+                text: "Edit src/index.ts (+12/-3)",
+                toolName: "edit",
+                toolStatus: "completed",
+                toolInput: { filePath: "src/index.ts" },
+                durationMs: 42,
+                at: nowIso(),
+              },
+              {
+                seq: 3,
+                itemKey: "fake-summary",
+                kind: "assistant",
+                role: "assistant",
+                text: `Completed ${spec.runKind} stage cleanly.`,
+                at: nowIso(),
+              },
+            ],
+          }).catch(() => undefined);
+        }
         if (isLlmRun) {
           totalUsage = {
             inputTokens: 1200,

@@ -230,7 +230,7 @@ function TaskDetailView({ task, live }: { task: TaskDetail; live: ReturnType<typ
 
       <div className="grid gap-3 lg:grid-cols-3">
         <div className="flex flex-col gap-3 lg:col-span-2">
-          <Section title="Agent activity" flush>
+          <Section title="Agent chat" flush>
             <AgentActivity task={task} activity={live.activity} onOpenLog={openRunLog} />
           </Section>
           <Section

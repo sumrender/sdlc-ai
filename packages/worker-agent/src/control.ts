@@ -1,6 +1,8 @@
 import {
   WorkerControlResponseSchema,
   WorkerStateReportSchema,
+  type AgentSkillKind,
+  type ChatDeliveryMode,
   type RunControlState,
   type TokenUsage,
 } from "@sdlc-ai/shared";
@@ -31,6 +33,17 @@ export interface RunControlMonitorOptions {
 export type PauseWaitResult =
   | { action: "resume"; steerMessages: string[] }
   | { action: "cancel"; reason: string };
+
+export interface QueuedSteer {
+  id: string;
+  dbId?: string;
+  message: string;
+  delivery: ChatDeliveryMode;
+  skillName?: string | null;
+  skillKind?: AgentSkillKind | null;
+}
+
+export type LiveSteerHandler = (steer: QueuedSteer) => Promise<boolean>;
 
 function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
   if (signal?.aborted) return Promise.resolve();
@@ -90,7 +103,9 @@ export class RunControlMonitor {
   private readonly seenCommandIds = new Set<string>();
   private readonly pendingAckCommandIds = new Set<string>();
   private readonly pendingApplyCommandIds = new Set<string>();
-  private readonly queuedSteerMessages: Array<{ id: string; message: string }> = [];
+  private readonly queuedSteerMessages: QueuedSteer[] = [];
+  private lastConsumedSteers: QueuedSteer[] = [];
+  private liveSteerHandler: LiveSteerHandler | null = null;
 
   private usage: TokenUsage = emptyTokenUsage();
   private usageDirty = false;
@@ -142,6 +157,34 @@ export class RunControlMonitor {
     this.runToken = runToken;
   }
 
+  setLiveSteerHandler(handler: LiveSteerHandler | null): void {
+    this.liveSteerHandler = handler;
+  }
+
+  private async dispatchLiveSteer(steer: QueuedSteer): Promise<void> {
+    const handler = this.liveSteerHandler;
+    if (!handler || this.paused || this.stopped) {
+      this.queuedSteerMessages.push(steer);
+      if (!this.paused) this.interruptSegment();
+      return;
+    }
+    try {
+      const ok = await handler(steer);
+      if (ok) {
+        if (steer.dbId) {
+          this.pendingAckCommandIds.delete(steer.dbId);
+          this.pendingApplyCommandIds.add(steer.dbId);
+        }
+        await this.reportState("RUNNING");
+        return;
+      }
+    } catch {
+      // Fall back to segment interruption below.
+    }
+    this.queuedSteerMessages.push(steer);
+    if (!this.paused) this.interruptSegment();
+  }
+
   /**
    * Accepts a `RUN_CONTROL` command pushed over the persistent sandbox SSE
    * stream without waiting for the next 1.5s control poll tick.
@@ -150,6 +193,9 @@ export class RunControlMonitor {
     id?: string;
     kind: "PAUSE" | "RESUME" | "STEER" | "PAUSE_AND_STEER" | "CANCEL";
     message?: string | null;
+    delivery?: ChatDeliveryMode | null;
+    skillName?: string | null;
+    skillKind?: AgentSkillKind | null;
   }): void {
     if (this.stopped) return;
     if (cmd.kind === "CANCEL") {
@@ -176,14 +222,35 @@ export class RunControlMonitor {
         this.pauseRequested = false;
         if (cmd.id) this.pendingAckCommandIds.add(cmd.id);
         if (cmd.message && cmd.message.trim().length > 0) {
-          this.queuedSteerMessages.push({ id: cmdId, message: cmd.message.trim() });
+          this.queuedSteerMessages.push({
+            id: cmdId,
+            ...(cmd.id ? { dbId: cmd.id } : {}),
+            message: cmd.message.trim(),
+            delivery: cmd.delivery ?? "interrupt",
+            skillName: cmd.skillName ?? null,
+            skillKind: cmd.skillKind ?? null,
+          });
         }
         this.interruptSegment();
         break;
-      case "STEER":
+      case "STEER": {
         if (cmd.id) this.pendingAckCommandIds.add(cmd.id);
-        if (cmd.message && cmd.message.trim().length > 0) {
-          this.queuedSteerMessages.push({ id: cmdId, message: cmd.message.trim() });
+        const trimmedMsg = cmd.message?.trim() ?? "";
+        const delivery: ChatDeliveryMode = cmd.delivery ?? "steer";
+        if (trimmedMsg.length > 0) {
+          const steerItem: QueuedSteer = {
+            id: cmdId,
+            ...(cmd.id ? { dbId: cmd.id } : {}),
+            message: trimmedMsg,
+            delivery,
+            skillName: cmd.skillName ?? null,
+            skillKind: cmd.skillKind ?? null,
+          };
+          if (!this.paused && (delivery === "steer" || delivery === "queue") && this.liveSteerHandler) {
+            void this.dispatchLiveSteer(steerItem);
+            break;
+          }
+          this.queuedSteerMessages.push(steerItem);
         }
         if (this.paused) {
           this.pauseRequested = false;
@@ -191,6 +258,7 @@ export class RunControlMonitor {
           this.interruptSegment();
         }
         break;
+      }
       case "RESUME":
         this.pauseRequested = false;
         if (cmd.id) this.pendingApplyCommandIds.add(cmd.id);
@@ -307,14 +375,26 @@ export class RunControlMonitor {
     }
   }
 
-  consumeSteerMessages(): string[] {
-    if (this.queuedSteerMessages.length === 0) return [];
-    const out: string[] = [];
-    for (const item of this.queuedSteerMessages.splice(0, this.queuedSteerMessages.length)) {
-      out.push(item.message);
-      this.pendingApplyCommandIds.add(item.id);
+  consumeSteers(): QueuedSteer[] {
+    if (this.queuedSteerMessages.length === 0) {
+      this.lastConsumedSteers = [];
+      return [];
     }
+    const out: QueuedSteer[] = [];
+    for (const item of this.queuedSteerMessages.splice(0, this.queuedSteerMessages.length)) {
+      out.push(item);
+      this.pendingApplyCommandIds.add(item.dbId ?? item.id);
+    }
+    this.lastConsumedSteers = out;
     return out;
+  }
+
+  getLastConsumedSteers(): readonly QueuedSteer[] {
+    return this.lastConsumedSteers;
+  }
+
+  consumeSteerMessages(): string[] {
+    return this.consumeSteers().map((item) => item.message);
   }
 
   private interruptSegment(): void {
@@ -381,15 +461,36 @@ export class RunControlMonitor {
               this.pauseRequested = false;
               this.pendingAckCommandIds.add(cmd.id);
               if (cmd.message && cmd.message.trim().length > 0) {
-                this.queuedSteerMessages.push({ id: cmd.id, message: cmd.message.trim() });
+                this.queuedSteerMessages.push({
+                  id: cmd.id,
+                  dbId: cmd.id,
+                  message: cmd.message.trim(),
+                  delivery: cmd.delivery ?? "interrupt",
+                  skillName: cmd.skillName ?? null,
+                  skillKind: cmd.skillKind ?? null,
+                });
               }
               this.interruptSegment();
               break;
 
-            case "STEER":
+            case "STEER": {
               this.pendingAckCommandIds.add(cmd.id);
-              if (cmd.message && cmd.message.trim().length > 0) {
-                this.queuedSteerMessages.push({ id: cmd.id, message: cmd.message.trim() });
+              const trimmedMsg = cmd.message?.trim() ?? "";
+              const delivery: ChatDeliveryMode = cmd.delivery ?? "steer";
+              if (trimmedMsg.length > 0) {
+                const steerItem: QueuedSteer = {
+                  id: cmd.id,
+                  dbId: cmd.id,
+                  message: trimmedMsg,
+                  delivery,
+                  skillName: cmd.skillName ?? null,
+                  skillKind: cmd.skillKind ?? null,
+                };
+                if (!this.paused && (delivery === "steer" || delivery === "queue") && this.liveSteerHandler) {
+                  void this.dispatchLiveSteer(steerItem);
+                  break;
+                }
+                this.queuedSteerMessages.push(steerItem);
               }
               if (this.paused) {
                 this.pauseRequested = false;
@@ -397,6 +498,7 @@ export class RunControlMonitor {
                 this.interruptSegment();
               }
               break;
+            }
 
             case "RESUME":
               this.pauseRequested = false;

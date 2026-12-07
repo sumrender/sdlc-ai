@@ -3,6 +3,9 @@ import { describe, it } from "node:test";
 import { ProjectConfigV3Schema } from "./config.js";
 import {
   RunSpecSchema,
+  SandboxCommandSchema,
+  SandboxReadyPayloadSchema,
+  WorkerChatBatchSchema,
   WorkerCompletePayloadSchema,
   WorkerControlResponseSchema,
   WorkerLogBatchSchema,
@@ -373,5 +376,50 @@ describe("worker-protocol schemas", () => {
       }).success,
       false,
     );
+  });
+
+  it("validates chat batch, sandbox skills, and RUN_CONTROL delivery/skill fields", () => {
+    const batch = WorkerChatBatchSchema.parse({
+      runId: "run-1",
+      events: [
+        {
+          seq: 0,
+          itemKey: "tool:t1",
+          kind: "tool",
+          role: "assistant",
+          text: "Read src/index.ts",
+          toolName: "read",
+          toolStatus: "completed",
+          toolInput: { filePath: "src/index.ts" },
+          toolOutput: "export const ok = true;",
+          durationMs: 42,
+          at: "2026-12-07T00:00:00.000Z",
+        },
+      ],
+    });
+    assert.equal(batch.events[0]?.toolStatus, "completed");
+
+    const ready = SandboxReadyPayloadSchema.parse({
+      sandboxId: "sb-1",
+      setupComponentIds: ["api"],
+      availableSkills: [{ id: "tdd", name: "tdd", description: "Test first" }],
+    });
+    assert.equal(ready.availableSkills[0]?.kind, "skill");
+
+    const cmd = SandboxCommandSchema.parse({
+      type: "RUN_CONTROL",
+      runId: "run-1",
+      commandId: "cmd-1",
+      kind: "STEER",
+      message: "Run tests",
+      delivery: "queue",
+      skillName: "tdd",
+      skillKind: "skill",
+    });
+    assert.equal(cmd.type, "RUN_CONTROL");
+    if (cmd.type === "RUN_CONTROL") {
+      assert.equal(cmd.delivery, "queue");
+      assert.equal(cmd.skillName, "tdd");
+    }
   });
 });

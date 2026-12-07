@@ -23,7 +23,7 @@ import {
 import { uploadArtifact, type LogFn } from "../client.js";
 import type { RunControlMonitor } from "../control.js";
 import { resolveSafeRepoPath } from "../env-files.js";
-import type { AgentHarness, HarnessMcpServerEntry } from "../harness/types.js";
+import type { AgentHarness, HarnessChatEvent, HarnessMcpServerEntry } from "../harness/types.js";
 import { runCommand, runShell, tailText } from "../shell.js";
 
 export interface StageContext {
@@ -32,6 +32,7 @@ export interface StageContext {
   repoDir: string;
   harness: AgentHarness;
   log: LogFn;
+  onChatEvent?: (event: HarnessChatEvent) => void;
   signal: AbortSignal;
   control?: RunControlMonitor;
 }

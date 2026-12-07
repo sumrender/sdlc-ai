@@ -26,6 +26,12 @@ import {
   SANDBOX_STATUSES,
   TASK_STATUSES,
   VERDICTS,
+  type AgentChatItemKind,
+  type AgentChatRole,
+  type AgentChatToolStatus,
+  type AgentSkillDto,
+  type AgentSkillKind,
+  type ChatDeliveryMode,
   type E2eTriggerSource,
   type Finding,
   type PricingTier,
@@ -361,6 +367,9 @@ export const agentRunCommands = pgTable(
     seq: integer("seq").notNull(),
     kind: text("kind").$type<RunCommandKind>().notNull(),
     message: text("message"),
+    delivery: text("delivery").$type<ChatDeliveryMode>(),
+    skillName: text("skill_name"),
+    skillKind: text("skill_kind").$type<AgentSkillKind>(),
     status: text("status").$type<RunCommandStatus>().notNull().default("PENDING"),
     createdAt: ts("created_at").notNull().defaultNow(),
     ackedAt: ts("acked_at"),
@@ -652,6 +661,7 @@ export const taskSandboxes = pgTable(
     configHash: text("config_hash").notNull(),
     workspaceHeadSha: text("workspace_head_sha"),
     setupComponentIds: jsonb("setup_component_ids").$type<string[]>().notNull().default([]),
+    availableSkills: jsonb("available_skills").$type<AgentSkillDto[]>().notNull().default([]),
     idleTimeoutSec: integer("idle_timeout_sec").notNull().default(1200),
     lastActivityAt: ts("last_activity_at").notNull().defaultNow(),
     startedAt: ts("started_at").notNull().defaultNow(),
@@ -900,6 +910,49 @@ export const mcpOAuthGrants = pgTable(
   ],
 );
 
+export const agentChatItems = pgTable(
+  "agent_chat_items",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    orgId: uuid("org_id")
+      .notNull()
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    taskId: uuid("task_id").notNull(),
+    agentRunId: uuid("agent_run_id").notNull(),
+    seq: integer("seq").notNull().default(0),
+    itemKey: text("item_key"),
+    kind: text("kind").$type<AgentChatItemKind>().notNull(),
+    role: text("role").$type<AgentChatRole>().notNull().default("assistant"),
+    text: text("text").notNull().default(""),
+    toolName: text("tool_name"),
+    toolStatus: text("tool_status").$type<AgentChatToolStatus>(),
+    toolInput: jsonb("tool_input").$type<Record<string, unknown> | null>().default(null),
+    toolOutput: text("tool_output"),
+    durationMs: integer("duration_ms"),
+    delivery: text("delivery").$type<ChatDeliveryMode>(),
+    skillName: text("skill_name"),
+    createdAt: ts("created_at").notNull().defaultNow(),
+    updatedAt: ts("updated_at").notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("agent_chat_items_run_item_key")
+      .on(t.agentRunId, t.itemKey)
+      .where(sql`${t.itemKey} is not null`),
+    index("agent_chat_items_org_task_idx").on(t.orgId, t.taskId, t.createdAt),
+    index("agent_chat_items_run_seq_idx").on(t.agentRunId, t.seq),
+    foreignKey({
+      name: "agent_chat_items_org_task_fk",
+      columns: [t.orgId, t.taskId],
+      foreignColumns: [tasks.orgId, tasks.id],
+    }).onDelete("cascade"),
+    foreignKey({
+      name: "agent_chat_items_org_run_fk",
+      columns: [t.orgId, t.agentRunId],
+      foreignColumns: [agentRuns.orgId, agentRuns.id],
+    }).onDelete("cascade"),
+  ],
+);
+
 export type UserRow = typeof users.$inferSelect;
 export type OrganizationRow = typeof organizations.$inferSelect;
 export type OrgMemberRow = typeof orgMembers.$inferSelect;
@@ -913,6 +966,7 @@ export type ProjectSecretRow = typeof projectSecrets.$inferSelect;
 export type TaskRow = typeof tasks.$inferSelect;
 export type AgentRunRow = typeof agentRuns.$inferSelect;
 export type AgentRunCommandRow = typeof agentRunCommands.$inferSelect;
+export type AgentChatItemRow = typeof agentChatItems.$inferSelect;
 export type TestRunRow = typeof testRuns.$inferSelect;
 export type QuestionRow = typeof questions.$inferSelect;
 export type ReviewRow = typeof reviews.$inferSelect;

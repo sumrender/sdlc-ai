@@ -45,7 +45,7 @@ function parseReviewOutput(text: string): ReviewOutput | null {
 }
 
 export async function runAgentReviewStage(ctx: StageContext): Promise<StageOutcome> {
-  const { spec, runToken, repoDir, harness, log, signal, control } = ctx;
+  const { spec, runToken, repoDir, harness, log, onChatEvent, signal, control } = ctx;
   const reviewer = spec.config.reviewers.find((r) => r.id === spec.reviewerId);
   if (!reviewer) {
     return {
@@ -92,6 +92,7 @@ export async function runAgentReviewStage(ctx: StageContext): Promise<StageOutco
     signal,
     control,
     onLine: log,
+    onChatEvent,
   });
 
   let totalUsage = result.usage ?? null;
@@ -150,6 +151,7 @@ export async function runAgentReviewStage(ctx: StageContext): Promise<StageOutco
       signal,
       control,
       onLine: log,
+      onChatEvent,
     });
     totalUsage = mergeTokenUsage(totalUsage, result.usage);
     if (result.timedOut) {

@@ -93,6 +93,7 @@ test.describe("Agent logs, pause/resume/steer, and token/cost tracking", () => {
     await expect(page.getByTestId("agent-paused-banner")).toBeHidden();
 
     // 1-click Pause & Steer while RUNNING
+    await page.getByRole("radio", { name: "Pause & Steer" }).click();
     const pauseAndSteerBtn = page.getByRole("button", { name: "Pause & Steer", exact: true });
     await expect(pauseAndSteerBtn).toBeVisible();
     await page.getByLabel("Steering guidance").fill("Run full verification checks");

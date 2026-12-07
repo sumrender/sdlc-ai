@@ -694,6 +694,7 @@ export class TaskSandboxManager {
           status: nextStatus,
           ...(payload.workspaceHeadSha !== undefined ? { workspaceHeadSha: payload.workspaceHeadSha } : {}),
           setupComponentIds: payload.setupComponentIds,
+          availableSkills: payload.availableSkills,
           lastActivityAt: now,
         })
         .where(

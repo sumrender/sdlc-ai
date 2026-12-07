@@ -1,5 +1,7 @@
-import type { TokenUsage, WorkerLogStream } from "@sdlc-ai/shared";
+import type { TokenUsage, WorkerChatEventInput, WorkerLogStream } from "@sdlc-ai/shared";
 import type { RunControlMonitor } from "../control.js";
+
+export type HarnessChatEvent = Omit<WorkerChatEventInput, "seq" | "at"> & { at?: string };
 
 export type AgentPermissionMode = "read-only" | "full";
 
@@ -46,6 +48,7 @@ export interface HarnessRunOptions {
   signal?: AbortSignal;
   control?: RunControlMonitor;
   onLine: (line: string, stream?: WorkerLogStream) => void;
+  onChatEvent?: (event: HarnessChatEvent) => void;
 }
 
 export interface HarnessResult {

@@ -7,6 +7,9 @@ import { describe, it } from "node:test";
 import { ProjectConfigV3Schema, type RunSpec } from "@sdlc-ai/shared";
 import { RunControlMonitor } from "./control.js";
 import { buildAgentMarkdown, buildOpenCodeConfig, extractJsonBlock, normalizeModel, OpenCodeHarness } from "./harness/opencode.js";
+import { OpenCodeServerHarness, OpenCodeServerManager } from "./harness/opencode-server.js";
+import { discoverRepoSkills } from "./harness/skills.js";
+import type { HarnessChatEvent } from "./harness/types.js";
 import { formatMcpToolsPromptHint, resolveStageMcpServers } from "./stages/common.js";
 
 describe("OpenCodeHarness", () => {
@@ -589,5 +592,237 @@ describe("OpenCodeHarness", () => {
       resolvedSecrets: {},
     } as unknown as RunSpec;
     assert.throws(() => resolveStageMcpServers(missingSecretSpec, "DEVELOPMENT"), /JIRA_API_TOKEN/);
+  });
+
+  it("discovers repository skills/commands, emits structured chat events, and steers mid-turn without /interrupt", async () => {
+    const repo = fs.mkdtempSync(path.join(os.tmpdir(), "sdlc-oc-srv-"));
+    try {
+      fs.mkdirSync(path.join(repo, ".agents/skills/tdd"), { recursive: true });
+      fs.writeFileSync(
+        path.join(repo, ".agents/skills/tdd/SKILL.md"),
+        "---\nname: tdd\ndescription: Test-driven development\n---\nWrite failing tests first.\n",
+        "utf8",
+      );
+      fs.mkdirSync(path.join(repo, ".opencode/commands"), { recursive: true });
+      fs.writeFileSync(
+        path.join(repo, ".opencode/commands/verify.md"),
+        "---\ndescription: Run full verification\n---\nRun checks\n",
+        "utf8",
+      );
+
+      const discovered = discoverRepoSkills(repo);
+      assert.equal(discovered.some((s) => s.name === "tdd" && s.kind === "skill"), true);
+      assert.equal(discovered.some((s) => s.name === "verify" && s.kind === "command"), true);
+
+      let sseController: ReadableStreamDefaultController<Uint8Array> | null = null;
+      const encoder = new TextEncoder();
+      const pushSse = (ev: Record<string, unknown>) => {
+        sseController?.enqueue(encoder.encode(`data: ${JSON.stringify(ev)}\n\n`));
+      };
+
+      const requests: Array<{ method: string; path: string; body: unknown }> = [];
+      let interruptCount = 0;
+
+      const mockFetch: typeof globalThis.fetch = async (input, init) => {
+        const url = new URL(typeof input === "string" ? input : input.toString());
+        const method = init?.method ?? "GET";
+        const body = typeof init?.body === "string" ? (JSON.parse(init.body) as unknown) : null;
+        requests.push({ method, path: url.pathname, body });
+
+        if (url.pathname === "/api/info") {
+          return new Response(JSON.stringify({ version: "2.0.8" }), { status: 200 });
+        }
+        if (url.pathname === "/api/event") {
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              sseController = controller;
+              init?.signal?.addEventListener(
+                "abort",
+                () => {
+                  try {
+                    controller.close();
+                  } catch {
+                    // ignore
+                  }
+                },
+                { once: true },
+              );
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { "Content-Type": "text/event-stream" },
+          });
+        }
+        if (url.pathname === "/api/skill") {
+          return new Response(
+            JSON.stringify({ data: [{ id: "code-review", name: "code-review", description: "Review PR" }] }),
+            { status: 200 },
+          );
+        }
+        if (url.pathname === "/api/command") {
+          return new Response(JSON.stringify({ data: [] }), { status: 200 });
+        }
+        if (url.pathname === "/api/session" && method === "POST") {
+          return new Response(JSON.stringify({ data: { id: "ses_live_1" } }), { status: 200 });
+        }
+        if (url.pathname === "/api/session/ses_live_1/interrupt") {
+          interruptCount += 1;
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        if (
+          url.pathname === "/api/session/ses_live_1/prompt" ||
+          url.pathname === "/api/session/ses_live_1/command"
+        ) {
+          return new Response(JSON.stringify({ data: { id: "inbox_1" } }), { status: 200 });
+        }
+        if (url.pathname === "/api/debug/location") {
+          return new Response("{}", { status: 200 });
+        }
+        return new Response("{}", { status: 200 });
+      };
+
+      const mgr = new OpenCodeServerManager({
+        baseUrl: "http://127.0.0.1:14096",
+        password: "secret",
+        fetchImpl: mockFetch,
+      });
+      await mgr.ensureStarted();
+
+      const skills = await mgr.listSkillsAndCommands(repo);
+      assert.equal(skills.some((s) => s.name === "code-review" && s.kind === "skill"), true);
+      assert.equal(skills.some((s) => s.name === "tdd" && s.kind === "skill"), true);
+      assert.equal(skills.some((s) => s.name === "verify" && s.kind === "command"), true);
+
+      const outerController = new AbortController();
+      const reportedApplied: string[] = [];
+      const control = new RunControlMonitor({
+        runId: "run-live-1",
+        stateUrl: "http://127.0.0.1:4000/state",
+        runToken: "tok",
+        outerController,
+        fetch: async (_url, init) => {
+          const parsed = typeof init?.body === "string" ? (JSON.parse(init.body) as { appliedCommandIds?: string[] }) : {};
+          reportedApplied.push(...(parsed.appliedCommandIds ?? []));
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        },
+      });
+
+      const chatEvents: HarnessChatEvent[] = [];
+      const harness = new OpenCodeServerHarness(mgr);
+      const runPromise = harness.run({
+        runId: "run-live-1",
+        repoDir: repo,
+        agentName: "sdlc-developer",
+        agentDescription: "Developer",
+        agentRolePrompt: "Implement",
+        permissionMode: "full",
+        model: "opencode/deepseek-v4.1-flash-free",
+        prompt: "Build feature",
+        llmProxyUrl: "http://127.0.0.1:4000/llm",
+        runToken: "tok-secret-val",
+        timeoutMs: 10_000,
+        control,
+        onLine: () => undefined,
+        onChatEvent: (ev) => chatEvents.push(ev),
+      });
+
+      // Wait until initial POST /api/session/ses_live_1/prompt is issued
+      for (let i = 0; i < 40; i += 1) {
+        if (requests.some((r) => r.path === "/api/session/ses_live_1/prompt")) break;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+
+      // Emit reasoning, tool lifecycle, and assistant text
+      pushSse({
+        type: "session.reasoning.delta",
+        data: { sessionID: "ses_live_1", assistantMessageID: "m1", ordinal: 0, delta: "Checking files" },
+      });
+      pushSse({
+        type: "session.tool.input.started",
+        data: { sessionID: "ses_live_1", id: "tool_1", name: "read" },
+      });
+      pushSse({
+        type: "session.tool.called",
+        data: { sessionID: "ses_live_1", id: "tool_1", name: "read", input: { filePath: path.join(repo, "src/a.ts") } },
+      });
+      pushSse({
+        type: "session.tool.success",
+        data: { sessionID: "ses_live_1", id: "tool_1", name: "read", output: "tok-secret-val ok" },
+      });
+      pushSse({
+        type: "session.text.delta",
+        data: { sessionID: "ses_live_1", assistantMessageID: "m1", ordinal: 1, delta: "Done " },
+      });
+      pushSse({
+        type: "session.text.ended",
+        data: { sessionID: "ses_live_1", assistantMessageID: "m1", ordinal: 1, text: "Done cleanly" },
+      });
+
+      // Mid-turn steer with skill (must NOT call /interrupt!)
+      control.pushCommand({
+        id: "cmd-steer-1",
+        kind: "STEER",
+        message: "Add unit test",
+        delivery: "steer",
+        skillName: "tdd",
+        skillKind: "skill",
+      });
+      // Mid-turn slash command queued
+      control.pushCommand({
+        id: "cmd-cmd-2",
+        kind: "STEER",
+        message: "run all",
+        delivery: "queue",
+        skillName: "verify",
+        skillKind: "command",
+      });
+
+      for (let i = 0; i < 40; i += 1) {
+        if (requests.some((r) => r.path === "/api/session/ses_live_1/command")) break;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+
+      pushSse({
+        type: "session.execution.succeeded",
+        data: { sessionID: "ses_live_1" },
+      });
+
+      const res = await runPromise;
+      await mgr.stop();
+
+      assert.equal(res.exitCode, 0);
+      assert.equal(interruptCount, 0, "mid-turn steer/queue must not call /interrupt");
+      assert.deepEqual(reportedApplied, ["cmd-steer-1", "cmd-cmd-2"]);
+
+      const steerReq = requests.find(
+        (r) =>
+          r.path === "/api/session/ses_live_1/prompt" &&
+          typeof r.body === "object" &&
+          r.body !== null &&
+          (r.body as { delivery?: string }).delivery === "steer",
+      );
+      assert.deepEqual(steerReq?.body, {
+        text: "Add unit test",
+        delivery: "steer",
+        skills: [{ id: "tdd" }],
+      });
+
+      const cmdReq = requests.find((r) => r.path === "/api/session/ses_live_1/command");
+      assert.deepEqual(cmdReq?.body, {
+        name: "verify",
+        text: "run all",
+        delivery: "queue",
+      });
+
+      assert.equal(chatEvents.some((e) => e.kind === "thinking" && e.text === "Checking files"), true);
+      const toolDone = chatEvents.find((e) => e.kind === "tool" && e.toolStatus === "completed");
+      assert.equal(toolDone?.toolName, "read");
+      assert.equal(toolDone?.toolOutput?.includes("tok-secret-val"), false);
+      assert.equal(toolDone?.toolOutput?.includes("<REDACTED>"), true);
+      assert.equal(chatEvents.some((e) => e.kind === "assistant" && e.text === "Done cleanly"), true);
+    } finally {
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
   });
 });

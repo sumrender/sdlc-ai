@@ -7,6 +7,7 @@ import {
   redactSecrets,
   SandboxHeartbeatPayloadSchema,
   SandboxReadyPayloadSchema,
+  WorkerChatBatchSchema,
   WorkerCompletePayloadSchema,
   WorkerLogBatchSchema,
   WorkerStateReportSchema,
@@ -17,6 +18,7 @@ import {
   type SandboxCommand,
   type SandboxHeartbeatPayload,
   type SandboxReadyPayload,
+  type WorkerChatBatch,
   type WorkerCompletePayload,
   type WorkerControlResponse,
   type WorkerLogBatch,
@@ -99,6 +101,7 @@ export interface InternalRouterDeps {
   getRunSpec(runId: string): Promise<RunSpec | null>;
   getSecretsForRun?(orgId: string, projectId: string, runId: string): Promise<readonly string[]>;
   onLogs(runId: string, batch: WorkerLogBatch): Promise<void>;
+  onChat?(runId: string, batch: WorkerChatBatch): Promise<void>;
   recordArtifact(input: RecordArtifactInput & { orgId: string }): Promise<void>;
   onComplete(runId: string, payload: WorkerCompletePayload): Promise<void>;
   getRunControl?(runId: string): Promise<WorkerControlResponse | null>;
@@ -615,6 +618,69 @@ export function createInternalRouter(deps: InternalRouterDeps): Hono {
     };
 
     await deps.onLogs(runId, redactedBatch);
+    return c.json({ ok: true }, 200);
+  });
+
+  // ---- POST /internal/runs/:runId/chat --------------------------------------
+  router.post("/internal/runs/:runId/chat", async (c) => {
+    const auth = verifyBearer(c);
+    if (auth instanceof Response) return auth;
+
+    const runId = c.req.param("runId");
+    if (auth.claims.runId !== runId || !auth.claims.scopes.includes("logs")) {
+      return c.json({ error: "Forbidden" }, 403);
+    }
+
+    let rawJson: unknown;
+    try {
+      rawJson = await c.req.json();
+    } catch {
+      return c.json({ error: "Request body must be valid JSON" }, 400);
+    }
+
+    const parsed = WorkerChatBatchSchema.safeParse(rawJson);
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.message }, 400);
+    }
+    if (parsed.data.runId !== runId) {
+      return c.json({ error: "Chat batch runId mismatch" }, 400);
+    }
+
+    const runSecrets = (await deps.getSecretsForRun?.(auth.claims.orgId, auth.claims.projectId, runId)) ?? [];
+    const redactList = [auth.token, ...runSecrets];
+    const redactUnknown = (val: unknown): unknown => {
+      if (typeof val === "string") return redactSecrets(val, redactList);
+      if (Array.isArray(val)) return val.map(redactUnknown);
+      if (val !== null && typeof val === "object") {
+        const out: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+          out[k] = redactUnknown(v);
+        }
+        return out;
+      }
+      return val;
+    };
+
+    const redactedBatch: WorkerChatBatch = {
+      runId: parsed.data.runId,
+      events: parsed.data.events.map((ev) => ({
+        ...ev,
+        text: redactSecrets(ev.text, redactList),
+        ...(ev.toolOutput !== undefined
+          ? { toolOutput: ev.toolOutput === null ? null : redactSecrets(ev.toolOutput, redactList) }
+          : {}),
+        ...(ev.toolInput !== undefined
+          ? {
+              toolInput:
+                ev.toolInput === null
+                  ? null
+                  : (redactUnknown(ev.toolInput) as Record<string, unknown>),
+            }
+          : {}),
+      })),
+    };
+
+    await deps.onChat?.(runId, redactedBatch);
     return c.json({ ok: true }, 200);
   });
 

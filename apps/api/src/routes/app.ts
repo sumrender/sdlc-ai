@@ -86,6 +86,7 @@ export function createApp(workflow: WorkflowService, options: CreateAppOptions =
           : (await workflow.e2e.isE2eRun(runId))
             ? workflow.e2e.onLogs(runId, batch)
             : workflow.onWorkerLogs(runId, batch),
+      onChat: (runId, batch) => workflow.onWorkerChat(runId, batch),
       onComplete: async (runId, payload) =>
         (await workflow.preview.isPreviewRun(runId))
           ? workflow.preview.onPreviewComplete(runId, payload)
@@ -223,6 +224,7 @@ export function createApp(workflow: WorkflowService, options: CreateAppOptions =
         : (await workflow.e2e.isE2eRun(runId))
           ? workflow.e2e.onLogs(runId, batch)
           : workflow.onWorkerLogs(runId, batch),
+    onChat: (runId, batch) => workflow.onWorkerChat(runId, batch),
     recordArtifact: async (input) =>
       input.runScope === "e2e" || (await workflow.e2e.isE2eRun(input.runId))
         ? workflow.e2e.recordArtifact(input)
