@@ -186,6 +186,22 @@ export async function createProjectRecord(
   const configHash = hashProjectConfig(config);
   const now = new Date();
 
+  let resolvedInstallationId = input.githubInstallationId ?? null;
+  if (!resolvedInstallationId && deps.githubApp.isEnabled()) {
+    try {
+      const found = await deps.githubApp.findMatchingInstallationForRepo(
+        orgId,
+        input.repository.owner,
+        input.repository.repo,
+      );
+      if (found.status === "matched") {
+        resolvedInstallationId = found.installation.id;
+      }
+    } catch {
+      // Best-effort auto-linking; never block project creation.
+    }
+  }
+
   for (let attempt = 0; attempt < 3; attempt += 1) {
     const previewSlug = await generateUniquePreviewSlug(orgSlug, slug, deps.dbScope);
 
@@ -200,8 +216,8 @@ export async function createProjectRecord(
           throw new HttpError(409, `A project with slug "${slug}" already exists.`);
         }
 
-        if (input.githubInstallationId) {
-          await assertInstallationInOrg(tx, orgId, input.githubInstallationId);
+        if (resolvedInstallationId) {
+          await assertInstallationInOrg(tx, orgId, resolvedInstallationId);
         }
 
         const [created] = await tx
@@ -213,7 +229,7 @@ export async function createProjectRecord(
             name: input.name ?? input.repository.repo,
             owner: input.repository.owner,
             repo: input.repository.repo,
-            githubInstallationId: input.githubInstallationId ?? null,
+            githubInstallationId: resolvedInstallationId,
             defaultBranch: input.repository.defaultBranch,
             config,
             configHash,

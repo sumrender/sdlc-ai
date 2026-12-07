@@ -361,8 +361,19 @@ function createConfiguredMcpServer(auth: AuthenticatedMcpToken, opts: InboundMcp
     async ({ projectId }) =>
       runMcpTool(async () => {
         assertMcpRole(auth, "read");
-        const runtime = await deps.registry.forProject(auth.orgId, projectId);
+        let runtime = await deps.registry.forProject(auth.orgId, projectId);
         assertProjectAccess(auth, runtime.project.id);
+        if (!runtime.project.githubInstallationId && deps.githubApp.isEnabled()) {
+          try {
+            const outcome = await deps.githubApp.autoLinkProjectIfUnlinked(auth.orgId, runtime.project);
+            if (outcome.status === "linked") {
+              deps.registry.invalidateProject(runtime.project.id);
+              runtime = await deps.registry.forProject(auth.orgId, runtime.project.id);
+            }
+          } catch {
+            // Best-effort lazy auto-link.
+          }
+        }
         const [{ secretsMeta, missingSecrets }, activeTasks, mainPreview] = await Promise.all([
           computeMissingSecrets(deps, auth.orgId, runtime.project.id, runtime.config),
           workflow.activeTasks(auth.orgId, runtime.project.id),
@@ -489,6 +500,11 @@ function createConfiguredMcpServer(auth: AuthenticatedMcpToken, opts: InboundMcp
             "No `runtime.sidecars` were configured. Double-check `docker-compose*`, `.env*`, ORM/migration configs, and startup scripts to verify whether this repository needs a local database (Postgres, MySQL, MongoDB), cache (Redis), queue, or emulator; if so, call `update_project` now to add `runtime.sidecars[]`, connection env vars, and DB migration/seed steps.",
           );
         }
+        const nextStep = !created.githubInstallationId
+          ? `Open ${links.githubAppUrl} to attach a GitHub App installation, and open ${links.secretsUrl} to enter any required secrets${missingSecrets.length > 0 ? ` (${missingSecrets.join(", ")})` : ""}.`
+          : missingSecrets.length > 0
+            ? `GitHub App installation auto-linked. Open ${links.secretsUrl} to enter required secrets (${missingSecrets.join(", ")}).`
+            : `GitHub App installation auto-linked. Project is ready at ${links.settingsUrl}.`;
         return {
           project: {
             id: created.id,
@@ -497,6 +513,7 @@ function createConfiguredMcpServer(auth: AuthenticatedMcpToken, opts: InboundMcp
             owner: created.owner,
             repo: created.repo,
             defaultBranch: created.defaultBranch,
+            githubInstallationId: created.githubInstallationId,
             configHash: created.configHash,
             maxConcurrentTasks: created.maxConcurrentTasks,
           },
@@ -504,7 +521,7 @@ function createConfiguredMcpServer(auth: AuthenticatedMcpToken, opts: InboundMcp
           configWarnings,
           settingsUrl: links.settingsUrl,
           links,
-          nextStep: `Open ${links.githubAppUrl} to attach a GitHub App installation, and open ${links.secretsUrl} to enter any required secrets${missingSecrets.length > 0 ? ` (${missingSecrets.join(", ")})` : ""}.`,
+          nextStep,
         };
       }),
   );

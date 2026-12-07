@@ -1,10 +1,16 @@
 import { createHmac, createSign, timingSafeEqual } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull } from "drizzle-orm";
 import { z } from "zod";
 import type { GitHubRepoOption } from "@sdlc-ai/shared";
 import { exchangeCodeForToken } from "../auth/github-oauth.js";
 import { sanitizeReturnTo, signStateToken, verifyStateToken } from "../auth/session.js";
-import { githubInstallations, orgMembers, type GitHubInstallationRow } from "../db/schema.js";
+import {
+  githubInstallations,
+  orgMembers,
+  projects,
+  type GitHubInstallationRow,
+  type ProjectRow,
+} from "../db/schema.js";
 import type { DbScope } from "../db/tenant.js";
 import { HttpError } from "../errors.js";
 
@@ -141,6 +147,24 @@ interface CachedTokenEntry {
   token: string;
   expiresAtMs: number;
 }
+
+export type RepoAccessCheckResult = "granted" | "denied" | "error";
+
+export type FindMatchingInstallationResult =
+  | { status: "matched"; installation: GitHubInstallationRow }
+  | { status: "repo_access_missing"; installation: GitHubInstallationRow }
+  | { status: "no_matching_installation" }
+  | { status: "error" };
+
+export type AutoLinkProjectResult =
+  | { status: "linked"; installation: GitHubInstallationRow }
+  | { status: "repo_access_missing"; installation: GitHubInstallationRow }
+  | { status: "no_matching_installation" }
+  | { status: "error" };
+
+type RequestTokenResult =
+  | { ok: true; token: string }
+  | { ok: false; status: number; invalidPayload?: boolean };
 
 export class GitHubAppService {
   private readonly appId?: string;
@@ -320,6 +344,13 @@ export class GitHubAppService {
     });
 
     this.invalidateInstallationCache(installationIdStr);
+    if (!installation.suspendedAt) {
+      try {
+        await this.autoLinkProjectsForInstallation(installation, fetchImpl);
+      } catch {
+        // Best-effort auto-linking; never fail the installation callback.
+      }
+    }
     this.onOrgInvalidated?.(orgId);
 
     return {
@@ -360,11 +391,11 @@ export class GitHubAppService {
     return false;
   }
 
-  async getInstallationToken(
+  private async requestInstallationToken(
     installationId: string,
     repoName?: string,
     fetchFn?: typeof fetch,
-  ): Promise<string> {
+  ): Promise<RequestTokenResult> {
     const { appId, privateKey } = this.assertEnabled();
     const fetchImpl = fetchFn ?? this.fetchFn;
     const cacheKey = `${installationId}:${repoName ?? "*"}`;
@@ -372,7 +403,7 @@ export class GitHubAppService {
 
     const cached = this.tokenCache.get(cacheKey);
     if (cached && cached.expiresAtMs > now) {
-      return cached.token;
+      return { ok: true, token: cached.token };
     }
 
     const appJwt = signGitHubAppJwt(appId, privateKey, Math.floor(now / 1000));
@@ -391,12 +422,12 @@ export class GitHubAppService {
     );
 
     if (!res.ok) {
-      throw new HttpError(502, `Failed to mint GitHub App installation token (${res.status})`);
+      return { ok: false, status: res.status };
     }
 
     const parsed = InstallationAccessTokenResponseSchema.safeParse((await res.json()) as unknown);
     if (!parsed.success) {
-      throw new HttpError(502, "Invalid response from GitHub App access_tokens endpoint");
+      return { ok: false, status: 502, invalidPayload: true };
     }
 
     const expiresAtMs = parsed.data.expires_at
@@ -410,7 +441,179 @@ export class GitHubAppService {
       });
     }
 
-    return parsed.data.token;
+    return { ok: true, token: parsed.data.token };
+  }
+
+  async getInstallationToken(
+    installationId: string,
+    repoName?: string,
+    fetchFn?: typeof fetch,
+  ): Promise<string> {
+    const result = await this.requestInstallationToken(installationId, repoName, fetchFn);
+    if (!result.ok) {
+      if (result.invalidPayload) {
+        throw new HttpError(502, "Invalid response from GitHub App access_tokens endpoint");
+      }
+      throw new HttpError(502, `Failed to mint GitHub App installation token (${result.status})`);
+    }
+    return result.token;
+  }
+
+  async checkRepoAccess(
+    installationId: string,
+    repoName: string,
+    fetchFn?: typeof fetch,
+  ): Promise<RepoAccessCheckResult> {
+    if (!this.isEnabled()) {
+      return "error";
+    }
+    try {
+      const result = await this.requestInstallationToken(installationId, repoName, fetchFn);
+      if (result.ok) {
+        return "granted";
+      }
+      if (result.status === 403 || result.status === 404 || result.status === 422) {
+        return "denied";
+      }
+      return "error";
+    } catch {
+      return "error";
+    }
+  }
+
+  async findMatchingInstallationForRepo(
+    orgId: string,
+    owner: string,
+    repo: string,
+    fetchFn?: typeof fetch,
+  ): Promise<FindMatchingInstallationResult> {
+    if (!this.isEnabled()) {
+      return { status: "no_matching_installation" };
+    }
+
+    const rows = await this.dbScope.forOrg(orgId).query(async (tx) => {
+      return tx
+        .select()
+        .from(githubInstallations)
+        .where(and(eq(githubInstallations.orgId, orgId), isNull(githubInstallations.suspendedAt)))
+        .orderBy(desc(githubInstallations.createdAt));
+    });
+
+    const normalizedOwner = owner.trim().toLowerCase();
+    const candidates = rows.filter((row) => row.accountLogin.toLowerCase() === normalizedOwner);
+    if (candidates.length === 0) {
+      return { status: "no_matching_installation" };
+    }
+
+    let deniedInstallation: GitHubInstallationRow | null = null;
+    let sawError = false;
+    const trimmedRepo = repo.trim();
+
+    for (const inst of candidates) {
+      const access = await this.checkRepoAccess(inst.installationId, trimmedRepo, fetchFn);
+      if (access === "granted") {
+        return { status: "matched", installation: inst };
+      }
+      if (access === "denied") {
+        deniedInstallation ??= inst;
+      } else {
+        sawError = true;
+      }
+    }
+
+    if (deniedInstallation) {
+      return { status: "repo_access_missing", installation: deniedInstallation };
+    }
+    if (sawError) {
+      return { status: "error" };
+    }
+    return { status: "no_matching_installation" };
+  }
+
+  async autoLinkProjectsForInstallation(
+    installation: GitHubInstallationRow,
+    fetchFn?: typeof fetch,
+  ): Promise<string[]> {
+    if (!this.isEnabled() || installation.suspendedAt) {
+      return [];
+    }
+
+    const unlinked = await this.dbScope.forOrg(installation.orgId).query(async (tx) => {
+      return tx
+        .select({ id: projects.id, owner: projects.owner, repo: projects.repo })
+        .from(projects)
+        .where(and(eq(projects.orgId, installation.orgId), isNull(projects.githubInstallationId)));
+    });
+
+    const normalizedLogin = installation.accountLogin.toLowerCase();
+    const candidates = unlinked.filter((p) => p.owner.toLowerCase() === normalizedLogin);
+    if (candidates.length === 0) {
+      return [];
+    }
+
+    const matchedIds: string[] = [];
+    for (const candidate of candidates) {
+      const access = await this.checkRepoAccess(installation.installationId, candidate.repo, fetchFn);
+      if (access === "granted") {
+        matchedIds.push(candidate.id);
+      }
+    }
+    if (matchedIds.length === 0) {
+      return [];
+    }
+
+    const now = new Date(this.nowMs());
+    const updated = await this.dbScope.forOrg(installation.orgId).transaction(async (tx) => {
+      return tx
+        .update(projects)
+        .set({ githubInstallationId: installation.id, updatedAt: now })
+        .where(
+          and(
+            eq(projects.orgId, installation.orgId),
+            inArray(projects.id, matchedIds),
+            isNull(projects.githubInstallationId),
+          ),
+        )
+        .returning({ id: projects.id });
+    });
+
+    return updated.map((row) => row.id);
+  }
+
+  async autoLinkProjectIfUnlinked(
+    orgId: string,
+    project: Pick<ProjectRow, "id" | "owner" | "repo" | "githubInstallationId">,
+    fetchFn?: typeof fetch,
+  ): Promise<AutoLinkProjectResult> {
+    if (project.githubInstallationId || !this.isEnabled()) {
+      return { status: "no_matching_installation" };
+    }
+
+    const found = await this.findMatchingInstallationForRepo(orgId, project.owner, project.repo, fetchFn);
+    if (found.status !== "matched") {
+      return found;
+    }
+
+    const now = new Date(this.nowMs());
+    const updated = await this.dbScope.forOrg(orgId).transaction(async (tx) => {
+      return tx
+        .update(projects)
+        .set({ githubInstallationId: found.installation.id, updatedAt: now })
+        .where(
+          and(
+            eq(projects.orgId, orgId),
+            eq(projects.id, project.id),
+            isNull(projects.githubInstallationId),
+          ),
+        )
+        .returning({ id: projects.id });
+    });
+
+    if (updated.length > 0) {
+      this.onOrgInvalidated?.(orgId);
+    }
+
+    return { status: "linked", installation: found.installation };
   }
 
   async listInstallationRepos(installationId: string, fetchFn?: typeof fetch): Promise<GitHubRepoOption[]> {
@@ -492,7 +695,7 @@ export class GitHubAppService {
       const action = parsed.data.action;
       const now = new Date(this.nowMs());
 
-      const affectedOrgId = await this.dbScope.system().transaction(async (tx) => {
+      const result = await this.dbScope.system().transaction(async (tx) => {
         const [existing] = await tx
           .select()
           .from(githubInstallations)
@@ -504,7 +707,7 @@ export class GitHubAppService {
           await tx
             .delete(githubInstallations)
             .where(eq(githubInstallations.id, existing.id));
-          return existing.orgId;
+          return { orgId: existing.orgId, installation: null };
         }
 
         if (action === "suspend") {
@@ -515,34 +718,43 @@ export class GitHubAppService {
             .update(githubInstallations)
             .set({ suspendedAt, updatedAt: now })
             .where(eq(githubInstallations.id, existing.id));
-          return existing.orgId;
+          return { orgId: existing.orgId, installation: null };
         }
 
         if (action === "unsuspend") {
-          await tx
+          const [updated] = await tx
             .update(githubInstallations)
             .set({ suspendedAt: null, updatedAt: now })
-            .where(eq(githubInstallations.id, existing.id));
-          return existing.orgId;
+            .where(eq(githubInstallations.id, existing.id))
+            .returning();
+          return { orgId: existing.orgId, installation: updated ?? null };
         }
 
         if (parsed.data.installation.repository_selection) {
-          await tx
+          const [updated] = await tx
             .update(githubInstallations)
             .set({
               repositorySelection: parsed.data.installation.repository_selection,
               updatedAt: now,
             })
-            .where(eq(githubInstallations.id, existing.id));
-          return existing.orgId;
+            .where(eq(githubInstallations.id, existing.id))
+            .returning();
+          return { orgId: existing.orgId, installation: updated ?? existing };
         }
 
-        return existing.orgId;
+        return { orgId: existing.orgId, installation: existing };
       });
 
       this.invalidateInstallationCache(installationIdStr);
-      if (affectedOrgId) {
-        this.onOrgInvalidated?.(affectedOrgId);
+      if (result) {
+        if (result.installation && !result.installation.suspendedAt) {
+          try {
+            await this.autoLinkProjectsForInstallation(result.installation);
+          } catch {
+            // Best-effort auto-linking; never fail webhook handling.
+          }
+        }
+        this.onOrgInvalidated?.(result.orgId);
       }
       return;
     }
@@ -556,7 +768,7 @@ export class GitHubAppService {
         parsed.data.repository_selection ?? parsed.data.installation.repository_selection;
       const now = new Date(this.nowMs());
 
-      const affectedOrgId = await this.dbScope.system().transaction(async (tx) => {
+      const result = await this.dbScope.system().transaction(async (tx) => {
         const [existing] = await tx
           .select()
           .from(githubInstallations)
@@ -565,17 +777,26 @@ export class GitHubAppService {
         if (!existing) return null;
 
         if (selection) {
-          await tx
+          const [updated] = await tx
             .update(githubInstallations)
             .set({ repositorySelection: selection, updatedAt: now })
-            .where(eq(githubInstallations.id, existing.id));
+            .where(eq(githubInstallations.id, existing.id))
+            .returning();
+          return { orgId: existing.orgId, installation: updated ?? existing };
         }
-        return existing.orgId;
+        return { orgId: existing.orgId, installation: existing };
       });
 
       this.invalidateInstallationCache(installationIdStr);
-      if (affectedOrgId) {
-        this.onOrgInvalidated?.(affectedOrgId);
+      if (result) {
+        if (result.installation && !result.installation.suspendedAt) {
+          try {
+            await this.autoLinkProjectsForInstallation(result.installation);
+          } catch {
+            // Best-effort auto-linking; never fail webhook handling.
+          }
+        }
+        this.onOrgInvalidated?.(result.orgId);
       }
     }
   }

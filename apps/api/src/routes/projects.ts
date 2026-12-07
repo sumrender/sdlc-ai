@@ -311,11 +311,30 @@ async function readSettings(
   orgId: string,
   projectIdOrSlug: string,
 ): Promise<ProjectSettings> {
-  const runtime = await deps.registry.forProject(orgId, projectIdOrSlug);
+  let runtime = await deps.registry.forProject(orgId, projectIdOrSlug);
+  let missingRepoAccessLogin: string | null = null;
+  if (!runtime.project.githubInstallationId && deps.githubApp.isEnabled()) {
+    try {
+      const outcome = await deps.githubApp.autoLinkProjectIfUnlinked(orgId, runtime.project);
+      if (outcome.status === "linked") {
+        deps.registry.invalidateProject(runtime.project.id);
+        runtime = await deps.registry.forProject(orgId, runtime.project.id);
+      } else if (outcome.status === "repo_access_missing") {
+        missingRepoAccessLogin = outcome.installation.accountLogin;
+      }
+    } catch {
+      // Best-effort lazy auto-link; fall through to standard connection check.
+    }
+  }
   const { project, config } = runtime;
   const vcsToken = await runtime.resolveVcsToken();
   const [github, metaBundle, projectActive, orgActive, sandboxImageStatus, mainPreview] = await Promise.all([
-    runtime.vcs.testConnection({ owner: project.owner, repo: project.repo }, vcsToken),
+    !vcsToken && missingRepoAccessLogin
+      ? Promise.resolve({
+          ok: false,
+          error: `GitHub App installation for "${missingRepoAccessLogin}" is connected to this organization, but does not have access to ${project.owner}/${project.repo}. Grant repository access in GitHub App settings, then click Re-read.`,
+        })
+      : runtime.vcs.testConnection({ owner: project.owner, repo: project.repo }, vcsToken),
     deps.dbScope.forOrg(orgId).query(async (tx) => {
       const [secretsMeta, orgSecretsMeta, orgRows] = await Promise.all([
         listProjectSecretsMeta(orgId, project.id, tx),

@@ -6,16 +6,20 @@ import { drizzle } from "drizzle-orm/postgres-js";
 import { Hono } from "hono";
 import type { Octokit } from "octokit";
 import postgres from "postgres";
+import { ProjectConfigV3Schema, hashProjectConfig } from "@sdlc-ai/shared";
 import { createCsrfMiddleware } from "../auth/csrf.js";
 import { createSession, sessionCookieName } from "../auth/session.js";
 import { EnvKekProvider } from "../crypto/secrets.js";
 import { TenantVault } from "../crypto/vault.js";
 import { closeDb, db, runMigrations, type Db } from "../db/index.js";
 import * as schema from "../db/schema.js";
-import { githubInstallations, orgMembers, organizations, users } from "../db/schema.js";
+import { githubInstallations, orgMembers, organizations, projects, users } from "../db/schema.js";
 import { createDbScope, type DbScope } from "../db/tenant.js";
 import { env } from "../env.js";
 import { HttpError } from "../errors.js";
+import { STARTER_PROJECT_CONFIG_V3 } from "../mcp/server.js";
+import { createDeps } from "../pipeline/deps.js";
+import { createProjectRecord } from "../pipeline/projects-service.js";
 import { githubAppRoutes } from "../routes/github-app.js";
 import { GitHubAppService, signGitHubAppJwt } from "./github-app.js";
 import { GitHubVcsProvider } from "./github.js";
@@ -470,5 +474,198 @@ describe("Phase 4: GitHub App Service, Routes, Webhooks & testConnection", () =>
     const vcs = new GitHubVcsProvider(() => fakeOctokit);
     const status = await vcs.testConnection({ owner: "acme", repo: "app" }, "ghs_installation_token");
     assert.deepEqual(status, { ok: true, login: "github-app[bot]" });
+  });
+
+  it("auto-links unlinked projects on install, webhook, project creation, and lazy self-heal when repo access is granted", async () => {
+    const allowedRepos = new Set<string>(["web-app", "web-app-2"]);
+
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+
+      if (url === "https://github.com/login/oauth/access_token") {
+        return new Response(JSON.stringify({ access_token: "gho_user_autolink" }), { status: 200 });
+      }
+      if (url.startsWith("https://api.github.com/user/installations")) {
+        return new Response(JSON.stringify({ total_count: 1, installations: [{ id: 888001 }] }), { status: 200 });
+      }
+      if (url === "https://api.github.com/app/installations/888001") {
+        return new Response(
+          JSON.stringify({
+            id: 888001,
+            account: {
+              login: "acme-org",
+              type: "Organization",
+              avatar_url: null,
+            },
+            repository_selection: "selected",
+            suspended_at: null,
+          }),
+          { status: 200 },
+        );
+      }
+      if (url === "https://api.github.com/app/installations/888001/access_tokens") {
+        const body = typeof init?.body === "string" ? (JSON.parse(init.body) as { repositories?: string[] }) : {};
+        const requestedRepo = body.repositories?.[0];
+        if (!requestedRepo || allowedRepos.has(requestedRepo)) {
+          return new Response(
+            JSON.stringify({
+              token: `ghs_${requestedRepo ?? "all"}`,
+              expires_at: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+            }),
+            { status: 201 },
+          );
+        }
+        return new Response(
+          JSON.stringify({ message: "There is at least one repository that does not exist or is not accessible" }),
+          { status: 422 },
+        );
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    };
+
+    const githubApp = new GitHubAppService({
+      appId: "999",
+      appSlug: "sdlc-test-app",
+      privateKey: TEST_PRIVATE_PEM,
+      webhookSecret: WEBHOOK_SECRET,
+      stateSecret: STATE_SECRET,
+      dbScope,
+      fetchFn: fakeFetch,
+    });
+
+    const { user, org } = await dbScope.system().transaction(async (tx) => {
+      const { encryptedDek, dekVersion } = await vault.generateWrappedDek();
+      const [u] = await tx
+        .insert(users)
+        .values({ githubId: `ga-auto-${testRunId}`, githubLogin: `ga-auto-${testRunId}`, name: "Auto User" })
+        .returning();
+      const [o] = await tx
+        .insert(organizations)
+        .values({ slug: `ghorg-auto-${testRunId}`, name: "Auto Org", encryptedDek, dekVersion })
+        .returning();
+      assert.ok(u && o);
+      await tx.insert(orgMembers).values({ orgId: o.id, userId: u.id, role: "owner" });
+      return { user: u, org: o };
+    });
+    createdUserIds.push(user.id);
+    createdOrgIds.push(org.id);
+
+    const parsedConfig = ProjectConfigV3Schema.parse(STARTER_PROJECT_CONFIG_V3);
+    const configHash = hashProjectConfig(parsedConfig);
+
+    // Seed three unlinked projects before the GitHub App is installed:
+    // 1. Matching owner (case-insensitive) + repo has access -> should auto-link on install.
+    // 2. Matching owner + repo denied (422) -> should stay unlinked until access is granted.
+    // 3. Different owner -> should stay unlinked.
+    const [projAllowed, projDenied, projOtherOwner] = await dbScope.forOrg(org.id).transaction(async (tx) => {
+      return tx
+        .insert(projects)
+        .values([
+          {
+            orgId: org.id,
+            slug: "web-app",
+            previewSlug: `auto-web-app-${testRunId}`,
+            name: "Web App",
+            owner: "Acme-Org",
+            repo: "web-app",
+            config: parsedConfig,
+            configHash,
+          },
+          {
+            orgId: org.id,
+            slug: "private-no-access",
+            previewSlug: `auto-priv-${testRunId}`,
+            name: "Private No Access",
+            owner: "Acme-Org",
+            repo: "private-no-access",
+            config: parsedConfig,
+            configHash,
+          },
+          {
+            orgId: org.id,
+            slug: "other-owner-repo",
+            previewSlug: `auto-other-${testRunId}`,
+            name: "Other Owner Repo",
+            owner: "someone-else",
+            repo: "web-app",
+            config: parsedConfig,
+            configHash,
+          },
+        ])
+        .returning();
+    });
+    assert.ok(projAllowed && projDenied && projOtherOwner);
+
+    // 1. Install callback auto-links only projAllowed.
+    const installUrl = githubApp.buildInstallUrl(org.id, user.id, "/settings/org");
+    const state = new URL(installUrl).searchParams.get("state")!;
+    const { installation } = await githubApp.completeInstallation({
+      installationId: "888001",
+      code: "code-auto",
+      state,
+      sessionUserId: user.id,
+      oauthClientId: "oauth-id",
+      oauthClientSecret: "oauth-secret",
+    });
+
+    const afterInstallRows = await dbScope
+      .forOrg(org.id)
+      .query((tx) => tx.select().from(projects).where(eq(projects.orgId, org.id)));
+    const bySlugAfterInstall = new Map(afterInstallRows.map((p) => [p.slug, p]));
+    assert.equal(bySlugAfterInstall.get("web-app")?.githubInstallationId, installation.id);
+    assert.equal(bySlugAfterInstall.get("private-no-access")?.githubInstallationId, null);
+    assert.equal(bySlugAfterInstall.get("other-owner-repo")?.githubInstallationId, null);
+
+    // 2. Grant repo access and deliver installation_repositories webhook -> auto-links projDenied.
+    allowedRepos.add("private-no-access");
+    await githubApp.handleWebhook("installation_repositories", {
+      action: "added",
+      repository_selection: "selected",
+      installation: { id: 888001, repository_selection: "selected" },
+    });
+
+    const [afterWebhookDenied] = await dbScope
+      .forOrg(org.id)
+      .query((tx) => tx.select().from(projects).where(eq(projects.id, projDenied.id)));
+    assert.equal(afterWebhookDenied?.githubInstallationId, installation.id);
+
+    // 3. createProjectRecord auto-links when repo access is present, and leaves null when denied.
+    const deps = createDeps({ db: simDb, dbScope, vault, githubApp });
+    const createdAccessible = await createProjectRecord(deps, org.id, org.slug, {
+      slug: "web-app-2",
+      name: "Web App 2",
+      repository: { owner: "Acme-Org", repo: "web-app-2", defaultBranch: "main" },
+      config: parsedConfig,
+      maxConcurrentTasks: 3,
+    });
+    assert.equal(createdAccessible.githubInstallationId, installation.id);
+
+    const createdDenied = await createProjectRecord(deps, org.id, org.slug, {
+      slug: "lazy-heal-repo",
+      name: "Lazy Heal Repo",
+      repository: { owner: "Acme-Org", repo: "lazy-heal-repo", defaultBranch: "main" },
+      config: parsedConfig,
+      maxConcurrentTasks: 3,
+    });
+    assert.equal(createdDenied.githubInstallationId, null);
+
+    // 4. Lazy self-heal reports repo_access_missing when denied, links once access is granted,
+    // and returns no_matching_installation for an unrelated owner.
+    const missingOutcome = await githubApp.autoLinkProjectIfUnlinked(org.id, createdDenied);
+    assert.equal(missingOutcome.status, "repo_access_missing");
+    if (missingOutcome.status === "repo_access_missing") {
+      assert.equal(missingOutcome.installation.id, installation.id);
+    }
+
+    allowedRepos.add("lazy-heal-repo");
+    const linkedOutcome = await githubApp.autoLinkProjectIfUnlinked(org.id, createdDenied);
+    assert.equal(linkedOutcome.status, "linked");
+    const [healedRow] = await dbScope
+      .forOrg(org.id)
+      .query((tx) => tx.select().from(projects).where(eq(projects.id, createdDenied.id)));
+    assert.equal(healedRow?.githubInstallationId, installation.id);
+
+    const otherOwnerOutcome = await githubApp.autoLinkProjectIfUnlinked(org.id, projOtherOwner);
+    assert.equal(otherOwnerOutcome.status, "no_matching_installation");
   });
 });
