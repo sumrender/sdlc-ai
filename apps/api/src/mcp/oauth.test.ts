@@ -21,7 +21,7 @@ import { createApp } from "../routes/app.js";
 import { computePkceS256 } from "./oauth.js";
 
 describe("MCP OAuth 2.1 + PKCE + Dynamic Client Registration", () => {
-  const controlPlaneUrl = "https://sdlc.sumrender.in";
+  const controlPlaneUrl = "https://sdlc.example.com";
   const cookieName = sessionCookieName(controlPlaneUrl);
   const dbScope = createDbScope(db);
   const createdOrgIds: string[] = [];
@@ -123,7 +123,7 @@ describe("MCP OAuth 2.1 + PKCE + Dynamic Client Registration", () => {
     const unauth = await app.request("/mcp", { method: "POST" });
     assert.equal(unauth.status, 401);
     const wwwAuth = unauth.headers.get("www-authenticate") ?? "";
-    assert.match(wwwAuth, /resource_metadata="https:\/\/sdlc\.sumrender\.in\/\.well-known\/oauth-protected-resource"/);
+    assert.match(wwwAuth, /resource_metadata="https:\/\/sdlc\.example\.com\/\.well-known\/oauth-protected-resource"/);
 
     const prRes = await app.request("/.well-known/oauth-protected-resource");
     assert.equal(prRes.status, 200);
@@ -132,8 +132,8 @@ describe("MCP OAuth 2.1 + PKCE + Dynamic Client Registration", () => {
       authorization_servers: string[];
       bearer_methods_supported: string[];
     };
-    assert.equal(pr.resource, "https://sdlc.sumrender.in/mcp");
-    assert.deepEqual(pr.authorization_servers, ["https://sdlc.sumrender.in"]);
+    assert.equal(pr.resource, "https://sdlc.example.com/mcp");
+    assert.deepEqual(pr.authorization_servers, ["https://sdlc.example.com"]);
     assert.deepEqual(pr.bearer_methods_supported, ["header"]);
 
     const prSubRes = await app.request("/.well-known/oauth-protected-resource/mcp");
@@ -148,10 +148,10 @@ describe("MCP OAuth 2.1 + PKCE + Dynamic Client Registration", () => {
       registration_endpoint: string;
       code_challenge_methods_supported: string[];
     };
-    assert.equal(asMeta.issuer, "https://sdlc.sumrender.in");
-    assert.equal(asMeta.authorization_endpoint, "https://sdlc.sumrender.in/oauth/authorize");
-    assert.equal(asMeta.token_endpoint, "https://sdlc.sumrender.in/api/oauth/token");
-    assert.equal(asMeta.registration_endpoint, "https://sdlc.sumrender.in/api/oauth/register");
+    assert.equal(asMeta.issuer, "https://sdlc.example.com");
+    assert.equal(asMeta.authorization_endpoint, "https://sdlc.example.com/oauth/authorize");
+    assert.equal(asMeta.token_endpoint, "https://sdlc.example.com/api/oauth/token");
+    assert.equal(asMeta.registration_endpoint, "https://sdlc.example.com/api/oauth/register");
     assert.deepEqual(asMeta.code_challenge_methods_supported, ["S256"]);
   });
 
@@ -197,7 +197,7 @@ describe("MCP OAuth 2.1 + PKCE + Dynamic Client Registration", () => {
     assert.equal(unauthCtx.status, 401);
 
     const ctxRes = await app.request(
-      `/api/oauth/authorize/context?client_id=${encodeURIComponent(client.client_id)}&redirect_uri=${encodeURIComponent(redirectUri)}&response_type=code&code_challenge=${encodeURIComponent(codeChallenge)}&code_challenge_method=S256&state=${state}&scope=mcp:admin&resource=${encodeURIComponent("https://sdlc.sumrender.in/mcp")}`,
+      `/api/oauth/authorize/context?client_id=${encodeURIComponent(client.client_id)}&redirect_uri=${encodeURIComponent(redirectUri)}&response_type=code&code_challenge=${encodeURIComponent(codeChallenge)}&code_challenge_method=S256&state=${state}&scope=mcp:admin&resource=${encodeURIComponent("https://sdlc.example.com/mcp")}`,
       { headers: { cookie: sessionCookie } },
     );
     assert.equal(ctxRes.status, 200);
@@ -219,7 +219,7 @@ describe("MCP OAuth 2.1 + PKCE + Dynamic Client Registration", () => {
         codeChallenge,
         codeChallengeMethod: "S256",
         state,
-        resource: "https://sdlc.sumrender.in/mcp",
+        resource: "https://sdlc.example.com/mcp",
         orgId,
         role: "admin",
         projectIds: null,
@@ -256,7 +256,7 @@ describe("MCP OAuth 2.1 + PKCE + Dynamic Client Registration", () => {
         client_id: client.client_id,
         redirect_uri: redirectUri,
         code_verifier: codeVerifier,
-        resource: "https://sdlc.sumrender.in/mcp",
+        resource: "https://sdlc.example.com/mcp",
       }).toString(),
     });
     assert.equal(tokenRes.status, 200);

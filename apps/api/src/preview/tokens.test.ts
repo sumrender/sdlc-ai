@@ -48,32 +48,32 @@ describe("preview tokens and host parsing", () => {
   });
 
   it("parses preview-* subdomains strictly (both task slugs and project slugs) and ignores invalid hosts", () => {
-    const cfg = { baseDomain: "sumrender.in", hostPrefix: "preview-" };
-    assert.equal(parsePreviewSlugFromHost("preview-abc12345.sumrender.in", cfg), "abc12345");
-    assert.equal(parsePreviewSlugFromHost("PREVIEW-ABC12345.SUMRENDER.IN:443", cfg), "abc12345");
-    assert.equal(parsePreviewSlugFromHost("preview-meme.sumrender.in", cfg), "meme");
-    assert.equal(parsePreviewSlugFromHost("preview-mr.sumrender.in", cfg), "mr");
-    assert.equal(parsePreviewSlugFromHost("preview-read-punjabi.sumrender.in", cfg), "read-punjabi");
-    assert.equal(parsePreviewSlugFromHost("preview-fit-track-ai.sumrender.in", cfg), "fit-track-ai");
-    assert.equal(parsePreviewSlugFromHost("sdlc.sumrender.in", cfg), null);
-    assert.equal(parsePreviewSlugFromHost("punjabi.sumrender.in", cfg), null);
-    assert.equal(parsePreviewSlugFromHost("preview-.sumrender.in", cfg), null);
-    assert.equal(parsePreviewSlugFromHost("preview--meme.sumrender.in", cfg), null);
-    assert.equal(parsePreviewSlugFromHost("preview-meme-.sumrender.in", cfg), null);
-    assert.equal(parsePreviewSlugFromHost("preview-a--b.sumrender.in", cfg), null);
-    assert.equal(parsePreviewSlugFromHost("preview-foo.bar.sumrender.in", cfg), null);
+    const cfg = { baseDomain: "example.com", hostPrefix: "preview-" };
+    assert.equal(parsePreviewSlugFromHost("preview-abc12345.example.com", cfg), "abc12345");
+    assert.equal(parsePreviewSlugFromHost("PREVIEW-ABC12345.EXAMPLE.COM:443", cfg), "abc12345");
+    assert.equal(parsePreviewSlugFromHost("preview-acme.example.com", cfg), "acme");
+    assert.equal(parsePreviewSlugFromHost("preview-ui.example.com", cfg), "ui");
+    assert.equal(parsePreviewSlugFromHost("preview-web-app.example.com", cfg), "web-app");
+    assert.equal(parsePreviewSlugFromHost("preview-checkout-service.example.com", cfg), "checkout-service");
+    assert.equal(parsePreviewSlugFromHost("sdlc.example.com", cfg), null);
+    assert.equal(parsePreviewSlugFromHost("app.example.com", cfg), null);
+    assert.equal(parsePreviewSlugFromHost("preview-.example.com", cfg), null);
+    assert.equal(parsePreviewSlugFromHost("preview--acme.example.com", cfg), null);
+    assert.equal(parsePreviewSlugFromHost("preview-acme-.example.com", cfg), null);
+    assert.equal(parsePreviewSlugFromHost("preview-a--b.example.com", cfg), null);
+    assert.equal(parsePreviewSlugFromHost("preview-foo.bar.example.com", cfg), null);
     assert.equal(parsePreviewSlugFromHost("preview-abc12345.evil.com", cfg), null);
 
     // DNS label length cap: "preview-" (8) + 55 chars = 63 (valid), + 56 chars = 64 (invalid)
     const slug55 = "a".repeat(55);
     const slug56 = "a".repeat(56);
-    assert.equal(parsePreviewSlugFromHost(`preview-${slug55}.sumrender.in`, cfg), slug55);
-    assert.equal(parsePreviewSlugFromHost(`preview-${slug56}.sumrender.in`, cfg), null);
+    assert.equal(parsePreviewSlugFromHost(`preview-${slug55}.example.com`, cfg), slug55);
+    assert.equal(parsePreviewSlugFromHost(`preview-${slug56}.example.com`, cfg), null);
   });
 
   it("signs and verifies tickets/cookies for hyphenated and short project slugs", () => {
     const now = 1_750_000_000_000;
-    for (const slug of ["mr", "meme", "read-punjabi"]) {
+    for (const slug of ["ui", "acme", "web-app"]) {
       const ticket = signPreviewTicket(key, {
         orgId: "org-main",
         previewId: "prev-main",
@@ -101,8 +101,8 @@ describe("preview tokens and host parsing", () => {
 
   it("builds preview origins for production HTTPS and local HTTP with port", () => {
     assert.equal(
-      buildPreviewOrigin("a1b2c3d4", { baseDomain: "sumrender.in", hostPrefix: "preview-", scheme: "https" }),
-      "https://preview-a1b2c3d4.sumrender.in",
+      buildPreviewOrigin("a1b2c3d4", { baseDomain: "example.com", hostPrefix: "preview-", scheme: "https" }),
+      "https://preview-a1b2c3d4.example.com",
     );
     assert.equal(
       buildPreviewUrl("a1b2c3d4", "/app", {

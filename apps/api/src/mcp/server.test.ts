@@ -72,7 +72,7 @@ function parseToolJson<T>(res: McpToolCallResult): T {
 }
 
 describe("Hosted Inbound MCP Server (/mcp) and Token Management", () => {
-  const controlPlaneUrl = "https://sdlc.sumrender.in";
+  const controlPlaneUrl = "https://sdlc.example.com";
   const cookieName = sessionCookieName(controlPlaneUrl);
   const dbScope = createDbScope(db);
   const createdOrgIds: string[] = [];
@@ -550,7 +550,7 @@ describe("Hosted Inbound MCP Server (/mcp) and Token Management", () => {
 
     // Reject if caller attempts to pass secrets
     const withSecrets = await callTool(admin.rawToken, "register_project", {
-      owner: "sumrender",
+      owner: "acme",
       repo: `mcp-reg-blocked-${Date.now().toString(36)}`,
       secrets: { GITHUB_TOKEN: "ghp_nope" },
     });
@@ -560,7 +560,7 @@ describe("Hosted Inbound MCP Server (/mcp) and Token Management", () => {
     // Register cleanly with starter config
     const repoName = `mcp-reg-ok-${Date.now().toString(36)}`;
     const regRes = await callTool(admin.rawToken, "register_project", {
-      owner: "sumrender",
+      owner: "acme",
       repo: repoName,
     });
     assert.equal(regRes.isError, undefined);
@@ -568,7 +568,7 @@ describe("Hosted Inbound MCP Server (/mcp) and Token Management", () => {
       project: { id: string; slug: string; owner: string; repo: string };
       settingsUrl: string;
     }>(regRes);
-    assert.equal(registered.project.owner, "sumrender");
+    assert.equal(registered.project.owner, "acme");
     assert.equal(registered.project.repo, repoName);
     assert.equal(registered.settingsUrl, `${controlPlaneUrl}/projects/${registered.project.slug}/settings`);
   });

@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
 import { attachRuntimeErrorMonitor, cleanupTaskById, cleanupTasksByTitle } from "./helpers";
 
-const PROJECT_SLUG = "read-punjabi";
+const PROJECT_SLUG = "acme-web";
 
 test.describe("Task lifecycle end-to-end with live SSE updates", () => {
   const createdTaskIds: string[] = [];
@@ -26,7 +26,7 @@ test.describe("Task lifecycle end-to-end with live SSE updates", () => {
     const taskTitle = `E2E Lifecycle Task ${suffix}`;
 
     await page.goto(`/projects/${PROJECT_SLUG}`);
-    await expect(page.getByRole("heading", { level: 1, name: "Read Punjabi" })).toBeVisible();
+    await expect(page.getByRole("heading", { level: 1, name: "Acme Web" })).toBeVisible();
     await expect(page.getByTestId("kanban-column-TODO")).toBeVisible();
 
     // Create a new task with ASK_QUESTION so FakeExecutionPlane triggers the Planner question flow
@@ -89,7 +89,7 @@ test.describe("Task lifecycle end-to-end with live SSE updates", () => {
       await expect(timeline.locator(`li[data-stage-id="${visitedStageId}"]`)).not.toContainText("—");
     }
 
-    // Dynamic reviewer count for read-punjabi is 2 (frontend + security), never hardcoded 4
+    // Dynamic reviewer count for acme-web is 2 (frontend + security), never hardcoded 4
     await expect(page.getByTestId("review-summary-counts")).toHaveText("2 of 2 · 2 PASS · 0 REJECT");
     await expect(page.getByTestId("review-card-frontend")).toBeVisible();
     await expect(page.getByTestId("review-card-security")).toBeVisible();

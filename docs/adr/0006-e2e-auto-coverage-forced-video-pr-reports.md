@@ -63,8 +63,8 @@ without inventing a new reject budget.
   config changes and without a project being able to opt out.
 - The PR always shows the latest suite result, spec note, and video count.
 - Scoping coverage to `<e2e.cwd>/<e2e.testDir>` is load-bearing. The earlier rule
-  matched any `.spec.ts` in the repo, so an Angular/Karma unit test
-  (`fe/src/app/.../api-docs.component.spec.ts`) counted as e2e coverage and the
+  matched any `.spec.ts` in the repo, so a frontend unit test
+  (`src/.../widget.spec.ts`) counted as e2e coverage and the
   writer was skipped for a change with no e2e coverage at all. Projects whose
   `testDir` is not Playwright's default must declare it in the Project Manifest.
 - Storing every video costs disk per Test Run (~33 files for a mid-size suite).

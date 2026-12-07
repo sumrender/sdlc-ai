@@ -47,7 +47,7 @@ export interface SeedOptions {
 
 export interface SeedSlugs {
   sdlc: string;
-  readPunjabi: string;
+  webApp: string;
 }
 
 export interface SeedDatabaseOptions {
@@ -69,7 +69,7 @@ export interface SeedResult {
 
 const DEFAULT_SEED_SLUGS: SeedSlugs = {
   sdlc: "sdlc-ai",
-  readPunjabi: "read-punjabi",
+  webApp: "acme-web",
 };
 
 /** Parses CLI flags and env overrides; seeding is strictly non-destructive unless --reset or SDLC_SEED_RESET is set. */
@@ -93,7 +93,7 @@ export function describeDatabaseTarget(databaseUrl: string): string {
   }
 }
 
-export function buildSeedConfigs(): { sdlcConfig: ProjectConfigV3; readPunjabiConfig: ProjectConfigV3 } {
+export function buildSeedConfigs(): { sdlcConfig: ProjectConfigV3; webAppConfig: ProjectConfigV3 } {
   const sdlcConfig = ProjectConfigV3Schema.parse({
     version: 3,
     vcs: {
@@ -173,7 +173,7 @@ export function buildSeedConfigs(): { sdlcConfig: ProjectConfigV3; readPunjabiCo
     ],
   });
 
-  const readPunjabiConfig = ProjectConfigV3Schema.parse({
+  const webAppConfig = ProjectConfigV3Schema.parse({
     version: 3,
     vcs: {
       provider: "github",
@@ -181,7 +181,7 @@ export function buildSeedConfigs(): { sdlcConfig: ProjectConfigV3; readPunjabiCo
       branchTemplate: "task/{{id}}-{{slug}}",
     },
     scope: {
-      globalPaths: ["package.json", "package-lock.json", "angular.json", "tsconfig.json"],
+      globalPaths: ["package.json", "package-lock.json", "tsconfig.json"],
       ignorePaths: ["**/*.md", "docs/**"],
     },
     runtime: {
@@ -191,9 +191,9 @@ export function buildSeedConfigs(): { sdlcConfig: ProjectConfigV3; readPunjabiCo
     components: [
       {
         id: "web",
-        name: "Read Punjabi Web",
+        name: "Acme Web SPA",
         dir: ".",
-        paths: ["src/**", "public/**", "scripts/**", "e2e/**", "angular.json", "package.json", "vite.config.*"],
+        paths: ["src/**", "public/**", "e2e/**", "package.json", "vite.config.*"],
         checks: [
           { name: "lint", command: "npm run lint" },
           { name: "build", command: "npm run build" },
@@ -205,7 +205,7 @@ export function buildSeedConfigs(): { sdlcConfig: ProjectConfigV3; readPunjabiCo
           processes: [
             {
               name: "web",
-              command: "npx serve --single --listen 4173 dist/read-punjabi/browser",
+              command: "npm run preview -- --host 127.0.0.1 --port 4173",
               readyUrl: "http://127.0.0.1:4173",
               readyTimeoutSec: 60,
             },
@@ -234,7 +234,7 @@ export function buildSeedConfigs(): { sdlcConfig: ProjectConfigV3; readPunjabiCo
     ],
   });
 
-  return { sdlcConfig, readPunjabiConfig };
+  return { sdlcConfig, webAppConfig };
 }
 
 interface SyncedProjectEntry {
@@ -334,14 +334,14 @@ async function syncSeedProjects(options: {
   log: (msg: string) => void;
 }): Promise<SyncedProjectEntry[]> {
   const { tx, orgId, reset, slugs, log } = options;
-  const { sdlcConfig, readPunjabiConfig } = buildSeedConfigs();
+  const { sdlcConfig, webAppConfig } = buildSeedConfigs();
   const defs = [
     {
       orgId,
       slug: slugs.sdlc,
       previewSlug: slugs.sdlc,
       name: "SDLC-AI Platform",
-      owner: "sumrender",
+      owner: "example",
       repo: "sdlc-ai",
       defaultBranch: "main",
       config: sdlcConfig,
@@ -350,14 +350,14 @@ async function syncSeedProjects(options: {
     },
     {
       orgId,
-      slug: slugs.readPunjabi,
-      previewSlug: slugs.readPunjabi,
-      name: "Read Punjabi",
-      owner: "sumrender",
-      repo: "read-punjabi",
+      slug: slugs.webApp,
+      previewSlug: slugs.webApp,
+      name: "Acme Web",
+      owner: "acme",
+      repo: "acme-web",
       defaultBranch: "main",
-      config: readPunjabiConfig,
-      configHash: hashProjectConfig(readPunjabiConfig),
+      config: webAppConfig,
+      configHash: hashProjectConfig(webAppConfig),
       maxConcurrentTasks: 2,
     },
   ];
@@ -416,13 +416,13 @@ export async function seedDatabase(options: SeedDatabaseOptions = {}): Promise<S
     const tenantStore = TenantArtifactStore.forOrg(store, orgId);
     const synced = await syncSeedProjects({ tx, orgId, reset, slugs, log });
     const sdlcEntry = synced[0]!;
-    const punjabiEntry = synced[1]!;
+    const webAppEntry = synced[1]!;
     const sdlcProj = sdlcEntry.row;
-    const punjabiProj = punjabiEntry.row;
+    const webAppProj = webAppEntry.row;
 
     let deletedTaskCount = 0;
     if (reset) {
-      const seedProjectIds = [sdlcProj.id, punjabiProj.id];
+      const seedProjectIds = [sdlcProj.id, webAppProj.id];
       const existingSeedTasks = await tx
         .select({ id: tasks.id })
         .from(tasks)
@@ -820,12 +820,12 @@ export async function seedDatabase(options: SeedDatabaseOptions = {}): Promise<S
       log(`[seed] Project "${sdlcProj.slug}" already exists — skipping sample tasks (pass --reset to recreate).`);
     }
 
-    if (reset || punjabiEntry.created) {
-      // 4. read-punjabi: TODO / READY
+    if (reset || webAppEntry.created) {
+      // 4. acme-web: TODO / READY
       await createTaskRow({
-        project: punjabiProj,
-        title: "Add keyboard shortcuts for Gurmukhi flashcards",
-        description: "Allow Space to flip the card and Left/Right arrows to move between lessons.",
+        project: webAppProj,
+        title: "Add keyboard shortcuts for command palette",
+        description: "Allow Cmd/Ctrl+K to open quick navigation and Escape to dismiss.",
         stageId: "TODO",
         stageKind: "TODO",
         stageVisit: 1,
@@ -834,16 +834,16 @@ export async function seedDatabase(options: SeedDatabaseOptions = {}): Promise<S
         stageEnteredMinutesAgo: 12,
       });
 
-      // 5. read-punjabi: DONE / COMPLETED
+      // 5. acme-web: DONE / COMPLETED
       {
         const plan = [
-          "1. Add audio playback rate selector (0.75x / 1.0x) to `src/components/LessonPlayer.tsx`.",
+          "1. Add theme switcher control to `src/components/ThemeToggle.tsx`.",
           "2. Add Vitest unit test and Playwright E2E check.",
         ].join("\n");
         const t = await createTaskRow({
-          project: punjabiProj,
-          title: "Add playback speed toggle to lesson audio",
-          description: "Learners can slow down Gurmukhi pronunciation audio to 0.75x.",
+          project: webAppProj,
+          title: "Add dark mode toggle to user settings",
+          description: "Allow users to switch between light and dark themes with persisted preference.",
           stageId: "DONE",
           stageKind: "DONE",
           stageVisit: 1,
@@ -870,7 +870,7 @@ export async function seedDatabase(options: SeedDatabaseOptions = {}): Promise<S
           agent: "DEVELOPER",
           status: "COMPLETED",
           agoMinutes: 155,
-          logContent: "[developer] Implemented playback speed selector and Vitest specs.\n",
+          logContent: "[developer] Implemented theme toggle and Vitest specs.\n",
         });
         await seedVerifyRun({
           task: t,
@@ -889,8 +889,8 @@ export async function seedDatabase(options: SeedDatabaseOptions = {}): Promise<S
           findings: [
             {
               severity: "INFO",
-              message: "Accessible aria-pressed state verified on speed toggle buttons.",
-              file: "src/components/LessonPlayer.tsx",
+              message: "Accessible aria-pressed state verified on theme toggle buttons.",
+              file: "src/components/ThemeToggle.tsx",
               line: 42,
             },
           ],
@@ -909,15 +909,15 @@ export async function seedDatabase(options: SeedDatabaseOptions = {}): Promise<S
         await emitEvent(t, "TASK_STATUS_CHANGED", { status: "COMPLETED", stageId: "DONE", stageKind: "DONE" }, 110);
       }
     } else {
-      log(`[seed] Project "${punjabiProj.slug}" already exists — skipping sample tasks (pass --reset to recreate).`);
+      log(`[seed] Project "${webAppProj.slug}" already exists — skipping sample tasks (pass --reset to recreate).`);
     }
 
     const createdProjectSlugs = synced.filter((entry) => entry.created).map((entry) => entry.row.slug);
     log(
-      `[seed] Done (created projects: ${createdProjectSlugs.length}, deleted tasks: ${deletedTaskCount}, seeded tasks: ${seededTaskCount}) across ${sdlcProj.slug}, ${punjabiProj.slug}`,
+      `[seed] Done (created projects: ${createdProjectSlugs.length}, deleted tasks: ${deletedTaskCount}, seeded tasks: ${seededTaskCount}) across ${sdlcProj.slug}, ${webAppProj.slug}`,
     );
     return {
-      projects: [sdlcProj, punjabiProj],
+      projects: [sdlcProj, webAppProj],
       createdProjectSlugs,
       seededTaskCount,
       deletedTaskCount,

@@ -207,7 +207,7 @@ describe("multi-tenant auth & organization contracts", () => {
       redirectUri: "http://127.0.0.1:4321/callback",
       state: "xyz",
       scope: "mcp:write",
-      resource: "https://sdlc.sumrender.in/mcp",
+      resource: "https://sdlc.example.com/mcp",
       requestedRole: "write",
     });
     assert.equal(ctx.requestedRole, "write");

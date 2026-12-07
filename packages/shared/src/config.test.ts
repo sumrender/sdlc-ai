@@ -767,7 +767,7 @@ describe("CreateProjectSchema & UpdateProjectSchema", () => {
   it("validates project creation and partial updates with v3 config", () => {
     const cfg = minimalConfig();
     const created = CreateProjectSchema.parse({
-      repository: { owner: "sumrender", repo: "sdlc-ai" },
+      repository: { owner: "acme", repo: "acme-app" },
       config: cfg,
       secrets: { GITHUB_TOKEN: "ghp_123" },
     });

@@ -99,7 +99,7 @@ variable "max_global_concurrent_tasks" {
 variable "preview_base_domain" {
   type        = string
   default     = ""
-  description = "Optional apex/base domain for ephemeral feature previews (e.g. sumrender.in). Empty disables preview ALB routing & wildcard ACM."
+  description = "Optional apex/base domain for ephemeral feature previews (e.g. example.com). Empty disables preview ALB routing & wildcard ACM."
 }
 
 variable "preview_host_prefix" {

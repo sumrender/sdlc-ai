@@ -49,7 +49,7 @@ describe("describeDatabaseTarget", () => {
 describe("seedDatabase non-destructive guard", () => {
   const suffix = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
   const sdlcSlug = `seed-test-sdlc-${suffix}`;
-  const punjabiSlug = `seed-test-punjabi-${suffix}`;
+  const webAppSlug = `seed-test-webapp-${suffix}`;
   const customSlug = `seed-test-custom-${suffix}`;
   const artifactsRoot = fs.mkdtempSync(path.join(os.tmpdir(), "sdlc-seed-test-"));
   const store = new LocalFsArtifactStore(artifactsRoot);
@@ -61,26 +61,26 @@ describe("seedDatabase non-destructive guard", () => {
 
   after(async () => {
     await dbScope.system().transaction(async (tx) => {
-      await tx.delete(projects).where(inArray(projects.slug, [sdlcSlug, punjabiSlug, customSlug]));
+      await tx.delete(projects).where(inArray(projects.slug, [sdlcSlug, webAppSlug, customSlug]));
     });
     fs.rmSync(artifactsRoot, { recursive: true, force: true });
     await closeDb();
   });
 
   it("preserves existing projects, configs, and tasks by default and scopes --reset only to seed slugs", async () => {
-    const slugs = { sdlc: sdlcSlug, readPunjabi: punjabiSlug };
+    const slugs = { sdlc: sdlcSlug, webApp: webAppSlug };
 
     // 1. Initial seed creates default org + dev user + both seed projects and their 5 sample tasks
     const initial = await seedDatabase({ dbInstance: db, store, reset: false, slugs, quiet: true });
     assert.equal(initial.reset, false);
-    assert.deepEqual(initial.createdProjectSlugs, [sdlcSlug, punjabiSlug]);
+    assert.deepEqual(initial.createdProjectSlugs, [sdlcSlug, webAppSlug]);
     assert.equal(initial.deletedTaskCount, 0);
     assert.equal(initial.seededTaskCount, 5);
 
-    const [sdlcProj, punjabiProj] = initial.projects;
-    assert.equal(sdlcProj.orgId, punjabiProj.orgId);
+    const [sdlcProj, webAppProj] = initial.projects;
+    assert.equal(sdlcProj.orgId, webAppProj.orgId);
 
-    const tenantOrgId = punjabiProj.orgId;
+    const tenantOrgId = webAppProj.orgId;
     const tenantStore = TenantArtifactStore.forOrg(store, tenantOrgId);
 
     const membershipCheck = await dbScope.system().query(async (tx) => {
@@ -107,7 +107,7 @@ describe("seedDatabase non-destructive guard", () => {
 
     // 2. Customize the seeded project config and add a user task + artifact, plus an unrelated custom project
     const updatedConfig = ProjectConfigV3Schema.parse({
-      ...ProjectConfigV3Schema.parse(punjabiProj.config),
+      ...ProjectConfigV3Schema.parse(webAppProj.config),
       vcs: {
         provider: "github",
         createIssueOnTask: true,
@@ -120,18 +120,18 @@ describe("seedDatabase non-destructive guard", () => {
       await tx
         .update(projects)
         .set({
-          name: "Custom Punjabi Override",
+          name: "Custom Web App Override",
           defaultBranch: "develop",
           config: updatedConfig,
           configHash: updatedHash,
         })
-        .where(eq(projects.id, punjabiProj.id));
+        .where(eq(projects.id, webAppProj.id));
 
       const [userTask] = await tx
         .insert(tasks)
         .values({
           orgId: tenantOrgId,
-          projectId: punjabiProj.id,
+          projectId: webAppProj.id,
           title: "User live task that must survive db:seed",
           description: "Must not be deleted by default seed.",
           stageId: "TODO",
@@ -149,7 +149,7 @@ describe("seedDatabase non-destructive guard", () => {
           slug: customSlug,
           previewSlug: customSlug,
           name: "Unrelated User Project",
-          owner: "sumrender",
+          owner: "acme",
           repo: "unrelated-repo",
           defaultBranch: "main",
           config: updatedConfig,
@@ -186,13 +186,13 @@ describe("seedDatabase non-destructive guard", () => {
     assert.equal(safeRes.seededTaskCount, 0);
 
     const safeCheck = await dbScope.forOrg(tenantOrgId).query(async (tx) => {
-      const [punjabiAfterSafe] = await tx.select().from(projects).where(eq(projects.id, punjabiProj.id));
+      const [webAppAfterSafe] = await tx.select().from(projects).where(eq(projects.id, webAppProj.id));
       const [survivingUserTask] = await tx.select().from(tasks).where(eq(tasks.id, userTaskOnSeed.id));
-      return { punjabiAfterSafe, survivingUserTask };
+      return { webAppAfterSafe, survivingUserTask };
     });
-    assert.equal(safeCheck.punjabiAfterSafe?.name, "Custom Punjabi Override");
-    assert.equal(safeCheck.punjabiAfterSafe?.defaultBranch, "develop");
-    assert.equal(safeCheck.punjabiAfterSafe?.configHash, updatedHash);
+    assert.equal(safeCheck.webAppAfterSafe?.name, "Custom Web App Override");
+    assert.equal(safeCheck.webAppAfterSafe?.defaultBranch, "develop");
+    assert.equal(safeCheck.webAppAfterSafe?.configHash, updatedHash);
     assert.ok(safeCheck.survivingUserTask, "User task on seeded project must remain intact when reset=false");
 
     // 4. Running reset=true resets ONLY the seed projects and their tasks, leaving customSlug untouched
@@ -202,13 +202,13 @@ describe("seedDatabase non-destructive guard", () => {
     assert.equal(resetRes.seededTaskCount, 5);
 
     const resetCheck = await dbScope.forOrg(tenantOrgId).query(async (tx) => {
-      const [punjabiAfterReset] = await tx.select().from(projects).where(eq(projects.id, punjabiProj.id));
-      const seedTasksAfterReset = await tx.select().from(tasks).where(eq(tasks.projectId, punjabiProj.id));
+      const [webAppAfterReset] = await tx.select().from(projects).where(eq(projects.id, webAppProj.id));
+      const seedTasksAfterReset = await tx.select().from(tasks).where(eq(tasks.projectId, webAppProj.id));
       const [unrelatedTaskAfterReset] = await tx.select().from(tasks).where(eq(tasks.id, customProjectTask.id));
-      return { punjabiAfterReset, seedTasksAfterReset, unrelatedTaskAfterReset };
+      return { webAppAfterReset, seedTasksAfterReset, unrelatedTaskAfterReset };
     });
-    assert.equal(resetCheck.punjabiAfterReset?.name, "Read Punjabi");
-    assert.equal(resetCheck.punjabiAfterReset?.defaultBranch, "main");
+    assert.equal(resetCheck.webAppAfterReset?.name, "Acme Web");
+    assert.equal(resetCheck.webAppAfterReset?.defaultBranch, "main");
     assert.equal(resetCheck.seedTasksAfterReset.length, 2);
     assert.ok(resetCheck.unrelatedTaskAfterReset, "Non-seed project task must survive --reset");
 

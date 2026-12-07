@@ -506,7 +506,7 @@ describe("EcsExecutor", () => {
             events: [
               { timestamp: 1_733_220_001_000, message: "[worker-agent] cloning repo" },
               { timestamp: 1_733_220_003_000, message: "[backend] Now listening on http://0.0.0.0:8080" },
-              { timestamp: 1_733_220_005_000, message: "[frontend] Angular Live Development Server is listening" },
+              { timestamp: 1_733_220_005_000, message: "[frontend] Vite dev server ready on http://127.0.0.1:4173" },
               { timestamp: 1_733_220_006_000, message: "untagged prepare output" },
             ],
           };
@@ -549,7 +549,7 @@ describe("EcsExecutor", () => {
       {
         service: "frontend",
         stream: "stdout",
-        line: "Angular Live Development Server is listening",
+        line: "Vite dev server ready on http://127.0.0.1:4173",
         at: new Date(1_733_220_005_000).toISOString(),
       },
     ]);

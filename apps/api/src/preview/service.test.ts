@@ -96,7 +96,7 @@ describe("PreviewService lifecycle", () => {
       registry,
       runTokenSecret: "preview-service-test-secret",
     });
-    const workflow = new WorkflowService(deps, { controlPlanePublicUrl: "https://sdlc.sumrender.in" });
+    const workflow = new WorkflowService(deps, { controlPlanePublicUrl: "https://sdlc.example.com" });
     executionPlane.setCallbacks({
       getRunSpec: async (runId) =>
         (await workflow.getRunSpec(runId)) ?? (await workflow.preview.getRunSpecForPreview(runId)),

@@ -130,8 +130,8 @@ describe("PreviewProxy HTTP and WebSocket forwarding", () => {
           ? { kind: "task", orgId: currentRow.orgId, hostSlug: slug, preview: currentRow }
           : null,
       runTokenSecret: SECRET,
-      controlPlaneUrl: "https://sdlc.sumrender.in",
-      hostConfig: { baseDomain: "sumrender.in", hostPrefix: "preview-", scheme: "https" },
+      controlPlaneUrl: "https://sdlc.example.com",
+      hostConfig: { baseDomain: "example.com", hostPrefix: "preview-", scheme: "https" },
     });
 
     const proxyServer = http.createServer((req, res) => {
@@ -151,7 +151,7 @@ describe("PreviewProxy HTTP and WebSocket forwarding", () => {
             path,
             method: "GET",
             headers: {
-              Host: "preview-abcd1234.sumrender.in",
+              Host: "preview-abcd1234.example.com",
               Connection: "close",
               ...extraHeaders,
             },
@@ -228,14 +228,14 @@ describe("PreviewProxy HTTP and WebSocket forwarding", () => {
       "X-Forwarded-Proto": "https",
     });
     assert.equal(redirectRes.status, 302);
-    assert.equal(redirectRes.headers.location, "https://preview-abcd1234.sumrender.in/dashboard");
+    assert.equal(redirectRes.headers.location, "https://preview-abcd1234.example.com/dashboard");
 
     // 6. Unauthenticated WebSocket upgrade gets 401
     const unauthWs = await new Promise<string>((resolve) => {
       const sock = net.connect(proxyPort, "127.0.0.1", () => {
         sock.write(
           "GET /ws HTTP/1.1\r\n" +
-            "Host: preview-abcd1234.sumrender.in\r\n" +
+            "Host: preview-abcd1234.example.com\r\n" +
             "Upgrade: websocket\r\n" +
             "Connection: Upgrade\r\n" +
             "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
@@ -254,7 +254,7 @@ describe("PreviewProxy HTTP and WebSocket forwarding", () => {
       const sock = net.connect(proxyPort, "127.0.0.1", () => {
         sock.write(
           "GET /ws HTTP/1.1\r\n" +
-            "Host: preview-abcd1234.sumrender.in\r\n" +
+            "Host: preview-abcd1234.example.com\r\n" +
             `Cookie: app_ws=1; ${cookiePair}\r\n` +
             "Upgrade: websocket\r\n" +
             "Connection: Upgrade\r\n" +
@@ -345,18 +345,18 @@ describe("PreviewProxy HTTP and WebSocket forwarding", () => {
     let pinnedRow: TaskPreviewRow | null = null;
     const proxy = new PreviewProxy({
       resolvePreviewHost: async (slug): Promise<ResolvedPreviewTarget | null> => {
-        if (slug === "meme") {
+        if (slug === "acme") {
           const orgId = "44444444-4444-4444-4444-444444444444";
           return {
             kind: "project_main",
             orgId,
-            hostSlug: "meme",
+            hostSlug: "acme",
             project: {
               id: "33333333-3333-3333-3333-333333333333",
               orgId,
-              slug: "meme",
-              previewSlug: "meme",
-              name: "Meme",
+              slug: "acme",
+              previewSlug: "acme",
+              name: "Acme",
             },
             preview: pinnedRow,
           };
@@ -367,8 +367,8 @@ describe("PreviewProxy HTTP and WebSocket forwarding", () => {
         return null;
       },
       runTokenSecret: SECRET,
-      controlPlaneUrl: "https://sdlc.sumrender.in",
-      hostConfig: { baseDomain: "sumrender.in", hostPrefix: "preview-", scheme: "https" },
+      controlPlaneUrl: "https://sdlc.example.com",
+      hostConfig: { baseDomain: "example.com", hostPrefix: "preview-", scheme: "https" },
     });
 
     const proxyServer = http.createServer((req, res) => {
@@ -410,45 +410,45 @@ describe("PreviewProxy HTTP and WebSocket forwarding", () => {
       });
 
     // 1. Unpinned project_main -> 404 "Preview Not Active" without leaking project slug
-    const unpinnedRes = await reqHost("preview-meme.sumrender.in", "/");
+    const unpinnedRes = await reqHost("preview-acme.example.com", "/");
     assert.equal(unpinnedRes.status, 404);
     assert.match(unpinnedRes.body, /Preview Not Active/);
-    assert.doesNotMatch(unpinnedRes.body, /projects\/meme/);
+    assert.doesNotMatch(unpinnedRes.body, /projects\/acme/);
 
-    // 2. Pin Task A -> ticket exchange for slug "meme", forward HTTP + headers + Location rewrite to preview-meme.sumrender.in
+    // 2. Pin Task A -> ticket exchange for slug "acme", forward HTTP + headers + Location rewrite to preview-acme.example.com
     pinnedRow = taskARow;
     const signingKey = derivePreviewSigningKey(SECRET);
     const ticketA = signPreviewTicket(signingKey, {
       orgId: taskARow.orgId,
       previewId: taskARow.id,
-      slug: "meme",
+      slug: "acme",
       taskId: taskARow.taskId,
     });
-    const authARes = await reqHost("preview-meme.sumrender.in", `/__sdlc_preview_auth?ticket=${encodeURIComponent(ticketA)}`, {
+    const authARes = await reqHost("preview-acme.example.com", `/__sdlc_preview_auth?ticket=${encodeURIComponent(ticketA)}`, {
       "X-Forwarded-Proto": "https",
     });
     assert.equal(authARes.status, 302);
     const rawSetCookieA = authARes.headers["set-cookie"];
     const cookiePairA = (Array.isArray(rawSetCookieA) ? rawSetCookieA[0] ?? "" : rawSetCookieA ?? "").split(";")[0]!;
 
-    const okRes = await reqHost("preview-meme.sumrender.in", "/hello", { Cookie: cookiePairA });
+    const okRes = await reqHost("preview-acme.example.com", "/hello", { Cookie: cookiePairA });
     assert.equal(okRes.status, 200);
     assert.equal(okRes.headers["x-sdlc-preview-task"], taskARow.taskId);
     assert.equal(okRes.headers["x-sdlc-preview-mode"], "project_main");
 
-    const redirectRes = await reqHost("preview-meme.sumrender.in", "/redirect", {
+    const redirectRes = await reqHost("preview-acme.example.com", "/redirect", {
       Cookie: cookiePairA,
       "X-Forwarded-Proto": "https",
     });
     assert.equal(redirectRes.status, 302);
-    assert.equal(redirectRes.headers.location, "https://preview-meme.sumrender.in/oauth/callback");
+    assert.equal(redirectRes.headers.location, "https://preview-acme.example.com/oauth/callback");
 
     // 3. WebSocket upgrade works on project_main host
     const wsEcho = await new Promise<string>((resolve, reject) => {
       const sock = net.connect(proxyPort, "127.0.0.1", () => {
         sock.write(
           "GET /ws HTTP/1.1\r\n" +
-            "Host: preview-meme.sumrender.in\r\n" +
+            "Host: preview-acme.example.com\r\n" +
             `Cookie: ${cookiePairA}\r\n` +
             "Upgrade: websocket\r\n" +
             "Connection: Upgrade\r\n" +
@@ -473,9 +473,9 @@ describe("PreviewProxy HTTP and WebSocket forwarding", () => {
     });
     assert.equal(wsEcho, "MAIN_WS_OK");
 
-    // 4. Swap Main Preview to Task B -> Task A cookie on preview-meme gets 401 "Main Preview Updated"
+    // 4. Swap Main Preview to Task B -> Task A cookie on preview-acme gets 401 "Main Preview Updated"
     pinnedRow = taskBRow;
-    const staleRes = await reqHost("preview-meme.sumrender.in", "/hello", { Cookie: cookiePairA });
+    const staleRes = await reqHost("preview-acme.example.com", "/hello", { Cookie: cookiePairA });
     assert.equal(staleRes.status, 401);
     assert.match(staleRes.body, /Main Preview Updated/);
     assert.match(staleRes.body, new RegExp(taskBRow.taskId));
@@ -488,7 +488,7 @@ describe("PreviewProxy HTTP and WebSocket forwarding", () => {
       taskId: taskARow.taskId,
     });
     const dynAuthRes = await reqHost(
-      `preview-${taskARow.slug}.sumrender.in`,
+      `preview-${taskARow.slug}.example.com`,
       `/__sdlc_preview_auth?ticket=${encodeURIComponent(ticketDynA)}`,
     );
     assert.equal(dynAuthRes.status, 302);
@@ -527,8 +527,8 @@ describe("PreviewProxy HTTP and WebSocket forwarding", () => {
         return slug === row.slug ? { kind: "task", orgId: row.orgId, hostSlug: slug, preview: row } : null;
       },
       runTokenSecret: SECRET,
-      controlPlaneUrl: "https://sdlc.sumrender.in",
-      hostConfig: { baseDomain: "sumrender.in", hostPrefix: "preview-", scheme: "https" },
+      controlPlaneUrl: "https://sdlc.example.com",
+      hostConfig: { baseDomain: "example.com", hostPrefix: "preview-", scheme: "https" },
     });
 
     const proxyServer = http.createServer((req, res) => {
@@ -551,7 +551,7 @@ describe("PreviewProxy HTTP and WebSocket forwarding", () => {
             path,
             method,
             headers: {
-              Host: `preview-${row.slug}.sumrender.in`,
+              Host: `preview-${row.slug}.example.com`,
               Connection: "close",
               "Content-Length": String(buf.length),
               ...(bodyText !== null ? { "Content-Type": "application/json" } : {}),
@@ -617,8 +617,8 @@ describe("PreviewProxy HTTP and WebSocket forwarding", () => {
         resolvePreviewHost: async (slug): Promise<ResolvedPreviewTarget | null> =>
           slug === row.slug ? { kind: "task", orgId: row.orgId, hostSlug: slug, preview: row } : null,
         runTokenSecret: SECRET,
-        controlPlaneUrl: "https://sdlc.sumrender.in",
-        hostConfig: { baseDomain: "sumrender.in", hostPrefix: "preview-", scheme: "https" },
+        controlPlaneUrl: "https://sdlc.example.com",
+        hostConfig: { baseDomain: "example.com", hostPrefix: "preview-", scheme: "https" },
       });
 
       const proxyServer = http.createServer((req, res) => {
@@ -642,7 +642,7 @@ describe("PreviewProxy HTTP and WebSocket forwarding", () => {
             path: `/__sdlc_preview_auth?ticket=${encodeURIComponent(ticket)}`,
             method: "GET",
             headers: {
-              Host: `preview-${row.slug}.sumrender.in`,
+              Host: `preview-${row.slug}.example.com`,
               Connection: "close",
             },
           },

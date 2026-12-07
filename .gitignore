@@ -3,7 +3,6 @@ dist/
 .output/
 .vinxi/
 .env
-.env.meme
 *.log
 playwright-report/
 e2e/playwright-report/

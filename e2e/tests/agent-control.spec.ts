@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
 import { API_BASE_URL, attachRuntimeErrorMonitor, cleanupTaskById, cleanupTasksByTitle } from "./helpers";
 
-const PROJECT_SLUG = "read-punjabi";
+const PROJECT_SLUG = "acme-web";
 
 test.describe("Agent logs, pause/resume/steer, and token/cost tracking", () => {
   const createdTaskIds: string[] = [];
@@ -29,7 +29,7 @@ test.describe("Agent logs, pause/resume/steer, and token/cost tracking", () => {
 
     // Pre-warm the app routes before starting the timed FAKE_PAUSEABLE run
     await page.goto(`/projects/${PROJECT_SLUG}`);
-    await expect(page.getByRole("heading", { level: 1, name: "Read Punjabi" })).toBeVisible();
+    await expect(page.getByRole("heading", { level: 1, name: "Acme Web" })).toBeVisible();
 
     const createRes = await request.post(`${API_BASE_URL}/api/tasks`, {
       data: {

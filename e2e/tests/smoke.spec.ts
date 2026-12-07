@@ -28,14 +28,14 @@ test.describe("Smoke navigation and dynamic project boards", () => {
 
     const sidebar = page.locator("aside");
     await expect(sidebar.getByRole("link", { name: /SDLC-AI Platform/i })).toBeVisible();
-    await expect(sidebar.getByRole("link", { name: /Read Punjabi/i })).toBeVisible();
+    await expect(sidebar.getByRole("link", { name: /Acme Web/i })).toBeVisible();
     await expect(sidebar.getByRole("link", { name: "New", exact: true })).toBeVisible();
 
     // Navigate explicitly to sdlc-ai board and confirm seeded pipeline columns
     await sidebar.getByRole("link", { name: /SDLC-AI Platform/i }).click();
     await expect(page).toHaveURL(/\/projects\/sdlc-ai\/?$/);
     await expect(page.getByRole("heading", { level: 1, name: "SDLC-AI Platform" })).toBeVisible();
-    await expect(page.getByText(/sumrender\/sdlc-ai \(main\).*5 pipeline stages/)).toBeVisible();
+    await expect(page.getByText(/example\/sdlc-ai \(main\).*5 pipeline stages/)).toBeVisible();
 
     const main = page.locator("main");
     await assertBoardColumns(main, [
@@ -82,11 +82,11 @@ test.describe("Smoke navigation and dynamic project boards", () => {
     await expect(modelTrigger).toContainText("Free");
     await expect(modelTrigger).toContainText("deepseek-v4.1-flash-free");
 
-    // Switch to read-punjabi board and confirm columns change dynamically
-    await sidebar.getByRole("link", { name: /Read Punjabi/i }).click();
-    await expect(page).toHaveURL(/\/projects\/read-punjabi\/?$/);
-    await expect(page.getByRole("heading", { level: 1, name: "Read Punjabi" })).toBeVisible();
-    await expect(page.getByText(/sumrender\/read-punjabi \(main\).*5 pipeline stages/)).toBeVisible();
+    // Switch to acme-web board and confirm columns change dynamically
+    await sidebar.getByRole("link", { name: /Acme Web/i }).click();
+    await expect(page).toHaveURL(/\/projects\/acme-web\/?$/);
+    await expect(page.getByRole("heading", { level: 1, name: "Acme Web" })).toBeVisible();
+    await expect(page.getByText(/acme\/acme-web \(main\).*5 pipeline stages/)).toBeVisible();
 
     await assertBoardColumns(main, [
       { id: "TODO", name: "To Do", kind: "TODO" },
@@ -99,10 +99,10 @@ test.describe("Smoke navigation and dynamic project boards", () => {
     ]);
 
     await expect(
-      page.getByTestId("kanban-column-TODO").getByText("Add keyboard shortcuts for Gurmukhi flashcards"),
+      page.getByTestId("kanban-column-TODO").getByText("Add keyboard shortcuts for command palette"),
     ).toBeVisible();
     await expect(
-      page.getByTestId("kanban-column-DONE").getByText("Add playback speed toggle to lesson audio"),
+      page.getByTestId("kanban-column-DONE").getByText("Add dark mode toggle to user settings"),
     ).toBeVisible();
 
     monitor.assertNoErrors();
