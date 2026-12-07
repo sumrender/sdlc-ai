@@ -5,12 +5,14 @@ import { Hono } from "hono";
 import { ZodError, z } from "zod";
 import {
   AnswerQuestionSchema,
+  CONFIG_REFERENCE_EXAMPLE,
   CreateTaskSchema,
   DecideReviewSchema,
   DeleteTaskSchema,
   ExtendPreviewSchema,
   FindingSchema,
   HumanReviewDecisionSchema,
+  LOCAL_DEPENDENCY_AUDIT_RULES,
   MAX_PREVIEW_TTL_MINUTES,
   MIN_PREVIEW_TTL_MINUTES,
   MaxConcurrentTasksSchema,
@@ -27,6 +29,7 @@ import {
   UpdateProjectSettingsSchema,
   VerdictSchema,
   VerifyCaptureModeSchema,
+  buildMcpProjectOnboardingPrompt,
   extractSecretRefs,
   redactSecrets,
   type E2eRunDetailDto,
@@ -106,29 +109,41 @@ export const STARTER_PROJECT_CONFIG_V3: ProjectConfigV3Input = {
   ],
 };
 
+const MCP_SERVER_INSTRUCTIONS = [
+  "SDLC-AI is an autonomous software delivery control plane that executes repository tasks inside isolated container sandboxes with full-stack sidecars (PLANNING -> DEVELOPMENT -> VERIFY_COMPONENT / COMMAND_GATE / GITHUB_CHECKS -> AGENT_REVIEW -> HUMAN_REVIEW -> optional DEPLOY), plus standalone ephemeral E2E runs (`run_ephemeral_e2e`) and live branch previews (`start_preview`).",
+  "MANDATORY ONBOARDING RULE: Before calling `register_project` or `update_project`, ALWAYS call `get_project_config_schema` (or read `sdlc://schemas/project-config-v3`) AND audit the entire repository (`docker-compose*`, `compose.*`, `Dockerfile*`, `.env*`, ORM/migration configs like Prisma/Drizzle/Alembic/TypeORM/EF Core, `package.json`/startup scripts) for ALL local dependencies and backing services.",
+  "Never register only frontend/backend components and omit databases, caches, queues, or emulators: declare every required service (PostgreSQL, MySQL, MongoDB, Redis, RabbitMQ, MinIO, etc.) in `runtime.sidecars[]`, wire connection strings into `runtime.env` / `components[].envFiles`, and put DB migration/seed commands in `verify.prepare` / `preview.prepare`. Sidecars share 127.0.0.1 loopback and resolve by sidecar name; never put `pg_isready` in `sidecars[].readyCmd`.",
+  "SECURITY & GOVERNANCE BOUNDARY: Secrets (`links.secretsUrl`), GitHub App installation (`links.githubAppUrl`), and HUMAN_REVIEW approvals/PR merges (`links.decisionUrl`) are strictly browser-only. Never ask for or pass raw secrets over MCP; always share the returned browser deep-links.",
+].join("\n\n");
+
 const PROJECT_CONFIG_GUIDE = {
   schemaVersion: 3,
   description:
-    "ProjectConfigV3 defines how SDLC-AI prepares workspaces, runs agents, verifies components, executes stage pipelines, deploys, and runs ephemeral feature previews.",
+    "ProjectConfigV3 defines how SDLC-AI prepares workspaces, boots backing-service sidecars, runs agents, verifies components, executes stage pipelines, deploys, and runs ephemeral feature previews.",
   notes:
     "Never pass secrets (LLM keys, MCP tokens, deploy credentials) in ProjectConfigV3 or MCP tool calls. Reference secrets as ${{ secrets.SECRET_NAME }} and ask a human to add them in Project Settings.",
+  localDependencyAuditChecklist: LOCAL_DEPENDENCY_AUDIT_RULES,
   fieldGuide: {
     version: "Must be literal 3.",
     vcs: "{ provider: 'github', createIssueOnTask?: boolean, branchTemplate?: string (must contain '{{id}}') }",
     runtime:
-      "{ image?, toolchains?: Record<string, string>, requireBins?: string[], resources?: { cpu: 1..16, memoryMb: 512..65536 }, env?: Record<string, string>, globalSetup?: CommandSpec[], sidecars?: Sidecar[] }",
+      "{ image?, toolchains?: Record<string, string>, requireBins?: string[], resources?: { cpu: 1..16, memoryMb: 512..65536 }, env?: Record<string, string>, globalSetup?: CommandSpec[], sidecars?: Array<{ name: slug, image: string, ports: number[], env?: Record<string, string>, command?: string[], readyCmd?: string, readyTimeoutSec?: number }> }. Sidecars share 127.0.0.1 loopback and resolve by sidecar `name` (e.g. `postgres`); omit `pg_isready` from `readyCmd` because TCP ports are probed automatically.",
     agent:
       "{ harness: 'opencode', models?: { developer, fast }, providers?: Record<string, { baseUrl?, apiKeySecret? }>, mcpServers?: McpServerConfig[], timeoutMin?: { planning, development, review, testWriter } }",
     components:
-      "Non-empty array of { id, name, path? ('.' or subdir), dependsOn?: string[], setup?: CommandSpec[], checks?: CommandSpec[], verify?: { command, timeoutMin?, playwrightReportDir?, coverage? }, scopePaths?: string[], envFiles?: Array<{ path, content }> }",
-    reviewers: "Array of { id, name, focus?, checklist: string[] }",
+      "Non-empty array of { id, name, dir? ('.' or subdir), paths?: string[], testPaths?: string[], dependsOn?: string[], setup?: CommandSpec[], checks?: CommandSpec[], unitTests?: CommandSpec[], envFiles?: Array<{ path, content }>, integrations?: Array<{ name, notes }>, verify?: { runner: 'playwright' | 'generic', prepare?: CommandSpec[], processes?: ProcessSpec[], tests: CommandSpec[], artifactsDir?, coverage?, capture?, includeDependencySetup?, setupComponents? } }",
+    commandSpec: "{ name: string, command: string, cwd?: string, env?: Record<string, string>, timeoutSec?: number, optional?: boolean, allowDirtyWorktree?: boolean }",
+    processSpec: "{ name: string, command: string, cwd?: string, env?: Record<string, string>, readyUrl?: string (http/https), readyCmd?: string, readyTimeoutSec?: number } (must provide readyUrl or readyCmd)",
+    reviewers: "Array of { id, name, preset?: 'frontend' | 'backend' | 'security' | 'general', checklist: string[], appliesTo?: 'all' | string[] }",
     pipeline:
       "Ordered stage array; kinds: PLANNING, DEVELOPMENT, VERIFY_COMPONENT, COMMAND_GATE, GITHUB_CHECKS, AGENT_REVIEW, HUMAN_REVIEW, DEPLOY",
-    deployTargets: "Optional array of { id, componentId, provider, pathPrefix?, url? }",
+    deployTargets:
+      "Optional array of { id, name, componentId, provider: 'cloudflare-worker' | 'render' | 'github-actions' | 'http-health', config?: Record<string, string> }",
     preview:
-      "Optional { enabled: boolean, ttlMinutes?: 10..240, expose: { componentId, port, path?, rewriteHost? }, services: PreviewServiceConfig[] }",
+      "Optional { enabled?: boolean, componentId?, setupComponents?, prepare?: CommandSpec[], processes: ProcessSpec[], expose: { port, path?, rewriteHost? }, ttlMinutes?: 5..240, autoStartOnHumanReview?: boolean }",
   },
   starterExample: STARTER_PROJECT_CONFIG_V3,
+  fullStackExample: CONFIG_REFERENCE_EXAMPLE,
 };
 
 function projectSettingsUrl(controlPlaneUrl: string, slug: string): string {
@@ -235,11 +250,41 @@ function createConfiguredMcpServer(auth: AuthenticatedMcpToken, opts: InboundMcp
       version: "1.0.0",
     },
     {
+      instructions: MCP_SERVER_INSTRUCTIONS,
       capabilities: {
         tools: {},
         resources: {},
+        prompts: {},
       },
     },
+  );
+
+  // ---- Prompts -------------------------------------------------------------
+  server.registerPrompt(
+    "onboard_project",
+    {
+      title: "Onboard Repository to SDLC-AI",
+      description:
+        "Guided workflow to inspect a repository (including all local databases, caches, queues, migrations, and sidecars) and register or update its ProjectConfigV3 manifest.",
+      argsSchema: {
+        owner: z.string().trim().min(1).optional().describe("GitHub repository owner or org."),
+        repo: z.string().trim().min(1).optional().describe("GitHub repository name."),
+        defaultBranch: z.string().trim().min(1).optional().describe("Default branch (default 'main')."),
+      },
+    },
+    async ({ owner, repo, defaultBranch }) => ({
+      description:
+        "Audit the repository's components, local backing services/databases, migrations, and checks before calling register_project or update_project.",
+      messages: [
+        {
+          role: "user",
+          content: {
+            type: "text",
+            text: buildMcpProjectOnboardingPrompt({ owner, repo, defaultBranch }),
+          },
+        },
+      ],
+    }),
   );
 
   // ---- Resources -----------------------------------------------------------
@@ -385,7 +430,7 @@ function createConfiguredMcpServer(auth: AuthenticatedMcpToken, opts: InboundMcp
     {
       title: "Register Project",
       description:
-        "Register a GitHub repository as an SDLC-AI project using ProjectConfigV3 (or a starter default). Requires an unrestricted admin token. Never accepts secrets — returns settingsUrl so a human can attach a GitHub App installation and configure provider keys safely.",
+        "Register a GitHub repository as an SDLC-AI project using ProjectConfigV3. ALWAYS call `get_project_config_schema` first and inspect the entire repository (`docker-compose*`, `.env*`, ORM/migration configs, startup scripts) so ALL required local services/databases/caches/queues are declared in `runtime.sidecars[]` with matching env vars and DB migrate/seed steps in `prepare` (never register only frontend/backend without their backing DB/services). Requires an unrestricted admin token. Never accepts secrets — returns links so a human can attach a GitHub App installation and configure provider keys safely.",
       inputSchema: {
         owner: z.string().trim().min(1).describe("GitHub repository owner or org."),
         repo: z.string().trim().min(1).describe("GitHub repository name."),
@@ -395,7 +440,7 @@ function createConfiguredMcpServer(auth: AuthenticatedMcpToken, opts: InboundMcp
         config: z
           .record(z.unknown())
           .optional()
-          .describe("Optional ProjectConfigV3 object. Uses a starter config if omitted."),
+          .describe("ProjectConfigV3 object (strongly recommended; inspect repo + sidecars first). Uses a minimal starter config only if omitted."),
         maxConcurrentTasks: MaxConcurrentTasksSchema.optional().describe("Max concurrent tasks (1..10, default 3)."),
         secrets: z
           .unknown()
@@ -438,6 +483,12 @@ function createConfiguredMcpServer(auth: AuthenticatedMcpToken, opts: InboundMcp
         });
         const links = buildProjectLinks(controlPlaneUrl, created.slug);
         const { missingSecrets } = await computeMissingSecrets(deps, auth.orgId, created.id, parsedConfig);
+        const configWarnings: string[] = [];
+        if (parsedConfig.runtime.sidecars.length === 0) {
+          configWarnings.push(
+            "No `runtime.sidecars` were configured. Double-check `docker-compose*`, `.env*`, ORM/migration configs, and startup scripts to verify whether this repository needs a local database (Postgres, MySQL, MongoDB), cache (Redis), queue, or emulator; if so, call `update_project` now to add `runtime.sidecars[]`, connection env vars, and DB migration/seed steps.",
+          );
+        }
         return {
           project: {
             id: created.id,
@@ -450,6 +501,7 @@ function createConfiguredMcpServer(auth: AuthenticatedMcpToken, opts: InboundMcp
             maxConcurrentTasks: created.maxConcurrentTasks,
           },
           missingSecrets,
+          configWarnings,
           settingsUrl: links.settingsUrl,
           links,
           nextStep: `Open ${links.githubAppUrl} to attach a GitHub App installation, and open ${links.secretsUrl} to enter any required secrets${missingSecrets.length > 0 ? ` (${missingSecrets.join(", ")})` : ""}.`,
@@ -462,7 +514,7 @@ function createConfiguredMcpServer(auth: AuthenticatedMcpToken, opts: InboundMcp
     {
       title: "Update Project",
       description:
-        "Update a project's name, repository branch, concurrency cap, or ProjectConfigV3 manifest. Requires admin role. Never accepts secrets — returns links.secretsUrl for browser entry.",
+        "Update a project's name, repository branch, concurrency cap, or ProjectConfigV3 manifest. When updating `config`, audit `docker-compose*`, `.env*`, ORM/migration configs, and startup scripts so ALL required local databases/caches/services are declared in `runtime.sidecars[]` with matching env vars and DB migrate/seed steps in `prepare`. Requires admin role. Never accepts secrets — returns links.secretsUrl for browser entry.",
       inputSchema: {
         projectId: z.string().min(1).describe("Project UUID or slug."),
         name: z.string().trim().min(1).max(120).optional().describe("Updated project display name."),

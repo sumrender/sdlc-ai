@@ -112,6 +112,10 @@ describe("CONFIG_REFERENCE_EXAMPLE & buildConfigGeneratorPrompt", () => {
     assert.match(prompt, /default branch: `main`/);
     assert.match(prompt, /ProjectConfigV3/);
     assert.match(prompt, /pg_isready/);
+    assert.match(prompt, /docker-compose/i);
+    assert.match(prompt, /runtime\.sidecars/);
+    assert.match(prompt, /verify\.prepare/);
+    assert.match(prompt, /PostgreSQL/);
     const match = prompt.match(/```json\n([\s\S]+?)\n```/);
     assert.ok(match?.[1], "prompt should embed valid JSON reference block");
     assert.equal(ProjectConfigV3Schema.safeParse(JSON.parse(match[1])).success, true);

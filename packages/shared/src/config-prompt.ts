@@ -1,4 +1,5 @@
 import { DEFAULT_RUNTIME_IMAGE, ProjectConfigV3Schema, type ProjectConfigV3 } from "./config";
+import { LOCAL_DEPENDENCY_AUDIT_RULES } from "./mcp-prompt";
 
 /**
  * Generic, schema-validated `ProjectConfigV3` example embedded in the copyable
@@ -175,12 +176,15 @@ export function buildConfigGeneratorPrompt(repo?: ConfigPromptRepoContext): stri
     "",
     repoLine,
     "",
-    "## What to inspect in the repository",
+    "## What to inspect in the repository (Do NOT omit databases or local services)",
     "1. Directory structure, monorepo/workspace setup, and package manifests (`package.json`, `*.csproj`, `pyproject.toml`, `go.mod`, `Cargo.toml`, etc.) and lockfiles (`pnpm-lock.yaml`, `package-lock.json`, etc.).",
-    "2. Required language runtimes/toolchains (Node, pnpm, .NET SDK, Python/uv, Rust, Go) and version files (`.nvmrc`, `.tool-versions`, `.mise.toml`, `global.json`, `packageManager`).",
+    "2. Required language runtimes/toolchains (Node, pnpm, .NET SDK, Python/uv, Rust, Go) and version files (`.nvmrc`, `.node-version`, `.tool-versions`, `.mise.toml`, `global.json`, `packageManager`, `rust-toolchain.toml`).",
     "3. Build, lint, typecheck, unit test, and E2E/Playwright commands, dev/preview servers, ports, health endpoints, and test artifact directories (`test-results`, `playwright-report`).",
-    "4. Service/database dependencies (e.g., PostgreSQL, Redis) and required environment variables or `.env` files.",
+    "4. ALL local backing services, databases, and environment requirements: inspect `docker-compose*`, `compose.*`, `Dockerfile*`, `.devcontainer/`, `Procfile`, `Makefile`, `Justfile`, startup scripts, `package.json` scripts (`db:up`, `dev:local`), `.env.example`/`.env*`, and ORM/migration files (`prisma/`, `drizzle.config.*`, `alembic/`, TypeORM, Mongoose, EF Core, Rails `database.yml`). Identify every database (PostgreSQL + version/extensions, MySQL, MongoDB, SQLite), cache/broker (Redis, Valkey, RabbitMQ, Kafka), and emulator/storage (MinIO, LocalStack, Mailpit) needed to run or test locally.",
     "5. Repo instructions/context files (`AGENTS.md`, `CLAUDE.md`, `CONTEXT.md`, `README.md`).",
+    "",
+    "## Local Dependency & Backing-Service Checklist",
+    ...LOCAL_DEPENDENCY_AUDIT_RULES.map((rule, idx) => `${idx + 1}. ${rule}`),
     "",
     "## Strict `ProjectConfigV3` rules & sandbox constraints",
     `- Worker sandbox image defaults to \`${DEFAULT_RUNTIME_IMAGE}\` (Linux x86_64/arm64 with Node & Chromium). Request extra runtimes/package managers via \`runtime.toolchains\` (installed with \`mise\`, e.g. \`{ "pnpm": "9.15.0" }\` or \`{ "dotnet": "8" }\`).`,

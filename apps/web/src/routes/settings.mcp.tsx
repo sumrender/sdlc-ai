@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { createFileRoute } from "@tanstack/react-router";
 import {
@@ -9,12 +9,14 @@ import {
   KeyRound,
   Plug,
   Plus,
+  Sparkles,
   Terminal,
   Trash2,
   X,
 } from "lucide-react";
 import {
   MCP_TOKEN_ROLES,
+  buildMcpSetupPrompt,
   type CreateMcpTokenInputRaw,
   type McpOAuthGrantDto,
   type McpTokenDto,
@@ -280,12 +282,43 @@ function McpAccessPage() {
   const [authSnippetMode, setAuthSnippetMode] = useState<"oauth" | "bearer">("oauth");
   const [activeTab, setActiveTab] = useState<ClientSnippetTab>("claude-code");
   const [actionError, setActionError] = useState<string | null>(null);
+  const [setupPromptStatus, setSetupPromptStatus] = useState<"idle" | "copied" | "failed">("idle");
 
   useEffect(() => {
     if (createdToken) {
       setAuthSnippetMode("bearer");
     }
   }, [createdToken]);
+
+  useEffect(() => {
+    if (setupPromptStatus === "idle") return;
+    const id = window.setTimeout(() => setSetupPromptStatus("idle"), 2000);
+    return () => window.clearTimeout(id);
+  }, [setupPromptStatus]);
+
+  const agentSetupPrompt = useMemo(
+    () =>
+      buildMcpSetupPrompt({
+        mcpUrl,
+        authMode: authSnippetMode,
+        bearerToken: authSnippetMode === "bearer" ? (createdToken?.rawToken ?? null) : null,
+        org: activeOrg ? { name: activeOrg.name, slug: activeOrg.slug } : null,
+      }),
+    [mcpUrl, authSnippetMode, createdToken, activeOrg],
+  );
+
+  const handleCopySetupPrompt = async () => {
+    try {
+      if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) {
+        setSetupPromptStatus("failed");
+        return;
+      }
+      await navigator.clipboard.writeText(agentSetupPrompt);
+      setSetupPromptStatus("copied");
+    } catch {
+      setSetupPromptStatus("failed");
+    }
+  };
 
   const revokeMutation = useMutation({
     mutationFn: (tokenId: string) => client.revokeMcpToken(tokenId),
@@ -388,6 +421,91 @@ function McpAccessPage() {
           {actionError}
         </div>
       )}
+
+      <Section
+        title="Setup MCP in Your Coding Agent"
+        aside={
+          <div className="flex items-center rounded-md border border-border bg-secondary/40 p-0.5 text-[11px]">
+            <button
+              type="button"
+              onClick={() => setAuthSnippetMode("oauth")}
+              className={cn(
+                "rounded px-2 py-0.5 font-medium transition-colors",
+                authSnippetMode === "oauth"
+                  ? "bg-background text-foreground shadow-sm"
+                  : "text-muted-foreground hover:text-foreground",
+              )}
+            >
+              OAuth (Recommended)
+            </button>
+            <button
+              type="button"
+              onClick={() => setAuthSnippetMode("bearer")}
+              className={cn(
+                "rounded px-2 py-0.5 font-medium transition-colors",
+                authSnippetMode === "bearer"
+                  ? "bg-background text-foreground shadow-sm"
+                  : "text-muted-foreground hover:text-foreground",
+              )}
+            >
+              Static Token
+            </button>
+          </div>
+        }
+      >
+        <div className="flex flex-col gap-3">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="min-w-0 flex-1">
+              <p className="text-[13px] text-foreground">
+                Paste this single prompt into Claude Code, Cursor, Codex, OpenCode, or any agent. It configures the{" "}
+                <code className="rounded bg-secondary px-1 py-0.5 font-mono text-xs">sdlc-ai</code> MCP connection,
+                explains the full SDLC-AI pipeline and tools, and instructs the agent to audit{" "}
+                <strong className="font-medium">all local dependencies</strong> (databases, caches, queues, migrations,
+                and sidecars) before registering a repository.
+              </p>
+              {authSnippetMode === "bearer" && createdToken && (
+                <p className="mt-1.5 text-xs text-amber-800">
+                  Pre-filled with your newly created Bearer token{" "}
+                  <code className="rounded bg-amber-100 px-1 py-0.5 font-mono text-[11px]">
+                    {createdToken.token.tokenPrefix}…
+                  </code>
+                  .
+                </p>
+              )}
+            </div>
+            <Button
+              type="button"
+              size="sm"
+              data-testid="copy-mcp-setup-prompt-btn"
+              onClick={() => void handleCopySetupPrompt()}
+              className="shrink-0"
+            >
+              {setupPromptStatus === "copied" ? (
+                <Check className="h-3.5 w-3.5 text-emerald-400" aria-hidden />
+              ) : (
+                <Sparkles className="h-3.5 w-3.5" aria-hidden />
+              )}
+              {setupPromptStatus === "copied"
+                ? "Prompt Copied"
+                : setupPromptStatus === "failed"
+                  ? "Copy failed"
+                  : "Copy Prompt to Setup MCP in Your Agent"}
+              {setupPromptStatus === "idle" && <Copy className="h-3.5 w-3.5 opacity-80" aria-hidden />}
+            </Button>
+          </div>
+          <details className="text-xs">
+            <summary className="cursor-pointer font-medium text-muted-foreground hover:text-foreground">
+              Preview agent setup prompt
+            </summary>
+            <pre
+              data-testid="mcp-setup-prompt-preview"
+              className="mt-2 max-h-72 overflow-auto whitespace-pre-wrap rounded-xl border border-white/10 bg-console p-3.5 font-mono text-[11px] leading-relaxed text-stone-100"
+            >
+              {agentSetupPrompt}
+            </pre>
+          </details>
+        </div>
+      </Section>
 
       <Section
         title="Streamable HTTP Endpoint"

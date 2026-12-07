@@ -1,5 +1,6 @@
-import { useState, type KeyboardEvent } from "react";
-import { Info, ShieldCheck, Terminal } from "lucide-react";
+import { useEffect, useMemo, useState, type KeyboardEvent } from "react";
+import { Check, Copy, Info, ShieldCheck, Sparkles, Terminal } from "lucide-react";
+import { buildMcpSetupPrompt } from "../../../../packages/shared/src/mcp-prompt";
 import { DEFAULT_MCP_URL, INBOUND_MCP_TOOLS } from "../data/site-content";
 import { cn } from "../lib/utils";
 import { Badge } from "./ui/Badge";
@@ -68,7 +69,28 @@ function DarkCodePanel({
 
 export function TryMcpSection({ mcpUrl = DEFAULT_MCP_URL }: TryMcpSectionProps) {
   const [activeTab, setActiveTab] = useState<ClientTabId>("claude");
+  const [promptCopyStatus, setPromptCopyStatus] = useState<"idle" | "copied" | "failed">("idle");
   const snippets = buildSnippets(mcpUrl);
+  const setupPrompt = useMemo(() => buildMcpSetupPrompt({ mcpUrl, authMode: "oauth" }), [mcpUrl]);
+
+  useEffect(() => {
+    if (promptCopyStatus === "idle") return;
+    const id = window.setTimeout(() => setPromptCopyStatus("idle"), 2000);
+    return () => window.clearTimeout(id);
+  }, [promptCopyStatus]);
+
+  const handleCopySetupPrompt = async () => {
+    try {
+      if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) {
+        setPromptCopyStatus("failed");
+        return;
+      }
+      await navigator.clipboard.writeText(setupPrompt);
+      setPromptCopyStatus("copied");
+    } catch {
+      setPromptCopyStatus("failed");
+    }
+  };
 
   const handleTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>, idx: number) => {
     if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
@@ -140,6 +162,59 @@ export function TryMcpSection({ mcpUrl = DEFAULT_MCP_URL }: TryMcpSectionProps) 
                   );
                 })}
               </div>
+            </div>
+
+            <div className="border-b border-border bg-secondary/25 px-5 py-4 sm:px-6">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
+                    <Sparkles className="h-3.5 w-3.5 text-brand" aria-hidden />
+                    <span>Setup with one prompt</span>
+                  </div>
+                  <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                    Paste this prompt into Claude Code, Cursor, Codex, or OpenCode to connect SDLC-AI with full product
+                    context and an explicit local-dependency audit (databases, caches, sidecars &amp; migrations).
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  data-testid="try-mcp-copy-setup-prompt-btn"
+                  onClick={() => void handleCopySetupPrompt()}
+                  className={cn(
+                    "inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-3.5 text-xs font-medium shadow-sm transition-colors",
+                    promptCopyStatus === "copied"
+                      ? "bg-emerald-600 text-white"
+                      : promptCopyStatus === "failed"
+                        ? "bg-red-600 text-white"
+                        : "bg-primary text-primary-foreground hover:bg-primary/90",
+                  )}
+                >
+                  {promptCopyStatus === "copied" ? (
+                    <Check className="h-3.5 w-3.5" aria-hidden />
+                  ) : (
+                    <Sparkles className="h-3.5 w-3.5" aria-hidden />
+                  )}
+                  <span>
+                    {promptCopyStatus === "copied"
+                      ? "Prompt Copied"
+                      : promptCopyStatus === "failed"
+                        ? "Copy failed"
+                        : "Copy Prompt to Setup MCP in Your Agent"}
+                  </span>
+                  {promptCopyStatus === "idle" && <Copy className="h-3.5 w-3.5 opacity-80" aria-hidden />}
+                </button>
+              </div>
+              <details className="mt-2.5 text-xs">
+                <summary className="cursor-pointer font-medium text-muted-foreground hover:text-foreground">
+                  Preview agent setup prompt
+                </summary>
+                <pre
+                  data-testid="try-mcp-setup-prompt-preview"
+                  className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap rounded-xl border border-white/10 bg-console p-3.5 font-mono text-[11px] leading-relaxed text-stone-100"
+                >
+                  {setupPrompt}
+                </pre>
+              </details>
             </div>
 
             <div className="p-5 sm:p-6">

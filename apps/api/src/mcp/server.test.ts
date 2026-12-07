@@ -361,7 +361,7 @@ describe("Hosted Inbound MCP Server (/mcp) and Token Management", () => {
   });
 
   it("supports REST token CRUD, role gating, revocation, expiration, tools/list, and resources/read", async () => {
-    const { app, mcpRpc, tokenStore } = setupHarness();
+    const { app, callTool, mcpRpc, tokenStore } = setupHarness();
     const { orgId, sessionCookie } = await seedOrgAndUser("crud", "owner");
     const { sessionCookie: memberCookie } = await seedOrgAndUser("member-check", "member");
 
@@ -405,6 +405,21 @@ describe("Hosted Inbound MCP Server (/mcp) and Token Management", () => {
     assert.ok(found);
     assert.equal("tokenHash" in found, false);
 
+    // Initialize exposes server instructions enforcing full-stack & sidecar audit
+    const initRes = await mcpRpc<{ instructions?: string; capabilities?: { prompts?: Record<string, unknown> } }>(
+      created.rawToken,
+      "initialize",
+      {
+        protocolVersion: "2025-03-26",
+        capabilities: {},
+        clientInfo: { name: "test-client", version: "1.0.0" },
+      },
+    );
+    assert.equal(initRes.status, 200);
+    assert.match(initRes.body.result?.instructions ?? "", /runtime\.sidecars/);
+    assert.match(initRes.body.result?.instructions ?? "", /databases/i);
+    assert.ok(initRes.body.result?.capabilities?.prompts, "Expected prompts capability");
+
     // List tools and resources over /mcp
     const toolsRes = await mcpRpc<{ tools: Array<{ name: string }> }>(created.rawToken, "tools/list", {});
     assert.equal(toolsRes.status, 200);
@@ -441,8 +456,41 @@ describe("Hosted Inbound MCP Server (/mcp) and Token Management", () => {
     const readSchema = await mcpRpc<{ contents: Array<{ text: string }> }>(created.rawToken, "resources/read", {
       uri: "sdlc://schemas/project-config-v3",
     });
-    const schemaDoc = JSON.parse(readSchema.body.result?.contents[0]?.text ?? "{}") as { schemaVersion: number };
+    const schemaDoc = JSON.parse(readSchema.body.result?.contents[0]?.text ?? "{}") as {
+      schemaVersion: number;
+      fieldGuide: { components: string; preview: string; runtime: string };
+      localDependencyAuditChecklist: string[];
+      fullStackExample: { runtime: { sidecars: Array<{ name: string }> } };
+    };
     assert.equal(schemaDoc.schemaVersion, 3);
+    assert.match(schemaDoc.fieldGuide.components, /\bdir\b/);
+    assert.match(schemaDoc.fieldGuide.components, /\bpaths\b/);
+    assert.match(schemaDoc.fieldGuide.runtime, /\bsidecars\b/);
+    assert.match(schemaDoc.fieldGuide.preview, /\bprocesses\b/);
+    assert.ok(schemaDoc.localDependencyAuditChecklist.length >= 6);
+    assert.equal(ProjectConfigV3Schema.safeParse(schemaDoc.fullStackExample).success, true);
+    assert.ok(schemaDoc.fullStackExample.runtime.sidecars.some((s) => s.name === "postgres"));
+
+    const schemaToolRes = await callTool(created.rawToken, "get_project_config_schema");
+    const schemaToolDoc = parseToolJson<typeof schemaDoc>(schemaToolRes);
+    assert.equal(schemaToolDoc.schemaVersion, 3);
+    assert.ok(schemaToolDoc.fullStackExample.runtime.sidecars.length > 0);
+
+    const promptsRes = await mcpRpc<{ prompts: Array<{ name: string }> }>(created.rawToken, "prompts/list", {});
+    assert.equal(promptsRes.status, 200);
+    assert.ok(promptsRes.body.result?.prompts.some((p) => p.name === "onboard_project"));
+
+    const promptGetRes = await mcpRpc<{
+      messages: Array<{ role: string; content: { type: string; text: string } }>;
+    }>(created.rawToken, "prompts/get", {
+      name: "onboard_project",
+      arguments: { owner: "acme", repo: "fullstack-app", defaultBranch: "main" },
+    });
+    assert.equal(promptGetRes.status, 200);
+    const promptText = promptGetRes.body.result?.messages[0]?.content.text ?? "";
+    assert.match(promptText, /acme\/fullstack-app/);
+    assert.match(promptText, /runtime\.sidecars/);
+    assert.match(promptText, /docker-compose/i);
 
     // Revoke via REST -> token immediately rejected
     const revokeRes = await app.request(`/api/mcp-tokens/${created.token.id}/revoke`, {
@@ -557,7 +605,7 @@ describe("Hosted Inbound MCP Server (/mcp) and Token Management", () => {
     assert.equal(withSecrets.isError, true);
     assert.match(withSecrets.content[0]?.text ?? "", /Secrets cannot be passed/i);
 
-    // Register cleanly with starter config
+    // Register cleanly with starter config -> warns when sidecars are omitted
     const repoName = `mcp-reg-ok-${Date.now().toString(36)}`;
     const regRes = await callTool(admin.rawToken, "register_project", {
       owner: "acme",
@@ -567,10 +615,42 @@ describe("Hosted Inbound MCP Server (/mcp) and Token Management", () => {
     const registered = parseToolJson<{
       project: { id: string; slug: string; owner: string; repo: string };
       settingsUrl: string;
+      configWarnings: string[];
     }>(regRes);
     assert.equal(registered.project.owner, "acme");
     assert.equal(registered.project.repo, repoName);
     assert.equal(registered.settingsUrl, `${controlPlaneUrl}/projects/${registered.project.slug}/settings`);
+    assert.equal(registered.configWarnings.length, 1);
+    assert.match(registered.configWarnings[0] ?? "", /runtime\.sidecars/);
+
+    // Register with explicit DB sidecar -> no sidecar omission warning
+    const repoWithDb = `mcp-reg-db-${Date.now().toString(36)}`;
+    const regDbRes = await callTool(admin.rawToken, "register_project", {
+      owner: "acme",
+      repo: repoWithDb,
+      config: {
+        version: 3,
+        runtime: {
+          sidecars: [
+            {
+              name: "postgres",
+              image: "postgres:16-alpine",
+              ports: [5432],
+              env: { POSTGRES_USER: "postgres", POSTGRES_PASSWORD: "dev", POSTGRES_DB: "app" },
+            },
+          ],
+        },
+        components: [{ id: "api", name: "API" }],
+        pipeline: [
+          { id: "plan", name: "Plan", kind: "PLANNING" },
+          { id: "dev", name: "Dev", kind: "DEVELOPMENT" },
+          { id: "human", name: "Human Review", kind: "HUMAN_REVIEW" },
+        ],
+      },
+    });
+    assert.equal(regDbRes.isError, undefined);
+    const registeredWithDb = parseToolJson<{ configWarnings: string[] }>(regDbRes);
+    assert.deepEqual(registeredWithDb.configWarnings, []);
   });
 
   it("creates, starts, inspects, steers (question + active run), stops, and retries tasks, plus run_ephemeral_e2e stub", async () => {

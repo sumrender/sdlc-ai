@@ -1,5 +1,6 @@
 export * from "./config";
 export * from "./config-prompt";
+export * from "./mcp-prompt";
 export * from "./scope";
 export * from "./domain";
 export * from "./worker-protocol";
