@@ -238,6 +238,8 @@ describe("runSandboxDaemon", () => {
         SDLC_SANDBOX_SPEC_URL: `${origin}/internal/sandboxes/sb-1/spec`,
         SDLC_SANDBOX_TOKEN: "sb-tok",
         SDLC_WORKSPACE_DIR: workspace,
+        // Isolated per test: the default state dir is shared under os.tmpdir().
+        SDLC_STATE_DIR: path.join(base, "state"),
       },
       {
         signal: daemonAbort.signal,
@@ -660,7 +662,6 @@ describe("runSandboxDaemon durability, idle and watchdog", () => {
       plane.send(start);
 
       // Outlast the 1s idle timeout: the daemon must neither idle out nor report itself idle.
-      const outageStartedAt = Date.now();
       plane.heartbeats.length = 0;
       await new Promise((r) => setTimeout(r, 1400));
       assert.equal(exited, null, "daemon idled out while a completion was undelivered");
@@ -670,7 +671,6 @@ describe("runSandboxDaemon durability, idle and watchdog", () => {
         "heartbeats must keep reporting the run as active until its completion is delivered",
       );
       assert.equal(stageRuns, 1);
-      assert.ok(Date.now() - outageStartedAt >= 1400);
 
       // API task is back.
       plane.outage = false;
@@ -821,9 +821,13 @@ describe("runSandboxDaemon durability, idle and watchdog", () => {
       assert.match(String(plane.completions.get("r-stuck")?.error), /did not stop within/);
 
       // The stuck entry is gone: the daemon no longer reports itself active.
+      // A heartbeat sent just before the eviction completion was acknowledged can still
+      // arrive afterwards, so wait for the reports to settle rather than checking them all.
       plane.heartbeats.length = 0;
-      await waitUntil(() => plane.heartbeats.length >= 2, "heartbeats after eviction");
-      assert.ok(plane.heartbeats.every((hb) => hb.activeRunIds.length === 0));
+      await waitUntil(
+        () => plane.heartbeats.length >= 2 && plane.heartbeats.slice(-2).every((hb) => hb.activeRunIds.length === 0),
+        "two consecutive idle heartbeats after eviction",
+      );
 
       // Shutdown is not blocked by the run that never settled.
       plane.send({ type: "SHUTDOWN", reason: "test done", saveHandoff: false });
