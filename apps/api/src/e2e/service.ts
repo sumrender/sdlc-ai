@@ -320,7 +320,7 @@ export class EphemeralE2EService {
       if (token) {
         const pr = await runtime.vcs
           .getPullRequest(
-            { owner: runtime.project.owner, repo: runtime.project.repo, pullNumber: pullRequestNumber },
+            { owner: runtime.primaryRepo.owner, repo: runtime.primaryRepo.repo, pullNumber: pullRequestNumber },
             token,
           )
           .catch(() => null);
@@ -334,7 +334,7 @@ export class EphemeralE2EService {
     }
 
     if (!ref) {
-      ref = runtime.project.defaultBranch;
+      ref = runtime.primaryRepo.defaultBranch;
     }
 
     if (!commitSha && !ref.startsWith("refs/")) {
@@ -345,7 +345,7 @@ export class EphemeralE2EService {
         if (token) {
           commitSha = await runtime.vcs
             .getBranchHeadSha(
-              { owner: runtime.project.owner, repo: runtime.project.repo, branch: ref },
+              { owner: runtime.primaryRepo.owner, repo: runtime.primaryRepo.repo, branch: ref },
               token,
             )
             .catch(() => null);
@@ -411,8 +411,8 @@ export class EphemeralE2EService {
     const created = txResult.row;
     const resolvedSecrets = buildE2eResolvedSecrets(config, targetComponentIds, runtime.secrets);
     const base = this.deps.workerControlPlaneUrl;
-    const owner = runtime.project.owner;
-    const repo = runtime.project.repo;
+    const owner = runtime.primaryRepo.owner;
+    const repo = runtime.primaryRepo.repo;
 
     const spec = RunSpecSchema.parse({
       runId: created.id,
@@ -426,7 +426,7 @@ export class EphemeralE2EService {
       repo: {
         owner,
         repo,
-        defaultBranch: runtime.project.defaultBranch,
+        defaultBranch: runtime.primaryRepo.defaultBranch,
         branchName: null,
         ref,
         ...(commitSha ? { headSha: commitSha } : {}),
@@ -738,8 +738,8 @@ export class EphemeralE2EService {
 
     await runtime.vcs.commentOnPr(
       {
-        owner: runtime.project.owner,
-        repo: runtime.project.repo,
+        owner: runtime.primaryRepo.owner,
+        repo: runtime.primaryRepo.repo,
         pullNumber: run.pullRequestNumber,
         body,
       },

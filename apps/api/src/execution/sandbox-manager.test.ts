@@ -516,3 +516,29 @@ describe("TaskSandboxManager", () => {
     assert.equal(bootstrap?.config.agent.providers.customllm?.baseUrl, "https://llm.example/v1");
   });
 });
+
+describe("computeSandboxConfigHash repo set", () => {
+  const config = ProjectConfigV3Schema.parse({
+    version: 3,
+    components: [{ id: "app", name: "App" }],
+    pipeline: [{ id: "planning", name: "Planning", kind: "PLANNING" }],
+  });
+  const project = { owner: "acme", repo: "web", defaultBranch: "main" };
+  const web = { key: "web", owner: "acme", repo: "web", defaultBranch: "main" };
+  const infra = { key: "infra", owner: "acme", repo: "infra", defaultBranch: "main" };
+
+  it("leaves the hash unchanged for a single-repo set so warm sandboxes keep being reused", () => {
+    const legacy = computeSandboxConfigHash(config, project, {});
+    assert.equal(computeSandboxConfigHash(config, project, {}, undefined), legacy);
+    assert.equal(computeSandboxConfigHash(config, project, {}, [web]), legacy);
+  });
+
+  it("changes the hash when the repo set has more than one repo, and when it changes", () => {
+    const single = computeSandboxConfigHash(config, project, {}, [web]);
+    const two = computeSandboxConfigHash(config, project, {}, [web, infra]);
+    const twoOtherBranch = computeSandboxConfigHash(config, project, {}, [web, { ...infra, defaultBranch: "dev" }]);
+    assert.notEqual(two, single);
+    assert.notEqual(two, twoOtherBranch);
+    assert.equal(computeSandboxConfigHash(config, project, {}, [web, infra]), two);
+  });
+});

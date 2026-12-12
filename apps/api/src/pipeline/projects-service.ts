@@ -27,6 +27,7 @@ import {
   testRuns,
   type ProjectRow,
 } from "../db/schema.js";
+import { syncProjectPrimaryRepo } from "../db/repos.js";
 import type { DbExecutor, DbScope } from "../db/tenant.js";
 import { env } from "../env.js";
 import { HttpError } from "../errors.js";
@@ -240,6 +241,7 @@ export async function createProjectRecord(
           .returning();
 
         const row = created!;
+        await syncProjectPrimaryRepo(tx, row);
         await applySecretWrites(deps.vault, tx, orgId, row.id, input.secrets);
         return row;
       });
@@ -296,6 +298,7 @@ export async function updateProjectRecord(
       .where(and(eq(projects.orgId, orgId), eq(projects.id, prev.id)))
       .returning();
 
+    await syncProjectPrimaryRepo(tx, row!);
     await applySecretWrites(deps.vault, tx, orgId, prev.id, input.secrets);
     return row!;
   });

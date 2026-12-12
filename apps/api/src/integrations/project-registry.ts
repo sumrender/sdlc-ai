@@ -8,6 +8,7 @@ import {
   type TestConnectionInput,
 } from "@sdlc-ai/shared";
 import { defaultTenantVault, type SecretScope, type TenantVault } from "../crypto/vault.js";
+import { buildProjectRepos, loadProjectRepos, type ProjectRepoRecord } from "../db/repos.js";
 import {
   githubInstallations,
   orgSecrets,
@@ -52,7 +53,11 @@ export interface ProjectRuntime {
   deployProvidersByTargetId: Map<string, DeployProvider>;
   secrets: Record<string, string>;
   installation: GitHubInstallationRow | null;
-  resolveVcsToken(): Promise<string>;
+  /** Non-removed repositories in merge order. Always contains exactly one primary. */
+  repos: ProjectRepoRecord[];
+  primaryRepo: ProjectRepoRecord;
+  /** Mints a VCS token for the named repo; no argument means the primary repo. */
+  resolveVcsToken(repoKey?: string): Promise<string>;
   models: { developer: string; fast: string };
   sandboxImage: string;
 }
@@ -72,6 +77,8 @@ export interface ProjectRegistryOptions {
     context: { orgId: string; scope: SecretScope; name: string },
   ) => Promise<string> | string;
   loadInstallation?: (orgId: string, installationDbId: string) => Promise<GitHubInstallationRow | null>;
+  /** Test hook; defaults to reading `project_repos` (or the legacy columns when no DB is configured). */
+  loadRepos?: (orgId: string, project: ProjectRow) => Promise<ProjectRepoRecord[]>;
   vcsProvider?: VcsProvider;
   onFakeVcs?: (projectId: string, vcs: FakeVcsProvider) => void;
 }
@@ -91,6 +98,7 @@ export function computeConfigSignature(
   projectSecretRows: readonly EncryptedSecretRow[],
   fakes: boolean,
   installation?: Pick<GitHubInstallationRow, "installationId" | "suspendedAt"> | null,
+  repos?: readonly ProjectRepoRecord[],
 ): string {
   const hash = createHash("sha256");
   hash.update(project.orgId);
@@ -114,6 +122,11 @@ export function computeConfigSignature(
   );
   hash.update("\0");
   hash.update(fakes ? "fakes" : "live");
+  for (const repo of repos ?? []) {
+    hash.update(
+      `\0repo:${repo.key}=${repo.owner}/${repo.repo}@${repo.defaultBranch}#${repo.githubInstallationId ?? ""}:${repo.isPrimary ? "p" : "s"}${repo.position}`,
+    );
+  }
 
   for (const row of sortSecretRows(orgSecretRows)) {
     hash.update("\0org:");
@@ -170,6 +183,8 @@ export class ProjectRegistry {
       const installation = project.githubInstallationId
         ? await this.readInstallation(orgId, project.githubInstallationId, tx)
         : null;
+      const repos = await this.readRepos(orgId, project, tx);
+      const installationsById = await this.readRepoInstallations(orgId, project, installation, repos, tx);
 
       if (this.options.loadSecrets && !this.options.loadSecretRows) {
         const plain = await this.options.loadSecrets(orgId, project.id);
@@ -179,12 +194,19 @@ export class ProjectRegistry {
             name,
             ciphertext: createHash("sha256").update(`${name}:${plain[name] ?? ""}`).digest("hex"),
           }));
-        const configSignature = computeConfigSignature(project, [], syntheticProjectRows, this.options.fakes, installation);
+        const configSignature = computeConfigSignature(
+          project,
+          [],
+          syntheticProjectRows,
+          this.options.fakes,
+          installation,
+          repos,
+        );
         const cached = this.cache.get(project.id);
         if (cached && cached.orgId === orgId && cached.configSignature === configSignature) {
           return { project, ...cached };
         }
-        const runtime = this.buildRuntime(orgId, project, plain, installation, configSignature);
+        const runtime = this.buildRuntime(orgId, project, plain, installation, configSignature, repos, installationsById);
         this.cache.set(project.id, runtime);
         return { project, ...runtime };
       }
@@ -196,6 +218,7 @@ export class ProjectRegistry {
         secretRows.projectSecrets,
         this.options.fakes,
         installation,
+        repos,
       );
 
       const cached = this.cache.get(project.id);
@@ -212,7 +235,15 @@ export class ProjectRegistry {
       );
       const mergedSecrets = { ...decryptedOrgSecrets, ...decryptedProjectSecrets };
 
-      const runtime = this.buildRuntime(orgId, project, mergedSecrets, installation, configSignature);
+      const runtime = this.buildRuntime(
+        orgId,
+        project,
+        mergedSecrets,
+        installation,
+        configSignature,
+        repos,
+        installationsById,
+      );
       this.cache.set(project.id, runtime);
       return { project, ...runtime };
     });
@@ -329,6 +360,38 @@ export class ProjectRegistry {
     return row;
   }
 
+  private async readRepos(orgId: string, project: ProjectRow, tx: DbExecutor | null): Promise<ProjectRepoRecord[]> {
+    if (this.options.loadRepos) {
+      return this.options.loadRepos(orgId, project);
+    }
+    // A custom `resolveProject` hook replaces DB reads (like the secret/installation hooks), so fall back
+    // to the legacy columns unless `loadRepos` is also provided.
+    if (!tx || this.options.resolveProject) {
+      return buildProjectRepos(project, []);
+    }
+    return loadProjectRepos(tx, project);
+  }
+
+  /** Installation rows for every repo; the primary repo reuses the already-loaded project installation. */
+  private async readRepoInstallations(
+    orgId: string,
+    project: ProjectRow,
+    projectInstallation: GitHubInstallationRow | null,
+    repos: readonly ProjectRepoRecord[],
+    tx: DbExecutor | null,
+  ): Promise<Map<string, GitHubInstallationRow>> {
+    const byId = new Map<string, GitHubInstallationRow>();
+    if (projectInstallation && project.githubInstallationId) {
+      byId.set(project.githubInstallationId, projectInstallation);
+    }
+    for (const repo of repos) {
+      if (!repo.githubInstallationId || byId.has(repo.githubInstallationId)) continue;
+      const row = await this.readInstallation(orgId, repo.githubInstallationId, tx);
+      if (row) byId.set(repo.githubInstallationId, row);
+    }
+    return byId;
+  }
+
   private async readSecretRows(
     orgId: string,
     projectId: string,
@@ -404,6 +467,8 @@ export class ProjectRegistry {
     secrets: Record<string, string>,
     installation: GitHubInstallationRow | null,
     configSignature: string,
+    repos: ProjectRepoRecord[],
+    installationsById: ReadonlyMap<string, GitHubInstallationRow>,
   ): Omit<ProjectRuntime, "project"> {
     const config = ProjectConfigV3Schema.parse(project.config);
     const sandboxImage = config.runtime.image.trim() || this.options.env.SANDBOX_IMAGE || DEFAULT_RUNTIME_IMAGE;
@@ -412,9 +477,20 @@ export class ProjectRegistry {
       fast: config.agent.models.fast || this.options.env.MODEL_FAST,
     };
 
-    const resolveVcsToken = async (): Promise<string> => {
-      if (installation && this.options.githubApp && !installation.suspendedAt) {
-        return this.options.githubApp.getInstallationToken(installation.installationId, project.repo);
+    const primaryRepo = repos.find((r) => r.isPrimary) ?? repos[0]!;
+
+    const resolveVcsToken = async (repoKey?: string): Promise<string> => {
+      const target = repoKey === undefined ? primaryRepo : repos.find((r) => r.key === repoKey);
+      if (!target) {
+        throw new HttpError(404, `Repository "${repoKey}" is not part of project ${project.slug}`);
+      }
+      const repoInstallation = target.isPrimary
+        ? installation
+        : target.githubInstallationId
+          ? (installationsById.get(target.githubInstallationId) ?? null)
+          : null;
+      if (repoInstallation && this.options.githubApp && !repoInstallation.suspendedAt) {
+        return this.options.githubApp.getInstallationToken(repoInstallation.installationId, target.repo);
       }
       if (secrets.GITHUB_TOKEN) {
         return secrets.GITHUB_TOKEN;
@@ -428,7 +504,7 @@ export class ProjectRegistry {
     const deployProvidersByTargetId = new Map<string, DeployProvider>();
 
     if (this.options.fakes) {
-      const vcs = new FakeVcsProvider(project.owner, project.repo);
+      const vcs = new FakeVcsProvider(primaryRepo.owner, primaryRepo.repo);
       this.options.onFakeVcs?.(project.id, vcs);
       for (const target of config.deployTargets) {
         const url =
@@ -445,6 +521,8 @@ export class ProjectRegistry {
         deployProvidersByTargetId,
         secrets,
         installation,
+        repos,
+        primaryRepo,
         resolveVcsToken,
         models,
         sandboxImage,
@@ -463,6 +541,8 @@ export class ProjectRegistry {
       deployProvidersByTargetId,
       secrets,
       installation,
+      repos,
+      primaryRepo,
       resolveVcsToken,
       models,
       sandboxImage,

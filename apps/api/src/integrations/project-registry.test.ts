@@ -301,6 +301,95 @@ describe("ProjectRegistry multi-tenant isolation, vault decryption & VCS token r
     assert.equal(r3.secrets.GITHUB_TOKEN, "ghp_project_rotated");
   });
 
+  it("exposes repos, primaryRepo and a per-repo resolveVcsToken without changing single-repo behaviour", async () => {
+    const mintCalls: Array<{ installationId: string; repoName?: string }> = [];
+    const installation = makeInstallation();
+    const project: ProjectRow = { ...PROJECTS.alpha!, githubInstallationId: installation.id };
+    const registry = new ProjectRegistry({
+      fakes: false,
+      env: { SANDBOX_IMAGE: "default-sandbox:local", MODEL_DEVELOPER: "default-dev", MODEL_FAST: "default-fast" },
+      resolveProject: async () => project,
+      loadSecrets: async () => ({ GITHUB_TOKEN: "ghp_fallback" }),
+      loadInstallation: async () => installation,
+      githubApp: {
+        getInstallationToken: async (installationId, repoName) => {
+          mintCalls.push({ installationId, repoName });
+          return "ghs_minted";
+        },
+      },
+    });
+
+    const runtime = await registry.forProject(ORG_A, "alpha");
+    assert.equal(runtime.repos.length, 1);
+    assert.equal(runtime.primaryRepo, runtime.repos[0]);
+    assert.equal(runtime.primaryRepo.isPrimary, true);
+    assert.equal(runtime.primaryRepo.owner, "org-a");
+    assert.equal(runtime.primaryRepo.repo, "alpha-repo");
+    assert.equal(runtime.primaryRepo.defaultBranch, "main");
+    assert.equal(runtime.primaryRepo.githubInstallationId, installation.id);
+
+    // No argument means primary: identical to the pre-multi-repo behaviour (repo-scoped installation token).
+    assert.equal(await runtime.resolveVcsToken(), "ghs_minted");
+    assert.equal(await runtime.resolveVcsToken(runtime.primaryRepo.key), "ghs_minted");
+    assert.deepEqual(mintCalls, [
+      { installationId: "123456", repoName: "alpha-repo" },
+      { installationId: "123456", repoName: "alpha-repo" },
+    ]);
+
+    await assert.rejects(
+      () => runtime.resolveVcsToken("not-a-repo"),
+      (err: unknown) => err instanceof HttpError && err.status === 404,
+    );
+  });
+
+  it("falls back to the project GITHUB_TOKEN for a repo without an installation", async () => {
+    const registry = new ProjectRegistry({
+      fakes: false,
+      env: { SANDBOX_IMAGE: "default-sandbox:local", MODEL_DEVELOPER: "default-dev", MODEL_FAST: "default-fast" },
+      resolveProject: async () => PROJECTS.alpha!,
+      loadSecrets: async () => ({ GITHUB_TOKEN: "ghp_fallback" }),
+    });
+    const runtime = await registry.forProject(ORG_A, "alpha");
+    assert.equal(await runtime.resolveVcsToken(), "ghp_fallback");
+  });
+
+  it("includes the repo set in the config signature and rebuilds the runtime when it changes", async () => {
+    const base = PROJECTS.alpha!;
+    const primary = {
+      id: null,
+      key: "alpha-repo",
+      owner: base.owner,
+      repo: base.repo,
+      defaultBranch: base.defaultBranch,
+      githubInstallationId: null,
+      isPrimary: true,
+      position: 0,
+    };
+    const secondary = { ...primary, key: "infra", repo: "infra", isPrimary: false, position: 1 };
+    const sigOne = computeConfigSignature(base, [], [], true, null, [primary]);
+    const sigTwo = computeConfigSignature(base, [], [], true, null, [primary, secondary]);
+    assert.notEqual(sigOne, sigTwo);
+    assert.equal(computeConfigSignature(base, [], [], true, null, [primary]), sigOne);
+
+    let repos = [primary];
+    const registry = new ProjectRegistry({
+      fakes: true,
+      env: { SANDBOX_IMAGE: "default-sandbox:local", MODEL_DEVELOPER: "default-dev", MODEL_FAST: "default-fast" },
+      resolveProject: async () => base,
+      loadSecrets: async () => ({}),
+      loadRepos: async () => repos,
+    });
+    const first = await registry.forProject(ORG_A, "alpha");
+    assert.equal((await registry.forProject(ORG_A, "alpha")).deployProvidersByTargetId, first.deployProvidersByTargetId);
+    repos = [primary, secondary];
+    const second = await registry.forProject(ORG_A, "alpha");
+    assert.notEqual(second.deployProvidersByTargetId, first.deployProvidersByTargetId);
+    assert.deepEqual(
+      second.repos.map((r) => r.key),
+      ["alpha-repo", "infra"],
+    );
+  });
+
   it("invalidateOrg evicts only projects belonging to that organization", async () => {
     const registry = new ProjectRegistry({
       fakes: true,

@@ -19,14 +19,17 @@ import {
   type E2eTriggerSource,
   type ProjectDetail,
   type ProjectSettings,
+  type ProjectRepoSummary,
   type ProjectSummary,
   type SandboxImageStatus,
 } from "@sdlc-ai/shared";
 import { assertApiAccess, getAuth } from "../auth/middleware.js";
+import type { ProjectRepoRecord } from "../db/repos.js";
 import { organizations } from "../db/schema.js";
 import { env } from "../env.js";
 import { errorMessage, HttpError } from "../errors.js";
 import { probeMcpServer, resolveConfiguredMcpServer } from "./mcp-proxy.js";
+import type { ProjectRuntime } from "../integrations/project-registry.js";
 import type { Deps } from "../pipeline/deps.js";
 import {
   archiveProjectRecord,
@@ -298,9 +301,9 @@ export function projectsRoutes(deps: Deps, workflow: WorkflowService) {
     try {
       const workflows = await runtime.vcs.listWorkflows(
         {
-          owner: runtime.project.owner,
-          repo: runtime.project.repo,
-          ref: runtime.project.defaultBranch,
+          owner: runtime.primaryRepo.owner,
+          repo: runtime.primaryRepo.repo,
+          ref: runtime.primaryRepo.defaultBranch,
         },
         token,
       );
@@ -410,7 +413,7 @@ async function readSettings(
 ): Promise<ProjectSettings> {
   let runtime = await deps.registry.forProject(orgId, projectIdOrSlug);
   let missingRepoAccessLogin: string | null = null;
-  if (!runtime.project.githubInstallationId && deps.githubApp.isEnabled()) {
+  if (!runtime.primaryRepo.githubInstallationId && deps.githubApp.isEnabled()) {
     try {
       const outcome = await deps.githubApp.autoLinkProjectIfUnlinked(orgId, runtime.project);
       if (outcome.status === "linked") {
@@ -429,9 +432,9 @@ async function readSettings(
     !vcsToken && missingRepoAccessLogin
       ? Promise.resolve({
           ok: false,
-          error: `GitHub App installation for "${missingRepoAccessLogin}" is connected to this organization, but does not have access to ${project.owner}/${project.repo}. Grant repository access in GitHub App settings, then click Re-read.`,
+          error: `GitHub App installation for "${missingRepoAccessLogin}" is connected to this organization, but does not have access to ${runtime.primaryRepo.owner}/${runtime.primaryRepo.repo}. Grant repository access in GitHub App settings, then click Re-read.`,
         })
-      : runtime.vcs.testConnection({ owner: project.owner, repo: project.repo }, vcsToken),
+      : runtime.vcs.testConnection({ owner: runtime.primaryRepo.owner, repo: runtime.primaryRepo.repo }, vcsToken),
     deps.dbScope.forOrg(orgId).query(async (tx) => {
       const [secretsMeta, orgSecretsMeta, orgRows] = await Promise.all([
         listProjectSecretsMeta(orgId, project.id, tx),
@@ -477,10 +480,10 @@ async function readSettings(
     slug: project.slug,
     previewSlug: project.previewSlug,
     name: project.name,
-    owner: project.owner,
-    repo: project.repo,
-    defaultBranch: project.defaultBranch,
-    githubInstallationId: project.githubInstallationId,
+    owner: runtime.primaryRepo.owner,
+    repo: runtime.primaryRepo.repo,
+    defaultBranch: runtime.primaryRepo.defaultBranch,
+    githubInstallationId: runtime.primaryRepo.githubInstallationId,
     config,
     configHash: project.configHash,
     maxConcurrentTasks: project.maxConcurrentTasks,
@@ -493,6 +496,7 @@ async function readSettings(
     project: detail,
     github,
     githubInstallation,
+    repos: runtime.repos.map((repo) => toProjectRepoSummary(repo, runtime)),
     secrets: metaBundle.secretsMeta,
     orgSecrets: metaBundle.orgSecretsMeta,
     sandboxImageStatus,
@@ -503,6 +507,27 @@ async function readSettings(
     orgActiveTaskCount: orgActive.length,
     maxOrgConcurrentTasks: metaBundle.orgRow?.maxConcurrentTasks ?? 4,
     mainPreview,
+  };
+}
+
+function toProjectRepoSummary(repo: ProjectRepoRecord, runtime: ProjectRuntime): ProjectRepoSummary {
+  // Only the primary repo can have a loaded installation until non-primary repos exist.
+  const installation = repo.isPrimary ? runtime.installation : null;
+  let connection: ProjectRepoSummary["connection"] = "unconnected";
+  if (repo.githubInstallationId && installation) {
+    connection = installation.suspendedAt ? "installation_suspended" : "installation";
+  } else if (runtime.secrets.GITHUB_TOKEN) {
+    connection = "token_fallback";
+  }
+  return {
+    key: repo.key,
+    owner: repo.owner,
+    repo: repo.repo,
+    defaultBranch: repo.defaultBranch,
+    isPrimary: repo.isPrimary,
+    position: repo.position,
+    githubInstallationId: repo.githubInstallationId,
+    connection,
   };
 }
 

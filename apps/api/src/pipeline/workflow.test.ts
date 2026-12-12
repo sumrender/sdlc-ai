@@ -15,7 +15,7 @@ import {
 import { LocalFsArtifactStore, TenantArtifactStore } from "../artifacts/store.js";
 import { defaultTenantVault } from "../crypto/vault.js";
 import { closeDb, db, runMigrations } from "../db/index.js";
-import { agentRuns, events, organizations, projects, tasks } from "../db/schema.js";
+import { agentRuns, events, organizations, projectRepos, projects, taskRepos, tasks } from "../db/schema.js";
 import { createDbScope } from "../db/tenant.js";
 import { env } from "../env.js";
 import { EventBus } from "../events/bus.js";
@@ -228,6 +228,7 @@ describe("WorkflowService pure helpers", () => {
         error: null,
         configHash: "abc",
         configSnapshot: null,
+        repoSnapshot: null,
         stageEnteredAt: new Date(),
         createdAt: new Date(),
         updatedAt: new Date(),
@@ -416,6 +417,12 @@ describe("WorkflowService & App v3 pipeline engine", () => {
 
     await workflow.start(defaultOrgId, task.id);
 
+    // Start freezes the repo set next to configSnapshot (single repo here, keyed by repo name).
+    const [startedRow] = await db.select().from(tasks).where(eq(tasks.id, task.id));
+    assert.deepEqual(startedRow?.repoSnapshot, [
+      { key: "widget", owner: "acme", repo: "widget", defaultBranch: "main" },
+    ]);
+
     // Wait for planner question
     const waitingQ = await waitFor(async () => {
       const detail = await workflow.taskDetail(defaultOrgId, task.id);
@@ -470,6 +477,17 @@ describe("WorkflowService & App v3 pipeline engine", () => {
     assert.ok(inDeployOrDone.mergedCommitSha);
     assert.equal(inDeployOrDone.deployments.length, 1);
     assert.equal(inDeployOrDone.deployments[0]?.status, "LIVE");
+
+    // Dual-write: the primary task_repos row mirrors the legacy branch / PR / merged SHA columns.
+    const mirrored = await db.select().from(taskRepos).where(eq(taskRepos.taskId, task.id));
+    assert.equal(mirrored.length, 1);
+    assert.equal(mirrored[0]?.branchName, inDeployOrDone.branchName);
+    assert.equal(mirrored[0]?.pullRequestNumber, inDeployOrDone.pullRequestNumber);
+    assert.equal(mirrored[0]?.pullRequestUrl, inDeployOrDone.pullRequestUrl);
+    assert.equal(mirrored[0]?.mergedCommitSha, inDeployOrDone.mergedCommitSha);
+    const mirroredRepo = await db.select().from(projectRepos).where(eq(projectRepos.id, mirrored[0]!.projectRepoId));
+    assert.equal(mirroredRepo[0]?.isPrimary, true);
+    assert.equal(mirroredRepo[0]?.projectId, project.id);
   });
 
   it("supports AGENT_REVIEW reject_to_dev loop and isolates reviewsForLatestReviewCycle to latest cycle", async () => {

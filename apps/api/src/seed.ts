@@ -32,6 +32,7 @@ import {
   type ProjectRow,
   type TaskRow,
 } from "./db/schema.js";
+import { syncProjectPrimaryRepo, syncTaskPrimaryRepo } from "./db/repos.js";
 import { createDbScope, type DbExecutor } from "./db/tenant.js";
 import { env } from "./env.js";
 
@@ -371,12 +372,14 @@ async function syncSeedProjects(options: {
       .limit(1);
     if (!existing) {
       const [inserted] = await tx.insert(projects).values(def).returning();
+      await syncProjectPrimaryRepo(tx, inserted!);
       out.push({ row: inserted!, created: true });
       continue;
     }
 
     if (!reset) {
       log(`[seed] Project "${def.slug}" already exists — preserving existing config (pass --reset to reset seed projects and tasks).`);
+      await syncProjectPrimaryRepo(tx, existing);
       out.push({ row: existing, created: false });
       continue;
     }
@@ -396,6 +399,7 @@ async function syncSeedProjects(options: {
       })
       .where(and(eq(projects.orgId, orgId), eq(projects.id, existing.id)))
       .returning();
+    await syncProjectPrimaryRepo(tx, updated!);
     out.push({ row: updated!, created: false });
   }
   return out;
@@ -502,6 +506,7 @@ export async function seedDatabase(options: SeedDatabaseOptions = {}): Promise<S
           updatedAt: minutesAgo(1),
         })
         .returning();
+      await syncTaskPrimaryRepo(tx, row!);
 
       seededTaskCount += 1;
       await emitEvent(row!, "TASK_CREATED", { taskId: row!.id, title: row!.title }, input.ageMinutes);

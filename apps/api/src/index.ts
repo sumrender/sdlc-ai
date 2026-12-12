@@ -51,7 +51,18 @@ async function collectActiveExecutionRefs(dbScope: DbScope): Promise<Set<string>
 }
 
 async function main(): Promise<void> {
-  await runMigrations();
+  const repoReconcile = await runMigrations();
+  if (
+    repoReconcile.projectReposInserted +
+      repoReconcile.projectReposUpdated +
+      repoReconcile.taskReposInserted +
+      repoReconcile.taskReposUpdated >
+    0
+  ) {
+    console.log(
+      `[api] repo reconcile: project_repos +${repoReconcile.projectReposInserted}/~${repoReconcile.projectReposUpdated}, task_repos +${repoReconcile.taskReposInserted}/~${repoReconcile.taskReposUpdated}`,
+    );
+  }
 
   if (!env.SDLC_FAKES) {
     await bus.connect(env.DATABASE_URL);

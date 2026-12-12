@@ -248,8 +248,8 @@ export function createApp(workflow: WorkflowService, options: CreateAppOptions =
       const githubToken = await runtime.resolveVcsToken().catch(() => "");
       if (!githubToken) return null;
       return {
-        owner: runtime.project.owner,
-        repo: runtime.project.repo,
+        owner: runtime.primaryRepo.owner,
+        repo: runtime.primaryRepo.repo,
         githubToken,
       };
     },

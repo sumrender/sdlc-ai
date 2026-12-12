@@ -43,6 +43,13 @@
       "when": 1796900000000,
       "tag": "0005_standalone_preview",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1797000000000,
+      "tag": "0006_project_repos",
+      "breakpoints": true
     }
   ]
 }

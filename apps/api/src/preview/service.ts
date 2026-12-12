@@ -411,7 +411,7 @@ export class PreviewService {
       const token = await runtime.resolveVcsToken();
       if (token) {
         const fetched = await runtime.vcs
-          .getBranchHeadSha({ owner: runtime.project.owner, repo: runtime.project.repo, branch: task.branchName }, token)
+          .getBranchHeadSha({ owner: runtime.primaryRepo.owner, repo: runtime.primaryRepo.repo, branch: task.branchName }, token)
           .catch(() => null);
         if (fetched) headSha = fetched;
       }
@@ -544,8 +544,8 @@ export class PreviewService {
     });
 
     const base = this.deps.workerControlPlaneUrl;
-    const owner = runtime.project.owner;
-    const repo = runtime.project.repo;
+    const owner = runtime.primaryRepo.owner;
+    const repo = runtime.primaryRepo.repo;
     const resolvedSecrets = buildPreviewResolvedSecrets(config, runtime.secrets);
 
     const spec = RunSpecSchema.parse({
@@ -560,7 +560,7 @@ export class PreviewService {
       repo: {
         owner,
         repo,
-        defaultBranch: runtime.project.defaultBranch,
+        defaultBranch: runtime.primaryRepo.defaultBranch,
         branchName: created.branchName,
         ...(created.commitSha ? { headSha: created.commitSha } : {}),
       },
@@ -719,10 +719,10 @@ export class PreviewService {
       throw new HttpError(400, "Project config does not have an enabled preview configuration.");
     }
 
-    const branchName = opts.branchName?.trim() || runtime.project.defaultBranch;
+    const branchName = opts.branchName?.trim() || runtime.primaryRepo.defaultBranch;
     const ttlMinutes = opts.ttlMinutes ?? previewCfg.ttlMinutes;
-    const owner = runtime.project.owner;
-    const repo = runtime.project.repo;
+    const owner = runtime.primaryRepo.owner;
+    const repo = runtime.primaryRepo.repo;
 
     const isFakes = env.SDLC_FAKES || runtime.vcs instanceof FakeVcsProvider;
     const token = await runtime.resolveVcsToken().catch(() => "");
@@ -892,7 +892,7 @@ export class PreviewService {
       repo: {
         owner,
         repo,
-        defaultBranch: runtime.project.defaultBranch,
+        defaultBranch: runtime.primaryRepo.defaultBranch,
         branchName: created.branchName,
         ...(opts.commitSha ? { ref: created.branchName } : {}),
         ...(created.commitSha ? { headSha: created.commitSha } : {}),
@@ -1031,8 +1031,8 @@ export class PreviewService {
     const config = baseConfig.preview ? baseConfig : { ...baseConfig, preview: previewCfg };
 
     const base = this.deps.workerControlPlaneUrl;
-    const owner = runtime.project.owner;
-    const repo = runtime.project.repo;
+    const owner = runtime.primaryRepo.owner;
+    const repo = runtime.primaryRepo.repo;
     const remainingSec = Math.max(60, Math.ceil((row.expiresAt.getTime() - Date.now()) / 1000));
 
     const spec = RunSpecSchema.parse({
@@ -1047,7 +1047,7 @@ export class PreviewService {
       repo: {
         owner,
         repo,
-        defaultBranch: runtime.project.defaultBranch,
+        defaultBranch: runtime.primaryRepo.defaultBranch,
         branchName: row.branchName,
         ...(!task && row.commitSha ? { ref: row.branchName } : {}),
         ...(row.commitSha ? { headSha: row.commitSha } : {}),

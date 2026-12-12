@@ -364,7 +364,7 @@ function createConfiguredMcpServer(auth: AuthenticatedMcpToken, opts: InboundMcp
         assertMcpRole(auth, "read");
         let runtime = await deps.registry.forProject(auth.orgId, projectId);
         assertProjectAccess(auth, runtime.project.id);
-        if (!runtime.project.githubInstallationId && deps.githubApp.isEnabled()) {
+        if (!runtime.primaryRepo.githubInstallationId && deps.githubApp.isEnabled()) {
           try {
             const outcome = await deps.githubApp.autoLinkProjectIfUnlinked(auth.orgId, runtime.project);
             if (outcome.status === "linked") {
@@ -382,7 +382,7 @@ function createConfiguredMcpServer(auth: AuthenticatedMcpToken, opts: InboundMcp
         ]);
         const links = buildProjectLinks(controlPlaneUrl, runtime.project.slug);
         const setupHints: string[] = [];
-        if (!runtime.project.githubInstallationId) {
+        if (!runtime.primaryRepo.githubInstallationId) {
           setupHints.push(`Attach a GitHub App installation at ${links.githubAppUrl}.`);
         }
         if (missingSecrets.length > 0) {
@@ -396,10 +396,10 @@ function createConfiguredMcpServer(auth: AuthenticatedMcpToken, opts: InboundMcp
             orgId: runtime.project.orgId,
             slug: runtime.project.slug,
             name: runtime.project.name,
-            owner: runtime.project.owner,
-            repo: runtime.project.repo,
-            defaultBranch: runtime.project.defaultBranch,
-            githubInstallationId: runtime.project.githubInstallationId,
+            owner: runtime.primaryRepo.owner,
+            repo: runtime.primaryRepo.repo,
+            defaultBranch: runtime.primaryRepo.defaultBranch,
+            githubInstallationId: runtime.primaryRepo.githubInstallationId,
             configHash: runtime.project.configHash,
             maxConcurrentTasks: runtime.project.maxConcurrentTasks,
             archivedAt: runtime.project.archivedAt ? runtime.project.archivedAt.toISOString() : null,

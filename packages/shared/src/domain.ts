@@ -309,6 +309,32 @@ export const GitHubWorkflowSummarySchema = z.object({
 });
 export type GitHubWorkflowSummary = z.infer<typeof GitHubWorkflowSummarySchema>;
 
+/**
+ * One repository of a Task's frozen repo set, captured at Task Start next to `configSnapshot`.
+ * Everything downstream reads the snapshot, never the live `project_repos` set.
+ */
+export const RepoSnapshotEntrySchema = z.object({
+  key: z.string().min(1),
+  owner: z.string().min(1),
+  repo: z.string().min(1),
+  defaultBranch: z.string().min(1),
+});
+export type RepoSnapshotEntry = z.infer<typeof RepoSnapshotEntrySchema>;
+export const RepoSnapshotSchema = z.array(RepoSnapshotEntrySchema);
+
+/** Read-only view of a Project repository with its connection status (Settings). */
+export const ProjectRepoSummarySchema = z.object({
+  key: z.string(),
+  owner: z.string(),
+  repo: z.string(),
+  defaultBranch: z.string(),
+  isPrimary: z.boolean(),
+  position: z.number().int().nonnegative(),
+  githubInstallationId: z.string().nullable().default(null),
+  connection: z.enum(["installation", "installation_suspended", "token_fallback", "unconnected"]),
+});
+export type ProjectRepoSummary = z.infer<typeof ProjectRepoSummarySchema>;
+
 export const ProjectSummarySchema = z.object({
   id: z.string(),
   orgId: z.string(),

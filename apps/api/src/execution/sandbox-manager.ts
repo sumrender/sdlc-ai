@@ -7,6 +7,7 @@ import {
   StageKindSchema,
   extractSecretRefs,
   type ProjectConfigV3,
+  type RepoSnapshotEntry,
   type RunSpec,
   type SandboxBootstrapSpec,
   type SandboxCommand,
@@ -24,12 +25,13 @@ import {
   type TaskRow,
   type TaskSandboxRow,
 } from "../db/schema.js";
+import { toRepoSnapshot } from "../db/repos.js";
 import type { DbScope } from "../db/tenant.js";
 import { env } from "../env.js";
 import { errorMessage } from "../errors.js";
 import type { EventBus } from "../events/bus.js";
 import type { ProjectRegistry, ProjectRuntime } from "../integrations/project-registry.js";
-import { acquireTaskLock, isUuid, parseSnapshotConfig } from "../pipeline/tasks.js";
+import { acquireTaskLock, isUuid, parseRepoSnapshot, parseSnapshotConfig } from "../pipeline/tasks.js";
 import type { ExecutionPlane } from "../ports.js";
 import { mintRunTokenForStage, signSandboxToken, type RunTokenSecret } from "./run-tokens.js";
 
@@ -141,6 +143,7 @@ export function computeSandboxConfigHash(
   config: ProjectConfigV3,
   project: Pick<ProjectRow, "owner" | "repo" | "defaultBranch">,
   sidecarSecrets: Record<string, string>,
+  repoSnapshot?: readonly RepoSnapshotEntry[],
 ): string {
   const sortedSecrets = Object.keys(sidecarSecrets)
     .sort()
@@ -159,6 +162,11 @@ export function computeSandboxConfigHash(
     previewEnabled: Boolean(config.preview?.enabled),
     agentModels: config.agent.models,
     agentProviders: sortedProviders,
+    // Only a multi-repo set changes the hash: a single repo is already covered by owner/repo/defaultBranch
+    // above, and leaving it out keeps the hash (and so warm sandbox reuse) unchanged for single-repo projects.
+    ...(repoSnapshot && repoSnapshot.length > 1
+      ? { repos: repoSnapshot.map((r) => [r.key, r.owner, r.repo, r.defaultBranch]) }
+      : {}),
   });
   return createHash("sha256").update(payload).digest("hex");
 }
@@ -353,8 +361,8 @@ export class TaskSandboxManager {
     const config = mergeLiveAgentBootstrapConfig(parseSnapshotConfig(task.configSnapshot) ?? runtime.config, runtime);
     const sidecarSecrets = buildSandboxSidecarSecrets(config, runtime.secrets);
     const base = this.deps.workerControlPlaneUrl.replace(/\/+$/, "");
-    const owner = runtime.project.owner;
-    const repo = runtime.project.repo;
+    const owner = runtime.primaryRepo.owner;
+    const repo = runtime.primaryRepo.repo;
 
     return SandboxBootstrapSpecSchema.parse({
       sandboxId: row.id,
@@ -363,7 +371,7 @@ export class TaskSandboxManager {
       repo: {
         owner,
         repo,
-        defaultBranch: runtime.project.defaultBranch,
+        defaultBranch: runtime.primaryRepo.defaultBranch,
         ...(task.branchName ? { branchName: task.branchName } : {}),
         ...(row.workspaceHeadSha ? { headSha: row.workspaceHeadSha } : {}),
       },
@@ -397,7 +405,12 @@ export class TaskSandboxManager {
     return this.withEnsureChain(task.id, async () => {
       const effectiveConfig = mergeLiveAgentBootstrapConfig(config, runtime);
       const sidecarSecrets = buildSandboxSidecarSecrets(effectiveConfig, runtime.secrets);
-      const configHash = computeSandboxConfigHash(effectiveConfig, runtime.project, sidecarSecrets);
+      const configHash = computeSandboxConfigHash(
+        effectiveConfig,
+        runtime.primaryRepo,
+        sidecarSecrets,
+        parseRepoSnapshot(task.repoSnapshot) ?? toRepoSnapshot(runtime.repos),
+      );
       const existing = await this.getActiveSandboxForTask(orgId, task.id);
 
       if (existing) {

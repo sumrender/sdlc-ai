@@ -11,6 +11,7 @@ import {
   type GitHubInstallationRow,
   type ProjectRow,
 } from "../db/schema.js";
+import { syncPrimaryRepoInstallation } from "../db/repos.js";
 import type { DbScope } from "../db/tenant.js";
 import { HttpError } from "../errors.js";
 
@@ -564,7 +565,7 @@ export class GitHubAppService {
 
     const now = new Date(this.nowMs());
     const updated = await this.dbScope.forOrg(installation.orgId).transaction(async (tx) => {
-      return tx
+      const linked = await tx
         .update(projects)
         .set({ githubInstallationId: installation.id, updatedAt: now })
         .where(
@@ -575,6 +576,10 @@ export class GitHubAppService {
           ),
         )
         .returning({ id: projects.id });
+      for (const row of linked) {
+        await syncPrimaryRepoInstallation(tx, installation.orgId, row.id, installation.id);
+      }
+      return linked;
     });
 
     return updated.map((row) => row.id);
@@ -596,7 +601,7 @@ export class GitHubAppService {
 
     const now = new Date(this.nowMs());
     const updated = await this.dbScope.forOrg(orgId).transaction(async (tx) => {
-      return tx
+      const linked = await tx
         .update(projects)
         .set({ githubInstallationId: found.installation.id, updatedAt: now })
         .where(
@@ -607,6 +612,10 @@ export class GitHubAppService {
           ),
         )
         .returning({ id: projects.id });
+      for (const row of linked) {
+        await syncPrimaryRepoInstallation(tx, orgId, row.id, found.installation.id);
+      }
+      return linked;
     });
 
     if (updated.length > 0) {

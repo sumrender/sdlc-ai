@@ -35,6 +35,7 @@ import {
   type E2eTriggerSource,
   type Finding,
   type PricingTier,
+  type RepoSnapshotEntry,
   type ProjectConfigV3,
   type RunCommandKind,
   type RunCommandStatus,
@@ -272,6 +273,8 @@ export const tasks = pgTable(
     // Config rev (sha256) and config snapshot active when the task started.
     configHash: text("config_hash"),
     configSnapshot: jsonb("config_snapshot").$type<ProjectConfigV3 | null>(),
+    // Repo set (key, owner, repo, defaultBranch) frozen at Task Start. Null until started.
+    repoSnapshot: jsonb("repo_snapshot").$type<RepoSnapshotEntry[] | null>(),
     stageEnteredAt: ts("stage_entered_at").notNull().defaultNow(),
     createdAt: ts("created_at").notNull().defaultNow(),
     updatedAt: ts("updated_at").notNull().defaultNow(),
@@ -291,6 +294,97 @@ export const tasks = pgTable(
       name: "tasks_org_project_fk",
       columns: [t.orgId, t.projectId],
       foreignColumns: [projects.orgId, projects.id],
+    }).onDelete("cascade"),
+  ],
+);
+
+// A Project's GitHub repositories. Exactly one non-removed row is primary. Removal is a soft delete
+// so historical Task state keeps its reference. Legacy `projects.owner/repo/default_branch/
+// github_installation_id` remain the source of truth until the legacy columns are dropped.
+export const projectRepos = pgTable(
+  "project_repos",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    orgId: uuid("org_id")
+      .notNull()
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    projectId: uuid("project_id").notNull(),
+    key: text("key").notNull(),
+    owner: text("owner").notNull(),
+    repo: text("repo").notNull(),
+    defaultBranch: text("default_branch").notNull().default("main"),
+    githubInstallationId: uuid("github_installation_id"),
+    isPrimary: boolean("is_primary").notNull().default(false),
+    // Merge order.
+    position: integer("position").notNull().default(0),
+    removedAt: ts("removed_at"),
+    createdAt: ts("created_at").notNull().defaultNow(),
+    updatedAt: ts("updated_at").notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("project_repos_org_id_key").on(t.orgId, t.id),
+    uniqueIndex("project_repos_project_key_key")
+      .on(t.projectId, t.key)
+      .where(sql`${t.removedAt} is null`),
+    uniqueIndex("project_repos_project_primary_key")
+      .on(t.projectId)
+      .where(sql`${t.isPrimary} and ${t.removedAt} is null`),
+    index("project_repos_org_project_idx").on(t.orgId, t.projectId),
+    foreignKey({
+      name: "project_repos_org_project_fk",
+      columns: [t.orgId, t.projectId],
+      foreignColumns: [projects.orgId, projects.id],
+    }).onDelete("cascade"),
+    // 0006_project_repos.sql uses PostgreSQL 16 column-list `ON DELETE SET NULL ("github_installation_id")`
+    // (same as projects_org_installation_fk) so deleting an installation nulls only
+    // `github_installation_id`, never the NOT NULL `org_id`. Preserve it in any generated migration.
+    foreignKey({
+      name: "project_repos_org_installation_fk",
+      columns: [t.orgId, t.githubInstallationId],
+      foreignColumns: [githubInstallations.orgId, githubInstallations.id],
+    }).onDelete("no action"),
+  ],
+);
+
+// Per-repo Task state. During the transition the legacy `tasks.branch_name/pull_request_*/
+// merged_commit_sha` columns mean "primary repo only" and stay the source of truth for reads.
+export const taskRepos = pgTable(
+  "task_repos",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    orgId: uuid("org_id")
+      .notNull()
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    taskId: uuid("task_id").notNull(),
+    projectRepoId: uuid("project_repo_id").notNull(),
+    branchName: text("branch_name"),
+    baseSha: text("base_sha"),
+    headSha: text("head_sha"),
+    pullRequestNumber: integer("pull_request_number"),
+    pullRequestUrl: text("pull_request_url"),
+    mergedCommitSha: text("merged_commit_sha"),
+    createdAt: ts("created_at").notNull().defaultNow(),
+    updatedAt: ts("updated_at").notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("task_repos_org_id_key").on(t.orgId, t.id),
+    uniqueIndex("task_repos_task_repo_key").on(t.taskId, t.projectRepoId),
+    uniqueIndex("task_repos_repo_pull_request_number_key")
+      .on(t.projectRepoId, t.pullRequestNumber)
+      .where(sql`${t.pullRequestNumber} is not null`),
+    uniqueIndex("task_repos_repo_branch_name_key")
+      .on(t.projectRepoId, t.branchName)
+      .where(sql`${t.branchName} is not null`),
+    index("task_repos_org_task_idx").on(t.orgId, t.taskId),
+    foreignKey({
+      name: "task_repos_org_task_fk",
+      columns: [t.orgId, t.taskId],
+      foreignColumns: [tasks.orgId, tasks.id],
+    }).onDelete("cascade"),
+    foreignKey({
+      name: "task_repos_org_project_repo_fk",
+      columns: [t.orgId, t.projectRepoId],
+      foreignColumns: [projectRepos.orgId, projectRepos.id],
     }).onDelete("cascade"),
   ],
 );
@@ -965,6 +1059,8 @@ export type OrgSecretRow = typeof orgSecrets.$inferSelect;
 export type ProjectRow = typeof projects.$inferSelect;
 export type ProjectSecretRow = typeof projectSecrets.$inferSelect;
 export type TaskRow = typeof tasks.$inferSelect;
+export type ProjectRepoRow = typeof projectRepos.$inferSelect;
+export type TaskRepoRow = typeof taskRepos.$inferSelect;
 export type AgentRunRow = typeof agentRuns.$inferSelect;
 export type AgentRunCommandRow = typeof agentRunCommands.$inferSelect;
 export type AgentChatItemRow = typeof agentChatItems.$inferSelect;

@@ -238,7 +238,7 @@ function SettingsView({
   archiveError: string | null;
   onOpenDelete: () => void;
 }) {
-  const { project, github, githubInstallation, secrets, orgSecrets, mainPreview } = settings;
+  const { project, github, githubInstallation, repos, secrets, orgSecrets, mainPreview } = settings;
   const config = project.config;
   const repoUrl = `https://github.com/${project.owner}/${project.repo}`;
   const projectSecretNames = new Set(secrets.map((s) => s.name));
@@ -372,6 +372,46 @@ function SettingsView({
             )}
           </div>
         </div>
+        {repos.length > 0 && (
+          <div className="mt-3 border-t border-border pt-3">
+            <h3 className="mb-1.5 text-xs font-medium text-muted-foreground">Repositories</h3>
+            <ul className="space-y-1.5">
+              {repos.map((repo) => (
+                <li key={repo.key} className="flex flex-wrap items-center gap-1.5 text-xs">
+                  <span className="font-mono">
+                    {repo.owner}/{repo.repo}
+                  </span>
+                  <span className="text-muted-foreground">default branch {repo.defaultBranch}</span>
+                  {repo.isPrimary && (
+                    <Badge variant="secondary" className="text-[10px]">
+                      Primary
+                    </Badge>
+                  )}
+                  {repo.connection === "installation" && (
+                    <Badge variant="success" className="text-[10px]">
+                      GitHub App
+                    </Badge>
+                  )}
+                  {repo.connection === "installation_suspended" && (
+                    <Badge variant="destructive" className="text-[10px]">
+                      Installation suspended
+                    </Badge>
+                  )}
+                  {repo.connection === "token_fallback" && (
+                    <Badge variant="info" className="text-[10px]">
+                      Project token
+                    </Badge>
+                  )}
+                  {repo.connection === "unconnected" && (
+                    <Badge variant="destructive" className="text-[10px]">
+                      Not connected
+                    </Badge>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
       </Section>
 
       <Section title="Pipeline" className="lg:col-span-2" aside={<span className="text-xs text-muted-foreground">{config.pipeline.length} stages</span>}>

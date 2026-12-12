@@ -1,6 +1,7 @@
 import { and, asc, desc, eq, ne, notInArray, sql } from "drizzle-orm";
 import {
   ProjectConfigV3Schema,
+  RepoSnapshotSchema,
   RunKindSchema,
   TaskStageKindSchema,
   type AgentChatItemDto,
@@ -15,6 +16,7 @@ import {
   type EventType,
   type ProjectConfigV3,
   type QuestionDto,
+  type RepoSnapshotEntry,
   type ReviewDto,
   type RunKind,
   type RunStatus,
@@ -30,6 +32,7 @@ import {
   DeployProviderSchema,
 } from "@sdlc-ai/shared";
 import type { Db } from "../db/index.js";
+import { syncTaskPrimaryRepo, touchesLegacyRepoFields } from "../db/repos.js";
 import {
   agentRuns,
   approvals,
@@ -172,7 +175,23 @@ export async function updateTask(
     .where(eq(tasks.id, id))
     .returning();
   if (!row) throw new HttpError(404, "Task not found");
+  if (touchesLegacyRepoFields(values)) {
+    await syncTaskPrimaryRepo(database, row);
+  }
   return row;
+}
+
+/**
+ * Dual-write helper for raw `tx.update(tasks)` / `tx.insert(tasks)` statements that write the legacy
+ * branch / PR / merged-SHA columns: awaits the statement, then mirrors each returned row onto its
+ * primary-repo `task_repos` row.
+ */
+export async function syncTaskReposAfter(database: DbExecutor, pending: PromiseLike<TaskRow[]>): Promise<TaskRow[]> {
+  const rows = await pending;
+  for (const row of rows) {
+    await syncTaskPrimaryRepo(database, row);
+  }
+  return rows;
 }
 
 export async function setStatus(
@@ -256,6 +275,9 @@ export async function transitionStageInTx(
     )
     .returning();
 
+  if (row && touchesLegacyRepoFields(extraPatch)) {
+    await syncTaskPrimaryRepo(tx, row);
+  }
   return row ?? null;
 }
 
@@ -797,6 +819,13 @@ export function parseSnapshotConfig(raw: ProjectConfigV3 | null): ProjectConfigV
   if (!raw) return null;
   const parsed = ProjectConfigV3Schema.safeParse(raw);
   return parsed.success ? parsed.data : null;
+}
+
+/** Reads the repo set frozen on a Task at Start; null for Tasks started before snapshots existed. */
+export function parseRepoSnapshot(raw: RepoSnapshotEntry[] | null): RepoSnapshotEntry[] | null {
+  if (!raw) return null;
+  const parsed = RepoSnapshotSchema.safeParse(raw);
+  return parsed.success && parsed.data.length > 0 ? parsed.data : null;
 }
 
 export function buildTaskDetailDto(

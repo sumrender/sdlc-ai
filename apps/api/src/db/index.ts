@@ -4,6 +4,7 @@ import postgres from "postgres";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { env } from "../env.js";
+import { reconcileRepoRows, type RepoReconcileResult } from "./repos.js";
 import * as schema from "./schema.js";
 
 // Serverless Postgres (Neon) drops idle connections; recycle ours first so polls never hit a dead socket.
@@ -18,9 +19,13 @@ export const db = drizzle(client, { schema });
 export type Db = typeof db;
 
 // Arbitrary but stable advisory-lock id so concurrent API boots never race on Drizzle DDL.
-const MIGRATION_ADVISORY_LOCK_ID = 73420911;
+export const MIGRATION_ADVISORY_LOCK_ID = 73420911;
 
-export async function runMigrations() {
+/**
+ * Applies pending migrations, then reconciles `project_repos` / `task_repos` rows for projects and
+ * Tasks written by older API instances. Both run under the same advisory lock.
+ */
+export async function runMigrations(): Promise<RepoReconcileResult> {
   const here = path.dirname(fileURLToPath(import.meta.url));
   const lockClient = postgres(env.DATABASE_URL, {
     max: 1,
@@ -32,6 +37,7 @@ export async function runMigrations() {
   try {
     await lockClient`SELECT pg_advisory_lock(${MIGRATION_ADVISORY_LOCK_ID})`;
     await migrate(db, { migrationsFolder: path.resolve(here, "../../drizzle") });
+    return await reconcileRepoRows(db);
   } finally {
     await lockClient`SELECT pg_advisory_unlock(${MIGRATION_ADVISORY_LOCK_ID})`.catch(() => undefined);
     await lockClient.end({ timeout: 5 }).catch(() => undefined);

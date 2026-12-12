@@ -79,8 +79,8 @@ export async function pollDeploymentsForStage(
 
     try {
       const result = await provider.triggerOrPoll(targetConfig, d.commitSha, {
-        owner: rt.project.owner,
-        repo: rt.project.repo,
+        owner: rt.primaryRepo.owner,
+        repo: rt.primaryRepo.repo,
         secrets: rt.secrets,
         vcsToken,
       });

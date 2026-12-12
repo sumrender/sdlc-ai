@@ -75,6 +75,7 @@ import {
   type TaskRow,
   type TestRunRow,
 } from "../db/schema.js";
+import { loadProjectRepos, toRepoSnapshot } from "../db/repos.js";
 import type { DbExecutor } from "../db/tenant.js";
 import { TenantArtifactStore } from "../artifacts/store.js";
 import { env } from "../env.js";
@@ -124,6 +125,7 @@ import {
   requireTask,
   reviewsForLatestReviewCycle,
   setStatus,
+  syncTaskReposAfter,
   tail,
   toAgentChatItemDto,
   toAgentRunCommandDto,
@@ -1171,10 +1173,10 @@ export class WorkflowService {
 
       const prRef = await runtime.vcs.createOrUpdatePr(
         {
-          owner: runtime.project.owner,
-          repo: runtime.project.repo,
+          owner: runtime.primaryRepo.owner,
+          repo: runtime.primaryRepo.repo,
           head: branchName,
-          base: runtime.project.defaultBranch,
+          base: runtime.primaryRepo.defaultBranch,
           title: task.title,
           body: prBody,
         },
@@ -1183,24 +1185,27 @@ export class WorkflowService {
 
       // Re-verify task was not stopped/failed while VCS call was in flight
       const [updatedTask] = await orgDb.query((tx) =>
-        tx
-          .update(tasks)
-          .set({
-            pullRequestNumber: prRef.number,
-            pullRequestUrl: prRef.url,
-            pendingFeedback: null,
-            updatedAt: new Date(),
-          })
-          .where(
-            and(
-              eq(tasks.orgId, orgId),
-              eq(tasks.id, task.id),
-              eq(tasks.stageId, task.stageId),
-              eq(tasks.stageVisit, task.stageVisit),
-              notInArray(tasks.status, ["FAILED", "COMPLETED"]),
-            ),
-          )
-          .returning(),
+        syncTaskReposAfter(
+          tx,
+          tx
+            .update(tasks)
+            .set({
+              pullRequestNumber: prRef.number,
+              pullRequestUrl: prRef.url,
+              pendingFeedback: null,
+              updatedAt: new Date(),
+            })
+            .where(
+              and(
+                eq(tasks.orgId, orgId),
+                eq(tasks.id, task.id),
+                eq(tasks.stageId, task.stageId),
+                eq(tasks.stageVisit, task.stageVisit),
+                notInArray(tasks.status, ["FAILED", "COMPLETED"]),
+              ),
+            )
+            .returning(),
+        ),
       );
       if (!updatedTask) return;
 
@@ -1298,8 +1303,8 @@ export class WorkflowService {
           const posted = await runtime.vcs
             .commentOnPr(
               {
-                owner: runtime.project.owner,
-                repo: runtime.project.repo,
+                owner: runtime.primaryRepo.owner,
+                repo: runtime.primaryRepo.repo,
                 pullNumber: task.pullRequestNumber,
                 body: commentBody,
               },
@@ -2296,10 +2301,10 @@ export class WorkflowService {
         });
         const prRef = await runtime.vcs.createOrUpdatePr(
           {
-            owner: runtime.project.owner,
-            repo: runtime.project.repo,
+            owner: runtime.primaryRepo.owner,
+            repo: runtime.primaryRepo.repo,
             head: branchName,
-            base: runtime.project.defaultBranch,
+            base: runtime.primaryRepo.defaultBranch,
             title: activeTask.title,
             body: prBody,
           },
@@ -2352,8 +2357,8 @@ export class WorkflowService {
       try {
         headSha = await runtime.vcs.getBranchHeadSha(
           {
-            owner: runtime.project.owner,
-            repo: runtime.project.repo,
+            owner: runtime.primaryRepo.owner,
+            repo: runtime.primaryRepo.repo,
             branch: branchName,
           },
           token,
@@ -2485,7 +2490,7 @@ export class WorkflowService {
     if (!headSha && task.branchName) {
       headSha = await runtime.vcs
         .getBranchHeadSha(
-          { owner: runtime.project.owner, repo: runtime.project.repo, branch: task.branchName },
+          { owner: runtime.primaryRepo.owner, repo: runtime.primaryRepo.repo, branch: task.branchName },
           token,
         )
         .catch(() => null);
@@ -2511,7 +2516,7 @@ export class WorkflowService {
     let checks;
     try {
       checks = await runtime.vcs.listCommitChecks(
-        { owner: runtime.project.owner, repo: runtime.project.repo, ref: headSha },
+        { owner: runtime.primaryRepo.owner, repo: runtime.primaryRepo.repo, ref: headSha },
         token,
       );
     } catch (err) {
@@ -2900,9 +2905,9 @@ export class WorkflowService {
         }
         commitSha = await runtime.vcs.getDefaultBranchSha(
           {
-            owner: runtime.project.owner,
-            repo: runtime.project.repo,
-            defaultBranch: runtime.project.defaultBranch,
+            owner: runtime.primaryRepo.owner,
+            repo: runtime.primaryRepo.repo,
+            defaultBranch: runtime.primaryRepo.defaultBranch,
           },
           token,
         );
@@ -3512,8 +3517,8 @@ export class WorkflowService {
       const files = await runtime.vcs
         .getPullRequestFiles(
           {
-            owner: runtime.project.owner,
-            repo: runtime.project.repo,
+            owner: runtime.primaryRepo.owner,
+            repo: runtime.primaryRepo.repo,
             pullNumber: task.pullRequestNumber,
           },
           token,
@@ -3526,9 +3531,9 @@ export class WorkflowService {
       const files = await runtime.vcs
         .listChangedFilesOnBranch(
           {
-            owner: runtime.project.owner,
-            repo: runtime.project.repo,
-            base: runtime.project.defaultBranch,
+            owner: runtime.primaryRepo.owner,
+            repo: runtime.primaryRepo.repo,
+            base: runtime.primaryRepo.defaultBranch,
             head: task.branchName,
           },
           token,
@@ -3546,7 +3551,7 @@ export class WorkflowService {
     if (env.SDLC_FAKES) return "fake-token";
     throw new HttpError(
       422,
-      `Missing GitHub App installation for ${runtime.project.owner}/${runtime.project.repo}. Connect one in Project Settings.`,
+      `Missing GitHub App installation for ${runtime.primaryRepo.owner}/${runtime.primaryRepo.repo}. Connect one in Project Settings.`,
     );
   }
 
@@ -3589,41 +3594,44 @@ export class WorkflowService {
         throw new HttpError(400, `Could not parse PR reference "${input.pullRef}". Use a number or full PR URL.`);
       }
       const token = await this.requireVcsToken(runtime);
-      const pr = await vcs.getPullRequest({ owner: project.owner, repo: project.repo, pullNumber: number }, token);
+      const pr = await vcs.getPullRequest({ owner: runtime.primaryRepo.owner, repo: runtime.primaryRepo.repo, pullNumber: number }, token);
       if (pr.merged || pr.state !== "open") {
         throw new HttpError(422, `PR #${number} is ${pr.merged ? "merged" : pr.state}; only open PRs can be adopted.`);
       }
       await this.throwIfDuplicate(orgId, project.id, pr.number, undefined, input.force, pr.head);
 
       const [task] = await orgDb.query((tx) =>
-        tx
-          .insert(tasks)
-          .values({
-            id,
-            orgId,
-            projectId: project.id,
-            title: pr.title.slice(0, 200),
-            description: pr.body.slice(0, 10_000),
-            stageId: "TODO",
-            stageKind: "TODO",
-            stageVisit: 1,
-            status: "READY",
-            branchName: pr.head,
-            pullRequestNumber: pr.number,
-            pullRequestUrl: pr.url,
-            configHash,
-            configSnapshot: config,
-            stageEnteredAt: new Date(),
-          })
-          .returning(),
+        syncTaskReposAfter(
+          tx,
+          tx
+            .insert(tasks)
+            .values({
+              id,
+              orgId,
+              projectId: project.id,
+              title: pr.title.slice(0, 200),
+              description: pr.body.slice(0, 10_000),
+              stageId: "TODO",
+              stageKind: "TODO",
+              stageVisit: 1,
+              status: "READY",
+              branchName: pr.head,
+              pullRequestNumber: pr.number,
+              pullRequestUrl: pr.url,
+              configHash,
+              configSnapshot: config,
+              stageEnteredAt: new Date(),
+            })
+            .returning(),
+        ),
       );
 
       this.deps.bus.bindTaskScope(id, orgId, project.id);
       await vcs
         .commentOnPr(
           {
-            owner: project.owner,
-            repo: project.repo,
+            owner: runtime.primaryRepo.owner,
+            repo: runtime.primaryRepo.repo,
             pullNumber: pr.number,
             body: `SDLC task created: ${this.controlPlanePublicUrl}/tasks/${id}`,
           },
@@ -3640,40 +3648,43 @@ export class WorkflowService {
         throw new HttpError(400, `Could not parse issue reference "${input.issueRef}". Use a number or full issue URL.`);
       }
       const token = await this.requireVcsToken(runtime);
-      const issue = await vcs.getIssue({ owner: project.owner, repo: project.repo, issueNumber: number }, token);
+      const issue = await vcs.getIssue({ owner: runtime.primaryRepo.owner, repo: runtime.primaryRepo.repo, issueNumber: number }, token);
       await this.throwIfDuplicate(orgId, project.id, undefined, issue.number, input.force);
       const title = issue.title.slice(0, 200);
       const branchName = renderBranchName(config.vcs.branchTemplate, id, title, issue.number);
 
       const [task] = await orgDb.query((tx) =>
-        tx
-          .insert(tasks)
-          .values({
-            id,
-            orgId,
-            projectId: project.id,
-            title,
-            description: issue.body.slice(0, 10_000),
-            stageId: "TODO",
-            stageKind: "TODO",
-            stageVisit: 1,
-            status: "READY",
-            branchName,
-            issueNumber: issue.number,
-            issueUrl: issue.url,
-            configHash,
-            configSnapshot: config,
-            stageEnteredAt: new Date(),
-          })
-          .returning(),
+        syncTaskReposAfter(
+          tx,
+          tx
+            .insert(tasks)
+            .values({
+              id,
+              orgId,
+              projectId: project.id,
+              title,
+              description: issue.body.slice(0, 10_000),
+              stageId: "TODO",
+              stageKind: "TODO",
+              stageVisit: 1,
+              status: "READY",
+              branchName,
+              issueNumber: issue.number,
+              issueUrl: issue.url,
+              configHash,
+              configSnapshot: config,
+              stageEnteredAt: new Date(),
+            })
+            .returning(),
+        ),
       );
 
       this.deps.bus.bindTaskScope(id, orgId, project.id);
       await vcs
         .commentOnIssue(
           {
-            owner: project.owner,
-            repo: project.repo,
+            owner: runtime.primaryRepo.owner,
+            repo: runtime.primaryRepo.repo,
             issueNumber: issue.number,
             body: `SDLC task created: ${this.controlPlanePublicUrl}/tasks/${id}`,
           },
@@ -3853,12 +3864,14 @@ export class WorkflowService {
         throw new HttpError(409, `Project "${project.name}" pipeline has no stages.`);
       }
       const now = new Date();
+      const repoSnapshot = toRepoSnapshot(await loadProjectRepos(tx, project));
 
       const [updated] = await tx
         .update(tasks)
         .set({
           configHash: project.configHash,
           configSnapshot: config,
+          repoSnapshot,
           stageId: firstStage.id,
           stageKind: firstStage.kind,
           stageVisit: 1,
@@ -3889,8 +3902,8 @@ export class WorkflowService {
         try {
           const issue = await runtime.vcs.createIssue(
             {
-              owner: project.owner,
-              repo: project.repo,
+              owner: runtime.primaryRepo.owner,
+              repo: runtime.primaryRepo.repo,
               title: currentTask.title,
               body: `${currentTask.description || "_No description._"}\n\n---\nOpened by the SDLC control plane: ${this.controlPlanePublicUrl}/tasks/${currentTask.id}`,
             },
@@ -4106,7 +4119,7 @@ export class WorkflowService {
     if (token) {
       for (let i = 0; i < 10; i += 1) {
         const exists = await runtime.vcs
-          .branchExists({ owner: runtime.project.owner, repo: runtime.project.repo, branch: candidate }, token)
+          .branchExists({ owner: runtime.primaryRepo.owner, repo: runtime.primaryRepo.repo, branch: candidate }, token)
           .catch(() => false);
         if (!exists) break;
         candidate = nextRetryBranchName(candidate, task.id, task.title, config.vcs.branchTemplate, task.issueNumber);
@@ -5242,7 +5255,7 @@ export class WorkflowService {
         if (input.closePullRequest && task.pullRequestNumber && !task.mergedCommitSha) {
           await runtime.vcs
             .closePullRequest(
-              { owner: runtime.project.owner, repo: runtime.project.repo, pullNumber: task.pullRequestNumber },
+              { owner: runtime.primaryRepo.owner, repo: runtime.primaryRepo.repo, pullNumber: task.pullRequestNumber },
               token,
             )
             .then(() => {
@@ -5253,7 +5266,7 @@ export class WorkflowService {
         if (input.closeIssue && task.issueNumber) {
           await runtime.vcs
             .closeIssue(
-              { owner: runtime.project.owner, repo: runtime.project.repo, issueNumber: task.issueNumber },
+              { owner: runtime.primaryRepo.owner, repo: runtime.primaryRepo.repo, issueNumber: task.issueNumber },
               token,
             )
             .then(() => {
@@ -5614,15 +5627,15 @@ export class WorkflowService {
       try {
         const changedFiles = await runtime.vcs
           .getPullRequestFiles(
-            { owner: runtime.project.owner, repo: runtime.project.repo, pullNumber: activeTask.pullRequestNumber },
+            { owner: runtime.primaryRepo.owner, repo: runtime.primaryRepo.repo, pullNumber: activeTask.pullRequestNumber },
             token,
           )
           .catch(() => [] as string[]);
 
         const { sha } = await runtime.vcs.mergePr(
           {
-            owner: runtime.project.owner,
-            repo: runtime.project.repo,
+            owner: runtime.primaryRepo.owner,
+            repo: runtime.primaryRepo.repo,
             pullNumber: activeTask.pullRequestNumber,
             commitTitle: activeTask.title,
             mergeMethod: "squash",
@@ -5632,25 +5645,28 @@ export class WorkflowService {
 
         await runtime.vcs
           .deleteBranch(
-            { owner: runtime.project.owner, repo: runtime.project.repo, branch: activeTask.branchName },
+            { owner: runtime.primaryRepo.owner, repo: runtime.primaryRepo.repo, branch: activeTask.branchName },
             token,
           )
           .catch(() => undefined);
 
         const [mergedTask] = await orgDb.query((tx) =>
-          tx
-            .update(tasks)
-            .set({ mergedCommitSha: sha, updatedAt: new Date() })
-            .where(
-              and(
-                eq(tasks.orgId, orgId),
-                eq(tasks.id, activeTask.id),
-                eq(tasks.stageId, stage.id),
-                eq(tasks.stageVisit, activeTask.stageVisit),
-                notInArray(tasks.status, ["FAILED", "COMPLETED"]),
-              ),
-            )
-            .returning(),
+          syncTaskReposAfter(
+            tx,
+            tx
+              .update(tasks)
+              .set({ mergedCommitSha: sha, updatedAt: new Date() })
+              .where(
+                and(
+                  eq(tasks.orgId, orgId),
+                  eq(tasks.id, activeTask.id),
+                  eq(tasks.stageId, stage.id),
+                  eq(tasks.stageVisit, activeTask.stageVisit),
+                  notInArray(tasks.status, ["FAILED", "COMPLETED"]),
+                ),
+              )
+              .returning(),
+          ),
         );
         if (!mergedTask) return;
         activeTask = mergedTask;

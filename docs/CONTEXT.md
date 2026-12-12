@@ -21,8 +21,12 @@ _Avoid_: OAuth app (GitHub OAuth identifies Users at sign-in; GitHub App Install
 ### Work
 
 **Project**:
-A configured target repository (`slug`, GitHub owner/repo, default branch, optional GitHub App Installation, manifest, deploy targets, and lifecycle `archivedAt`) scoped to an Organization (`org_id`). Project `slug` is unique within an Organization rather than globally.
+A configured software product (`slug`, one or more Repositories, manifest, deploy targets, and lifecycle `archivedAt`) scoped to an Organization (`org_id`). Project `slug` is unique within an Organization rather than globally. Until multi-repo pipelines ship, a Project has exactly one Repository and the legacy `projects.owner / repo / default_branch / github_installation_id` columns remain the source of truth for it. See ADR 0009.
 _Avoid_: repo (when meaning the Project), workspace
+
+**Repository**:
+One GitHub repository belonging to a Project (`project_repos`: `key`, `owner`, `repo`, `default_branch`, optional GitHub App Installation, `position`, soft-delete `removed_at`). `key` is a slug unique within the Project; config and the Workspace refer to a Repository by key. Exactly one Repository is primary: it hosts the Task's GitHub Issue and is the default wherever no Repository is named. `position` is the merge order. A Task freezes the Project's Repository set (`key, owner, repo, defaultBranch`) at Start (`tasks.repo_snapshot`), and per-Task branch, pull request and merged commit live per Repository in `task_repos`. A server-side cap holds every Project at one Repository until the pipeline supports more.
+_Avoid_: project (a Project is the set), codebase, workspace (the Workspace is the checkout, not the Repository)
 
 **Task**:
 A unit of work handed to the pipeline: a title and description that an agent turns into a pull request. The central entity; everything else hangs off a Task.
@@ -71,7 +75,7 @@ The isolated environment an Agent Run or Test Run executes in. Today a Docker co
 _Avoid_: container (implementation), VM, executor (the executor *provides* Sandboxes)
 
 **Workspace**:
-The checked-out copy of the Project's repository inside a Sandbox, on the Task's branch. Created fresh per Stage and discarded with the Sandbox.
+The checked-out copy of the Task's Repositories inside a Sandbox, each on the Task's branch for that Repository. A Task whose snapshot has one Repository is checked out at `/workspace`; a Task with several is checked out at `/workspace/<key>` per Repository, the layout following the Task's snapshot so adding a Repository to a Project never changes a running Task. Created fresh per Stage and discarded with the Sandbox.
 _Avoid_: repo, checkout, working directory
 
 **Test Run**:
@@ -99,7 +103,7 @@ _Avoid_: sign-off, verdict (Verdict belongs to Reviews), merge (the consequence,
 ### Delivery
 
 **Deploy Target**:
-An independently deployed part of the Project, with its own provider, watched path prefix, and public origin. A change touches a Deploy Target when its diff includes files under that prefix.
+An independently deployed part of the Project, tied to a Component and with its own provider and provider config (service id, health URL and the like). There is no watched path prefix: the DEPLOY stage polls every Deploy Target listed on the stage, whether or not the Task's diff touched it. For a Task that merged more than one Repository, a target whose Repository has no merged commit in that Task is skipped (ADR 0009).
 _Avoid_: environment (staging is the environment; a target is what gets deployed into it), service
 
 **Deployment**:
