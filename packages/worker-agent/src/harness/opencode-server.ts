@@ -11,6 +11,7 @@ import {
   type TokenUsage,
   type WorkerLogStream,
 } from "@sdlc-ai/shared";
+import { buildChildEnv } from "../child-env.js";
 import { emptyTokenUsage, type QueuedSteer } from "../control.js";
 import { runCommand } from "../shell.js";
 import { relativizeRepoPath, type StepUsage } from "./event-formatter.js";
@@ -238,14 +239,15 @@ export class OpenCodeServerManager {
 
     const port = await findFreeLoopbackPort();
     const url = `http://127.0.0.1:${port}`;
-    const env: NodeJS.ProcessEnv = {
-      ...process.env,
+    // `opencode serve` (and therefore the agent's shell tool) never inherits control-plane
+    // credentials: it only receives the daemon-local proxy key, which is useless off-box.
+    const env: NodeJS.ProcessEnv = buildChildEnv({
       OPENCODE_SERVER_PASSWORD: this.password,
       OPENCODE_DISABLE_MODELS_FETCH: "1",
       OPENCODE_DISABLE_AUTOUPDATE: "1",
       ...(cfgPath ? { OPENCODE_CONFIG: cfgPath } : {}),
       ...(this.configSpec ? { OPENCODE_API_KEY: this.configSpec.localApiKey } : {}),
-    };
+    });
 
     const child = spawn(this.opencodeBin, ["serve", "--hostname", "127.0.0.1", "--port", String(port)], {
       env,
@@ -736,6 +738,16 @@ export class OpenCodeServerHarness implements AgentHarness {
       }
     };
 
+    /**
+     * Asks the server to stop a session and waits for the acknowledgement. Used on
+     * every cancellation path so an aborted run never leaves a session executing.
+     */
+    const interruptSession = async (sid: string): Promise<void> => {
+      await this.server
+        .requestJson("POST", `/api/session/${encodeURIComponent(sid)}/interrupt`, undefined, 5000)
+        .catch(() => undefined);
+    };
+
     const runTurn = async (
       sessionId: string,
       promptText: string,
@@ -786,6 +798,9 @@ export class OpenCodeServerHarness implements AgentHarness {
         let timer: ReturnType<typeof setTimeout> | null = null;
         let reconcilePollTimer: ReturnType<typeof setInterval> | null = null;
         let unsubscribe: (() => void) | null = null;
+        /** Settles once the server has answered (or failed) the prompt request. */
+        let promptRequest: Promise<void> | null = null;
+        let promptRequestSettled = false;
 
         const cleanup = (): void => {
           options.control?.setLiveSteerHandler(null);
@@ -820,9 +835,13 @@ export class OpenCodeServerHarness implements AgentHarness {
         };
 
         const interruptRemote = (): void => {
-          void this.server
-            .requestJson("POST", `/api/session/${encodeURIComponent(sessionId)}/interrupt`, undefined, 5000)
-            .catch(() => undefined);
+          void interruptSession(sessionId);
+          // The prompt request may still be in flight: an interrupt that reaches the
+          // server before the prompt is accepted would be a no-op and leave the
+          // session running unobserved. Interrupt again once the prompt has landed.
+          if (promptRequest && !promptRequestSettled) {
+            void promptRequest.then(() => interruptSession(sessionId));
+          }
         };
 
         const onAbort = (): void => {
@@ -1181,20 +1200,23 @@ export class OpenCodeServerHarness implements AgentHarness {
                 text: promptText,
                 ...(promptSkill?.skillName ? { skills: [{ id: promptSkill.skillName }] } : {}),
               };
-        void this.server
-          .requestJson(
-            "POST",
-            promptEndpoint,
-            promptBody,
-            promptTimeoutMs,
-            signal,
-          )
-          .catch((err) => {
-            if (settled) return;
-            options.onLine(scrub(`[stderr] ${err instanceof Error ? err.message : String(err)}`), "stderr");
-            serverFailed = true;
-            finish(1);
-          });
+        // Deliberately not tied to `signal`: aborting the HTTP request does not tell us
+        // whether the server accepted the prompt. Cancellation goes through
+        // `interruptRemote`, which re-sends the interrupt after this request settles.
+        promptRequest = this.server
+          .requestJson("POST", promptEndpoint, promptBody, promptTimeoutMs)
+          .then(
+            () => {
+              promptRequestSettled = true;
+            },
+            (err: unknown) => {
+              promptRequestSettled = true;
+              if (settled) return;
+              options.onLine(scrub(`[stderr] ${err instanceof Error ? err.message : String(err)}`), "stderr");
+              serverFailed = true;
+              finish(1);
+            },
+          );
       });
     };
 
@@ -1208,6 +1230,22 @@ export class OpenCodeServerHarness implements AgentHarness {
       let accumulatedProse = "";
       const accumulatedSteers: string[] = [];
 
+      const cancelledResult = (sessionId: string | null, exitCode = 1): HarnessResult => ({
+        text: scrub(accumulatedProse.trim()),
+        sessionId,
+        exitCode,
+        timedOut: false,
+        cancelled: true,
+        usage: totalUsage,
+      });
+      const isCancelRequested = (): boolean =>
+        Boolean(options.signal?.aborted) || Boolean(options.control?.isCancelled());
+
+      // Cancelled before any session work started: do not create a session at all.
+      if (isCancelRequested()) {
+        return cancelledResult(currentSessionId);
+      }
+
       if (currentSessionId) {
         const exists = await sessionExists(currentSessionId);
         if (!exists) {
@@ -1215,9 +1253,12 @@ export class OpenCodeServerHarness implements AgentHarness {
         }
       }
       if (!currentSessionId) {
+        // Not tied to the abort signal on purpose: if the request were aborted mid-flight
+        // the server could still create a session whose id we never learn.
         currentSessionId = await createSession();
       }
       options.control?.setSessionId(currentSessionId);
+      options.onSessionId?.(currentSessionId);
 
       const buildResumePrompt = async (
         sessionId: string | null,
@@ -1308,15 +1349,12 @@ export class OpenCodeServerHarness implements AgentHarness {
       };
 
       while (true) {
-        if (options.signal?.aborted || options.control?.isCancelled()) {
-          return {
-            text: scrub(accumulatedProse.trim()),
-            sessionId: currentSessionId,
-            exitCode: 1,
-            timedOut: false,
-            cancelled: true,
-            usage: totalUsage,
-          };
+        if (isCancelRequested()) {
+          // The abort may have arrived while the session was being created/resumed,
+          // i.e. before any turn could register its own abort handler. Make sure the
+          // server-side session is stopped before reporting the cancellation.
+          await interruptSession(currentSessionId);
+          return cancelledResult(currentSessionId);
         }
 
         if (options.control?.isPauseRequested() || options.control?.hasPendingSteer()) {
@@ -1411,6 +1449,7 @@ export class OpenCodeServerHarness implements AgentHarness {
           if (freshId && freshId !== currentSessionId && remainingTimeoutMs > 5000) {
             currentSessionId = freshId;
             options.control?.setSessionId(currentSessionId);
+            options.onSessionId?.(currentSessionId);
             currentPrompt = await buildFallbackContextPrompt(
               this.execCommand,
               options.prompt,

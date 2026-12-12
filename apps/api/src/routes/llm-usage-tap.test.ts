@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import zlib from "node:zlib";
 import { describe, it } from "node:test";
-import { tapLlmUsageStream, type ProxyUsageDelta } from "./llm-usage-tap.js";
+import {
+  tapLlmUsageStream,
+  withStreamUsageRequested,
+  type ProxyUsageDelta,
+  type UsageGap,
+} from "./llm-usage-tap.js";
 
 function streamFromChunks(chunks: string[]): ReadableStream<Uint8Array> {
   const enc = new TextEncoder();
@@ -160,5 +165,146 @@ describe("tapLlmUsageStream", () => {
     const echoed = await readStreamText(tappedBad);
     assert.equal(echoed.length, hugeMalformed.length);
     assert.deepEqual(badDeltas, []);
+  });
+});
+
+const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 5));
+
+describe("tapLlmUsageStream usage gaps", () => {
+  it("reports a streamed response that finishes without any usage block instead of dropping it", async () => {
+    const deltas: ProxyUsageDelta[] = [];
+    const gaps: UsageGap[] = [];
+    const tapped = tapLlmUsageStream(
+      streamFromChunks([
+        'data: {"choices":[{"delta":{"content":"Hi"}}]}\n\n',
+        'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n',
+        "data: [DONE]\n\n",
+      ]),
+      "text/event-stream",
+      (d) => {
+        deltas.push(d);
+      },
+      { onGap: (g) => void gaps.push(g) },
+    );
+    await readStreamText(tapped!);
+    await settle();
+    assert.equal(deltas.length, 0);
+    assert.equal(gaps.length, 1);
+    assert.equal(gaps[0]!.reason, "no_usage_reported");
+    assert.equal(gaps[0]!.streamed, true);
+    assert.ok(gaps[0]!.responseBytes > 0);
+  });
+
+  it("keeps partial usage and flags the gap when a stream is aborted before its final chunk", async () => {
+    const enc = new TextEncoder();
+    const upstream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          enc.encode(
+            'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":900,"output_tokens":1}}}\n\n',
+          ),
+        );
+        // Never closes: the client goes away mid-stream.
+      },
+    });
+    const deltas: ProxyUsageDelta[] = [];
+    const gaps: UsageGap[] = [];
+    const tapped = tapLlmUsageStream(upstream, "text/event-stream", (d) => void deltas.push({ ...d }), {
+      onGap: (g) => void gaps.push(g),
+    });
+    const reader = tapped!.getReader();
+    await reader.read();
+    await reader.cancel("client disconnected");
+    await settle();
+
+    assert.equal(deltas.length, 1, "input tokens seen before the abort are still billed");
+    assert.equal(deltas[0]!.inputTokens, 900);
+    assert.equal(gaps.length, 1);
+    assert.equal(gaps[0]!.reason, "aborted");
+    assert.equal(gaps[0]!.partial.inputTokens, 900);
+  });
+
+  it("flags the gap when the upstream errors mid-stream", async () => {
+    const enc = new TextEncoder();
+    let pulls = 0;
+    const upstream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulls += 1;
+        if (pulls === 1) {
+          controller.enqueue(enc.encode('data: {"choices":[{"delta":{"content":"Hi"}}]}\n\n'));
+        } else {
+          controller.error(new Error("socket hang up"));
+        }
+      },
+    });
+    const gaps: UsageGap[] = [];
+    const tapped = tapLlmUsageStream(upstream, "text/event-stream", () => undefined, {
+      onGap: (g) => void gaps.push(g),
+    });
+    await assert.rejects(readStreamText(tapped!), /socket hang up/);
+    await settle();
+    assert.deepEqual(
+      gaps.map((g) => g.reason),
+      ["aborted"],
+    );
+  });
+
+  it("recovers usage from the tail of non-streamed JSON bodies larger than the 512 KiB inspection budget", async () => {
+    // Content mentions a quoted "usage" key to prove escaped keys inside strings are not mistaken for the real block.
+    const filler = 'He said \\"usage\\": {\\"prompt_tokens\\": 1} '.repeat(20_000);
+    const body = `{"id":"big","choices":[{"message":{"content":"${filler}"}}],"usage":{"prompt_tokens":4321,"completion_tokens":987,"completion_tokens_details":{"reasoning_tokens":11}}}`;
+    assert.ok(body.length > 600 * 1024);
+    const chunks: string[] = [];
+    for (let i = 0; i < body.length; i += 60_000) chunks.push(body.slice(i, i + 60_000));
+
+    const deltas: ProxyUsageDelta[] = [];
+    const gaps: UsageGap[] = [];
+    const tapped = tapLlmUsageStream(streamFromChunks(chunks), "application/json", (d) => void deltas.push(d), {
+      onGap: (g) => void gaps.push(g),
+    });
+    assert.equal(await readStreamText(tapped!), body, "bytes are forwarded unmodified");
+    await settle();
+    assert.equal(deltas.length, 1);
+    assert.equal(deltas[0]!.inputTokens, 4321);
+    assert.equal(deltas[0]!.outputTokens, 987);
+    assert.equal(deltas[0]!.reasoningTokens, 11);
+    assert.equal(gaps.length, 0);
+  });
+
+  it("reports body_too_large when an oversized JSON body carries no recoverable usage block", async () => {
+    const body = `{"data":"${"x".repeat(700 * 1024)}"}`;
+    const gaps: UsageGap[] = [];
+    const deltas: ProxyUsageDelta[] = [];
+    const tapped = tapLlmUsageStream(streamFromChunks([body]), "application/json", (d) => void deltas.push(d), {
+      onGap: (g) => void gaps.push(g),
+    });
+    await readStreamText(tapped!);
+    await settle();
+    assert.equal(deltas.length, 0);
+    assert.deepEqual(
+      gaps.map((g) => g.reason),
+      ["body_too_large"],
+    );
+  });
+});
+
+describe("withStreamUsageRequested", () => {
+  it("adds stream_options.include_usage to streamed requests without re-serializing the body", () => {
+    const original = '{ "model": "gpt-x", "seed": 12345678901234567890, "stream": true, "messages": [] }';
+    const rewritten = withStreamUsageRequested(original);
+    assert.ok(rewritten);
+    assert.deepEqual(JSON.parse(rewritten).stream_options, { include_usage: true });
+    assert.ok(rewritten.includes('"seed": 12345678901234567890'), "large integers are preserved verbatim");
+    assert.ok(rewritten.endsWith('"stream": true, "messages": [] }'));
+  });
+
+  it("leaves non-streamed, already-configured, and non-object bodies untouched", () => {
+    assert.equal(withStreamUsageRequested('{"model":"m","messages":[]}'), null);
+    assert.equal(withStreamUsageRequested('{"stream":false}'), null);
+    assert.equal(withStreamUsageRequested('{"stream":true,"stream_options":{"include_usage":false}}'), null);
+    assert.equal(withStreamUsageRequested('{"stream":true,"stream_options":{"include_usage":true}}'), null);
+    assert.equal(withStreamUsageRequested("[1,2,3]"), null);
+    assert.equal(withStreamUsageRequested("not json"), null);
+    assert.equal(withStreamUsageRequested(""), null);
   });
 });

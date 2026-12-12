@@ -14,6 +14,10 @@ import type { DbScope } from "../db/tenant.js";
 import { HttpError } from "../errors.js";
 import type { GitHubAppService } from "../integrations/github-app.js";
 import type { ProjectRegistry } from "../integrations/project-registry.js";
+import { readBodyWithLimit } from "./body.js";
+
+/** Installation events are small; GitHub itself caps deliveries at 25 MB. */
+export const GITHUB_WEBHOOK_MAX_BODY_BYTES = 5 * 1024 * 1024;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -27,6 +31,7 @@ export interface GitHubAppRoutesDeps {
   githubOAuthClientId?: string;
   githubOAuthClientSecret?: string;
   registry?: Pick<ProjectRegistry, "invalidateOrg">;
+  maxWebhookBodyBytes?: number;
 }
 
 function toInstallationDto(row: GitHubInstallationRow): GitHubInstallationDto {
@@ -80,7 +85,8 @@ export function githubAppPublicRoutes(deps: GitHubAppRoutesDeps): Hono {
   });
 
   r.post("/github/webhooks", async (c) => {
-    const rawBody = Buffer.from(await c.req.arrayBuffer());
+    // Unauthenticated endpoint: cap the body BEFORE buffering it for the HMAC check.
+    const rawBody = await readBodyWithLimit(c.req.raw, deps.maxWebhookBodyBytes ?? GITHUB_WEBHOOK_MAX_BODY_BYTES);
     const signature = c.req.header("x-hub-signature-256");
 
     if (!deps.githubApp.verifyWebhookSignature(rawBody, signature)) {

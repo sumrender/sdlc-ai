@@ -10,6 +10,31 @@ export interface ProxyUsageDelta {
 
 const MAX_JSON_INSPECT_BYTES = 512 * 1024;
 const MAX_SSE_LINE_CHARS = 256 * 1024;
+// Providers emit the usage block at the end of non-streamed JSON bodies, so for
+// bodies too large to buffer we keep only this much trailing text and scan it.
+const JSON_TAIL_CHARS = 64 * 1024;
+
+/**
+ * Why a proxied LLM response could not be fully metered:
+ * - `aborted`: the stream was cancelled or errored before its final chunk.
+ * - `no_usage_reported`: the response completed without any usage block.
+ * - `body_too_large`: a non-streamed body exceeded the inspection budget and
+ *   no usage block could be recovered from its tail.
+ */
+export type UsageGapReason = "aborted" | "no_usage_reported" | "body_too_large";
+
+export interface UsageGap {
+  reason: UsageGapReason;
+  /** Tokens seen before the gap (already delivered through `onUsage` when non-zero). */
+  partial: ProxyUsageDelta;
+  responseBytes: number;
+  streamed: boolean;
+}
+
+export interface TapLlmUsageOptions {
+  /** Called when usage is missing or incomplete, so the gap is recorded instead of silently dropped. */
+  onGap?: (gap: UsageGap) => void | Promise<void>;
+}
 
 type JsonObject = Record<string, unknown>;
 
@@ -150,6 +175,71 @@ function extractUsageBlock(u: JsonObject, target: ProxyUsageDelta): void {
   });
 }
 
+function findJsonObjectEnd(text: string, openIdx: number): number {
+  let depth = 0;
+  let inString = false;
+  for (let i = openIdx; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inString) {
+      if (ch === "\\") i += 1;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === "{") depth += 1;
+    else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Recovers the trailing usage block from the tail of a JSON body that was too
+ * large to buffer. Keys inside string values are escaped (`\"usage\"`), so a
+ * bare `"usage":` match is always a real object key.
+ */
+function extractUsageFromJsonTail(tail: string, target: ProxyUsageDelta): boolean {
+  const keyRe = /"(usage|usageMetadata)"\s*:\s*\{/g;
+  let last: { key: string; openIdx: number } | null = null;
+  for (let m = keyRe.exec(tail); m !== null; m = keyRe.exec(tail)) {
+    last = { key: m[1] ?? "usage", openIdx: m.index + m[0].length - 1 };
+  }
+  if (!last) return false;
+  const endIdx = findJsonObjectEnd(tail, last.openIdx);
+  if (endIdx < 0) return false;
+  try {
+    const block: unknown = JSON.parse(tail.slice(last.openIdx, endIdx + 1));
+    if (!isObj(block)) return false;
+    const before = { ...target };
+    extractUsageFromObject({ [last.key]: block }, target);
+    return hasAnyTokens(target) || hasAnyTokens(before);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Detects OpenAI-style streamed chat/completions requests that did not ask for
+ * a usage chunk and returns the body with `stream_options.include_usage` added.
+ * Without it the upstream never reports token usage for the stream. The option
+ * is inserted textually (no re-serialization), and only when the client did
+ * not set `stream_options` at all. Returns `null` when nothing should change.
+ */
+export function withStreamUsageRequested(bodyText: string): string | null {
+  const openIdx = bodyText.indexOf("{");
+  if (openIdx < 0 || bodyText.slice(0, openIdx).trim() !== "") return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(bodyText);
+  } catch {
+    return null;
+  }
+  if (!isObj(parsed) || parsed.stream !== true || "stream_options" in parsed) return null;
+  return `${bodyText.slice(0, openIdx + 1)}"stream_options":{"include_usage":true},${bodyText.slice(openIdx + 1)}`;
+}
+
 /**
  * Zero-copy response stream tap for `/internal/proxy/llm/:provider/*`.
  * Forwards upstream bytes immediately without buffering or throwing, while
@@ -159,6 +249,7 @@ export function tapLlmUsageStream(
   body: ReadableStream<Uint8Array> | null,
   contentTypeHeader: string | null,
   onUsage: (delta: ProxyUsageDelta) => void | Promise<void>,
+  options: TapLlmUsageOptions = {},
 ): ReadableStream<Uint8Array> | null {
   if (!body) return null;
 
@@ -168,6 +259,8 @@ export function tapLlmUsageStream(
   if (!isSse && !isJson) {
     return body;
   }
+  let responseBytes = 0;
+  let jsonTail = "";
 
   const reader = body.getReader();
   const decoder = new TextDecoder("utf-8");
@@ -212,10 +305,13 @@ export function tapLlmUsageStream(
     } else if (!jsonOverflow) {
       if (jsonBuf.length + text.length > MAX_JSON_INSPECT_BYTES) {
         jsonOverflow = true;
+        jsonTail = (jsonBuf + text).slice(-JSON_TAIL_CHARS);
         jsonBuf = "";
       } else {
         jsonBuf += text;
       }
+    } else {
+      jsonTail = (jsonTail + text).slice(-JSON_TAIL_CHARS);
     }
   };
 
@@ -274,10 +370,17 @@ export function tapLlmUsageStream(
         const parsed: unknown = JSON.parse(trimmed);
         extractUsageFromParsed(parsed, delta);
       }
+    } else {
+      if (tail) jsonTail = (jsonTail + tail).slice(-JSON_TAIL_CHARS);
+      if (extractUsageFromJsonTail(jsonTail, delta)) {
+        recoveredFromTail = true;
+      }
     }
   };
 
-  const finalizeAndEmit = (): void => {
+  let recoveredFromTail = false;
+
+  const finalizeAndEmit = (completed: boolean): void => {
     if (flushed) return;
     flushed = true;
     try {
@@ -301,26 +404,58 @@ export function tapLlmUsageStream(
     } catch {
       // Ignore parse or decompression errors on truncated/corrupt upstream payloads.
     }
-    if (hasAnyTokens(delta)) {
-      void Promise.resolve(onUsage(delta)).catch(() => undefined);
+    const metered = hasAnyTokens(delta);
+    if (metered) {
+      void Promise.resolve()
+        .then(() => onUsage(delta))
+        .catch(() => undefined);
+    }
+
+    // Record what could not be metered instead of dropping it silently.
+    let gapReason: UsageGapReason | null = null;
+    if (!completed) {
+      gapReason = "aborted";
+    } else if (!metered) {
+      const overflowed = (jsonOverflow && !recoveredFromTail) || gzipOverflow;
+      gapReason = overflowed ? "body_too_large" : "no_usage_reported";
+    }
+    if (gapReason && options.onGap) {
+      const gap: UsageGap = {
+        reason: gapReason,
+        partial: { ...delta },
+        responseBytes,
+        streamed: isSse,
+      };
+      const onGap = options.onGap;
+      void Promise.resolve()
+        .then(() => onGap(gap))
+        .catch(() => undefined);
     }
   };
 
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
-      const { done, value } = await reader.read();
-      if (done) {
-        finalizeAndEmit();
+      let result: ReadableStreamReadResult<Uint8Array>;
+      try {
+        result = await reader.read();
+      } catch (err) {
+        // Upstream died mid-stream: keep whatever usage was already observed.
+        finalizeAndEmit(false);
+        throw err;
+      }
+      if (result.done) {
+        finalizeAndEmit(true);
         controller.close();
         return;
       }
-      if (value) {
-        controller.enqueue(value);
-        inspectChunk(value);
+      if (result.value) {
+        responseBytes += result.value.byteLength;
+        controller.enqueue(result.value);
+        inspectChunk(result.value);
       }
     },
     async cancel(reason) {
-      finalizeAndEmit();
+      finalizeAndEmit(false);
       await reader.cancel(reason).catch(() => undefined);
     },
   });

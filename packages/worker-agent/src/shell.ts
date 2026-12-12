@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { buildChildEnv } from "./child-env.js";
 
 export type OutputStream = "stdout" | "stderr";
 
@@ -18,19 +19,6 @@ export interface RunCommandResult {
   timedOut: boolean;
   cancelled: boolean;
   durationMs: number;
-}
-
-function buildChildEnv(overrides?: Record<string, string | undefined>): NodeJS.ProcessEnv {
-  if (!overrides) return { ...process.env };
-  const merged: NodeJS.ProcessEnv = { ...process.env };
-  for (const [key, value] of Object.entries(overrides)) {
-    if (value === undefined) {
-      delete merged[key];
-    } else {
-      merged[key] = value;
-    }
-  }
-  return merged;
 }
 
 function killProcessGroup(pid: number | undefined, signal: NodeJS.Signals): void {

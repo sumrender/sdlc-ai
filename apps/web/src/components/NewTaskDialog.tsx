@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { CreateTaskSchema, DUPLICATE_TASK_ERROR_CODE } from "@sdlc-ai/shared";
+import { DUPLICATE_TASK_ERROR_CODE } from "@sdlc-ai/shared";
 import { Button } from "~/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "~/components/ui/dialog";
 import { Input } from "~/components/ui/input";
@@ -10,6 +10,7 @@ import { useApi } from "~/lib/api-context";
 import { upsertTask } from "~/lib/board-query";
 import { ApiRequestError } from "~/lib/api";
 import { projectsQueryKey, useProjectsQuery } from "~/lib/settings-query";
+import { draftUsesExistingRef, parseNewTaskDraft } from "~/lib/task-input";
 
 export function NewTaskDialog({
   open,
@@ -42,15 +43,15 @@ export function NewTaskDialog({
     defaultProjectId ??
     activeProjects[0]?.id ??
     "";
-  const usingExisting = pullRef.trim().length > 0 || issueRef.trim().length > 0;
+  const usingExisting = draftUsesExistingRef({ issueRef, pullRef });
   const buildInput = (forceOverride?: boolean) =>
-    CreateTaskSchema.safeParse({
+    parseNewTaskDraft({
       projectId: effectiveProjectId,
-      title: title || undefined,
+      title,
       description,
-      issueRef: issueRef.trim() || undefined,
-      pullRef: pullRef.trim() || undefined,
-      force: (forceOverride ?? force) || undefined,
+      issueRef,
+      pullRef,
+      force: forceOverride ?? force,
     });
   const parsed = buildInput();
 

@@ -13,7 +13,7 @@ import type {
   TokenUsage,
 } from "@sdlc-ai/shared";
 import { useApi } from "./api-context";
-import { connectEventStream, type EventStreamStatus } from "./event-stream";
+import { connectEventStream, probeWith, type EventStreamStatus } from "./event-stream";
 import { projectsQueryKey, taskQueryKey, tasksQueryKey } from "./query-keys";
 import { appendActivity, applyEventToDetail, upsertChatItem, type ActivityLine } from "./task-detail";
 
@@ -229,7 +229,8 @@ export interface TaskLive {
  * payload cannot rebuild); AGENT_OUTPUT lines are kept in memory for the
  * activity feed, since they are persisted only inside the LOG Artifact.
  */
-export function useTaskLive(taskId: string): TaskLive {
+export function useTaskLive(taskId: string, options: { enabled?: boolean } = {}): TaskLive {
+  const enabled = options.enabled ?? true;
   const { client, createEventSource } = useApi();
   const queryClient = useQueryClient();
   const [streamStatus, setStreamStatus] = useState<EventStreamStatus>("connecting");
@@ -237,6 +238,12 @@ export function useTaskLive(taskId: string): TaskLive {
 
   useEffect(() => {
     setActivity([]);
+    // No subscription for a Task that does not exist (404) or has not loaded.
+    if (!enabled) {
+      setStreamStatus("closed");
+      return;
+    }
+    setStreamStatus("connecting");
     const key = taskQueryKey(taskId);
     let reconcileTimer: ReturnType<typeof setTimeout> | null = null;
     const reconcile = () => {
@@ -320,14 +327,27 @@ export function useTaskLive(taskId: string): TaskLive {
         },
         onStatus: setStreamStatus,
       },
-      createEventSource ? { createSource: createEventSource } : {},
+      {
+        // EventSource hides the HTTP status, so ask the API why the stream
+        // dropped: a 401 (expired session) or 404 (deleted Task) ends it.
+        probe: probeWith(async () => {
+          try {
+            await client.getTask(taskId);
+          } catch (err) {
+            // Let the page show the real state (deleted / signed out) too.
+            void queryClient.invalidateQueries({ queryKey: key });
+            throw err;
+          }
+        }),
+        ...(createEventSource ? { createSource: createEventSource } : {}),
+      },
     );
 
     return () => {
       dispose();
       if (reconcileTimer) clearTimeout(reconcileTimer);
     };
-  }, [client, createEventSource, queryClient, taskId]);
+  }, [client, createEventSource, enabled, queryClient, taskId]);
 
   return { streamStatus, activity };
 }

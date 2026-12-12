@@ -9,17 +9,17 @@ resource "aws_ecs_cluster" "main" {
 
 resource "aws_cloudwatch_log_group" "api" {
   name              = "/ecs/${var.project_name}-${var.environment}/api"
-  retention_in_days = 7
+  retention_in_days = var.log_retention_days
 }
 
 resource "aws_cloudwatch_log_group" "web" {
   name              = "/ecs/${var.project_name}-${var.environment}/web"
-  retention_in_days = 7
+  retention_in_days = var.log_retention_days
 }
 
 resource "aws_cloudwatch_log_group" "workers" {
   name              = "/ecs/${var.project_name}-${var.environment}/workers"
-  retention_in_days = 7
+  retention_in_days = var.log_retention_days
 }
 
 # ---- Private service discovery for worker -> API traffic ---------------------
@@ -94,6 +94,7 @@ locals {
     { name = "MAX_CONCURRENT_PREVIEWS", value = tostring(var.max_concurrent_previews) },
     { name = "MODEL_DEVELOPER", value = var.model_developer },
     { name = "MODEL_FAST", value = var.model_fast },
+    { name = "RATE_LIMIT_TRUSTED_PROXY_HOPS", value = tostring(var.rate_limit_trusted_proxy_hops) },
   ]
 }
 
@@ -144,6 +145,14 @@ resource "aws_ecs_service" "api" {
   deployment_minimum_healthy_percent = 0
   deployment_maximum_percent         = 100
   health_check_grace_period_seconds  = 90
+
+  # The control plane is a singleton (in-process reconcilers), so deploys stop
+  # the old task before starting the new one. Roll back automatically if the new
+  # revision never becomes healthy (e.g. a failed boot-time migration).
+  deployment_circuit_breaker {
+    enable   = true
+    rollback = true
+  }
 
   network_configuration {
     subnets          = aws_subnet.public[*].id
@@ -204,6 +213,11 @@ resource "aws_ecs_service" "web" {
   task_definition = aws_ecs_task_definition.web.arn
   desired_count   = 1
   launch_type     = "FARGATE"
+
+  deployment_circuit_breaker {
+    enable   = true
+    rollback = true
+  }
 
   network_configuration {
     subnets          = aws_subnet.public[*].id

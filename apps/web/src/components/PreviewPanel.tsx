@@ -12,7 +12,6 @@ import {
   Square,
 } from "lucide-react";
 import {
-  PreviewLogLineSchema,
   type PreviewConfig,
   type PreviewLogLine,
   type PreviewStatus,
@@ -22,7 +21,7 @@ import {
 import { Badge, type BadgeProps } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import { useApi } from "~/lib/api-context";
-import type { EventSourceLike } from "~/lib/event-stream";
+import { previewLogStreamLabel, usePreviewLogStream } from "~/lib/preview-log-stream";
 import { cn } from "~/lib/utils";
 import {
   useDemotePreviewMutation,
@@ -85,7 +84,7 @@ export interface PreviewPanelProps {
 
 export function PreviewPanel({ task, previewConfig, mainPreview }: PreviewPanelProps) {
   const preview = task.preview;
-  const { client, createEventSource } = useApi();
+  const { client } = useApi();
   const startMutation = useStartPreviewMutation(task.id);
   const stopMutation = useStopPreviewMutation(task.id);
   const extendMutation = useExtendPreviewMutation(task.id);
@@ -94,71 +93,33 @@ export function PreviewPanel({ task, previewConfig, mainPreview }: PreviewPanelP
   const demoteMutation = useDemotePreviewMutation(task.id);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [logsOpen, setLogsOpen] = useState(false);
-  const [logLines, setLogLines] = useState<PreviewLogLine[]>([]);
   const [serviceFilter, setServiceFilter] = useState<string>("all");
-  const [streamState, setStreamState] = useState<"idle" | "connecting" | "live" | "ended" | "error">("idle");
   const [pinnedToBottom, setPinnedToBottom] = useState(true);
   const paneRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    setLogLines([]);
     setServiceFilter("all");
   }, [preview?.id]);
 
+  const previewId = preview?.id;
+  const {
+    logLines,
+    streamState,
+    reconnect: reconnectLogs,
+  } = usePreviewLogStream({
+    enabled: logsOpen && Boolean(previewId),
+    url: client.previewLogsUrl(task.id),
+    previewId,
+    check: async () => {
+      const current = await client.getTaskPreview(task.id);
+      return current !== null && current.id === previewId;
+    },
+    maxLines: MAX_UI_PREVIEW_LOG_LINES,
+  });
+
   useEffect(() => {
-    if (!logsOpen || !preview?.id) {
-      setStreamState("idle");
-      return;
-    }
-
-    setLogLines([]);
-    setStreamState("connecting");
-    setPinnedToBottom(true);
-
-    const url = client.previewLogsUrl(task.id);
-    const source: EventSourceLike = (createEventSource ?? ((u) => new EventSource(u, { withCredentials: true })))(url);
-    let closedByEnd = false;
-    let hadError = false;
-
-    source.onopen = () => {
-      if (hadError) {
-        setLogLines([]);
-        hadError = false;
-      }
-      setStreamState("live");
-    };
-    source.onerror = () => {
-      if (closedByEnd) return;
-      hadError = true;
-      setStreamState((prev) => (prev === "ended" ? "ended" : "error"));
-    };
-    source.addEventListener("log", (evt) => {
-      if (typeof evt.data !== "string") return;
-      let parsedJson: unknown;
-      try {
-        parsedJson = JSON.parse(evt.data);
-      } catch {
-        return;
-      }
-      const parsed = PreviewLogLineSchema.safeParse(parsedJson);
-      if (!parsed.success) return;
-      const nextLine = parsed.data;
-      setLogLines((prev) => {
-        const next = [...prev, nextLine];
-        return next.length > MAX_UI_PREVIEW_LOG_LINES ? next.slice(next.length - MAX_UI_PREVIEW_LOG_LINES) : next;
-      });
-      setStreamState("live");
-    });
-    source.addEventListener("end", () => {
-      closedByEnd = true;
-      setStreamState("ended");
-      source.close();
-    });
-
-    return () => {
-      source.close();
-    };
-  }, [logsOpen, preview?.id, task.id, client, createEventSource]);
+    if (logsOpen) setPinnedToBottom(true);
+  }, [logsOpen, previewId]);
 
   const serviceCounts = new Map<string, number>();
   for (const entry of logLines) {
@@ -474,15 +435,7 @@ export function PreviewPanel({ task, previewConfig, mainPreview }: PreviewPanelP
             </span>
             {logsOpen && (
               <span className="text-[11px] font-normal text-muted-foreground">
-                {streamState === "connecting"
-                  ? "Connecting…"
-                  : streamState === "live"
-                    ? "Live"
-                    : streamState === "ended"
-                      ? "Ended"
-                      : streamState === "error"
-                        ? "Reconnecting…"
-                        : null}
+                {previewLogStreamLabel(streamState)}
               </span>
             )}
           </button>
@@ -534,11 +487,21 @@ export function PreviewPanel({ task, previewConfig, mainPreview }: PreviewPanelP
                 aria-label="Preview service logs"
                 className="h-64 overflow-auto border-t border-border bg-secondary/40 px-3 py-2.5 font-mono text-[12px] leading-5"
               >
+                {streamState === "stopped" && (
+                  <p role="status" className="mb-1 flex flex-wrap items-center gap-2 text-amber-800">
+                    <span>Log stream stopped: your session expired or this preview is no longer available.</span>
+                    <button type="button" onClick={reconnectLogs} className="underline underline-offset-2 text-blue-700">
+                      Retry
+                    </button>
+                  </p>
+                )}
                 {visibleLines.length === 0 ? (
                   <p className="text-muted-foreground">
                     {streamState === "ended"
                       ? "No service log lines recorded for this preview."
-                      : "Waiting for service logs…"}
+                      : streamState === "stopped"
+                        ? "No service log lines received."
+                        : "Waiting for service logs…"}
                   </p>
                 ) : (
                   visibleLines.map((entry, idx) => (

@@ -16,7 +16,6 @@ import {
   Terminal,
 } from "lucide-react";
 import {
-  PreviewLogLineSchema,
   type PreviewLogLine,
   type PreviewStatus,
   type ProjectDetail,
@@ -26,7 +25,7 @@ import { Badge, type BadgeProps } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import { Input } from "~/components/ui/input";
 import { useApi } from "~/lib/api-context";
-import type { EventSourceLike } from "~/lib/event-stream";
+import { previewLogStreamLabel, usePreviewLogStream } from "~/lib/preview-log-stream";
 import {
   useDemoteProjectMainPreviewMutation,
   useExtendProjectPreviewMutation,
@@ -103,7 +102,7 @@ export interface ProjectPreviewBarProps {
 }
 
 export function ProjectPreviewBar({ project, mainPreview }: ProjectPreviewBarProps) {
-  const { client, createEventSource } = useApi();
+  const { client } = useApi();
   const previewConfig = project.config.preview;
   const previewEnabled = Boolean(previewConfig?.enabled);
 
@@ -121,9 +120,7 @@ export function ProjectPreviewBar({ project, mainPreview }: ProjectPreviewBarPro
   const [showStandaloneLauncher, setShowStandaloneLauncher] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [logsOpen, setLogsOpen] = useState(false);
-  const [logLines, setLogLines] = useState<PreviewLogLine[]>([]);
   const [serviceFilter, setServiceFilter] = useState<string>("all");
-  const [streamState, setStreamState] = useState<"idle" | "connecting" | "live" | "ended" | "error">("idle");
   const [pinnedToBottom, setPinnedToBottom] = useState(true);
   const paneRef = useRef<HTMLDivElement>(null);
 
@@ -136,64 +133,28 @@ export function ProjectPreviewBar({ project, mainPreview }: ProjectPreviewBarPro
   const isActive = preview?.status === "STARTING" || preview?.status === "RUNNING";
 
   useEffect(() => {
-    setLogLines([]);
     setServiceFilter("all");
   }, [preview?.id]);
 
+  const previewId = preview?.id;
+  const {
+    logLines,
+    streamState,
+    reconnect: reconnectLogs,
+  } = usePreviewLogStream({
+    enabled: logsOpen && Boolean(previewId),
+    url: preview ? client.projectPreviewLogsUrl(project.id, preview.branchName) : "",
+    previewId,
+    check: async () => {
+      const current = await client.getProjectPreview(project.id, preview?.branchName);
+      return current !== null && current.id === previewId;
+    },
+    maxLines: MAX_UI_PREVIEW_LOG_LINES,
+  });
+
   useEffect(() => {
-    if (!logsOpen || !preview?.id) {
-      setStreamState("idle");
-      return;
-    }
-
-    setLogLines([]);
-    setStreamState("connecting");
-    setPinnedToBottom(true);
-
-    const url = client.projectPreviewLogsUrl(project.id, preview.branchName);
-    const source: EventSourceLike = (createEventSource ?? ((u) => new EventSource(u, { withCredentials: true })))(url);
-    let closedByEnd = false;
-    let hadError = false;
-
-    source.onopen = () => {
-      if (hadError) {
-        setLogLines([]);
-        hadError = false;
-      }
-      setStreamState("live");
-    };
-    source.onerror = () => {
-      if (closedByEnd) return;
-      hadError = true;
-      setStreamState((prev) => (prev === "ended" ? "ended" : "error"));
-    };
-    source.addEventListener("log", (evt) => {
-      if (typeof evt.data !== "string") return;
-      let parsedJson: unknown;
-      try {
-        parsedJson = JSON.parse(evt.data);
-      } catch {
-        return;
-      }
-      const parsed = PreviewLogLineSchema.safeParse(parsedJson);
-      if (!parsed.success) return;
-      const nextLine = parsed.data;
-      setLogLines((prev) => {
-        const next = [...prev, nextLine];
-        return next.length > MAX_UI_PREVIEW_LOG_LINES ? next.slice(next.length - MAX_UI_PREVIEW_LOG_LINES) : next;
-      });
-      setStreamState("live");
-    });
-    source.addEventListener("end", () => {
-      closedByEnd = true;
-      setStreamState("ended");
-      source.close();
-    });
-
-    return () => {
-      source.close();
-    };
-  }, [logsOpen, preview?.id, preview?.branchName, project.id, client, createEventSource]);
+    if (logsOpen) setPinnedToBottom(true);
+  }, [logsOpen, previewId]);
 
   const serviceCounts = new Map<string, number>();
   for (const entry of logLines) {
@@ -647,15 +608,7 @@ export function ProjectPreviewBar({ project, mainPreview }: ProjectPreviewBarPro
               <span className="font-mono text-[11px] text-zinc-400">Preview service logs</span>
             )}
             <span className="font-mono text-[11px] text-zinc-400">
-              {streamState === "connecting"
-                ? "Connecting…"
-                : streamState === "live"
-                  ? "Live"
-                  : streamState === "ended"
-                    ? "Ended"
-                    : streamState === "error"
-                      ? "Reconnecting…"
-                      : null}
+              {previewLogStreamLabel(streamState)}
             </span>
           </div>
 
@@ -667,11 +620,21 @@ export function ProjectPreviewBar({ project, mainPreview }: ProjectPreviewBarPro
             aria-label="Project preview service logs"
             className="h-64 overflow-auto px-3.5 py-2.5 font-mono text-[12px] leading-5"
           >
+            {streamState === "stopped" && (
+              <p role="status" className="mb-1 flex flex-wrap items-center gap-2 text-amber-300">
+                <span>Log stream stopped: your session expired or this preview is no longer available.</span>
+                <button type="button" onClick={reconnectLogs} className="underline underline-offset-2 text-zinc-100">
+                  Retry
+                </button>
+              </p>
+            )}
             {visibleLines.length === 0 ? (
               <p className="text-zinc-400">
                 {streamState === "ended"
                   ? "No service log lines recorded for this preview."
-                  : "Waiting for service logs…"}
+                  : streamState === "stopped"
+                    ? "No service log lines received."
+                    : "Waiting for service logs…"}
               </p>
             ) : (
               visibleLines.map((entry, idx) => (

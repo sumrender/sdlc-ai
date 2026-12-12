@@ -11,11 +11,12 @@ import {
   type E2eLogsResponse,
   type E2eRunDetailDto,
   type E2eRunSummaryDto,
+  type WorkerCompletePayload,
 } from "@sdlc-ai/shared";
 import { LocalFsArtifactStore } from "../artifacts/store.js";
 import { defaultTenantVault } from "../crypto/vault.js";
 import { closeDb, db, runMigrations } from "../db/index.js";
-import { organizations, projects } from "../db/schema.js";
+import { e2eRuns, organizations, projects } from "../db/schema.js";
 import { createDbScope } from "../db/tenant.js";
 import { env } from "../env.js";
 import { EventBus } from "../events/bus.js";
@@ -25,7 +26,7 @@ import { DbMcpTokenStore } from "../mcp/tokens.js";
 import { createDeps } from "../pipeline/deps.js";
 import { WorkflowService } from "../pipeline/workflow.js";
 import { createApp } from "../routes/app.js";
-import { buildE2eResolvedSecrets } from "./service.js";
+import { buildE2eResolvedSecrets, type EphemeralE2EService } from "./service.js";
 
 async function waitFor<T>(
   check: () => Promise<T | null | false | undefined>,
@@ -442,5 +443,131 @@ describe("EphemeralE2EService and REST/Bearer endpoints", () => {
     assert.equal(failDone.artifacts.some((a) => a.type === "VIDEO"), true);
     assert.equal(failDone.artifacts.some((a) => a.type === "TRACE"), false);
     assert.equal(failDone.artifacts.some((a) => a.type === "REPORT"), false);
+  });
+
+  function completionPayload(runId: string, status: WorkerCompletePayload["status"]): WorkerCompletePayload {
+    return {
+      runId,
+      status,
+      exitCode: status === "COMPLETED" ? 0 : 1,
+      error: null,
+      opencodeSessionId: null,
+      durationMs: 1234,
+      planner: null,
+      review: null,
+      testSummary: null,
+      commandResults: [],
+      commitSha: null,
+      changedFiles: [],
+      artifacts: [],
+      usage: null,
+    };
+  }
+
+  function hasRunMeta(service: EphemeralE2EService, runId: string): boolean {
+    return (service as unknown as { runMeta: Map<string, unknown> }).runMeta.has(runId);
+  }
+
+  it("rebuilds the run spec from the database after an API restart, but not for settled runs", async () => {
+    const first = setupHarness(5_000);
+    const org = await seedOrgAndProject("respec");
+    const started = await first.workflow.e2e.startRun(org.orgId, org.slug, {
+      componentId: "web",
+      grep: "@smoke",
+      specPaths: ["tests/a.spec.ts"],
+      capture: { video: "off", trace: "on", htmlReport: false },
+      timeoutSec: 900,
+    });
+    const original = await first.workflow.e2e.getRunSpec(started.id);
+    assert.ok(original);
+
+    // "Restart": a new service instance has no in-memory spec for the still-running worker.
+    const restarted = setupHarness(5_000);
+    const rebuilt = await restarted.workflow.e2e.getRunSpec(started.id);
+    assert.deepEqual(rebuilt, original);
+    assert.equal(await restarted.workflow.e2e.getRunSpec(randomUUID()), null);
+    assert.equal(await restarted.workflow.e2e.getRunSpec("not-a-uuid"), null);
+
+    await first.workflow.e2e.cancelRun(org.orgId, started.id);
+    const afterCancel = setupHarness(5_000);
+    assert.equal(await afterCancel.workflow.e2e.getRunSpec(started.id), null, "settled runs get no spec");
+  });
+
+  it("does not let a late completion overwrite CANCELLED or TIMED_OUT", async () => {
+    const first = setupHarness(5_000);
+    const org = await seedOrgAndProject("late");
+
+    const cancelledRun = await first.workflow.e2e.startRun(org.orgId, org.slug, { componentId: "web" });
+    await first.workflow.e2e.cancelRun(org.orgId, cancelledRun.id, "operator cancel");
+
+    // A different API process (no in-memory cancelledRuns) receives the worker's late completion.
+    const other = setupHarness(5_000);
+    const events: string[] = [];
+    other.workflow.e2e.subscribeLogs(cancelledRun.id, (evt) => {
+      if (evt.kind === "done") events.push(evt.status);
+    });
+    await other.workflow.e2e.onComplete(cancelledRun.id, completionPayload(cancelledRun.id, "COMPLETED"));
+    const afterLate = await other.workflow.e2e.getRun(org.orgId, cancelledRun.id);
+    assert.equal(afterLate.status, "CANCELLED");
+    assert.equal(afterLate.error, "operator cancel");
+    assert.equal(afterLate.exitCode, null);
+    assert.deepEqual(events, ["CANCELLED"], "subscribers are told the real terminal status");
+
+    const timedOutRun = await first.workflow.e2e.startRun(org.orgId, org.slug, { componentId: "web" });
+    await db
+      .update(e2eRuns)
+      .set({ status: "TIMED_OUT", error: "timed out", completedAt: new Date() })
+      .where(eq(e2eRuns.id, timedOutRun.id));
+    await first.workflow.e2e.onComplete(timedOutRun.id, completionPayload(timedOutRun.id, "COMPLETED"));
+    const afterTimeout = await first.workflow.e2e.getRun(org.orgId, timedOutRun.id);
+    assert.equal(afterTimeout.status, "TIMED_OUT");
+    assert.equal(afterTimeout.error, "timed out");
+
+    // Cancelling an already-completed run must not rewrite it either.
+    const completedRun = await first.workflow.e2e.startRun(org.orgId, org.slug, { componentId: "web" });
+    await first.workflow.e2e.onComplete(completedRun.id, completionPayload(completedRun.id, "COMPLETED"));
+    const cancelAfterDone = await first.workflow.e2e.cancelRun(org.orgId, completedRun.id);
+    assert.equal(cancelAfterDone.status, "COMPLETED");
+  });
+
+  it("releases per-run in-memory state on every terminal path", async () => {
+    const { workflow } = setupHarness(5_000);
+    const service = workflow.e2e;
+    const org = await seedOrgAndProject("meta");
+    const logBatch = { entries: [{ stream: "stdout" as const, line: "late line", at: new Date().toISOString() }] };
+
+    // Normal completion.
+    const done = await service.startRun(org.orgId, org.slug, { componentId: "web" });
+    assert.equal(hasRunMeta(service, done.id), true);
+    await service.onComplete(done.id, completionPayload(done.id, "COMPLETED"));
+    assert.equal(hasRunMeta(service, done.id), false);
+    assert.equal(await service.getRunSpec(done.id), null);
+    // Logs or artifacts arriving after the run settled must not re-create the entry.
+    await service.onLogs(done.id, logBatch);
+    await service.recordArtifact({
+      orgId: org.orgId,
+      runId: done.id,
+      type: "LOG",
+      name: "web/late.log",
+      storageKey: `orgs/${org.orgId}/e2e-runs/${done.id}/web/late.log`,
+      contentType: "text/plain",
+      sizeBytes: 1,
+    });
+    assert.equal(hasRunMeta(service, done.id), false);
+
+    // Cancellation.
+    const cancelled = await service.startRun(org.orgId, org.slug, { componentId: "web" });
+    await service.cancelRun(org.orgId, cancelled.id);
+    assert.equal(hasRunMeta(service, cancelled.id), false);
+
+    // Reconciler timeout.
+    const timedOut = await service.startRun(org.orgId, org.slug, { componentId: "web" });
+    await db
+      .update(e2eRuns)
+      .set({ startedAt: new Date(Date.now() - 3 * 3600_000), createdAt: new Date(Date.now() - 3 * 3600_000) })
+      .where(eq(e2eRuns.id, timedOut.id));
+    await service.reconcileRuns();
+    assert.equal((await service.getRun(org.orgId, timedOut.id)).status, "TIMED_OUT");
+    assert.equal(hasRunMeta(service, timedOut.id), false);
   });
 });

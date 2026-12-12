@@ -136,6 +136,10 @@ describe("Phase 4: GitHub App Service, Routes, Webhooks & testConnection", () =>
     let userInstallationsForOAuth: Array<{ id: number }> = [];
     let accessTokenCallCount = 0;
     const accessTokenBodies: Array<string | null> = [];
+    let orgMembership: { status: number; body: unknown } = {
+      status: 200,
+      body: { state: "active", role: "admin" },
+    };
 
     const fakeFetch: typeof fetch = async (input, init) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
@@ -151,6 +155,12 @@ describe("Phase 4: GitHub App Service, Routes, Webhooks & testConnection", () =>
           }),
           { status: 200 },
         );
+      }
+      if (url === "https://api.github.com/user") {
+        return new Response(JSON.stringify({ id: 4242, login: "octo-admin" }), { status: 200 });
+      }
+      if (url === "https://api.github.com/user/memberships/orgs/acme-org") {
+        return new Response(JSON.stringify(orgMembership.body), { status: orgMembership.status });
       }
       if (url === "https://api.github.com/app/installations/777001") {
         return new Response(
@@ -299,8 +309,51 @@ describe("Phase 4: GitHub App Service, Routes, Webhooks & testConnection", () =>
     );
     assert.equal(hijackRes.status, 403);
 
-    // Now user's /user/installations includes 777001 -> links to Org A and redirects.
+    // Installation is visible to the user, but they are only a plain member of the
+    // GitHub organization that owns it -> 403 and nothing is linked.
     userInstallationsForOAuth = [{ id: 777001 }];
+    orgMembership = { status: 200, body: { state: "active", role: "member" } };
+    const memberOnlyRes = await app.request(
+      `/api/github/app/callback?installation_id=777001&code=code-member&state=${encodeURIComponent(stateA)}`,
+      {
+        headers: { Cookie: `__Host-sdlc_session=${encodeURIComponent(tokenA)}` },
+      },
+    );
+    assert.equal(memberOnlyRes.status, 403);
+
+    // Pending (not yet accepted) admin invitation and "not a member" are denied too.
+    orgMembership = { status: 200, body: { state: "pending", role: "admin" } };
+    const pendingRes = await app.request(
+      `/api/github/app/callback?installation_id=777001&code=code-pending&state=${encodeURIComponent(stateA)}`,
+      {
+        headers: { Cookie: `__Host-sdlc_session=${encodeURIComponent(tokenA)}` },
+      },
+    );
+    assert.equal(pendingRes.status, 403);
+    orgMembership = { status: 404, body: { message: "Not Found" } };
+    const nonMemberRes = await app.request(
+      `/api/github/app/callback?installation_id=777001&code=code-nonmember&state=${encodeURIComponent(stateA)}`,
+      {
+        headers: { Cookie: `__Host-sdlc_session=${encodeURIComponent(tokenA)}` },
+      },
+    );
+    assert.equal(nonMemberRes.status, 403);
+    const linkedBeforeAdmin = await dbScope
+      .system()
+      .query((tx) => tx.select().from(githubInstallations).where(eq(githubInstallations.installationId, "777001")));
+    assert.equal(linkedBeforeAdmin.length, 0);
+
+    // A state minted for user A cannot be redeemed from user B's session.
+    orgMembership = { status: 200, body: { state: "active", role: "admin" } };
+    const stolenStateRes = await app.request(
+      `/api/github/app/callback?installation_id=777001&code=code-stolen&state=${encodeURIComponent(stateA)}`,
+      {
+        headers: { Cookie: `__Host-sdlc_session=${encodeURIComponent(tokenB)}` },
+      },
+    );
+    assert.equal(stolenStateRes.status, 403);
+
+    // Now the user is an active admin of the GitHub org -> links to Org A and redirects.
     const okCbRes = await app.request(
       `/api/github/app/callback?installation_id=777001&code=code-2&state=${encodeURIComponent(stateA)}`,
       {
@@ -455,6 +508,114 @@ describe("Phase 4: GitHub App Service, Routes, Webhooks & testConnection", () =>
     assert.equal(remaining.length, 0);
   });
 
+  it("requires the caller to administer the installation's account (User account id match, GitHub identity bound to the session user)", async () => {
+    const numericGithubId = `${Date.now()}${Math.floor(Math.random() * 1000)}`;
+    let tokenUser: { id: number | string; login: string } = { id: numericGithubId, login: "solo-dev" };
+    let installationAccount: { id?: number | string; login: string; type: string } = {
+      id: numericGithubId,
+      login: "solo-dev",
+      type: "User",
+    };
+
+    const fakeFetch: typeof fetch = async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "https://github.com/login/oauth/access_token") {
+        return new Response(JSON.stringify({ access_token: "gho_user_token" }), { status: 200 });
+      }
+      if (url.startsWith("https://api.github.com/user/installations")) {
+        return new Response(JSON.stringify({ total_count: 1, installations: [{ id: 999101 }] }), { status: 200 });
+      }
+      if (url === "https://api.github.com/user") {
+        return new Response(JSON.stringify(tokenUser), { status: 200 });
+      }
+      if (url === "https://api.github.com/app/installations/999101") {
+        return new Response(
+          JSON.stringify({
+            id: 999101,
+            account: { ...installationAccount, avatar_url: null },
+            repository_selection: "all",
+            suspended_at: null,
+          }),
+          { status: 200 },
+        );
+      }
+      if (url === "https://api.github.com/app/installations/999101/access_tokens") {
+        return new Response(JSON.stringify({ message: "nope" }), { status: 403 });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    };
+
+    const githubApp = new GitHubAppService({
+      appId: "999",
+      appSlug: "sdlc-test-app",
+      privateKey: TEST_PRIVATE_PEM,
+      webhookSecret: WEBHOOK_SECRET,
+      stateSecret: STATE_SECRET,
+      dbScope,
+      fetchFn: fakeFetch,
+    });
+
+    const { user, org } = await dbScope.system().transaction(async (tx) => {
+      const { encryptedDek, dekVersion } = await vault.generateWrappedDek();
+      const [u] = await tx
+        .insert(users)
+        .values({ githubId: numericGithubId, githubLogin: `solo-${testRunId}`, name: "Solo Dev" })
+        .returning();
+      const [o] = await tx
+        .insert(organizations)
+        .values({ slug: `ghorg-solo-${testRunId}`, name: "GH Solo Org", encryptedDek, dekVersion })
+        .returning();
+      assert.ok(u && o);
+      await tx.insert(orgMembers).values({ orgId: o.id, userId: u.id, role: "owner" });
+      return { user: u, org: o };
+    });
+    createdUserIds.push(user.id);
+    createdOrgIds.push(org.id);
+
+    const complete = () =>
+      githubApp.completeInstallation({
+        installationId: "999101",
+        code: "code-solo",
+        state: new URL(githubApp.buildInstallUrl(org.id, user.id)).searchParams.get("state")!,
+        sessionUserId: user.id,
+        oauthClientId: "oauth-id",
+        oauthClientSecret: "oauth-secret",
+      });
+    const isForbidden = (err: unknown) => err instanceof HttpError && err.status === 403;
+    const linkedCount = async () =>
+      (
+        await dbScope
+          .system()
+          .query((tx) => tx.select().from(githubInstallations).where(eq(githubInstallations.installationId, "999101")))
+      ).length;
+
+    // Installation belongs to a DIFFERENT personal account that merely shares a repo with the caller.
+    installationAccount = { id: 31337, login: "someone-else", type: "User" };
+    await assert.rejects(complete(), isForbidden);
+
+    // User-account installation without an account id cannot be proven -> denied.
+    installationAccount = { login: "solo-dev", type: "User" };
+    await assert.rejects(complete(), isForbidden);
+
+    // The GitHub identity that authorized the install is not the signed-in user's GitHub identity.
+    installationAccount = { id: 31337, login: "someone-else", type: "User" };
+    tokenUser = { id: 31337, login: "someone-else" };
+    await assert.rejects(complete(), isForbidden);
+
+    // Unknown account types are denied.
+    tokenUser = { id: numericGithubId, login: "solo-dev" };
+    installationAccount = { id: numericGithubId, login: "solo-dev", type: "Enterprise" };
+    await assert.rejects(complete(), isForbidden);
+    assert.equal(await linkedCount(), 0);
+
+    // Legitimate path: the caller installs the App on their own personal account.
+    installationAccount = { id: numericGithubId, login: "solo-dev", type: "User" };
+    const { installation } = await complete();
+    assert.equal(installation.orgId, org.id);
+    assert.equal(installation.accountType, "User");
+    assert.equal(await linkedCount(), 1);
+  });
+
   it("GitHubVcsProvider.testConnection returns github-app[bot] when getAuthenticated throws 403", async () => {
     const fakeOctokit = {
       rest: {
@@ -487,6 +648,12 @@ describe("Phase 4: GitHub App Service, Routes, Webhooks & testConnection", () =>
       }
       if (url.startsWith("https://api.github.com/user/installations")) {
         return new Response(JSON.stringify({ total_count: 1, installations: [{ id: 888001 }] }), { status: 200 });
+      }
+      if (url === "https://api.github.com/user") {
+        return new Response(JSON.stringify({ id: 5151, login: "auto-admin" }), { status: 200 });
+      }
+      if (url === "https://api.github.com/user/memberships/orgs/acme-org") {
+        return new Response(JSON.stringify({ state: "active", role: "admin" }), { status: 200 });
       }
       if (url === "https://api.github.com/app/installations/888001") {
         return new Response(

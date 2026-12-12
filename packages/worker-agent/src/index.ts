@@ -1,14 +1,18 @@
 import { z } from "zod";
 import { stageNeedsRuntimeEnv, topologicalSortComponents, type Component, type RunSpec, type WorkerCompletePayload } from "@sdlc-ai/shared";
+import { consumeCredentialEnv } from "./child-env.js";
 import { fetchRunSpec, LogBatcher, postComplete } from "./client.js";
 import { RunControlMonitor } from "./control.js";
 import { runSandboxDaemon } from "./daemon.js";
 import { setupRepo } from "./git.js";
 import { cleanupSdlcOpenCodeFiles, OpenCodeHarness } from "./harness/opencode.js";
+import type { AgentHarness } from "./harness/types.js";
+import { LocalProxy } from "./local-proxy.js";
 import { runPreflight } from "./preflight.js";
 import { waitForSidecars } from "./sidecars.js";
 import {
   resolveComponentsWithDeps,
+  resolveStageMcpServers,
   resolveVerifyComponents,
   runSetupCommands,
   type StageOutcome,
@@ -69,9 +73,12 @@ async function main(): Promise<number> {
     return runSandboxDaemon(process.env);
   }
 
+  // Read the run token once and drop it from the environment so no child process
+  // (setup/test commands, preview servers, opencode) can inherit it.
+  const runTokenFromEnv = consumeCredentialEnv(process.env, "SDLC_RUN_TOKEN");
   const parsedEnv = WorkerEnvSchema.safeParse({
     SDLC_RUN_SPEC_URL: process.env.SDLC_RUN_SPEC_URL,
-    SDLC_RUN_TOKEN: process.env.SDLC_RUN_TOKEN,
+    SDLC_RUN_TOKEN: runTokenFromEnv,
     SDLC_WORKSPACE_DIR: process.env.SDLC_WORKSPACE_DIR || "/workspace",
   });
   if (!parsedEnv.success) {
@@ -123,6 +130,16 @@ async function main(): Promise<number> {
     exitCode: 1,
     error: "Worker terminated unexpectedly",
   };
+
+  // OpenCode never receives the run token: it talks to a loopback proxy with a
+  // process-local key, and the proxy attaches the run token on the run-pinned path.
+  const mcpStage =
+    spec.runKind === "TEST_WRITER"
+      ? ("TEST_WRITER" as const)
+      : spec.stageKind === "PLANNING" || spec.stageKind === "DEVELOPMENT" || spec.stageKind === "AGENT_REVIEW"
+        ? spec.stageKind
+        : null;
+  const localProxy = new LocalProxy({ llmProxyUrl: spec.llmProxyUrl, mcpProxyUrl: spec.mcpProxyUrl });
 
   try {
     batcher.push(
@@ -240,7 +257,24 @@ async function main(): Promise<number> {
     }
 
     control.start();
-    const harness = new OpenCodeHarness();
+    await localProxy.start();
+    localProxy.registerRun({
+      runId: spec.runId,
+      stageKind: spec.stageKind,
+      runToken,
+      allowedMcpServers: new Set(mcpStage ? resolveStageMcpServers(spec, mcpStage).map((s) => s.id) : []),
+    });
+    const openCode = new OpenCodeHarness();
+    const harness: AgentHarness = {
+      run: (options) =>
+        openCode.run({
+          ...options,
+          llmProxyUrl: localProxy.llmBaseUrlForRun(spec.runId),
+          mcpProxyUrl: options.mcpProxyUrl ? localProxy.mcpBaseUrl : undefined,
+          runToken: localProxy.localApiKey,
+          secrets: [...(options.secrets ?? []), runToken],
+        }),
+    };
     outcome = await executeStage({
       spec,
       runToken,
@@ -297,6 +331,7 @@ async function main(): Promise<number> {
     batcher.push(`ERROR: ${outcome.error}`, "stderr");
   } finally {
     control.stop();
+    void localProxy.stop().catch(() => undefined);
     process.removeListener("SIGTERM", onSignal);
     process.removeListener("SIGINT", onSignal);
 
@@ -335,7 +370,15 @@ async function main(): Promise<number> {
     };
 
     try {
-      await postComplete(spec, payload, runToken);
+      // Retries with backoff through a control-plane outage, bounded by the run
+      // token's lifetime (a one-shot worker has no token refresh path).
+      await postComplete(spec, payload, runToken, {
+        onRetry: ({ attempt, delayMs, error }) => {
+          process.stderr.write(
+            `[worker-agent] postComplete attempt ${attempt} failed: ${batcher.redact(error.message)}; retrying in ${delayMs}ms\n`,
+          );
+        },
+      });
     } catch (postErr) {
       process.stderr.write(
         `[worker-agent] postComplete failed: ${batcher.redact(postErr instanceof Error ? postErr.message : String(postErr))}\n`,

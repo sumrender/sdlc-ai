@@ -7,14 +7,30 @@ export interface ActiveProxyRun {
   stageKind: StageKind;
   runToken: string;
   allowedMcpServers: ReadonlySet<string>;
+  /**
+   * Whether this run drives an agent session. Runs that never call an LLM
+   * (PREVIEW, VERIFY, command gates) are ignored when attributing LLM traffic,
+   * so a long-lived preview no longer pushes an agent run onto the sandbox token.
+   * Defaults to true.
+   */
+  usesLlm?: boolean;
 }
 
 export interface LocalProxyOptions {
   llmProxyUrl: string;
   mcpProxyUrl?: string;
-  getSandboxToken: () => string;
+  /**
+   * Shared sandbox token, used only when a request cannot be attributed to a
+   * single run. Omit it (one-shot worker) to refuse unattributable requests.
+   */
+  getSandboxToken?: () => string;
   fetchImpl?: typeof globalThis.fetch;
 }
+
+/** Header OpenCode attaches to provider requests to identify the originating session. */
+export const OPENCODE_SESSION_HEADER = "x-opencode-session";
+
+type UpstreamAuth = { token: string; stageKindHeader?: StageKind };
 
 function readRequestBody(req: http.IncomingMessage): Promise<Buffer> {
   return new Promise((resolve, reject) => {
@@ -58,9 +74,11 @@ export class LocalProxy {
   readonly localApiKey: string;
   private readonly llmProxyUrl: string;
   private readonly mcpProxyUrl?: string;
-  private readonly getSandboxToken: () => string;
+  private readonly getSandboxToken?: () => string;
   private readonly fetchImpl: typeof globalThis.fetch;
   private readonly activeRuns = new Map<string, ActiveProxyRun>();
+  /** OpenCode session id -> run id, so concurrent sessions are metered against their own run. */
+  private readonly sessionRuns = new Map<string, string>();
   private server: http.Server | null = null;
   private listenPort = 0;
 
@@ -80,8 +98,22 @@ export class LocalProxy {
     return `http://127.0.0.1:${this.listenPort}/llm`;
   }
 
+  /**
+   * Run-pinned LLM base URL. Requests on this path are always sent upstream with
+   * that run's token (and refused once the run is no longer registered).
+   */
+  llmBaseUrlForRun(runId: string): string {
+    return `${this.llmBaseUrl}/run/${encodeURIComponent(runId)}`;
+  }
+
   get mcpBaseUrl(): string {
     return `http://127.0.0.1:${this.listenPort}/mcp`;
+  }
+
+  /** Associates an OpenCode session with the run that owns it. */
+  bindSession(runId: string, sessionId: string): void {
+    if (!sessionId || !this.activeRuns.has(runId)) return;
+    this.sessionRuns.set(sessionId, runId);
   }
 
   registerRun(run: ActiveProxyRun): void {
@@ -97,6 +129,9 @@ export class LocalProxy {
 
   unregisterRun(runId: string): void {
     this.activeRuns.delete(runId);
+    for (const [sessionId, owner] of this.sessionRuns) {
+      if (owner === runId) this.sessionRuns.delete(sessionId);
+    }
   }
 
   async start(): Promise<number> {
@@ -143,37 +178,65 @@ export class LocalProxy {
     );
   }
 
-  private resolveAuthForLlm(explicitRunId?: string): { token: string; stageKindHeader?: StageKind } {
-    if (explicitRunId) {
-      const run = this.activeRuns.get(explicitRunId);
-      if (run) return { token: run.runToken };
-    }
-    if (this.activeRuns.size === 1) {
-      const only = this.activeRuns.values().next().value;
-      if (only) return { token: only.runToken };
-    }
-    // Multiple concurrent sessions (e.g. parallel AGENT_REVIEW) or idle call:
-    // use the sandbox token so the API proxy does not misattribute usage to one reviewer.
-    const firstStage = this.activeRuns.values().next().value?.stageKind;
+  private runForSession(sessionId: string | undefined): ActiveProxyRun | null {
+    if (!sessionId) return null;
+    const runId = this.sessionRuns.get(sessionId);
+    return runId ? (this.activeRuns.get(runId) ?? null) : null;
+  }
+
+  private sandboxFallback(stageKind: StageKind | undefined): UpstreamAuth | null {
+    if (!this.getSandboxToken) return null;
     return {
       token: this.getSandboxToken(),
-      ...(firstStage ? { stageKindHeader: firstStage } : {}),
+      ...(stageKind ? { stageKindHeader: stageKind } : {}),
     };
   }
 
-  private resolveAuthForMcp(serverId: string): { allowed: boolean; token: string; stageKindHeader?: StageKind } {
+  /**
+   * Picks the upstream credential for an LLM request. The control plane only
+   * meters run-token traffic, so the run token is used whenever the request can
+   * be attributed to one run:
+   *   1. run-pinned path (`/llm/run/<runId>/...`) - authoritative, never falls back;
+   *   2. the OpenCode session header, when it names a session bound to a run;
+   *   3. exactly one registered run that uses an LLM.
+   * Only when none of these identify a run is the shared sandbox token used.
+   */
+  private resolveAuthForLlm(
+    pinnedRunId: string | undefined,
+    sessionId: string | undefined,
+  ): UpstreamAuth | null {
+    if (pinnedRunId !== undefined) {
+      const pinned = this.activeRuns.get(pinnedRunId);
+      return pinned ? { token: pinned.runToken } : null;
+    }
+    const bySession = this.runForSession(sessionId);
+    if (bySession) return { token: bySession.runToken };
+
+    const llmRuns = [...this.activeRuns.values()].filter((r) => r.usesLlm !== false);
+    if (llmRuns.length === 1 && llmRuns[0]) {
+      return { token: llmRuns[0].runToken };
+    }
+    // Several concurrent agent sessions (e.g. parallel AGENT_REVIEW) that could not
+    // be told apart, or an idle call: use the sandbox token rather than misattribute.
+    return this.sandboxFallback(llmRuns[0]?.stageKind ?? this.activeRuns.values().next().value?.stageKind);
+  }
+
+  private resolveAuthForMcp(
+    serverId: string,
+    sessionId: string | undefined,
+  ): { allowed: false } | { allowed: true; auth: UpstreamAuth | null } {
     const matching = [...this.activeRuns.values()].filter((r) => r.allowedMcpServers.has(serverId));
     if (matching.length === 0) {
-      return { allowed: false, token: "" };
+      return { allowed: false };
     }
-    if (this.activeRuns.size === 1 && matching[0]) {
-      return { allowed: true, token: matching[0].runToken };
+    const bySession = this.runForSession(sessionId);
+    if (bySession && bySession.allowedMcpServers.has(serverId)) {
+      return { allowed: true, auth: { token: bySession.runToken } };
     }
-    return {
-      allowed: true,
-      token: this.getSandboxToken(),
-      stageKindHeader: matching[0]?.stageKind,
-    };
+    if (matching.length === 1 && matching[0]) {
+      return { allowed: true, auth: { token: matching[0].runToken } };
+    }
+    return { allowed: true, auth: this.sandboxFallback(matching[0]?.stageKind) };
   }
 
   private async handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
@@ -186,8 +249,9 @@ export class LocalProxy {
     const reqUrl = req.url ?? "/";
     let targetBase: string | null = null;
     let suffixPath = "";
-    let upstreamToken = "";
-    let stageKindHeader: StageKind | undefined;
+    let upstreamAuth: UpstreamAuth | null = null;
+    const rawSession = req.headers[OPENCODE_SESSION_HEADER];
+    const sessionId = typeof rawSession === "string" && rawSession.length > 0 ? rawSession : undefined;
 
     if (reqUrl.startsWith("/llm/")) {
       const rest = reqUrl.slice("/llm/".length);
@@ -199,16 +263,29 @@ export class LocalProxy {
           res.end(JSON.stringify({ error: "Missing provider path after runId" }));
           return;
         }
-        const runId = decodeURIComponent(afterRun.slice(0, slashIdx));
+        let runId: string;
+        try {
+          runId = decodeURIComponent(afterRun.slice(0, slashIdx));
+        } catch {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "Malformed runId in local proxy path" }));
+          return;
+        }
         suffixPath = afterRun.slice(slashIdx + 1);
-        const auth = this.resolveAuthForLlm(runId);
-        upstreamToken = auth.token;
-        stageKindHeader = auth.stageKindHeader;
+        upstreamAuth = this.resolveAuthForLlm(runId, sessionId);
+        if (!upstreamAuth) {
+          res.writeHead(403, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "Run is not active on this worker" }));
+          return;
+        }
       } else {
         suffixPath = rest;
-        const auth = this.resolveAuthForLlm();
-        upstreamToken = auth.token;
-        stageKindHeader = auth.stageKindHeader;
+        upstreamAuth = this.resolveAuthForLlm(undefined, sessionId);
+        if (!upstreamAuth) {
+          res.writeHead(403, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "LLM request could not be attributed to an active run" }));
+          return;
+        }
       }
       targetBase = this.llmProxyUrl;
     } else if (reqUrl.startsWith("/mcp/")) {
@@ -223,16 +300,15 @@ export class LocalProxy {
       const slashIdx = pathOnly.indexOf("/");
       const rawServerId = slashIdx >= 0 ? pathOnly.slice(0, slashIdx) : pathOnly;
       const serverId = decodeURIComponent(rawServerId);
-      const mcpAuth = this.resolveAuthForMcp(serverId);
-      if (!mcpAuth.allowed) {
+      const mcpAuth = this.resolveAuthForMcp(serverId, sessionId);
+      if (!mcpAuth.allowed || !mcpAuth.auth) {
         res.writeHead(403, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: `MCP server "${serverId}" is not allowed for the active stage` }));
         return;
       }
       targetBase = this.mcpProxyUrl;
       suffixPath = rest;
-      upstreamToken = mcpAuth.token;
-      stageKindHeader = mcpAuth.stageKindHeader;
+      upstreamAuth = mcpAuth.auth;
     } else {
       res.writeHead(404, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: "Unknown local proxy route" }));
@@ -249,9 +325,9 @@ export class LocalProxy {
       }
       headers.set(key, Array.isArray(val) ? val.join(", ") : val);
     }
-    headers.set("authorization", `Bearer ${upstreamToken}`);
-    if (stageKindHeader) {
-      headers.set("x-sdlc-stage-kind", stageKindHeader);
+    headers.set("authorization", `Bearer ${upstreamAuth.token}`);
+    if (upstreamAuth.stageKindHeader) {
+      headers.set("x-sdlc-stage-kind", upstreamAuth.stageKindHeader);
     }
 
     const method = (req.method ?? "GET").toUpperCase();

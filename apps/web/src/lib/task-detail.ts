@@ -21,6 +21,7 @@ import {
   type TaskStageKind,
   type TestRunDto,
 } from "@sdlc-ai/shared";
+import { safeSameOriginPath } from "./safe-url";
 import { z } from "zod";
 
 // ---- Stage helpers & timeline ---------------------------------------------
@@ -665,13 +666,16 @@ export function safeHttpUrl(raw: string | null | undefined): string | null {
   }
 }
 
-/** Validates an app/artifact URL is http:/https: or a safe root-relative path (not //). */
-export function safeAppUrl(raw: string | null | undefined): string | null {
+/**
+ * Validates an app/artifact URL is http:/https: or a root-relative path that
+ * provably stays on this origin (no `//`, backslashes or control characters).
+ */
+export function safeAppUrl(raw: string | null | undefined, origin?: string): string | null {
   if (!raw) return null;
   const trimmed = raw.trim();
   if (!trimmed) return null;
-  if (trimmed.startsWith("/") && !trimmed.startsWith("//")) {
-    return trimmed;
+  if (trimmed.startsWith("/")) {
+    return safeSameOriginPath(trimmed, { origin, allowSpaces: true });
   }
   return safeHttpUrl(trimmed);
 }

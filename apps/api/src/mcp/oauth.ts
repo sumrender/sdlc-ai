@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { and, desc, eq, inArray } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, isNull } from "drizzle-orm";
 import { Hono } from "hono";
 import { z } from "zod";
 import {
@@ -8,6 +8,7 @@ import {
   type McpOAuthAuthorizeContextResponse,
   type McpOAuthGrantDto,
   type McpTokenRole,
+  type OrgMemberRole,
 } from "@sdlc-ai/shared";
 import { getAuth, ROLE_RANK } from "../auth/middleware.js";
 import {
@@ -18,12 +19,13 @@ import {
   projects,
   type McpOAuthGrantRow,
 } from "../db/schema.js";
-import type { DbScope } from "../db/tenant.js";
+import type { DbScope, DbTx } from "../db/tenant.js";
 import { HttpError } from "../errors.js";
 import {
   hasMcpRole,
   hashMcpToken,
   normalizeProjectIds,
+  orgRoleAllowsMcpAccess,
   type AuthenticatedMcpToken,
 } from "./tokens.js";
 
@@ -46,13 +48,25 @@ const DESKTOP_CUSTOM_SCHEMES = new Set([
   "antigravity:",
 ]);
 
+// Dynamic client registration is unauthenticated, so every accepted (and especially every stored)
+// value is bounded in both count and length.
+export const MCP_OAUTH_MAX_REDIRECT_URIS = 10;
+export const MCP_OAUTH_MAX_REDIRECT_URI_LENGTH = 2048;
+export const MCP_OAUTH_MAX_CLIENT_NAME_LENGTH = 120;
+const MAX_METADATA_TOKEN_LENGTH = 64;
+const MAX_METADATA_LIST_ITEMS = 10;
+const MAX_SCOPE_LENGTH = 512;
+
 const RegisterClientSchema = z.object({
-  client_name: z.string().trim().min(1).max(120).optional(),
-  redirect_uris: z.array(z.string().trim().min(1)).min(1).max(10),
-  token_endpoint_auth_method: z.string().trim().optional(),
-  grant_types: z.array(z.string().trim()).optional(),
-  response_types: z.array(z.string().trim()).optional(),
-  scope: z.string().optional(),
+  client_name: z.string().trim().min(1).max(MCP_OAUTH_MAX_CLIENT_NAME_LENGTH).optional(),
+  redirect_uris: z
+    .array(z.string().trim().min(1).max(MCP_OAUTH_MAX_REDIRECT_URI_LENGTH))
+    .min(1)
+    .max(MCP_OAUTH_MAX_REDIRECT_URIS),
+  token_endpoint_auth_method: z.string().trim().max(MAX_METADATA_TOKEN_LENGTH).optional(),
+  grant_types: z.array(z.string().trim().max(MAX_METADATA_TOKEN_LENGTH)).max(MAX_METADATA_LIST_ITEMS).optional(),
+  response_types: z.array(z.string().trim().max(MAX_METADATA_TOKEN_LENGTH)).max(MAX_METADATA_LIST_ITEMS).optional(),
+  scope: z.string().max(MAX_SCOPE_LENGTH).optional(),
 });
 
 export interface OAuthClientRegistrationResponse {
@@ -202,6 +216,15 @@ function validateResourceMatchesOrigin(resource: string | undefined, controlPlan
   return normalizeOriginUrl(parsed.toString());
 }
 
+async function findOrgRole(tx: DbTx, orgId: string, userId: string): Promise<OrgMemberRole | null> {
+  const [row] = await tx
+    .select({ role: orgMembers.role })
+    .from(orgMembers)
+    .where(and(eq(orgMembers.orgId, orgId), eq(orgMembers.userId, userId)))
+    .limit(1);
+  return row?.role ?? null;
+}
+
 function toGrantDto(row: McpOAuthGrantRow): McpOAuthGrantDto {
   return {
     id: row.id,
@@ -246,6 +269,14 @@ export class DbMcpOAuthStore implements McpOAuthStore {
     }
 
     const redirectUris = [...new Set(parsed.data.redirect_uris.map((u) => validateOAuthRedirectUri(u)))];
+    // URL normalization can lengthen a value (percent-encoding, punycode); re-check what is stored.
+    if (redirectUris.some((uri) => uri.length > MCP_OAUTH_MAX_REDIRECT_URI_LENGTH)) {
+      throw new OAuthProtocolError(
+        400,
+        "invalid_redirect_uri",
+        `redirect_uri must be at most ${MCP_OAUTH_MAX_REDIRECT_URI_LENGTH} characters`,
+      );
+    }
     const clientName = parsed.data.client_name ?? "MCP Client";
     const clientId = generateOpaqueSecret(MCP_OAUTH_CLIENT_PREFIX, 16);
     const now = new Date();
@@ -351,8 +382,13 @@ export class DbMcpOAuthStore implements McpOAuthStore {
     if (!membership) {
       throw new HttpError(403, "You are not a member of the selected organization");
     }
-    if (input.role === "admin" && ROLE_RANK[membership.role] < ROLE_RANK.admin) {
-      throw new HttpError(403, "Admin MCP access requires an organization owner or admin role");
+    // Same rule as static tokens (routes/mcp-tokens.ts): admin-role or unrestricted (all-project)
+    // access may only be granted by an organization admin or owner.
+    if (!orgRoleAllowsMcpAccess(membership.role, input.role, projectIds)) {
+      throw new HttpError(
+        403,
+        "Admin or unrestricted (all projects) MCP access requires an organization owner or admin role; select specific projects instead",
+      );
     }
 
     if (projectIds !== null) {
@@ -442,10 +478,12 @@ export class DbMcpOAuthStore implements McpOAuthStore {
     const refreshTokenExpiresAt = new Date(now.getTime() + MCP_OAUTH_REFRESH_TTL_SEC * 1000);
 
     const role = await this.dbScope.system().transaction(async (tx) => {
+      // Lock the code row so concurrent exchanges of the same code are serialized.
       const [row] = await tx
         .select()
         .from(mcpOAuthCodes)
         .where(eq(mcpOAuthCodes.codeHash, codeHash))
+        .for("update")
         .limit(1);
 
       if (!row) {
@@ -472,13 +510,26 @@ export class DbMcpOAuthStore implements McpOAuthStore {
         throw new OAuthProtocolError(400, "invalid_grant", "PKCE code_verifier verification failed");
       }
 
+      // The approving user must still be entitled to this access at redemption time.
+      const orgRole = await findOrgRole(tx, row.orgId, row.userId);
+      if (!orgRole || !orgRoleAllowsMcpAccess(orgRole, row.role, row.projectIds)) {
+        throw new OAuthProtocolError(400, "invalid_grant", "Authorization is no longer valid for this organization");
+      }
+
+      // Single-use is enforced by the statement itself: only an unused, unexpired code is consumed.
       const [marked] = await tx
         .update(mcpOAuthCodes)
         .set({ usedAt: now })
-        .where(eq(mcpOAuthCodes.codeHash, codeHash))
+        .where(
+          and(
+            eq(mcpOAuthCodes.codeHash, codeHash),
+            isNull(mcpOAuthCodes.usedAt),
+            gt(mcpOAuthCodes.expiresAt, now),
+          ),
+        )
         .returning({ codeHash: mcpOAuthCodes.codeHash });
       if (!marked) {
-        throw new OAuthProtocolError(400, "invalid_grant", "Authorization code could not be consumed");
+        throw new OAuthProtocolError(400, "invalid_grant", "Authorization code has already been used");
       }
 
       const [client] = await tx
@@ -515,9 +566,13 @@ export class DbMcpOAuthStore implements McpOAuthStore {
 
   private async exchangeRefreshToken(params: Record<string, string | undefined>): Promise<OAuthTokenResponse> {
     const rawRefresh = params.refresh_token?.trim() ?? "";
-    const clientId = params.client_id?.trim() || undefined;
+    const clientId = params.client_id?.trim() ?? "";
     if (!rawRefresh) {
       throw new OAuthProtocolError(400, "invalid_request", "refresh_token is required");
+    }
+    // Public clients have no secret, so the refresh token is bound to the client it was issued to.
+    if (!clientId) {
+      throw new OAuthProtocolError(400, "invalid_request", "client_id is required");
     }
 
     const presentedHash = hashMcpToken(rawRefresh);
@@ -528,10 +583,13 @@ export class DbMcpOAuthStore implements McpOAuthStore {
     const refreshTokenExpiresAt = new Date(now.getTime() + MCP_OAUTH_REFRESH_TTL_SEC * 1000);
 
     const txOutcome = await this.dbScope.system().transaction(async (tx) => {
+      // Lock the grant row: a concurrent refresh with the same token waits here, then no longer
+      // matches `refresh_token_hash` and falls through to the replay branch below.
       const [grant] = await tx
         .select()
         .from(mcpOAuthGrants)
         .where(eq(mcpOAuthGrants.refreshTokenHash, presentedHash))
+        .for("update")
         .limit(1);
 
       if (!grant) {
@@ -546,7 +604,7 @@ export class DbMcpOAuthStore implements McpOAuthStore {
             .set({ revokedAt: now })
             .where(eq(mcpOAuthGrants.id, replayed.id));
         }
-        return { ok: false as const };
+        return { ok: false as const, reason: "rotated" as const };
       }
 
       if (grant.revokedAt !== null) {
@@ -555,11 +613,20 @@ export class DbMcpOAuthStore implements McpOAuthStore {
       if (grant.refreshTokenExpiresAt.getTime() <= now.getTime()) {
         throw new OAuthProtocolError(400, "invalid_grant", "refresh_token has expired");
       }
-      if (clientId && grant.clientId !== clientId) {
+      if (grant.clientId !== clientId) {
         throw new OAuthProtocolError(400, "invalid_grant", "client_id mismatch");
       }
 
-      await tx
+      // The granting user must still be a member whose role covers this grant; otherwise the grant
+      // is revoked (committed) rather than renewed.
+      const orgRole = await findOrgRole(tx, grant.orgId, grant.userId);
+      if (!orgRole || !orgRoleAllowsMcpAccess(orgRole, grant.role, grant.projectIds)) {
+        await tx.update(mcpOAuthGrants).set({ revokedAt: now }).where(eq(mcpOAuthGrants.id, grant.id));
+        return { ok: false as const, reason: "membership" as const };
+      }
+
+      // Conditional rotation: succeeds for exactly one presenter of this refresh token.
+      const [rotated] = await tx
         .update(mcpOAuthGrants)
         .set({
           accessTokenHash: hashMcpToken(newAccessToken),
@@ -569,13 +636,29 @@ export class DbMcpOAuthStore implements McpOAuthStore {
           previousRefreshTokenHash: presentedHash,
           lastUsedAt: now,
         })
-        .where(eq(mcpOAuthGrants.id, grant.id));
+        .where(
+          and(
+            eq(mcpOAuthGrants.id, grant.id),
+            eq(mcpOAuthGrants.refreshTokenHash, presentedHash),
+            isNull(mcpOAuthGrants.revokedAt),
+          ),
+        )
+        .returning({ id: mcpOAuthGrants.id });
+      if (!rotated) {
+        return { ok: false as const, reason: "rotated" as const };
+      }
 
       return { ok: true as const, role: grant.role };
     });
 
     if (!txOutcome.ok) {
-      throw new OAuthProtocolError(400, "invalid_grant", "Invalid or rotated refresh_token");
+      throw new OAuthProtocolError(
+        400,
+        "invalid_grant",
+        txOutcome.reason === "membership"
+          ? "OAuth grant is no longer valid for this organization"
+          : "Invalid or rotated refresh_token",
+      );
     }
 
     return {
@@ -622,13 +705,24 @@ export class DbMcpOAuthStore implements McpOAuthStore {
     }
 
     const tokenHash = hashMcpToken(trimmed);
-    const [grant] = await this.dbScope.system().query((tx) =>
-      tx.select().from(mcpOAuthGrants).where(eq(mcpOAuthGrants.accessTokenHash, tokenHash)).limit(1),
-    );
-    if (!grant) return null;
+    const found = await this.dbScope.system().query(async (tx) => {
+      const [row] = await tx
+        .select()
+        .from(mcpOAuthGrants)
+        .where(eq(mcpOAuthGrants.accessTokenHash, tokenHash))
+        .limit(1);
+      if (!row) return null;
+      return { grant: row, orgRole: await findOrgRole(tx, row.orgId, row.userId) };
+    });
+    if (!found) return null;
+    const { grant, orgRole } = found;
 
     const nowMs = Date.now();
     if (grant.revokedAt !== null || grant.accessTokenExpiresAt.getTime() <= nowMs) {
+      return null;
+    }
+    // The granting user must still be a member whose current role covers this grant.
+    if (!orgRole || !orgRoleAllowsMcpAccess(orgRole, grant.role, grant.projectIds)) {
       return null;
     }
 
@@ -809,16 +903,14 @@ export function createOAuthProtectedRouter(opts: {
   const r = new Hono();
 
   r.get("/authorize/context", async (c) => {
+    getAuth(c); // Browser-only consent flow: API tokens are rejected.
     const url = new URL(c.req.url);
     const context = await opts.oauthStore.getAuthorizeContext(url.searchParams, opts.controlPlaneUrl);
     return c.json(context);
   });
 
   r.post("/authorize/approve", async (c) => {
-    const auth = getAuth(c);
-    if (auth.authMethod === "token") {
-      throw new HttpError(403, "Bearer tokens cannot approve OAuth authorizations; sign in via the browser.");
-    }
+    const auth = getAuth(c); // Rejects API tokens: consent must come from a signed-in browser session.
     const raw = await c.req.text();
     let body: unknown = {};
     try {

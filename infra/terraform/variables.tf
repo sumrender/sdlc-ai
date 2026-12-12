@@ -74,19 +74,25 @@ variable "db_instance_class" {
 
 variable "db_skip_final_snapshot" {
   type        = bool
+  default     = false
+  description = "Skip the final RDS snapshot on destroy (set true only for throwaway envs)."
+}
+
+variable "db_deletion_protection" {
+  type        = bool
   default     = true
-  description = "Skip the final RDS snapshot on destroy (use true for throwaway envs)."
+  description = "Block deletion of the RDS instance (set false only for throwaway envs)."
 }
 
 variable "db_backup_retention_period" {
   type        = number
-  default     = 0
-  description = "RDS automated backup retention in days (0 disables automated backups, required on AWS Free Plan)."
+  default     = 7
+  description = "RDS automated backup retention in days. 0 disables automated backups and point-in-time recovery; only use 0 for throwaway envs."
 }
 
 variable "s3_force_destroy" {
   type        = bool
-  default     = true
+  default     = false
   description = "Allow Terraform to delete a non-empty artifacts bucket."
 }
 
@@ -209,4 +215,20 @@ variable "github_app_webhook_secret" {
   default     = ""
   sensitive   = true
   description = "Optional GitHub App webhook secret stored in SSM."
+}
+
+variable "log_retention_days" {
+  type        = number
+  default     = 30
+  description = "CloudWatch log retention for API, web and worker log groups."
+}
+
+variable "rate_limit_trusted_proxy_hops" {
+  type        = number
+  default     = 1
+  description = "Proxies in front of the API that append to X-Forwarded-For. 1 = ALB only. Set 2 when Cloudflare (or another proxy) fronts the ALB, otherwise every user shares the proxy IP as one rate-limit key."
+  validation {
+    condition     = var.rate_limit_trusted_proxy_hops >= 1 && var.rate_limit_trusted_proxy_hops <= 5
+    error_message = "rate_limit_trusted_proxy_hops must be between 1 and 5."
+  }
 }

@@ -3,7 +3,7 @@ import { Readable } from "node:stream";
 import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
 import { CONTENT_TYPES, TenantArtifactStore } from "../artifacts/store.js";
-import { assertApiAccess, getAuth } from "../auth/middleware.js";
+import { assertApiAccess, getApiAuth } from "../auth/middleware.js";
 import { HttpError } from "../errors.js";
 import type { Deps } from "../pipeline/deps.js";
 import type { WorkflowService } from "../pipeline/workflow.js";
@@ -59,21 +59,21 @@ export function e2eRoutes(deps: Deps, workflow: WorkflowService) {
   const r = new Hono();
 
   r.get("/:id", async (c) => {
-    const auth = getAuth(c);
+    const auth = getApiAuth(c, "read");
     const run = await workflow.e2e.getRun(auth.orgId, c.req.param("id"));
     assertApiAccess(auth, "read", run.projectId);
     return c.json(run);
   });
 
   r.post("/:id/cancel", async (c) => {
-    const auth = getAuth(c);
+    const auth = getApiAuth(c, "write");
     const existing = await workflow.e2e.getRun(auth.orgId, c.req.param("id"));
     assertApiAccess(auth, "write", existing.projectId);
     return c.json(await workflow.e2e.cancelRun(auth.orgId, existing.id));
   });
 
   r.get("/:id/logs", async (c) => {
-    const auth = getAuth(c);
+    const auth = getApiAuth(c, "read");
     const runId = c.req.param("id");
     const run = await workflow.e2e.getRun(auth.orgId, runId);
     assertApiAccess(auth, "read", run.projectId);
@@ -161,7 +161,7 @@ export function e2eRoutes(deps: Deps, workflow: WorkflowService) {
   });
 
   r.get("/:id/artifacts/:artifactId/content", async (c) => {
-    const auth = getAuth(c);
+    const auth = getApiAuth(c, "read");
     const runId = c.req.param("id");
     const artifactId = c.req.param("artifactId");
     const run = await workflow.e2e.getRun(auth.orgId, runId);
@@ -190,7 +190,7 @@ export function e2eRoutes(deps: Deps, workflow: WorkflowService) {
   });
 
   r.get("/:id/report/:filePath{.+}", async (c) => {
-    const auth = getAuth(c);
+    const auth = getApiAuth(c, "read");
     const runId = c.req.param("id");
     const run = await workflow.e2e.getRun(auth.orgId, runId);
     assertApiAccess(auth, "read", run.projectId);

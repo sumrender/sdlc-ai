@@ -21,11 +21,25 @@ export type Db = typeof db;
 // Arbitrary but stable advisory-lock id so concurrent API boots never race on Drizzle DDL.
 export const MIGRATION_ADVISORY_LOCK_ID = 73420911;
 
+const EMPTY_REPO_RECONCILE: RepoReconcileResult = {
+  projectReposInserted: 0,
+  projectReposUpdated: 0,
+  taskReposInserted: 0,
+  taskReposUpdated: 0,
+};
+
 /**
  * Applies pending migrations, then reconciles `project_repos` / `task_repos` rows for projects and
  * Tasks written by older API instances. Both run under the same advisory lock.
+ *
+ * A migration failure is fatal (the schema would not match the code). A reconcile failure is not:
+ * the reconcile only repairs rows the dual-writes and the synthesized primary-repo fallback already
+ * cover, so the API logs loudly and boots with zero counts instead of taking the service down.
  */
-export async function runMigrations(): Promise<RepoReconcileResult> {
+export async function runMigrations(
+  options: { reconcile?: (database: Db) => Promise<RepoReconcileResult> } = {},
+): Promise<RepoReconcileResult> {
+  const reconcile = options.reconcile ?? reconcileRepoRows;
   const here = path.dirname(fileURLToPath(import.meta.url));
   const lockClient = postgres(env.DATABASE_URL, {
     max: 1,
@@ -37,7 +51,15 @@ export async function runMigrations(): Promise<RepoReconcileResult> {
   try {
     await lockClient`SELECT pg_advisory_lock(${MIGRATION_ADVISORY_LOCK_ID})`;
     await migrate(db, { migrationsFolder: path.resolve(here, "../../drizzle") });
-    return await reconcileRepoRows(db);
+    try {
+      return await reconcile(db);
+    } catch (err) {
+      console.error(
+        "[db] REPO RECONCILE FAILED — continuing boot without it. project_repos / task_repos may lag the legacy columns until the next successful boot:",
+        err,
+      );
+      return { ...EMPTY_REPO_RECONCILE };
+    }
   } finally {
     await lockClient`SELECT pg_advisory_unlock(${MIGRATION_ADVISORY_LOCK_ID})`.catch(() => undefined);
     await lockClient.end({ timeout: 5 }).catch(() => undefined);

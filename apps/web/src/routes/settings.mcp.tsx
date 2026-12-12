@@ -24,6 +24,8 @@ import {
   type OrgMemberRole,
   type ProjectSummary,
 } from "@sdlc-ai/shared";
+import { ConfirmDialog, type ConfirmRequest } from "~/components/ConfirmDialog";
+import { CopyButton } from "~/components/CopyButton";
 import { Section } from "~/components/Section";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
@@ -109,25 +111,6 @@ function getGrantStatus(grant: McpOAuthGrantDto): { label: "Active" | "Revoked" 
     return { label: "Expired", variant: "secondary" };
   }
   return { label: "Active", variant: "success" };
-}
-
-function CopyButton({ value, label = "Copy" }: { value: string; label?: string }) {
-  const [copied, setCopied] = useState(false);
-
-  const handleCopy = () => {
-    if (typeof navigator === "undefined" || !navigator.clipboard) return;
-    void navigator.clipboard.writeText(value).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
-    });
-  };
-
-  return (
-    <Button type="button" variant="outline" size="sm" onClick={handleCopy} className="shrink-0">
-      {copied ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
-      {copied ? "Copied" : label}
-    </Button>
-  );
 }
 
 function buildClientSnippets(mcpUrl: string, rawToken: string | null) {
@@ -282,6 +265,7 @@ function McpAccessPage() {
   const [authSnippetMode, setAuthSnippetMode] = useState<"oauth" | "bearer">("oauth");
   const [activeTab, setActiveTab] = useState<ClientSnippetTab>("claude-code");
   const [actionError, setActionError] = useState<string | null>(null);
+  const [confirm, setConfirm] = useState<ConfirmRequest | null>(null);
   const [setupPromptStatus, setSetupPromptStatus] = useState<"idle" | "copied" | "failed">("idle");
 
   useEffect(() => {
@@ -408,10 +392,13 @@ function McpAccessPage() {
             </button>
           </div>
           <div className="mt-3 flex flex-wrap items-center gap-2">
-            <code className="min-w-0 flex-1 break-all rounded border border-amber-300 bg-white px-3 py-1.5 font-mono text-xs text-foreground">
+            <code
+              id="mcp-created-token-value"
+              className="min-w-0 flex-1 select-all break-all rounded border border-amber-300 bg-white px-3 py-1.5 font-mono text-xs text-foreground"
+            >
               {createdToken.rawToken}
             </code>
-            <CopyButton value={createdToken.rawToken} label="Copy token" />
+            <CopyButton value={createdToken.rawToken} label="Copy token" fallbackTargetId="mcp-created-token-value" />
           </div>
         </div>
       )}
@@ -726,7 +713,21 @@ function McpAccessPage() {
                             variant="outline"
                             size="sm"
                             disabled={revokeGrantMutation.isPending}
-                            onClick={() => revokeGrantMutation.mutate(g.id)}
+                            onClick={() =>
+                              setConfirm({
+                                title: "Revoke OAuth grant",
+                                description: (
+                                  <>
+                                    Revoke access for <span className="font-medium text-foreground">{g.clientName}</span>?
+                                    The client is signed out immediately and has to be authorized again. This cannot be
+                                    undone.
+                                  </>
+                                ),
+                                confirmLabel: "Revoke grant",
+                                pendingLabel: "Revoking…",
+                                run: () => revokeGrantMutation.mutateAsync(g.id),
+                              })
+                            }
                           >
                             <Ban className="h-3.5 w-3.5" aria-hidden /> Revoke
                           </Button>
@@ -829,7 +830,21 @@ function McpAccessPage() {
                               variant="outline"
                               size="sm"
                               disabled={revokeMutation.isPending}
-                              onClick={() => revokeMutation.mutate(t.id)}
+                              onClick={() =>
+                                setConfirm({
+                                  title: "Revoke MCP token",
+                                  description: (
+                                    <>
+                                      Revoke <span className="font-medium text-foreground">{t.name}</span> (
+                                      <span className="font-mono">{t.tokenPrefix}…</span>)? Every client using it stops
+                                      working immediately. A revoked token cannot be re-activated.
+                                    </>
+                                  ),
+                                  confirmLabel: "Revoke token",
+                                  pendingLabel: "Revoking…",
+                                  run: () => revokeMutation.mutateAsync(t.id),
+                                })
+                              }
                             >
                               <Ban className="h-3.5 w-3.5" aria-hidden /> Revoke
                             </Button>
@@ -840,7 +855,22 @@ function McpAccessPage() {
                             size="sm"
                             aria-label={`Delete token ${t.name}`}
                             disabled={deleteMutation.isPending}
-                            onClick={() => deleteMutation.mutate(t.id)}
+                            onClick={() =>
+                              setConfirm({
+                                title: "Delete MCP token",
+                                description: (
+                                  <>
+                                    Permanently delete <span className="font-medium text-foreground">{t.name}</span> (
+                                    <span className="font-mono">{t.tokenPrefix}…</span>)?
+                                    {isActive ? " Every client using it stops working immediately." : ""} This cannot be
+                                    undone.
+                                  </>
+                                ),
+                                confirmLabel: "Delete token",
+                                pendingLabel: "Deleting…",
+                                run: () => deleteMutation.mutateAsync(t.id),
+                              })
+                            }
                           >
                             <Trash2 className="h-3.5 w-3.5 text-muted-foreground hover:text-red-600" />
                           </Button>
@@ -866,6 +896,7 @@ function McpAccessPage() {
           void queryClient.invalidateQueries({ queryKey: mcpTokensQueryKey });
         }}
       />
+      <ConfirmDialog request={confirm} onClose={() => setConfirm(null)} testId="mcp-confirm" />
     </div>
   );
 }
@@ -887,8 +918,18 @@ function CreateMcpTokenDialog({
   const isMemberOnly = activeOrgRole === "member";
   const [name, setName] = useState("");
   const [role, setRole] = useState<McpTokenRole>("write");
-  const [scopeAll, setScopeAll] = useState(!isMemberOnly || projects.length === 0);
-  const [selectedProjectIds, setSelectedProjectIds] = useState<string[]>([]);
+  // `null` means "not chosen yet": the defaults below are derived at render
+  // time because the role and project list usually arrive after this dialog
+  // has mounted. The API rejects an unrestricted ("All projects") token from a
+  // member with 403, so members are always project-scoped and start with a
+  // selectable project instead of a default that cannot be submitted.
+  const [scopeChoice, setScopeChoice] = useState<"all" | "specific" | null>(null);
+  const [projectChoice, setProjectChoice] = useState<string[] | null>(null);
+  const selectableProjects = projects.filter((p) => p.archivedAt === null);
+  const scopeAll = isMemberOnly ? false : (scopeChoice ?? "all") === "all";
+  const defaultProjectId = selectableProjects[0]?.id;
+  const selectedProjectIds = projectChoice ?? (isMemberOnly && defaultProjectId ? [defaultProjectId] : []);
+  const setScopeAll = (all: boolean) => setScopeChoice(all ? "all" : "specific");
   const [expiryChoice, setExpiryChoice] = useState("never");
   const [error, setError] = useState<string | null>(null);
 
@@ -903,8 +944,8 @@ function CreateMcpTokenDialog({
     onSuccess: (res) => {
       setName("");
       setRole("write");
-      setScopeAll(true);
-      setSelectedProjectIds([]);
+      setScopeChoice(null);
+      setProjectChoice(null);
       setExpiryChoice("never");
       setError(null);
       onCreated(res);
@@ -913,8 +954,10 @@ function CreateMcpTokenDialog({
   });
 
   const toggleProject = (projectId: string) => {
-    setSelectedProjectIds((prev) =>
-      prev.includes(projectId) ? prev.filter((id) => id !== projectId) : [...prev, projectId],
+    setProjectChoice(
+      selectedProjectIds.includes(projectId)
+        ? selectedProjectIds.filter((id) => id !== projectId)
+        : [...selectedProjectIds, projectId],
     );
   };
 
@@ -926,7 +969,13 @@ function CreateMcpTokenDialog({
       return;
     }
     if (!scopeAll && selectedProjectIds.length === 0) {
-      setError("Select at least one project or switch scope to All projects.");
+      setError(
+        isMemberOnly
+          ? projects.length === 0
+            ? "There are no projects to scope this token to. Ask an organization admin for access to a project."
+            : "Select at least one project."
+          : "Select at least one project or switch scope to All projects.",
+      );
       return;
     }
     const expiresInDays = expiryChoice === "never" ? null : Number(expiryChoice);
@@ -1004,6 +1053,8 @@ function CreateMcpTokenDialog({
                 type="button"
                 size="sm"
                 variant={scopeAll ? "default" : "outline"}
+                disabled={isMemberOnly}
+                title={isMemberOnly ? "Requires org admin or owner" : undefined}
                 onClick={() => setScopeAll(true)}
               >
                 All projects
@@ -1012,12 +1063,19 @@ function CreateMcpTokenDialog({
                 type="button"
                 size="sm"
                 variant={!scopeAll ? "default" : "outline"}
-                disabled={projects.length === 0}
+                disabled={projects.length === 0 && !isMemberOnly}
                 onClick={() => setScopeAll(false)}
               >
                 Specific projects
               </Button>
             </div>
+            {isMemberOnly && (
+              <p className="text-[11px] text-muted-foreground">
+                {projects.length === 0
+                  ? "Members can only create project-scoped tokens, and this organization has no projects yet."
+                  : "Members can only create project-scoped tokens. All projects requires org admin or owner."}
+              </p>
+            )}
             {role === "admin" && !scopeAll && (
               <p className="text-[11px] text-amber-700">
                 Note: <code className="font-mono">register_project</code> requires an unrestricted{" "}

@@ -97,6 +97,33 @@ const EnvBaseSchema = z.object({
   MAX_CONCURRENT_PREVIEWS: z.preprocess(blankToUndefined, z.coerce.number().int().min(1).max(20).default(3)),
   // ---- Standalone Ephemeral E2E --------------------------------------------
   MAX_CONCURRENT_E2E_RUNS: z.preprocess(blankToUndefined, z.coerce.number().int().min(1).max(20).default(4)),
+  // ---- Request hardening ----------------------------------------------------
+  // Default cap for request bodies on /api and /mcp (bytes).
+  MAX_REQUEST_BODY_BYTES: z.preprocess(
+    blankToUndefined,
+    z.coerce.number().int().min(1024).max(64 * 1024 * 1024).default(1024 * 1024),
+  ),
+  // Cap for worker artifact uploads to /internal/runs/:runId/artifacts (bytes).
+  MAX_ARTIFACT_UPLOAD_BYTES: z.preprocess(
+    blankToUndefined,
+    z.coerce.number().int().min(1024).max(1024 * 1024 * 1024).default(50 * 1024 * 1024),
+  ),
+  // In-process per-client-IP rate limiting. Defaults to on, except under SDLC_FAKES / NODE_ENV=test.
+  RATE_LIMIT_ENABLED: z.preprocess(blankToUndefined, z.enum(["true", "false", "1", "0"]).optional()),
+  RATE_LIMIT_WINDOW_SEC: z.preprocess(blankToUndefined, z.coerce.number().int().min(1).max(3600).default(60)),
+  // Unauthenticated auth/OAuth endpoints (login start/callback, oauth register/token/revoke).
+  RATE_LIMIT_AUTH_MAX: z.preprocess(blankToUndefined, z.coerce.number().int().min(1).default(30)),
+  // Unauthenticated GitHub webhook endpoint (keyed by GitHub's delivery IPs).
+  RATE_LIMIT_WEBHOOK_MAX: z.preprocess(blankToUndefined, z.coerce.number().int().min(1).default(300)),
+  RATE_LIMIT_MCP_MAX: z.preprocess(blankToUndefined, z.coerce.number().int().min(1).default(600)),
+  RATE_LIMIT_API_MAX: z.preprocess(blankToUndefined, z.coerce.number().int().min(1).default(1200)),
+  // Trusted reverse proxies in front of the API that append to X-Forwarded-For (1 = ALB only, 0 = none).
+  RATE_LIMIT_TRUSTED_PROXY_HOPS: z.preprocess(blankToUndefined, z.coerce.number().int().min(0).max(5).default(1)),
+  // Seconds a finished run may still upload final artifacts with its run token.
+  RUN_TOKEN_COMPLETION_GRACE_SEC: z.preprocess(
+    blankToUndefined,
+    z.coerce.number().int().min(0).max(600).default(60),
+  ),
   // Replaces Docker, GitHub and deploy providers with scripted in-memory fakes.
   SDLC_FAKES: flag(),
   // Set to false to leave seeded Tasks untouched on boot (frontend work against seed data).
@@ -119,10 +146,16 @@ export const EnvSchema = EnvBaseSchema.transform((raw, ctx) => {
       ? raw.ALLOW_PLATFORM_LLM_FALLBACK === "true" || raw.ALLOW_PLATFORM_LLM_FALLBACK === "1"
       : raw.SDLC_FAKES || authMode === "dev";
 
+  const rateLimitEnabled =
+    raw.RATE_LIMIT_ENABLED !== undefined
+      ? raw.RATE_LIMIT_ENABLED === "true" || raw.RATE_LIMIT_ENABLED === "1"
+      : !raw.SDLC_FAKES && process.env.NODE_ENV !== "test";
+
   return {
     ...raw,
     AUTH_MODE: authMode,
     ALLOW_PLATFORM_LLM_FALLBACK: allowPlatformLlmFallback,
+    RATE_LIMIT_ENABLED: rateLimitEnabled,
   };
 });
 

@@ -20,7 +20,15 @@ import {
   type WorkerCompletePayload,
 } from "@sdlc-ai/shared";
 import { z } from "zod";
-import { ChatBatcher, fetchRunSpec, LogBatcher, postComplete, type LogFn } from "./client.js";
+import { consumeCredentialEnv } from "./child-env.js";
+import {
+  ChatBatcher,
+  fetchRunSpec,
+  LogBatcher,
+  type LogFn,
+  type RunTokenRefreshResult,
+} from "./client.js";
+import { CompletionOutbox } from "./completion-outbox.js";
 import { RunControlMonitor } from "./control.js";
 import {
   ensureDetachedWorktree,
@@ -53,8 +61,49 @@ import {
 } from "./workspace-handoff.js";
 
 const TOKEN_REFRESH_INTERVAL_MS = 40 * 60 * 1000;
+/** Tokens live 1h: a refresh that fails (API restarting) is retried quickly, not 40 minutes later. */
+const TOKEN_REFRESH_RETRY_MS = 30 * 1000;
 const HEARTBEAT_INTERVAL_MS = 30 * 1000;
 const BOOTSTRAP_MAX_ATTEMPTS = 6;
+/** How long a finished run waits inline for its completion to be acknowledged before retrying in the background. */
+const COMPLETION_INLINE_WAIT_MS = 5_000;
+/** Last-chance delivery window for pending completions during shutdown. */
+const COMPLETION_SHUTDOWN_DRAIN_MS = 15_000;
+/** Time a run gets to unwind after its watchdog aborts it before it is evicted. */
+const WATCHDOG_GRACE_MS = 60_000;
+const MINUTE_MS = 60_000;
+
+/**
+ * Upper bound on how long a run may stay active, derived from its configured
+ * timeout. It is deliberately generous (a stage may chain several agent turns,
+ * setup commands and fix loops, each with the configured timeout): the watchdog
+ * exists to reclaim runs that are stuck, not to enforce the stage timeout.
+ * Time spent paused by an operator is not counted.
+ */
+export function computeRunWatchdogMs(
+  spec: Pick<RunSpec, "runKind" | "stageKind" | "timeoutSec" | "config">,
+): number {
+  const explicitMs = spec.timeoutSec ? spec.timeoutSec * 1000 : null;
+  const timeouts = spec.config.agent.timeoutMin;
+  if (spec.runKind === "PREVIEW") {
+    // Previews are long-lived by design and normally ended by the control plane.
+    return explicitMs !== null ? explicitMs + 10 * MINUTE_MS : 24 * 60 * MINUTE_MS;
+  }
+  if (spec.runKind === "TEST_WRITER") {
+    return (explicitMs ?? timeouts.testWriter * MINUTE_MS) * 4 + 30 * MINUTE_MS;
+  }
+  switch (spec.stageKind) {
+    case "DEVELOPMENT":
+      return (explicitMs ?? timeouts.development * MINUTE_MS) * 4 + 30 * MINUTE_MS;
+    case "PLANNING":
+      return (explicitMs ?? timeouts.planning * MINUTE_MS) * 2 + 15 * MINUTE_MS;
+    case "AGENT_REVIEW":
+      return (explicitMs ?? timeouts.review * MINUTE_MS) * 2 + 15 * MINUTE_MS;
+    default:
+      // Verify / command-gate / e2e: test commands plus dependency setup.
+      return explicitMs !== null ? explicitMs + 60 * MINUTE_MS : 6 * 60 * MINUTE_MS;
+  }
+}
 
 const DaemonEnvSchema = z.object({
   SDLC_SANDBOX_ID: z.string().min(1),
@@ -85,8 +134,24 @@ export interface DaemonDeps {
   saveWorkspaceHandoff?: typeof saveWorkspaceHandoff;
   resolveCacheDir?: typeof resolveCacheDir;
   tokenRefreshIntervalMs?: number;
+  tokenRefreshRetryMs?: number;
   heartbeatIntervalMs?: number;
   signal?: AbortSignal;
+  /** Directory for daemon state that must survive a daemon restart (pending completions). */
+  stateDir?: string;
+  /** Completion delivery tuning (tests). */
+  completion?: {
+    maxWindowMs?: number;
+    baseDelayMs?: number;
+    maxDelayMs?: number;
+    inlineWaitMs?: number;
+    shutdownDrainMs?: number;
+  };
+  /** Per-run watchdog tuning (tests). */
+  watchdog?: {
+    computeMs?: (spec: RunSpec) => number;
+    graceMs?: number;
+  };
 }
 
 interface ActiveRunEntry {
@@ -97,6 +162,11 @@ interface ActiveRunEntry {
   control: RunControlMonitor;
   batcher: LogBatcher | null;
   refreshTimer: ReturnType<typeof setInterval> | null;
+  watchdogTimer: ReturnType<typeof setTimeout> | null;
+  /** Set when the watchdog aborted the run for exceeding its time budget. */
+  watchdogReason: string | null;
+  /** Set when the run ignored the abort and was force-removed from `activeRuns`. */
+  evicted: boolean;
   donePromise: Promise<void>;
 }
 
@@ -197,10 +267,14 @@ export async function runSandboxDaemon(
   envInput: NodeJS.ProcessEnv = process.env,
   deps: DaemonDeps = {},
 ): Promise<number> {
+  // The sandbox token is read once and then removed from the environment (and the
+  // bootstrap-provided token file is deleted) so it only exists in daemon memory:
+  // nothing spawned from here on can inherit or read it.
+  const sandboxTokenFromEnv = consumeCredentialEnv(envInput, "SDLC_SANDBOX_TOKEN");
   const parsedEnv = DaemonEnvSchema.safeParse({
     SDLC_SANDBOX_ID: envInput.SDLC_SANDBOX_ID,
     SDLC_SANDBOX_SPEC_URL: envInput.SDLC_SANDBOX_SPEC_URL,
-    SDLC_SANDBOX_TOKEN: envInput.SDLC_SANDBOX_TOKEN,
+    SDLC_SANDBOX_TOKEN: sandboxTokenFromEnv,
     SDLC_WORKSPACE_DIR: envInput.SDLC_WORKSPACE_DIR || "/workspace",
   });
   if (!parsedEnv.success) {
@@ -351,29 +425,95 @@ export async function runSandboxDaemon(
     return 1;
   }
 
-  const refreshSandboxTokenOnce = async (): Promise<void> => {
-    if (shuttingDown) return;
+  const tokenRefreshIntervalMs = deps.tokenRefreshIntervalMs ?? TOKEN_REFRESH_INTERVAL_MS;
+  const tokenRefreshRetryMs = Math.min(deps.tokenRefreshRetryMs ?? TOKEN_REFRESH_RETRY_MS, tokenRefreshIntervalMs);
+
+  const refreshSandboxTokenOnce = async (): Promise<"ok" | "refused" | "unavailable"> => {
     try {
       const res = await fetchImpl(bootstrap.tokenRefreshUrl, {
         method: "POST",
         headers: { Authorization: `Bearer ${sandboxToken}` },
         signal: AbortSignal.timeout(10_000),
       });
-      if (!res.ok) return;
+      if (!res.ok) {
+        return res.status === 401 || res.status === 403 || res.status === 404 ? "refused" : "unavailable";
+      }
       const parsed = SandboxTokenRefreshResponseSchema.safeParse(await res.json());
       if (parsed.success) {
         sandboxToken = parsed.data.token;
+        return "ok";
       }
+      return "unavailable";
     } catch {
-      // Transient refresh failure; retry on next interval.
+      // Transient refresh failure (control plane restarting); retried shortly.
+      return "unavailable";
     }
   };
 
-  const sandboxRefreshTimer = setInterval(
-    () => void refreshSandboxTokenOnce(),
-    deps.tokenRefreshIntervalMs ?? TOKEN_REFRESH_INTERVAL_MS,
-  );
-  sandboxRefreshTimer.unref?.();
+  // Self-rescheduling refresh: a failure while the API is unreachable is retried
+  // every `tokenRefreshRetryMs` so the 1h token cannot silently expire.
+  let sandboxRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  const scheduleSandboxRefresh = (delayMs: number): void => {
+    if (shuttingDown) return;
+    sandboxRefreshTimer = setTimeout(() => {
+      sandboxRefreshTimer = null;
+      void refreshSandboxTokenOnce().then((result) => {
+        scheduleSandboxRefresh(result === "unavailable" ? tokenRefreshRetryMs : tokenRefreshIntervalMs);
+      });
+    }, delayMs);
+    sandboxRefreshTimer.unref?.();
+  };
+  scheduleSandboxRefresh(tokenRefreshIntervalMs);
+
+  /** Mints a fresh run token through the sandbox-scoped refresh route. */
+  const requestRunToken = async (runId: string): Promise<RunTokenRefreshResult> => {
+    const refreshUrl = buildRunUrlTemplate(bootstrap.runTokenRefreshUrlTemplate, runId);
+    const call = (): Promise<Response> =>
+      fetchImpl(refreshUrl, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${sandboxToken}` },
+        signal: AbortSignal.timeout(10_000),
+      });
+    try {
+      let res = await call();
+      if (res.status === 401) {
+        // The sandbox token itself may have expired during an outage.
+        if ((await refreshSandboxTokenOnce()) !== "ok") return { kind: "unavailable" };
+        res = await call();
+      }
+      if (res.ok) {
+        const parsed = SandboxTokenRefreshResponseSchema.safeParse(await res.json());
+        return parsed.success ? { kind: "refreshed", token: parsed.data.token } : { kind: "unavailable" };
+      }
+      if (res.status === 401 || res.status === 403 || res.status === 404) {
+        return { kind: "rejected" };
+      }
+      return { kind: "unavailable" };
+    } catch {
+      return { kind: "unavailable" };
+    }
+  };
+
+  const completionInlineWaitMs = deps.completion?.inlineWaitMs ?? COMPLETION_INLINE_WAIT_MS;
+  const completionOutbox = new CompletionOutbox({
+    stateDir: path.join(
+      deps.stateDir ?? (envInput.SDLC_STATE_DIR?.trim() || path.join(os.tmpdir(), "sdlc-worker-state")),
+      encodeURIComponent(sandboxId),
+      "completions",
+    ),
+    fetchImpl,
+    refreshRunToken: requestRunToken,
+    maxWindowMs: deps.completion?.maxWindowMs,
+    baseDelayMs: deps.completion?.baseDelayMs,
+    maxDelayMs: deps.completion?.maxDelayMs,
+    log: (message) => systemLog(message, "stderr"),
+    onSettled: (runId) => {
+      completedRunIds.add(runId);
+      if (activeRuns.size === 0 && !shuttingDown) {
+        armIdleTimer();
+      }
+    },
+  });
 
   const clearIdleTimer = (): void => {
     if (idleTimer) {
@@ -384,7 +524,8 @@ export async function runSandboxDaemon(
 
   const armIdleTimer = (): void => {
     clearIdleTimer();
-    if (shuttingDown || activeRuns.size > 0) return;
+    // An undelivered completion keeps the sandbox alive: idling out now would lose the result.
+    if (shuttingDown || activeRuns.size > 0 || completionOutbox.size > 0) return;
     idleTimer = setTimeout(() => {
       void initiateShutdown("Idle timeout expired", true);
     }, bootstrap.idleTimeoutSec * 1000);
@@ -490,6 +631,9 @@ export async function runSandboxDaemon(
       control,
       batcher: null,
       refreshTimer: null,
+      watchdogTimer: null,
+      watchdogReason: null,
+      evicted: false,
       donePromise: Promise.resolve(),
     };
 
@@ -524,6 +668,7 @@ export async function runSandboxDaemon(
         logUrl: spec.logUrl,
         runToken: currentRunToken,
         secrets: Object.values(spec.resolvedSecrets),
+        fetchImpl,
       });
       const chatBatcher = spec.chatUrl
         ? new ChatBatcher({
@@ -566,33 +711,143 @@ export async function runSandboxDaemon(
         stageKind: spec.stageKind,
         runToken: currentRunToken,
         allowedMcpServers: allowedMcp,
+        usesLlm: mcpStage !== null && spec.runKind !== "PREVIEW" && spec.runKind !== "STANDALONE_E2E",
       });
+      // Every OpenCode session this run opens is bound to it, so the local proxy can
+      // send that session's LLM/MCP traffic upstream with this run's token even when
+      // other runs are active in the sandbox.
+      const runHarness: AgentHarness = {
+        run: (options) =>
+          harness.run({
+            ...options,
+            onSessionId: (sessionId) => {
+              localProxy.bindSession(spec.runId, sessionId);
+              options.onSessionId?.(sessionId);
+            },
+          }),
+      };
 
-      const refreshUrl = buildRunUrlTemplate(bootstrap.runTokenRefreshUrlTemplate, spec.runId);
-      const runRefreshTimer = setInterval(() => {
-        void (async () => {
-          try {
-            const res = await fetchImpl(refreshUrl, {
-              method: "POST",
-              headers: { Authorization: `Bearer ${sandboxToken}` },
-              signal: AbortSignal.timeout(10_000),
-            });
-            if (!res.ok) return;
-            const parsed = SandboxTokenRefreshResponseSchema.safeParse(await res.json());
-            if (parsed.success) {
-              currentRunToken = parsed.data.token;
+      let runRefreshStopped = false;
+      const stopRunRefresh = (): void => {
+        runRefreshStopped = true;
+        if (entry.refreshTimer) {
+          clearTimeout(entry.refreshTimer);
+          entry.refreshTimer = null;
+        }
+      };
+      const scheduleRunRefresh = (delayMs: number): void => {
+        if (runRefreshStopped) return;
+        const timer = setTimeout(() => {
+          void requestRunToken(spec.runId).then((result) => {
+            if (runRefreshStopped) return;
+            if (result.kind === "refreshed") {
+              currentRunToken = result.token;
               localProxy.updateRunToken(spec.runId, currentRunToken);
               batcher.updateRunToken(currentRunToken);
               chatBatcher?.updateRunToken(currentRunToken);
               runControl.updateRunToken(currentRunToken);
             }
-          } catch {
-            // Retry on next refresh interval.
-          }
-        })();
-      }, deps.tokenRefreshIntervalMs ?? TOKEN_REFRESH_INTERVAL_MS);
-      runRefreshTimer.unref?.();
-      entry.refreshTimer = runRefreshTimer;
+            scheduleRunRefresh(result.kind === "unavailable" ? tokenRefreshRetryMs : tokenRefreshIntervalMs);
+          });
+        }, delayMs);
+        timer.unref?.();
+        entry.refreshTimer = timer;
+      };
+      scheduleRunRefresh(tokenRefreshIntervalMs);
+
+      const buildCompletionPayload = (final: StageOutcome): WorkerCompletePayload => {
+        const usageFromMonitor = runControl.getTotalUsage();
+        const hasMonitorUsage =
+          usageFromMonitor.inputTokens > 0 ||
+          usageFromMonitor.outputTokens > 0 ||
+          usageFromMonitor.reasoningTokens > 0 ||
+          usageFromMonitor.cacheReadTokens > 0 ||
+          usageFromMonitor.cacheWriteTokens > 0 ||
+          usageFromMonitor.costUsd !== null;
+
+        return {
+          runId: spec.runId,
+          status: final.status,
+          exitCode: final.exitCode,
+          error: final.error ? batcher.redact(final.error) : null,
+          opencodeSessionId: final.opencodeSessionId ?? runControl.getSessionId() ?? null,
+          durationMs: Math.max(0, Date.now() - startedAt),
+          planner: final.planner ?? null,
+          review: final.review ?? null,
+          testSummary: final.testSummary ?? null,
+          commandResults: final.commandResults ?? [],
+          commitSha: final.commitSha ?? null,
+          changedFiles: final.changedFiles ?? [],
+          artifacts: final.artifacts ?? [],
+          usage: final.usage ?? (hasMonitorUsage ? usageFromMonitor : null),
+        };
+      };
+
+      // ---- Per-run watchdog -------------------------------------------------
+      // A run that never settles would otherwise sit in `activeRuns` forever and
+      // make the daemon report itself active (and never idle out).
+      const watchdogBudgetMs = Math.max(1, (deps.watchdog?.computeMs ?? computeRunWatchdogMs)(spec));
+      const watchdogGraceMs = deps.watchdog?.graceMs ?? WATCHDOG_GRACE_MS;
+      const clearWatchdog = (): void => {
+        if (entry.watchdogTimer) {
+          clearTimeout(entry.watchdogTimer);
+          entry.watchdogTimer = null;
+        }
+      };
+      const armWatchdog = (delayMs: number, fn: () => void): void => {
+        clearWatchdog();
+        const timer = setTimeout(fn, Math.max(1, delayMs));
+        timer.unref?.();
+        entry.watchdogTimer = timer;
+      };
+      const evictStuckRun = (): void => {
+        entry.watchdogTimer = null;
+        if (activeRuns.get(spec.runId) !== entry) return;
+        entry.evicted = true;
+        const reason = `${entry.watchdogReason ?? "Run exceeded its watchdog limit"} and did not stop within ${Math.round(watchdogGraceMs / 1000)}s of being aborted`;
+        systemLog(`Evicting stuck run ${spec.runId}: ${reason}`, "stderr");
+        stopRunRefresh();
+        runControl.stop();
+        localProxy.unregisterRun(spec.runId);
+        batcher.push(`ERROR: ${reason}`, "stderr");
+        void chatBatcher?.close({ drainTimeoutMs: 0 });
+        void batcher.close({ drainTimeoutMs: 0 });
+        void completionOutbox.enqueue({
+          runId: spec.runId,
+          completeUrl: spec.completeUrl,
+          payload: buildCompletionPayload({ status: "TIMED_OUT", exitCode: 1, error: reason }),
+          runToken: currentRunToken,
+        });
+        activeRuns.delete(spec.runId);
+        completedRunIds.add(spec.runId);
+        if (activeRuns.size === 0 && !shuttingDown) {
+          armIdleTimer();
+        }
+      };
+      const onWatchdog = (): void => {
+        entry.watchdogTimer = null;
+        if (activeRuns.get(spec.runId) !== entry) return;
+        if (runControl.isPauseRequested()) {
+          // Operator pauses do not consume the budget (they have their own idle limit).
+          armWatchdog(Math.min(30_000, watchdogBudgetMs), onWatchdog);
+          return;
+        }
+        const activeMs = Date.now() - startedAt - runControl.getTotalPausedMs();
+        if (activeMs < watchdogBudgetMs) {
+          armWatchdog(watchdogBudgetMs - activeMs, onWatchdog);
+          return;
+        }
+        const minutes = Math.round(watchdogBudgetMs / MINUTE_MS);
+        const reason = `Run exceeded its ${minutes >= 1 ? `${minutes} minute` : `${watchdogBudgetMs}ms`} watchdog limit`;
+        entry.watchdogReason = reason;
+        batcher.push(`[watchdog] ${reason}; aborting run`, "stderr");
+        runControl.pushCommand({ kind: "CANCEL", message: reason });
+        if (!controller.signal.aborted) {
+          controller.abort(new Error(reason));
+        }
+        armWatchdog(watchdogGraceMs, evictStuckRun);
+      };
+      armWatchdog(watchdogBudgetMs - (Date.now() - startedAt), onWatchdog);
 
       let outcome: StageOutcome = {
         status: "FAILED",
@@ -625,7 +880,7 @@ export async function runSandboxDaemon(
               spec,
               runToken: currentRunToken,
               repoDir: wt.path,
-              harness,
+              harness: runHarness,
               log: batcher.log,
               onChatEvent: chatBatcher?.onChatEvent,
               signal: controller.signal,
@@ -687,7 +942,7 @@ export async function runSandboxDaemon(
               spec,
               runToken: currentRunToken,
               repoDir,
-              harness,
+              harness: runHarness,
               log: batcher.log,
               onChatEvent: chatBatcher?.onChatEvent,
               signal: controller.signal,
@@ -741,50 +996,57 @@ export async function runSandboxDaemon(
         }
         batcher.push(`ERROR: ${outcome.error}`, "stderr");
       } finally {
-        clearInterval(runRefreshTimer);
-        runControl.stop();
-        localProxy.unregisterRun(spec.runId);
-        await cleanupSdlcOpenCodeFiles(repoDir).catch(() => undefined);
-        await chatBatcher?.close();
-        await batcher.close();
+        clearWatchdog();
+        if (entry.evicted) {
+          // The watchdog already reported this run and released its slot; a late
+          // unwind must not report a second, different result.
+          await cleanupSdlcOpenCodeFiles(repoDir).catch(() => undefined);
+        } else {
+          if (entry.watchdogReason && outcome.status !== "COMPLETED") {
+            outcome = { ...outcome, status: "TIMED_OUT", exitCode: outcome.exitCode ?? 1, error: entry.watchdogReason };
+          }
+          stopRunRefresh();
+          runControl.stop();
+          localProxy.unregisterRun(spec.runId);
+          await cleanupSdlcOpenCodeFiles(repoDir).catch(() => undefined);
+          // Drained concurrently and bounded, so an unreachable control plane cannot
+          // delay persisting the completion by more than one drain window.
+          await Promise.all([chatBatcher?.close(), batcher.close()]);
 
-        const usageFromMonitor = runControl.getTotalUsage();
-        const hasMonitorUsage =
-          usageFromMonitor.inputTokens > 0 ||
-          usageFromMonitor.outputTokens > 0 ||
-          usageFromMonitor.reasoningTokens > 0 ||
-          usageFromMonitor.cacheReadTokens > 0 ||
-          usageFromMonitor.cacheWriteTokens > 0 ||
-          usageFromMonitor.costUsd !== null;
+          // Durable delivery: held in memory + on disk and retried with backoff until
+          // the control plane acknowledges it. Wait briefly so the normal case stays
+          // ordered; during an API outage the run slot is released and delivery
+          // continues in the background (the sandbox stays alive meanwhile).
+          const delivery = completionOutbox.enqueue({
+            runId: spec.runId,
+            completeUrl: spec.completeUrl,
+            payload: buildCompletionPayload(outcome),
+            runToken: currentRunToken,
+          });
+          let inlineTimer: ReturnType<typeof setTimeout> | null = null;
+          const delivered = await Promise.race([
+            delivery,
+            new Promise<"pending">((resolve) => {
+              inlineTimer = setTimeout(() => resolve("pending"), completionInlineWaitMs);
+            }),
+          ]);
+          if (inlineTimer) clearTimeout(inlineTimer);
+          if (delivered === "pending") {
+            systemLog(
+              `Completion for ${spec.runId} is still undelivered; retrying in the background`,
+              "stderr",
+            );
+          }
 
-        const payload: WorkerCompletePayload = {
-          runId: spec.runId,
-          status: outcome.status,
-          exitCode: outcome.exitCode,
-          error: outcome.error ? batcher.redact(outcome.error) : null,
-          opencodeSessionId: outcome.opencodeSessionId ?? runControl.getSessionId() ?? null,
-          durationMs: Math.max(0, Date.now() - startedAt),
-          planner: outcome.planner ?? null,
-          review: outcome.review ?? null,
-          testSummary: outcome.testSummary ?? null,
-          commandResults: outcome.commandResults ?? [],
-          commitSha: outcome.commitSha ?? null,
-          changedFiles: outcome.changedFiles ?? [],
-          artifacts: outcome.artifacts ?? [],
-          usage: outcome.usage ?? (hasMonitorUsage ? usageFromMonitor : null),
-        };
-
-        await postComplete(spec, payload, currentRunToken).catch((postErr) => {
-          systemLog(
-            `postComplete failed for ${spec.runId}: ${batcher.redact(postErr instanceof Error ? postErr.message : String(postErr))}`,
-            "stderr",
-          );
-        });
-
-        activeRuns.delete(spec.runId);
-        completedRunIds.add(spec.runId);
-        if (activeRuns.size === 0 && !shuttingDown) {
-          armIdleTimer();
+          if (activeRuns.get(spec.runId) === entry) {
+            activeRuns.delete(spec.runId);
+          }
+          if (!completionOutbox.has(spec.runId)) {
+            completedRunIds.add(spec.runId);
+          }
+          if (activeRuns.size === 0 && !shuttingDown) {
+            armIdleTimer();
+          }
         }
       }
     })();
@@ -798,7 +1060,7 @@ export async function runSandboxDaemon(
     if (shutdownPromise) return shutdownPromise;
     shuttingDown = true;
     clearIdleTimer();
-    clearInterval(sandboxRefreshTimer);
+    if (sandboxRefreshTimer) clearTimeout(sandboxRefreshTimer);
     systemLog(`Shutting down (${reason}, saveHandoff=${saveHandoff})`, "system");
 
     shutdownPromise = (async () => {
@@ -834,6 +1096,20 @@ export async function runSandboxDaemon(
       }
       worktreeLeases.clear();
 
+      // Last chance for undelivered completions: retry immediately, wait a bounded
+      // time, then leave whatever is still pending on disk for a restarted daemon.
+      if (completionOutbox.size > 0) {
+        completionOutbox.kick();
+        const drained = await completionOutbox.drain(deps.completion?.shutdownDrainMs ?? COMPLETION_SHUTDOWN_DRAIN_MS);
+        if (!drained) {
+          systemLog(
+            `Shutting down with undelivered completions kept on disk: ${completionOutbox.pendingRunIds().join(", ")}`,
+            "stderr",
+          );
+        }
+      }
+      await completionOutbox.stop();
+
       await openCodeManager?.stop().catch(() => undefined);
       await localProxy.stop().catch(() => undefined);
       exitResolver?.(0);
@@ -856,6 +1132,12 @@ export async function runSandboxDaemon(
     } else {
       deps.signal.addEventListener("abort", onDepAbort, { once: true });
     }
+  }
+
+  // Resend completions a previous daemon process could not deliver before it exited.
+  const restoredCompletions = completionOutbox.restore();
+  if (restoredCompletions.length > 0) {
+    systemLog(`Resending ${restoredCompletions.length} completion(s) left by a previous daemon: ${restoredCompletions.join(", ")}`, "system");
   }
 
   // Discover skills/commands and send ready notification to API
@@ -885,7 +1167,9 @@ export async function runSandboxDaemon(
     if (shuttingDown) return;
     const hb = SandboxHeartbeatPayloadSchema.parse({
       sandboxId,
-      activeRunIds: [...activeRuns.keys()],
+      // Runs whose completion is still undelivered are reported as active so the
+      // control plane does not idle-stop the sandbox before the result lands.
+      activeRunIds: [...new Set([...activeRuns.keys(), ...completionOutbox.pendingRunIds()])],
       workspaceHeadSha,
       setupComponentIds: [...installedSetupIds],
     });
@@ -916,7 +1200,12 @@ export async function runSandboxDaemon(
 
     switch (cmd.type) {
       case "START_RUN": {
-        if (shuttingDown || activeRuns.has(cmd.runId) || completedRunIds.has(cmd.runId)) {
+        if (
+          shuttingDown ||
+          activeRuns.has(cmd.runId) ||
+          completedRunIds.has(cmd.runId) ||
+          completionOutbox.has(cmd.runId)
+        ) {
           return;
         }
         void executeDispatchedRun(cmd);

@@ -13,7 +13,58 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: sdlc
+          POSTGRES_PASSWORD: sdlc
+          POSTGRES_DB: sdlc_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sdlc -d sdlc_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      DATABASE_URL: postgres://sdlc:sdlc@127.0.0.1:5432/sdlc_test
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Dependency audit (production dependencies)
+        run: pnpm audit --prod --audit-level high
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Unit and integration tests
+        run: |
+          # Throwaway key for the test database only; never a real secret.
+          export SECRETS_ENCRYPTION_KEY="$(openssl rand -hex 32)"
+          pnpm test
+
+      - name: Build
+        run: pnpm build
+
   deploy:
+    needs: verify
     runs-on: ubuntu-latest
     timeout-minutes: 30
 

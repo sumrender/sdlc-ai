@@ -237,4 +237,99 @@ describe("TenantVault", () => {
       (err: unknown) => err instanceof HttpError && err.status === 500,
     );
   });
+
+  it("re-wraps a DEK under the current KEK when it unwraps with the previous one, surviving a second rotation", async () => {
+    const KEK_1 = randomBytes(32).toString("hex");
+    const KEK_2 = randomBytes(32).toString("hex");
+    const KEK_3 = randomBytes(32).toString("hex");
+
+    // Org DEK and a secret created under the first KEK.
+    const original = new TenantVault(new EnvKekProvider({ key: KEK_1 }));
+    const { encryptedDek, dekVersion } = await original.generateWrappedDek();
+    const orgs = new Map<string, MockOrgRow>([[ORG_A, { encryptedDek, dekVersion }]]);
+    const { executor } = createMockDb(orgs);
+    const secret = await original.encryptSecret(ORG_A, "org", "API_KEY", "value-under-kek-1", executor);
+
+    // First rotation (KEK_1 -> KEK_2): the DEK still unwraps via previousKey and is re-wrapped + persisted.
+    const persisted: Array<{ orgId: string; dekVersion: number }> = [];
+    const afterFirstRotation = new TenantVault(new EnvKekProvider({ key: KEK_2, previousKey: KEK_1 }), {
+      persistRewrappedDek: async (input) => {
+        const row = orgs.get(input.orgId);
+        if (!row || row.encryptedDek !== input.previousEncryptedDek || row.dekVersion !== input.dekVersion) {
+          return false;
+        }
+        orgs.set(input.orgId, { encryptedDek: input.encryptedDek, dekVersion: row.dekVersion });
+        persisted.push({ orgId: input.orgId, dekVersion: input.dekVersion });
+        return true;
+      },
+    });
+    assert.equal(
+      await afterFirstRotation.decryptSecret(ORG_A, "org", "API_KEY", secret.ciphertext, executor),
+      "value-under-kek-1",
+    );
+    await afterFirstRotation.whenRewrapsSettled();
+    assert.deepEqual(persisted, [{ orgId: ORG_A, dekVersion }]);
+
+    const stored = orgs.get(ORG_A);
+    assert.ok(stored);
+    assert.notEqual(stored.encryptedDek, encryptedDek);
+    assert.equal(stored.dekVersion, dekVersion, "re-wrapping must not change the DEK version");
+    // The stored DEK no longer depends on KEK_1 at all.
+    const kek2Only = new EnvKekProvider({ key: KEK_2 });
+    assert.deepEqual(await kek2Only.unwrapDekWithStatus(stored.encryptedDek), {
+      dek: await new EnvKekProvider({ key: KEK_1 }).unwrapDek(encryptedDek),
+      needsRewrap: false,
+    });
+
+    // Already-current DEKs are not re-wrapped again.
+    const steady = new TenantVault(kek2Only, {
+      persistRewrappedDek: async () => {
+        throw new Error("must not be called for a DEK wrapped under the current KEK");
+      },
+    });
+    await steady.getOrgDek(ORG_A, executor);
+    await steady.whenRewrapsSettled();
+
+    // Second rotation (KEK_2 -> KEK_3): KEK_1 is gone, yet the secret is still readable.
+    const afterSecondRotation = new TenantVault(new EnvKekProvider({ key: KEK_3, previousKey: KEK_2 }));
+    assert.equal(
+      await afterSecondRotation.decryptSecret(ORG_A, "org", "API_KEY", secret.ciphertext, executor),
+      "value-under-kek-1",
+    );
+
+    // Without the re-wrap, the same second rotation would have lost the DEK.
+    const neverRewrapped = new Map<string, MockOrgRow>([[ORG_A, { encryptedDek, dekVersion }]]);
+    const lost = new TenantVault(new EnvKekProvider({ key: KEK_3, previousKey: KEK_2 }));
+    await assert.rejects(() => lost.getOrgDek(ORG_A, createMockDb(neverRewrapped).executor), /Could not unwrap DEK/);
+  });
+
+  it("never fails or blocks the caller when persisting a re-wrapped DEK fails", async () => {
+    const KEK_1 = randomBytes(32).toString("hex");
+    const KEK_2 = randomBytes(32).toString("hex");
+    const { encryptedDek, dekVersion } = await new TenantVault(new EnvKekProvider({ key: KEK_1 })).generateWrappedDek();
+    const orgs = new Map<string, MockOrgRow>([[ORG_A, { encryptedDek, dekVersion }]]);
+    const { executor } = createMockDb(orgs);
+
+    const originalWarn = console.warn;
+    const warnings: string[] = [];
+    console.warn = (msg: unknown) => {
+      warnings.push(String(msg));
+    };
+    try {
+      const vault = new TenantVault(new EnvKekProvider({ key: KEK_2, previousKey: KEK_1 }), {
+        persistRewrappedDek: async () => {
+          throw new Error("db unavailable");
+        },
+      });
+      const { dek } = await vault.getOrgDek(ORG_A, executor);
+      assert.equal(dek.length, 32);
+      await vault.whenRewrapsSettled();
+    } finally {
+      console.warn = originalWarn;
+    }
+    assert.equal(orgs.get(ORG_A)?.encryptedDek, encryptedDek);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0] ?? "", /could not re-wrap DEK/);
+    assert.ok(!warnings[0]?.includes(encryptedDek));
+  });
 });

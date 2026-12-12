@@ -32,7 +32,17 @@ export function formatSecretHint(plaintext: string): string {
 export interface KekProvider {
   wrapDek(dek: Buffer): Promise<string>;
   unwrapDek(wrappedDek: string): Promise<Buffer>;
+  /**
+   * Like `unwrapDek`, but also reports whether the DEK was wrapped under a non-current KEK and
+   * must be re-wrapped (`wrapDek`) and persisted before that old KEK is retired.
+   */
+  unwrapDekWithStatus?(wrappedDek: string): Promise<UnwrappedDek>;
   validateConfigured(): void;
+}
+
+export interface UnwrappedDek {
+  dek: Buffer;
+  needsRewrap: boolean;
 }
 
 export interface EnvKekProviderOptions {
@@ -43,7 +53,10 @@ export interface EnvKekProviderOptions {
 
 /**
  * Environment-backed KEK provider using AES-256-GCM (`kek_v1:<iv>:<tag>:<ct>`).
- * Supports zero-downtime KEK rotation via `previousKey`.
+ * Supports zero-downtime KEK rotation via `previousKey`: DEKs still wrapped under the previous key
+ * unwrap with `needsRewrap: true` so `TenantVault` can re-wrap them under the current key. Every DEK
+ * must be re-wrapped (see `TenantVault.rewrapStaleDeks`) before `previousKey` is dropped or replaced
+ * by a further rotation.
  */
 export class EnvKekProvider implements KekProvider {
   private readonly rawKey?: string;
@@ -98,6 +111,10 @@ export class EnvKekProvider implements KekProvider {
   }
 
   async unwrapDek(wrappedDek: string): Promise<Buffer> {
+    return (await this.unwrapDekWithStatus(wrappedDek)).dek;
+  }
+
+  async unwrapDekWithStatus(wrappedDek: string): Promise<UnwrappedDek> {
     const parts = wrappedDek.split(":");
     if (parts.length !== 4 || parts[0] !== KEK_FORMAT_PREFIX) {
       throw new Error("Malformed wrapped DEK payload");
@@ -114,7 +131,7 @@ export class EnvKekProvider implements KekProvider {
     if (prev) keys.push(prev);
 
     let lastErr: unknown;
-    for (const key of keys) {
+    for (const [index, key] of keys.entries()) {
       try {
         const decipher = createDecipheriv(ALGORITHM, key, iv);
         decipher.setAuthTag(tag);
@@ -122,7 +139,8 @@ export class EnvKekProvider implements KekProvider {
         if (dek.length !== KEY_BYTES) {
           throw new Error(`Unwrapped DEK must be ${KEY_BYTES} bytes, received ${dek.length}`);
         }
-        return dek;
+        // Index 0 is the current KEK; anything else is a retired key.
+        return { dek, needsRewrap: index > 0 };
       } catch (err) {
         lastErr = err;
       }

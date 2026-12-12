@@ -6,6 +6,7 @@ import { PricingQuickstartSection } from "./components/PricingQuickstartSection"
 import { SiteFooter } from "./components/SiteFooter";
 import { SiteHeader } from "./components/SiteHeader";
 import { TryMcpSection } from "./components/TryMcpSection";
+import { sanitizeReturnTo } from "./lib/safe-url";
 import { DEFAULT_MCP_URL, DEFAULT_SIGN_IN_URL } from "./data/site-content";
 
 export interface LandingPageProps {
@@ -24,11 +25,12 @@ export function LandingPage({
   githubOAuthEnabled = true,
   isAuthenticated = false,
   authenticatedUser = null,
-  dashboardUrl = "/",
+  dashboardUrl: rawDashboardUrl = "/",
   mcpUrl = DEFAULT_MCP_URL,
   authError = null,
   devLoginSlot,
 }: LandingPageProps) {
+  const dashboardUrl = sanitizeReturnTo(rawDashboardUrl);
   return (
     <div className="min-h-screen bg-background text-foreground">
       <a

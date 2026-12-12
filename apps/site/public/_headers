@@ -1,0 +1,19 @@
+# Security headers for the marketing site (Cloudflare Workers static assets).
+# Vite copies public/ into dist/, the asset directory in wrangler.jsonc, where
+# Cloudflare reads this file at deploy time.
+#
+# Two CSP headers on purpose, mirroring apps/web/server.mjs:
+#   - Content-Security-Policy enforces only directives that cannot break
+#     rendering (no framing, no <base>, no plugins, no cross-origin form posts).
+#   - Content-Security-Policy-Report-Only carries the full policy. Promote it to
+#     Content-Security-Policy once a browser console shows no violations on the
+#     deployed site (Cloudflare zone features such as Web Analytics or Rocket
+#     Loader inject scripts this file cannot know about).
+/*
+  Strict-Transport-Security: max-age=31536000
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: strict-origin-when-cross-origin
+  X-Frame-Options: DENY
+  Permissions-Policy: accelerometer=(), browsing-topics=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), midi=(), payment=(), usb=()
+  Content-Security-Policy: base-uri 'self'; object-src 'none'; form-action 'self'; frame-ancestors 'none'
+  Content-Security-Policy-Report-Only: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; frame-src 'none'; worker-src 'self'; manifest-src 'self'; base-uri 'self'; object-src 'none'; form-action 'self'; frame-ancestors 'none'

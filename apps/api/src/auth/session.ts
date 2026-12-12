@@ -7,6 +7,19 @@ import type { DbScope } from "../db/tenant.js";
 const DAY_MS = 24 * 60 * 60 * 1000;
 const LAST_SEEN_THROTTLE_MS = 5 * 60 * 1000;
 const DEFAULT_STATE_TTL_SEC = 600;
+const DEFAULT_SESSION_TTL_DAYS = 14;
+
+/**
+ * Absolute maximum session lifetime, measured from creation. Sliding renewal never extends a
+ * session past this, so a continuously used (or stolen) cookie still forces a fresh sign-in.
+ */
+export const SESSION_ABSOLUTE_MAX_DAYS = 30;
+
+/** Hard expiry for a session created at `createdAt` (never shorter than the configured idle TTL). */
+export function sessionAbsoluteExpiry(createdAt: Date, ttlDays: number, maxLifetimeDays?: number): Date {
+  const maxDays = maxLifetimeDays ?? Math.max(SESSION_ABSOLUTE_MAX_DAYS, ttlDays);
+  return new Date(createdAt.getTime() + maxDays * DAY_MS);
+}
 
 export function sessionCookieName(controlPlaneUrl: string): string {
   return controlPlaneUrl.startsWith("https://") ? "__Host-sdlc_session" : "sdlc_session";
@@ -108,6 +121,8 @@ export async function createSession(
 
 export interface ResolveSessionOptions {
   ttlDays?: number;
+  /** Overrides the absolute lifetime cap (days from creation). Defaults to `SESSION_ABSOLUTE_MAX_DAYS`. */
+  maxLifetimeDays?: number;
   now?: Date;
 }
 
@@ -132,12 +147,18 @@ export async function resolveSession(
     if (row.session.revokedAt !== null) return null;
     if (row.session.expiresAt.getTime() <= now.getTime()) return null;
 
+    const ttlDays = options?.ttlDays ?? DEFAULT_SESSION_TTL_DAYS;
+    const absoluteExpiresAt = sessionAbsoluteExpiry(row.session.createdAt, ttlDays, options?.maxLifetimeDays);
+    if (absoluteExpiresAt.getTime() <= now.getTime()) return null;
+
     let session = row.session;
     if (now.getTime() - session.lastSeenAt.getTime() >= LAST_SEEN_THROTTLE_MS) {
-      const ttlDays = options?.ttlDays ?? 14;
       const slidingExpiresAt = new Date(now.getTime() + ttlDays * DAY_MS);
-      const nextExpiresAt =
+      const extendedExpiresAt =
         slidingExpiresAt.getTime() > session.expiresAt.getTime() ? slidingExpiresAt : session.expiresAt;
+      // Sliding renewal is clamped to the absolute cap.
+      const nextExpiresAt =
+        extendedExpiresAt.getTime() > absoluteExpiresAt.getTime() ? absoluteExpiresAt : extendedExpiresAt;
 
       const [updated] = await tx
         .update(sessions)

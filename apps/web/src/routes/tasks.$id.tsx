@@ -43,7 +43,9 @@ export const Route = createFileRoute("/tasks/$id")({
 function TaskDetailPage() {
   const { id } = Route.useParams();
   const query = useTaskQuery(id);
-  const live = useTaskLive(id);
+  // Only subscribe once the Task is known to exist: a 404 (deleted Task) or a
+  // failed load must not open a stream that can never deliver anything.
+  const live = useTaskLive(id, { enabled: query.isSuccess });
 
   if (query.isPending) return <p className="p-6 text-sm text-muted-foreground">Loading Task…</p>;
   if (query.isError) {
@@ -155,6 +157,11 @@ function TaskDetailView({ task, live }: { task: TaskDetail; live: ReturnType<typ
           {live.streamStatus === "reconnecting" && (
             <span role="status" className="rounded-md border border-amber-200 bg-amber-50 px-2 py-1 text-xs text-amber-800">
               Live updates disconnected. Reconnecting…
+            </span>
+          )}
+          {live.streamStatus === "closed" && (
+            <span role="status" className="rounded-md border border-amber-200 bg-amber-50 px-2 py-1 text-xs text-amber-800">
+              Live updates stopped. Reload the page to reconnect.
             </span>
           )}
           <TaskActions task={task} projectConfig={projectConfig} />

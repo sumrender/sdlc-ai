@@ -24,6 +24,7 @@ import {
   generateOpaqueToken,
   oauthStateCookieName,
   parseCookies,
+  revokeAllUserSessions,
   revokeSession,
   sanitizeReturnTo,
   sessionCookieName,
@@ -217,6 +218,14 @@ export function authRoutes(deps: AuthRoutesDeps): Hono {
     if (rawToken) {
       await revokeSession(deps.dbScope, rawToken);
     }
+    c.header("Set-Cookie", buildCookieHeader(sessCookie, "", { maxAgeSec: 0, https }));
+    return c.json({ ok: true });
+  });
+
+  // "Sign out everywhere": revokes every session of the signed-in user, including this one.
+  r.post("/auth/logout-all", requireAuth, async (c) => {
+    const auth = getAuth(c);
+    await revokeAllUserSessions(deps.dbScope, auth.user.id);
     c.header("Set-Cookie", buildCookieHeader(sessCookie, "", { maxAgeSec: 0, https }));
     return c.json({ ok: true });
   });

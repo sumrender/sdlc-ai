@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { ArrowRight, ArrowUpRight, Menu, X } from "lucide-react";
 import { DEFAULT_SIGN_IN_URL, GITHUB_REPO_URL, SITE_NAV_ITEMS } from "../data/site-content";
+import { sanitizeReturnTo } from "../lib/safe-url";
 import { cn } from "../lib/utils";
 import { BrandMark } from "./ui/BrandMark";
 
@@ -15,8 +16,9 @@ export function SiteHeader({
   signInUrl = DEFAULT_SIGN_IN_URL,
   githubOAuthEnabled = true,
   isAuthenticated = false,
-  dashboardUrl = "/",
+  dashboardUrl: rawDashboardUrl = "/",
 }: SiteHeaderProps) {
+  const dashboardUrl = sanitizeReturnTo(rawDashboardUrl);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [scrolled, setScrolled] = useState(false);
 
@@ -92,6 +94,7 @@ export function SiteHeader({
               <button
                 type="button"
                 disabled
+                title="GitHub sign-in is not configured on this server"
                 className="inline-flex h-8 cursor-not-allowed items-center rounded-full bg-primary/50 px-3.5 text-[13px] font-medium text-primary-foreground/85"
               >
                 Sign in
@@ -168,6 +171,7 @@ export function SiteHeader({
                 <button
                   type="button"
                   disabled
+                  title="GitHub sign-in is not configured on this server"
                   className="inline-flex h-9 w-full cursor-not-allowed items-center justify-center rounded-full bg-primary/50 px-3 text-sm font-medium text-primary-foreground/85"
                 >
                   Sign in with GitHub

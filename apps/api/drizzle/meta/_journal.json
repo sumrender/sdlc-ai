@@ -50,6 +50,13 @@
       "when": 1797000000000,
       "tag": "0006_project_repos",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1797100000000,
+      "tag": "0007_mcp_token_creator",
+      "breakpoints": true
     }
   ]
 }

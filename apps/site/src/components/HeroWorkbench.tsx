@@ -7,6 +7,8 @@ import {
   HERO_PREVIEW_LOGS,
   type PreviewLogEntry,
 } from "../data/site-content";
+import { sanitizeReturnTo } from "../lib/safe-url";
+import { nextTabIndex } from "../lib/tabs";
 import { cn } from "../lib/utils";
 import { Badge } from "./ui/Badge";
 
@@ -18,6 +20,9 @@ const TABS: ReadonlyArray<{ readonly id: WorkbenchTabId; readonly label: string 
   { id: "e2e", label: "Ephemeral E2E" },
   { id: "preview", label: "Live Preview" },
 ];
+
+const OAUTH_DISABLED_REASON =
+  "GitHub sign-in is not configured on this server yet. Ask the administrator to set the GitHub OAuth credentials.";
 
 export interface HeroWorkbenchProps {
   signInUrl?: string;
@@ -34,10 +39,11 @@ export function HeroWorkbench({
   githubOAuthEnabled = true,
   isAuthenticated = false,
   authenticatedUser = null,
-  dashboardUrl = "/",
+  dashboardUrl: rawDashboardUrl = "/",
   authError = null,
   devLoginSlot,
 }: HeroWorkbenchProps) {
+  const dashboardUrl = sanitizeReturnTo(rawDashboardUrl);
   const [activeTab, setActiveTab] = useState<WorkbenchTabId>("pipeline");
   const [selectedStageId, setSelectedStageId] = useState<string>(HERO_PIPELINE_STAGES[5]?.id ?? "human");
   const [ttlMinutes, setTtlMinutes] = useState<number>(28);
@@ -49,11 +55,15 @@ export function HeroWorkbench({
     serviceFilter === "all" ? HERO_PREVIEW_LOGS : HERO_PREVIEW_LOGS.filter((line) => line.service === serviceFilter);
 
   const handleTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>, idx: number) => {
-    if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
+    const nextIdx = nextTabIndex(event.key, idx, TABS.length);
+    if (nextIdx === null) return;
     event.preventDefault();
-    const nextIdx = event.key === "ArrowRight" ? (idx + 1) % TABS.length : (idx - 1 + TABS.length) % TABS.length;
     const nextTab = TABS[nextIdx];
-    if (nextTab) setActiveTab(nextTab.id);
+    if (!nextTab) return;
+    setActiveTab(nextTab.id);
+    // Roving tabindex: focus has to follow the selection, otherwise it stays on
+    // a tab that just became tabIndex=-1 and the next arrow key goes nowhere.
+    document.getElementById(`wb-tab-${nextTab.id}`)?.focus();
   };
 
   return (
@@ -138,6 +148,9 @@ export function HeroWorkbench({
               <button
                 type="button"
                 disabled
+                title={OAUTH_DISABLED_REASON}
+                aria-describedby="github-oauth-disabled-note"
+                data-testid="github-oauth-login-disabled-btn"
                 className="inline-flex h-10 cursor-not-allowed items-center gap-2 rounded-full bg-primary/50 px-5 text-sm font-medium text-primary-foreground/85"
               >
                 <Github className="h-4 w-4" aria-hidden />
@@ -173,6 +186,12 @@ export function HeroWorkbench({
               <span>Demo</span>
             </a>
           </div>
+
+          {!isAuthenticated && !githubOAuthEnabled && (
+            <p id="github-oauth-disabled-note" className="mx-auto mt-3 max-w-lg text-xs text-muted-foreground">
+              {OAUTH_DISABLED_REASON}
+            </p>
+          )}
 
           {devLoginSlot && (
             <div className="mx-auto mt-6 max-w-lg rounded-2xl border border-border bg-card p-4 text-left shadow-sm">

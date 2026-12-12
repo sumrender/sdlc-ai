@@ -46,7 +46,13 @@ async function createProjectViaUi(
   await expect(page.getByRole("heading", { level: 1, name: opts.name })).toBeVisible();
 }
 
-async function deleteOrgIfExists(
+/**
+ * Deletes an organization this test created. Every step is checked: a cleanup
+ * that silently fails leaves the organization (and its projects) behind and
+ * makes later runs fail for reasons that have nothing to do with the code
+ * under test.
+ */
+async function deleteCreatedOrg(
   apiCtx: APIRequestContext,
   origin: string,
   githubLogin: string,
@@ -56,12 +62,24 @@ async function deleteOrgIfExists(
     headers: { Origin: origin },
     data: { githubLogin, orgSlug },
   });
-  if (!loginRes.ok()) return;
-  const authMe = (await loginRes.json()) as { activeOrg: { id: string } };
-  await apiCtx.delete(`/api/orgs/${encodeURIComponent(authMe.activeOrg.id)}`, {
+  if (!loginRes.ok()) {
+    throw new Error(`Cleanup: dev-login as ${githubLogin}/${orgSlug} failed: ${loginRes.status()} ${await loginRes.text()}`);
+  }
+  const authMe = (await loginRes.json()) as { activeOrg: { id: string; slug: string } };
+  if (authMe.activeOrg.slug !== orgSlug) {
+    // Never delete an organization other than the one this test created.
+    throw new Error(`Cleanup: expected active org "${orgSlug}" but the session is in "${authMe.activeOrg.slug}"`);
+  }
+  const deleteRes = await apiCtx.delete(`/api/orgs/${encodeURIComponent(authMe.activeOrg.id)}`, {
     headers: { Origin: origin },
   });
-  await apiCtx.post("/api/auth/logout", { headers: { Origin: origin } });
+  if (!deleteRes.ok() && deleteRes.status() !== 404) {
+    throw new Error(`Cleanup: deleting org "${orgSlug}" failed: ${deleteRes.status()} ${await deleteRes.text()}`);
+  }
+  const logoutRes = await apiCtx.post("/api/auth/logout", { headers: { Origin: origin } });
+  if (!logoutRes.ok()) {
+    throw new Error(`Cleanup: logout after deleting "${orgSlug}" failed: ${logoutRes.status()}`);
+  }
 }
 
 test.describe("Multi-tenancy isolation across organizations", () => {
@@ -71,36 +89,36 @@ test.describe("Multi-tenancy isolation across organizations", () => {
     if (createdOrgs.length === 0) return;
     const origin = new URL(baseURL ?? "http://127.0.0.1:3100").origin;
     const apiCtx = await playwright.request.newContext({ baseURL: origin });
+    // Attempt every cleanup even if one fails, then report all failures.
+    const failures: string[] = [];
     try {
       while (createdOrgs.length > 0) {
         const entry = createdOrgs.pop()!;
-        await deleteOrgIfExists(apiCtx, origin, entry.githubLogin, entry.orgSlug);
+        try {
+          await deleteCreatedOrg(apiCtx, origin, entry.githubLogin, entry.orgSlug);
+        } catch (err) {
+          failures.push(err instanceof Error ? err.message : String(err));
+        }
       }
     } finally {
       await apiCtx.dispose();
     }
+    expect(failures, `Organization cleanup failed:\n${failures.join("\n")}`).toEqual([]);
   });
 
   test("isolates projects with identical slugs, tasks, and org secrets between Org A and Org B", async ({
     page,
-    playwright,
-    baseURL,
   }) => {
     const monitor = attachRuntimeErrorMonitor(page);
+    // Organization slugs are unique per run, so a previous run that crashed
+    // before its cleanup can never collide with this one (fixed slugs needed a
+    // best-effort pre-delete whose failures were swallowed).
+    const runId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
     const sharedSlug = "shared-slug-app";
-    const orgAlphaSlug = "org-alpha";
-    const orgBetaSlug = "org-beta";
+    const orgAlphaSlug = `org-alpha-${runId}`;
+    const orgBetaSlug = `org-beta-${runId}`;
     const userAlpha = "alice-alpha";
     const userBeta = "bob-beta";
-
-    const origin = new URL(baseURL ?? "http://127.0.0.1:3100").origin;
-    const cleanupCtx = await playwright.request.newContext({ baseURL: origin });
-    try {
-      await deleteOrgIfExists(cleanupCtx, origin, userAlpha, orgAlphaSlug);
-      await deleteOrgIfExists(cleanupCtx, origin, userBeta, orgBetaSlug);
-    } finally {
-      await cleanupCtx.dispose();
-    }
 
     // 1. Sign in to Org A (org-alpha) via dev-login UI
     createdOrgs.push({ githubLogin: userAlpha, orgSlug: orgAlphaSlug });

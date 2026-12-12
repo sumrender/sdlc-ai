@@ -177,6 +177,8 @@ export interface VcsPrDetail {
   head: string;
   base: string;
   merged: boolean;
+  /** Merge commit SHA once `merged` is true; absent or null while unmerged or when the provider does not report it. */
+  mergeCommitSha?: string | null;
 }
 
 export interface VcsMergePrInput {

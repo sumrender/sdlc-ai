@@ -67,10 +67,24 @@ export class FakeVcsProvider implements VcsProvider {
   private readonly issues = new Map<number, VcsIssueDetail>();
   private readonly pulls = new Map<number, VcsPrDetail>();
 
+  private readonly injectedFailures = new Map<keyof VcsProvider, Error[]>();
+
   constructor(
     readonly owner = "fake",
     readonly repo = "repo",
   ) {}
+
+  /** Test hook: the next `times` calls of `method` reject with `error`. */
+  failNext(method: keyof VcsProvider, error: Error, times = 1): void {
+    const queue = this.injectedFailures.get(method) ?? [];
+    for (let i = 0; i < times; i += 1) queue.push(error);
+    this.injectedFailures.set(method, queue);
+  }
+
+  private throwInjected(method: keyof VcsProvider): void {
+    const next = this.injectedFailures.get(method)?.shift();
+    if (next) throw next;
+  }
 
   setBranchChangedFiles(branch: string, files: string[]): void {
     this.branches.add(branch);
@@ -139,6 +153,7 @@ export class FakeVcsProvider implements VcsProvider {
   }
 
   async createOrUpdatePr(input: VcsCreateOrUpdatePrInput, _token: string): Promise<VcsPrRef> {
+    this.throwInjected("createOrUpdatePr");
     this.branches.add(input.head);
     if (!this.branchShas.has(input.head)) {
       this.branchShas.set(input.head, fakeSha());
@@ -171,6 +186,7 @@ export class FakeVcsProvider implements VcsProvider {
     input: { owner: string; repo: string; pullNumber: number },
     _token: string,
   ): Promise<VcsPrDetail> {
+    this.throwInjected("getPullRequest");
     const existing = this.pulls.get(input.pullNumber);
     if (existing) return existing;
     return {
@@ -204,14 +220,21 @@ export class FakeVcsProvider implements VcsProvider {
     this.log.push(`closed pr #${input.pullNumber}`);
   }
 
+  /** Like GitHub, a second merge of the same PR is refused; callers must read the PR state to recover. */
   async mergePr(input: VcsMergePrInput, _token: string): Promise<{ sha: string }> {
+    this.throwInjected("mergePr");
     const existing = this.pulls.get(input.pullNumber);
+    if (existing?.merged) {
+      throw Object.assign(new Error("Pull Request is not mergeable"), { status: 405 });
+    }
+    const sha = fakeSha();
     if (existing) {
       existing.merged = true;
       existing.state = "closed";
+      existing.mergeCommitSha = sha;
     }
     this.log.push(`merged pr #${input.pullNumber}`);
-    return { sha: fakeSha() };
+    return { sha };
   }
 
   async deleteBranch(input: { owner: string; repo: string; branch: string }, _token: string): Promise<void> {
@@ -241,6 +264,7 @@ export class FakeVcsProvider implements VcsProvider {
     _input: { owner: string; repo: string; defaultBranch: string },
     _token: string,
   ): Promise<string> {
+    this.throwInjected("getDefaultBranchSha");
     return fakeSha();
   }
 
@@ -406,7 +430,9 @@ export class FakeExecutionPlane implements ExecutionPlane {
     }
 
     entry.timer = setTimeout(() => {
-      void this.runScriptedWorker(req, executionRef, entry);
+      void this.runScriptedWorker(req, executionRef, entry).catch((err) => {
+        console.error(`[fake-plane] scripted worker for run ${req.runId} failed:`, err);
+      });
     }, this.stepDelayMs);
     entry.timer.unref?.();
 

@@ -35,10 +35,17 @@ import {
 } from "../execution/run-tokens.js";
 import { TenantArtifactStore } from "../artifacts/store.js";
 import type { ArtifactStore } from "../ports.js";
-import { assertSafeOutboundUrl, type OutboundDnsLookupFn } from "../security/outbound-url.js";
-import { tapLlmUsageStream, type ProxyUsageDelta } from "./llm-usage-tap.js";
+import type { OutboundDnsLookupFn } from "../security/outbound-url.js";
+import { isRunUsable, type RunLiveness } from "../security/run-liveness.js";
+import { safeFetch } from "../security/safe-fetch.js";
+import { readBodyWithLimit } from "./body.js";
 import {
-  assertSafeMcpUpstreamAddress,
+  tapLlmUsageStream,
+  withStreamUsageRequested,
+  type ProxyUsageDelta,
+  type UsageGap,
+} from "./llm-usage-tap.js";
+import {
   filterMcpToolsListPayload,
   inspectMcpJsonRpcBody,
   isMcpToolAllowed,
@@ -48,6 +55,33 @@ import {
 } from "./mcp-proxy.js";
 
 const DEFAULT_MAX_GIT_RECEIVE_PACK_BYTES = 32 * 1024 * 1024; // 32 MiB
+const DEFAULT_MAX_ARTIFACT_BYTES = 50 * 1024 * 1024; // 50 MiB
+const DEFAULT_MAX_WORKER_BATCH_BYTES = 4 * 1024 * 1024; // log / chat batches
+const DEFAULT_MAX_CONTROL_JSON_BYTES = 1024 * 1024; // complete / state / ready / heartbeat payloads
+const DEFAULT_RUN_COMPLETION_GRACE_MS = 60_000;
+// Only rewrite request bodies below this size when asking upstreams for stream usage.
+const MAX_STREAM_USAGE_REWRITE_BYTES = 8 * 1024 * 1024;
+// Upstreams known to accept OpenAI `stream_options.include_usage`.
+const STREAM_USAGE_SAFE_HOSTS: ReadonlySet<string> = new Set(["api.openai.com", "opencode.ai"]);
+
+/** Proxied LLM traffic that could not be attributed to a single run or fully metered. */
+export interface UnattributedProxyUsage {
+  orgId: string;
+  projectId: string;
+  taskId: string;
+  /** Set when the request was authenticated with a sandbox token. */
+  sandboxId: string | null;
+  /** Set when the request was authenticated with a run token. */
+  runId: string | null;
+  /** Runs active on the sandbox when the response finished (empty or >1 means ambiguous). */
+  candidateRunIds: string[];
+  provider: string;
+  reason: "sandbox_no_single_run" | UsageGap["reason"];
+  /** Tokens observed for this response (all zero when the upstream reported none). */
+  usage: ProxyUsageDelta;
+  responseBytes: number;
+  streamed: boolean;
+}
 
 export interface ProjectGitTarget {
   owner: string;
@@ -107,6 +141,23 @@ export interface InternalRouterDeps {
   getRunControl?(runId: string): Promise<WorkerControlResponse | null>;
   onRunState?(runId: string, report: WorkerStateReport): Promise<void>;
   onProxyUsage?(runId: string, delta: ProxyUsageDelta): Promise<void>;
+  /**
+   * Receives LLM usage the proxy could not bill to one run (sandbox-token
+   * traffic with zero/several active runs) and metering gaps (aborted streams,
+   * responses without a usage block, oversized bodies) so they are recorded
+   * explicitly rather than dropped.
+   */
+  onUnattributedProxyUsage?(event: UnattributedProxyUsage): void | Promise<void>;
+  /**
+   * Run-liveness probe. When provided, run tokens of runs that are no longer
+   * active are rejected for /spec, the git/LLM/MCP proxies and (after a short
+   * grace) artifact uploads, instead of staying valid until `exp`.
+   */
+  getRunLiveness?(runId: string): Promise<RunLiveness>;
+  /** Grace window after a run ends during which final artifact uploads are still accepted. */
+  runCompletionGraceMs?: number;
+  maxArtifactBytes?: number;
+  maxWorkerBatchBytes?: number;
   onPreviewReady?(runId: string, payload: { targetPort: number; bridgePort: number }): Promise<void>;
   getProjectGitTarget(orgId: string, projectId: string): Promise<ProjectGitTarget | null>;
   resolveLlmProvider(orgId: string, projectId: string, provider: string): Promise<ResolvedLlmProvider | null>;
@@ -279,43 +330,6 @@ function parseSafeSubPathSegments(rawSubPath: string): string[] | null {
     decodedSegments.push(decoded);
   }
   return decodedSegments;
-}
-
-async function readBodyWithLimit(request: Request, maxBytes: number): Promise<Buffer> {
-  const contentLength = request.headers.get("content-length");
-  if (contentLength) {
-    const declared = Number(contentLength);
-    if (Number.isFinite(declared) && declared > maxBytes) {
-      throw new HttpError(413, `Request body exceeds ${maxBytes} byte limit`);
-    }
-  }
-
-  if (!request.body) {
-    return Buffer.alloc(0);
-  }
-
-  const reader = request.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) {
-        total += value.byteLength;
-        if (total > maxBytes) {
-          await reader.cancel().catch(() => undefined);
-          throw new HttpError(413, `Request body exceeds ${maxBytes} byte limit`);
-        }
-        chunks.push(value);
-      }
-    }
-  } finally {
-    reader.releaseLock();
-  }
-
-  return Buffer.concat(chunks, total);
 }
 
 function wrapSafeResponseStream(
@@ -503,6 +517,9 @@ export function createInternalRouter(deps: InternalRouterDeps): Hono {
   const router = new Hono();
   const fetchFn = deps.fetch ?? fetch;
   const maxReceivePackBytes = deps.maxGitReceivePackBytes ?? DEFAULT_MAX_GIT_RECEIVE_PACK_BYTES;
+  const maxArtifactBytes = deps.maxArtifactBytes ?? DEFAULT_MAX_ARTIFACT_BYTES;
+  const maxWorkerBatchBytes = deps.maxWorkerBatchBytes ?? DEFAULT_MAX_WORKER_BATCH_BYTES;
+  const runCompletionGraceMs = deps.runCompletionGraceMs ?? DEFAULT_RUN_COMPLETION_GRACE_MS;
 
   const jsonWithStatus = (body: Record<string, unknown>, status: number): Response =>
     new Response(JSON.stringify(body), {
@@ -554,6 +571,40 @@ export function createInternalRouter(deps: InternalRouterDeps): Hono {
     }
   };
 
+  /** Reads a JSON body under `maxBytes`; returns a ready 400/413 response on failure. */
+  const readLimitedJson = async (
+    c: Context,
+    maxBytes: number,
+    invalidMessage = "Request body must be valid JSON",
+  ): Promise<{ ok: true; value: unknown } | { ok: false; response: Response }> => {
+    let raw: Buffer;
+    try {
+      raw = await readBodyWithLimit(c.req.raw, maxBytes);
+    } catch (err) {
+      if (err instanceof HttpError) {
+        return { ok: false, response: jsonWithStatus({ error: err.message }, err.status) };
+      }
+      throw err;
+    }
+    try {
+      return { ok: true, value: JSON.parse(raw.toString("utf8")) as unknown };
+    } catch {
+      return { ok: false, response: jsonWithStatus({ error: invalidMessage }, 400) };
+    }
+  };
+
+  /**
+   * Binds a run token to the liveness of its run: a token for a completed,
+   * failed, timed-out or cancelled run is refused even though its `exp` has
+   * not passed. `graceMs` keeps final uploads working right after the run ends.
+   */
+  const rejectIfRunInactive = async (runId: string, graceMs = 0): Promise<Response | null> => {
+    if (!deps.getRunLiveness) return null;
+    const liveness = await deps.getRunLiveness(runId);
+    if (isRunUsable(liveness, graceMs, Date.now())) return null;
+    return jsonWithStatus({ error: "Run is not active", code: "RUN_NOT_ACTIVE" }, 403);
+  };
+
   const verifyRunOrSandbox = (
     jwt: string,
   ): { kind: "run"; claims: RunTokenClaims } | { kind: "sandbox"; claims: SandboxTokenClaims } => {
@@ -574,6 +625,10 @@ export function createInternalRouter(deps: InternalRouterDeps): Hono {
       return c.json({ error: "Forbidden" }, 403);
     }
 
+    // The spec carries resolvedSecrets: never hand it out for a finished run.
+    const inactive = await rejectIfRunInactive(runId);
+    if (inactive) return inactive;
+
     const spec = await deps.getRunSpec(runId);
     if (!spec) {
       return c.json({ error: "RunSpec not found" }, 404);
@@ -591,12 +646,9 @@ export function createInternalRouter(deps: InternalRouterDeps): Hono {
       return c.json({ error: "Forbidden" }, 403);
     }
 
-    let rawJson: unknown;
-    try {
-      rawJson = await c.req.json();
-    } catch {
-      return c.json({ error: "Request body must be valid JSON" }, 400);
-    }
+    const jsonBody = await readLimitedJson(c, maxWorkerBatchBytes);
+    if (!jsonBody.ok) return jsonBody.response;
+    const rawJson = jsonBody.value;
 
     const parsed = WorkerLogBatchSchema.safeParse(rawJson);
     if (!parsed.success) {
@@ -631,12 +683,9 @@ export function createInternalRouter(deps: InternalRouterDeps): Hono {
       return c.json({ error: "Forbidden" }, 403);
     }
 
-    let rawJson: unknown;
-    try {
-      rawJson = await c.req.json();
-    } catch {
-      return c.json({ error: "Request body must be valid JSON" }, 400);
-    }
+    const jsonBody = await readLimitedJson(c, maxWorkerBatchBytes);
+    if (!jsonBody.ok) return jsonBody.response;
+    const rawJson = jsonBody.value;
 
     const parsed = WorkerChatBatchSchema.safeParse(rawJson);
     if (!parsed.success) {
@@ -694,6 +743,11 @@ export function createInternalRouter(deps: InternalRouterDeps): Hono {
       return c.json({ error: "Forbidden" }, 403);
     }
 
+    // Allow a short grace after the run ends so a final upload racing
+    // completion/cancellation is not lost; afterwards the token is dead.
+    const inactive = await rejectIfRunInactive(runId, runCompletionGraceMs);
+    if (inactive) return inactive;
+
     const reqContentType = (c.req.header("content-type") ?? "").toLowerCase();
     let artifactType: ArtifactType;
     let artifactName: string;
@@ -702,7 +756,11 @@ export function createInternalRouter(deps: InternalRouterDeps): Hono {
 
     try {
       if (reqContentType.includes("multipart/form-data")) {
-        const form = await c.req.formData();
+        // Buffer under the cap first: formData() itself would read an unbounded body.
+        const rawForm = await readBodyWithLimit(c.req.raw, maxArtifactBytes);
+        const form = await new Response(new Uint8Array(rawForm), {
+          headers: { "content-type": c.req.header("content-type") ?? "" },
+        }).formData();
         const fileField = form.get("file");
         if (!fileField || typeof fileField === "string") {
           return c.json({ error: 'Multipart upload requires a "file" field' }, 400);
@@ -734,13 +792,9 @@ export function createInternalRouter(deps: InternalRouterDeps): Hono {
         artifactName = sanitizeArtifactName(rawName);
         bodyBuffer = Buffer.from(await fileField.arrayBuffer());
       } else if (reqContentType.includes("application/json")) {
-        let jsonBody: unknown;
-        try {
-          jsonBody = await c.req.json();
-        } catch {
-          return c.json({ error: "Invalid JSON artifact payload" }, 400);
-        }
-        const parsed = JsonArtifactUploadSchema.safeParse(jsonBody);
+        const jsonBody = await readLimitedJson(c, maxArtifactBytes, "Invalid JSON artifact payload");
+        if (!jsonBody.ok) return jsonBody.response;
+        const parsed = JsonArtifactUploadSchema.safeParse(jsonBody.value);
         if (!parsed.success) {
           return c.json({ error: parsed.error.message }, 400);
         }
@@ -764,7 +818,7 @@ export function createInternalRouter(deps: InternalRouterDeps): Hono {
         artifactType = parsedType.data;
         artifactName = sanitizeArtifactName(rawName);
         artifactContentType = c.req.header("content-type")?.trim() || "application/octet-stream";
-        bodyBuffer = Buffer.from(await c.req.arrayBuffer());
+        bodyBuffer = await readBodyWithLimit(c.req.raw, maxArtifactBytes);
       }
     } catch (err) {
       if (err instanceof HttpError) {
@@ -819,12 +873,9 @@ export function createInternalRouter(deps: InternalRouterDeps): Hono {
       return c.json({ error: "Forbidden" }, 403);
     }
 
-    let rawJson: unknown;
-    try {
-      rawJson = await c.req.json();
-    } catch {
-      return c.json({ error: "Request body must be valid JSON" }, 400);
-    }
+    const jsonBody = await readLimitedJson(c, DEFAULT_MAX_CONTROL_JSON_BYTES);
+    if (!jsonBody.ok) return jsonBody.response;
+    const rawJson = jsonBody.value;
 
     const parsed = WorkerCompletePayloadSchema.safeParse(rawJson);
     if (!parsed.success) {
@@ -853,12 +904,9 @@ export function createInternalRouter(deps: InternalRouterDeps): Hono {
       return c.json({ error: "Forbidden" }, 403);
     }
 
-    let rawJson: unknown;
-    try {
-      rawJson = await c.req.json();
-    } catch {
-      return c.json({ error: "Request body must be valid JSON" }, 400);
-    }
+    const jsonBody = await readLimitedJson(c, DEFAULT_MAX_CONTROL_JSON_BYTES);
+    if (!jsonBody.ok) return jsonBody.response;
+    const rawJson = jsonBody.value;
 
     const parsed = PreviewReadyBodySchema.safeParse(rawJson);
     if (!parsed.success) {
@@ -899,12 +947,9 @@ export function createInternalRouter(deps: InternalRouterDeps): Hono {
       return c.json({ error: "Forbidden" }, 403);
     }
 
-    let rawJson: unknown;
-    try {
-      rawJson = await c.req.json();
-    } catch {
-      return c.json({ error: "Request body must be valid JSON" }, 400);
-    }
+    const jsonBody = await readLimitedJson(c, DEFAULT_MAX_CONTROL_JSON_BYTES);
+    if (!jsonBody.ok) return jsonBody.response;
+    const rawJson = jsonBody.value;
 
     const parsed = WorkerStateReportSchema.safeParse(rawJson);
     if (!parsed.success) {
@@ -945,6 +990,9 @@ export function createInternalRouter(deps: InternalRouterDeps): Hono {
       if (!active) {
         return c.json({ error: "Sandbox is not active" }, 403);
       }
+    } else {
+      const inactive = await rejectIfRunInactive(authResult.claims.runId);
+      if (inactive) return inactive;
     }
 
     const target = await deps.getProjectGitTarget(authResult.claims.orgId, projectId);
@@ -1116,6 +1164,70 @@ export function createInternalRouter(deps: InternalRouterDeps): Hono {
     }
   });
 
+  /**
+   * Usage accounting for one proxied LLM response.
+   * - Run token: billed to that run.
+   * - Sandbox token: billed to the sandbox's single active run when there is
+   *   exactly one; otherwise reported as unattributed against the sandbox/task.
+   * Metering gaps (aborted stream, no usage block, oversized body) are always
+   * reported through `onUnattributedProxyUsage` instead of being dropped.
+   */
+  const buildLlmUsageMeter = (
+    authResult: { kind: "run"; claims: RunTokenClaims } | { kind: "sandbox"; claims: SandboxTokenClaims },
+    provider: string,
+  ): { onUsage: (delta: ProxyUsageDelta) => Promise<void>; onGap: (gap: UsageGap) => Promise<void> } | null => {
+    if (!deps.onProxyUsage && !deps.onUnattributedProxyUsage) return null;
+    const { claims } = authResult;
+    const base = {
+      orgId: claims.orgId,
+      projectId: claims.projectId,
+      taskId: claims.taskId,
+      sandboxId: authResult.kind === "sandbox" ? authResult.claims.sandboxId : null,
+      runId: authResult.kind === "run" ? authResult.claims.runId : null,
+      provider,
+    };
+
+    const sandboxRunIds = async (): Promise<string[]> => {
+      if (authResult.kind !== "sandbox") return [];
+      const ctx = await deps.sandbox?.resolveSandboxMcpContext(authResult.claims.sandboxId).catch(() => null);
+      return ctx ? ctx.activeRunSpecs.map((spec) => spec.runId) : [];
+    };
+
+    return {
+      onUsage: async (delta) => {
+        if (authResult.kind === "run") {
+          await deps.onProxyUsage?.(authResult.claims.runId, delta);
+          return;
+        }
+        const candidateRunIds = await sandboxRunIds();
+        const onlyRunId = candidateRunIds.length === 1 ? candidateRunIds[0] : undefined;
+        if (onlyRunId && deps.onProxyUsage) {
+          await deps.onProxyUsage(onlyRunId, delta);
+          return;
+        }
+        await deps.onUnattributedProxyUsage?.({
+          ...base,
+          candidateRunIds,
+          reason: "sandbox_no_single_run",
+          usage: delta,
+          responseBytes: 0,
+          streamed: false,
+        });
+      },
+      onGap: async (gap) => {
+        if (!deps.onUnattributedProxyUsage) return;
+        await deps.onUnattributedProxyUsage({
+          ...base,
+          candidateRunIds: await sandboxRunIds(),
+          reason: gap.reason,
+          usage: gap.partial,
+          responseBytes: gap.responseBytes,
+          streamed: gap.streamed,
+        });
+      },
+    };
+  };
+
   // ---- ALL /internal/proxy/llm/:provider/* ----------------------------------
   const handleLlmProxy = async (c: Context): Promise<Response> => {
     const provider = c.req.param("provider") ?? "";
@@ -1151,6 +1263,9 @@ export function createInternalRouter(deps: InternalRouterDeps): Hono {
       if (!active) {
         return c.json({ error: "Sandbox is not active" }, 403);
       }
+    } else {
+      const inactive = await rejectIfRunInactive(authResult.claims.runId);
+      if (inactive) return inactive;
     }
 
     const prefixMatch = reqUrl.pathname.match(/^\/internal\/proxy\/llm\/[^/]+(\/.*)?$/);
@@ -1176,10 +1291,6 @@ export function createInternalRouter(deps: InternalRouterDeps): Hono {
     let upstreamUrl: string;
     try {
       upstreamUrl = joinLlmUpstreamUrl(resolved.baseUrl, segments, searchStr ? `?${searchStr}` : "");
-      await assertSafeOutboundUrl(upstreamUrl, {
-        allowLocalhost: provider === "ollama" && Boolean(deps.allowLocalOllama),
-        ...(deps.lookupFn ? { lookupFn: deps.lookupFn } : {}),
-      });
     } catch (err) {
       if (err instanceof HttpError) {
         return jsonWithStatus({ error: err.message }, err.status);
@@ -1238,17 +1349,41 @@ export function createInternalRouter(deps: InternalRouterDeps): Hono {
         }
         throw err;
       }
+
+      // OpenAI-style streams only report token usage when asked to. Add the
+      // option for upstreams known to support it so streamed calls are metered.
+      const isChatCompletions =
+        method === "POST" &&
+        segments.length >= 2 &&
+        segments[segments.length - 2] === "chat" &&
+        segments[segments.length - 1] === "completions";
+      if (
+        isChatCompletions &&
+        body.byteLength <= MAX_STREAM_USAGE_REWRITE_BYTES &&
+        (c.req.header("content-type") ?? "").toLowerCase().includes("application/json") &&
+        !c.req.header("content-encoding") &&
+        STREAM_USAGE_SAFE_HOSTS.has(new URL(upstreamUrl).hostname.toLowerCase())
+      ) {
+        const rewritten = withStreamUsageRequested(Buffer.from(body).toString("utf8"));
+        if (rewritten !== null) {
+          body = new Uint8Array(Buffer.from(rewritten, "utf8"));
+        }
+      }
     }
 
     const llmSecrets = resolved.apiKey ? [resolved.apiKey, runJwt] : [runJwt];
     try {
-      const upstreamRes = await fetchFn(upstreamUrl, {
-        method,
-        headers: upstreamHeaders,
-        body,
-        redirect: "error",
-        signal: c.req.raw.signal,
-      });
+      // safeFetch validates the upstream and connects only to the validated
+      // address (no second DNS resolution => no rebinding window); no redirects.
+      const upstreamRes = await safeFetch(
+        upstreamUrl,
+        { method, headers: upstreamHeaders, body, signal: c.req.raw.signal },
+        {
+          allowLocalhost: provider === "ollama" && Boolean(deps.allowLocalOllama),
+          ...(deps.lookupFn ? { lookupFn: deps.lookupFn } : {}),
+          ...(deps.fetch ? { fetchImpl: deps.fetch } : {}),
+        },
+      );
       if (!upstreamRes.ok) {
         console.warn(
           `[llm-proxy] upstream error status=${upstreamRes.status} provider=${provider} path=${subPath || "/"} org=${authResult.claims.orgId} project=${authResult.claims.projectId}`,
@@ -1256,19 +1391,21 @@ export function createInternalRouter(deps: InternalRouterDeps): Hono {
       }
       const respHeaders = buildSafeResponseHeaders(upstreamRes.headers);
       const safeStream = wrapSafeResponseStream(upstreamRes.body, llmSecrets);
+      const meter = buildLlmUsageMeter(authResult, provider);
       const tappedStream =
-        authResult.kind === "run" && deps.onProxyUsage && upstreamRes.ok
-          ? tapLlmUsageStream(
-              safeStream,
-              upstreamRes.headers.get("content-type"),
-              (delta) => deps.onProxyUsage!(authResult.claims.runId, delta),
-            )
+        meter && upstreamRes.ok && method !== "GET" && method !== "HEAD"
+          ? tapLlmUsageStream(safeStream, upstreamRes.headers.get("content-type"), meter.onUsage, {
+              onGap: meter.onGap,
+            })
           : safeStream;
       return new Response(tappedStream, {
         status: upstreamRes.status,
         headers: respHeaders,
       });
     } catch (err) {
+      if (err instanceof HttpError) {
+        return jsonWithStatus({ error: err.message }, err.status);
+      }
       const safeErr = redactSecrets(err instanceof Error ? err.message : String(err), llmSecrets);
       return c.json({ error: `LLM upstream error: ${safeErr}` }, 502);
     }
@@ -1311,6 +1448,8 @@ export function createInternalRouter(deps: InternalRouterDeps): Hono {
     let auditRunId: string | null = null;
 
     if (authResult.kind === "run") {
+      const inactive = await rejectIfRunInactive(authResult.claims.runId);
+      if (inactive) return inactive;
       const runSpec = await deps.getRunSpec(authResult.claims.runId);
       if (!runSpec || runSpec.projectId !== authResult.claims.projectId) {
         return c.json({ error: "Run is not active" }, 403);
@@ -1366,10 +1505,6 @@ export function createInternalRouter(deps: InternalRouterDeps): Hono {
     let upstreamUrl: string;
     try {
       upstreamUrl = joinMcpUpstreamUrl(resolved.url, segments, reqUrl.search);
-      await assertSafeMcpUpstreamAddress(
-        upstreamUrl,
-        deps.lookupFn ? { lookupFn: deps.lookupFn } : undefined,
-      );
     } catch (err) {
       if (err instanceof HttpError) {
         return jsonWithStatus({ error: err.message }, err.status);
@@ -1447,13 +1582,15 @@ export function createInternalRouter(deps: InternalRouterDeps): Hono {
     };
 
     try {
-      const upstreamRes = await fetchFn(upstreamUrl, {
-        method,
-        headers: upstreamHeaders,
-        body: bodyArray,
-        redirect: "error",
-        signal: c.req.raw.signal,
-      });
+      // Validates the upstream and pins the connection to the validated address.
+      const upstreamRes = await safeFetch(
+        upstreamUrl,
+        { method, headers: upstreamHeaders, body: bodyArray, signal: c.req.raw.signal },
+        {
+          ...(deps.lookupFn ? { lookupFn: deps.lookupFn } : {}),
+          ...(deps.fetch ? { fetchImpl: deps.fetch } : {}),
+        },
+      );
 
       emitToolAuditLogs(upstreamRes.status);
       const respHeaders = buildSafeResponseHeaders(upstreamRes.headers);
@@ -1483,6 +1620,9 @@ export function createInternalRouter(deps: InternalRouterDeps): Hono {
         headers: respHeaders,
       });
     } catch (err) {
+      if (err instanceof HttpError) {
+        return jsonWithStatus({ error: redactSecrets(err.message, allSecrets) }, err.status);
+      }
       const safeErr = redactSecrets(err instanceof Error ? err.message : String(err), allSecrets);
       return c.json({ error: `MCP upstream error: ${safeErr}` }, 502);
     }
@@ -1521,12 +1661,9 @@ export function createInternalRouter(deps: InternalRouterDeps): Hono {
     if (!deps.sandbox) {
       return c.json({ error: "Sandbox control-plane not enabled" }, 404);
     }
-    let rawJson: unknown;
-    try {
-      rawJson = await c.req.json();
-    } catch {
-      return c.json({ error: "Request body must be valid JSON" }, 400);
-    }
+    const jsonBody = await readLimitedJson(c, DEFAULT_MAX_CONTROL_JSON_BYTES);
+    if (!jsonBody.ok) return jsonBody.response;
+    const rawJson = jsonBody.value;
     const parsed = SandboxReadyPayloadSchema.safeParse(rawJson);
     if (!parsed.success) {
       return c.json({ error: parsed.error.message }, 400);
@@ -1551,12 +1688,9 @@ export function createInternalRouter(deps: InternalRouterDeps): Hono {
     if (!deps.sandbox) {
       return c.json({ error: "Sandbox control-plane not enabled" }, 404);
     }
-    let rawJson: unknown;
-    try {
-      rawJson = await c.req.json();
-    } catch {
-      return c.json({ error: "Request body must be valid JSON" }, 400);
-    }
+    const jsonBody = await readLimitedJson(c, DEFAULT_MAX_CONTROL_JSON_BYTES);
+    if (!jsonBody.ok) return jsonBody.response;
+    const rawJson = jsonBody.value;
     const parsed = SandboxHeartbeatPayloadSchema.safeParse(rawJson);
     if (!parsed.success) {
       return c.json({ error: parsed.error.message }, 400);

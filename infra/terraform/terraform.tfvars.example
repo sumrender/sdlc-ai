@@ -20,9 +20,9 @@ image_tag                      = "latest"
 worker_ephemeral_storage_gib   = 50
 
 db_instance_class          = "db.t4g.micro"
-db_skip_final_snapshot     = true
-db_backup_retention_period = 0
-s3_force_destroy       = true
+db_skip_final_snapshot     = false
+db_backup_retention_period = 7
+s3_force_destroy       = false
 
 max_global_concurrent_tasks = 4
 model_developer             = "opencode/deepseek-v4.1-flash-free"

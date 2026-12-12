@@ -6,6 +6,7 @@ import { createCsrfMiddleware } from "../auth/csrf.js";
 import { createAuthMiddleware, getAuth } from "../auth/middleware.js";
 import { sessionCookieName } from "../auth/session.js";
 import { env, isDockerExecutionPlane } from "../env.js";
+import { sql } from "drizzle-orm";
 import { HttpError } from "../errors.js";
 import { FakeExecutionPlane } from "../fakes/index.js";
 import { GitHubApiError } from "../integrations/github.js";
@@ -19,15 +20,18 @@ import {
 } from "../mcp/oauth.js";
 import { createInboundMcpRouter } from "../mcp/server.js";
 import { DbMcpTokenStore, type McpTokenStore } from "../mcp/tokens.js";
+import { bodyLimit } from "../middleware/body-limit.js";
+import { rateLimit, RateLimiter } from "../middleware/rate-limit.js";
 import type { Deps } from "../pipeline/deps.js";
 import { deleteOrganizationRecord } from "../pipeline/projects-service.js";
 import type { WorkflowService } from "../pipeline/workflow.js";
 import type { OutboundDnsLookupFn } from "../security/outbound-url.js";
+import { createRunLivenessProbe, type RunLivenessProbe } from "../security/run-liveness.js";
 import { authRoutes } from "./auth.js";
 import { parseBody, readJson } from "./body.js";
 import { e2eRoutes } from "./e2e.js";
 import { eventRoutes } from "./events.js";
-import { githubAppProtectedRoutes, githubAppPublicRoutes } from "./github-app.js";
+import { GITHUB_WEBHOOK_MAX_BODY_BYTES, githubAppProtectedRoutes, githubAppPublicRoutes } from "./github-app.js";
 import { createInternalRouter, resolveConfiguredLlmProvider } from "./internal.js";
 import { resolveConfiguredMcpServer } from "./mcp-proxy.js";
 import { mcpTokensRoutes } from "./mcp-tokens.js";
@@ -52,6 +56,53 @@ export interface CreateAppOptions {
   githubOAuthConfig?: GitHubOAuthConfig;
   lookupFn?: OutboundDnsLookupFn;
   fetchFn?: typeof fetch;
+  /** Default request-body cap for /api and /mcp (bytes). Defaults to `MAX_REQUEST_BODY_BYTES`. */
+  maxRequestBodyBytes?: number;
+  /** Per-client-IP rate limiting. `false` disables; defaults to the `RATE_LIMIT_*` env settings. */
+  rateLimit?: false | Partial<RateLimitSettings>;
+  /** Run-liveness probe override (tests). Defaults to a DB-backed probe over all run tables. */
+  getRunLiveness?: RunLivenessProbe;
+  /** Readiness DB probe override (tests). */
+  readinessCheck?: () => Promise<void>;
+}
+
+export interface RateLimitSettings {
+  windowMs: number;
+  authMax: number;
+  webhookMax: number;
+  mcpMax: number;
+  apiMax: number;
+  trustedProxyHops: number;
+}
+
+const READINESS_TIMEOUT_MS = 2_000;
+
+const STRICT_AUTH_PATHS: ReadonlySet<string> = new Set([
+  "/auth/github",
+  "/auth/github/callback",
+  "/auth/dev-login",
+  "/oauth/register",
+  "/oauth/token",
+  "/oauth/revoke",
+]);
+
+function stripApiPrefix(pathname: string): string {
+  return pathname === "/api" ? "/" : pathname.startsWith("/api/") ? pathname.slice(4) : pathname;
+}
+
+type RateLimitGroup = "auth" | "webhook" | "mcp" | "api" | null;
+
+/** Maps a request path to its rate-limit budget (`null` = not limited). */
+export function rateLimitGroupForPath(pathname: string): RateLimitGroup {
+  // Worker callbacks authenticate with run/sandbox JWTs and are unreachable through the ALB.
+  if (pathname.startsWith("/internal/")) return null;
+  const path = stripApiPrefix(pathname);
+  // Load-balancer health checks must never be throttled.
+  if (path === "/health" || path.startsWith("/health/")) return null;
+  if (STRICT_AUTH_PATHS.has(path)) return "auth";
+  if (path === "/github/webhooks") return "webhook";
+  if (path === "/mcp" || path.startsWith("/mcp/")) return "mcp";
+  return "api";
 }
 
 function isMcpOrOAuthPublicPath(pathname: string): boolean {
@@ -177,6 +228,56 @@ export function createApp(workflow: WorkflowService, options: CreateAppOptions =
     return defaultCors(c, next);
   });
 
+  // ---- Request body caps ----------------------------------------------------
+  // Everything outside /internal/* gets a small default cap, enforced before the
+  // body is buffered (Content-Length) and while streaming (chunked). /internal/*
+  // routes enforce their own explicit, larger caps (artifacts, git packs, LLM).
+  const defaultMaxBodyBytes = options.maxRequestBodyBytes ?? env.MAX_REQUEST_BODY_BYTES;
+  app.use(
+    "*",
+    bodyLimit({
+      resolveMaxBytes: (c) => {
+        const pathname = c.req.path;
+        if (pathname.startsWith("/internal/")) return null;
+        if (stripApiPrefix(pathname) === "/github/webhooks") return GITHUB_WEBHOOK_MAX_BODY_BYTES;
+        return defaultMaxBodyBytes;
+      },
+    }),
+  );
+
+  // ---- Rate limiting --------------------------------------------------------
+  // In-process, per client IP. NOTE: state is per API task; once more than one
+  // task runs behind the ALB this must move to a shared store (see RateLimiter).
+  const rateLimitSettings: RateLimitSettings | null =
+    options.rateLimit === false || (options.rateLimit === undefined && !env.RATE_LIMIT_ENABLED)
+      ? null
+      : {
+          windowMs: env.RATE_LIMIT_WINDOW_SEC * 1000,
+          authMax: env.RATE_LIMIT_AUTH_MAX,
+          webhookMax: env.RATE_LIMIT_WEBHOOK_MAX,
+          mcpMax: env.RATE_LIMIT_MCP_MAX,
+          apiMax: env.RATE_LIMIT_API_MAX,
+          trustedProxyHops: env.RATE_LIMIT_TRUSTED_PROXY_HOPS,
+          ...(options.rateLimit ?? {}),
+        };
+  if (rateLimitSettings) {
+    const { windowMs, trustedProxyHops } = rateLimitSettings;
+    const limiters = {
+      auth: rateLimit({ limiter: new RateLimiter({ max: rateLimitSettings.authMax, windowMs }), scope: "auth", trustedProxyHops }),
+      webhook: rateLimit({
+        limiter: new RateLimiter({ max: rateLimitSettings.webhookMax, windowMs }),
+        scope: "webhook",
+        trustedProxyHops,
+      }),
+      mcp: rateLimit({ limiter: new RateLimiter({ max: rateLimitSettings.mcpMax, windowMs }), scope: "mcp", trustedProxyHops }),
+      api: rateLimit({ limiter: new RateLimiter({ max: rateLimitSettings.apiMax, windowMs }), scope: "api", trustedProxyHops }),
+    };
+    app.use("*", async (c, next) => {
+      const group = rateLimitGroupForPath(c.req.path);
+      return group ? limiters[group](c, next) : next();
+    });
+  }
+
   app.onError((err, c) => {
     if (err instanceof HttpError) {
       return c.json(err.code ? { error: err.message, code: err.code } : { error: err.message }, err.status as 400);
@@ -213,6 +314,14 @@ export function createApp(workflow: WorkflowService, options: CreateAppOptions =
     allowLocalOllama: isDockerExecutionPlane(env.EXECUTION_PLANE),
     lookupFn: options.lookupFn,
     fetch: options.fetchFn,
+    maxArtifactBytes: env.MAX_ARTIFACT_UPLOAD_BYTES,
+    getRunLiveness: options.getRunLiveness ?? createRunLivenessProbe(deps.dbScope),
+    runCompletionGraceMs: env.RUN_TOKEN_COMPLETION_GRACE_SEC * 1000,
+    onUnattributedProxyUsage: (event) => {
+      // No table exists yet for sandbox/task-level usage, so make the gap durable
+      // and queryable in the logs rather than losing it.
+      console.warn(`[llm-proxy] unattributed-usage ${JSON.stringify(event)}`);
+    },
     getRunSpec: async (runId) =>
       (await workflow.getRunSpec(runId)) ??
       (await workflow.preview.getRunSpecForPreview(runId)) ??
@@ -299,7 +408,31 @@ export function createApp(workflow: WorkflowService, options: CreateAppOptions =
   apiRouter.use("*", csrfMiddleware);
 
   // Public routes on apiRouter (each manages its own auth/HMAC/state verification).
+  // Liveness: cheap, no dependencies — this is what the ALB target group polls.
   apiRouter.get(API_PATHS.health, (c) => c.json({ ok: true, at: new Date().toISOString() }));
+  // Readiness: proves the database is reachable. Deliberately returns no error detail.
+  const readinessCheck =
+    options.readinessCheck ??
+    (async () => {
+      await deps.dbScope.system().query((tx) => tx.execute(sql`select 1`));
+    });
+  apiRouter.get(`${API_PATHS.health}/ready`, async (c) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        readinessCheck(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("readiness check timed out")), READINESS_TIMEOUT_MS);
+        }),
+      ]);
+      return c.json({ ok: true, at: new Date().toISOString() });
+    } catch (err) {
+      console.error("[api] readiness check failed:", err instanceof Error ? err.message : String(err));
+      return c.json({ ok: false }, 503);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  });
   apiRouter.route(
     "/",
     authRoutes({

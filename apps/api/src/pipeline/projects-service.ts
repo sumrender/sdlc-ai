@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, ne, or } from "drizzle-orm";
 import {
   ProjectConfigV3Schema,
   SecretNameSchema,
@@ -263,6 +263,47 @@ export async function createProjectRecord(
   throw new HttpError(409, `Failed to allocate unique preview slug for project "${slug}".`);
 }
 
+export const PROJECT_REPO_IN_USE_ERROR_CODE = "PROJECT_REPO_IN_USE";
+
+/**
+ * A Task's branch and pull request number only mean something in the repository it was started
+ * against. Pointing the project at another repository while such Tasks are unfinished would make
+ * their PR and merge operations hit the wrong repository, so the change is refused (409).
+ * Blocking Tasks: started and not finished (any status, including FAILED and WAITING), or not yet
+ * started but already holding a branch or pull request (imported from a PR).
+ */
+async function assertRepositoryNotInUse(
+  tx: DbExecutor,
+  prev: ProjectRow,
+  next: { owner: string; repo: string },
+): Promise<void> {
+  const sameRepo =
+    prev.owner.toLowerCase() === next.owner.toLowerCase() && prev.repo.toLowerCase() === next.repo.toLowerCase();
+  if (sameRepo) return;
+
+  const blocking = await tx
+    .select({ id: tasks.id, title: tasks.title })
+    .from(tasks)
+    .where(
+      and(
+        eq(tasks.orgId, prev.orgId),
+        eq(tasks.projectId, prev.id),
+        ne(tasks.status, "COMPLETED"),
+        ne(tasks.stageKind, "DONE"),
+        or(ne(tasks.stageKind, "TODO"), isNotNull(tasks.branchName), isNotNull(tasks.pullRequestNumber)),
+      ),
+    )
+    .limit(50);
+  if (blocking.length === 0) return;
+
+  const count = blocking.length === 50 ? "50+" : String(blocking.length);
+  throw new HttpError(
+    409,
+    `Cannot change the repository of "${prev.name}" from ${prev.owner}/${prev.repo} to ${next.owner}/${next.repo}: ${count} unfinished task(s) have work in the current repository (for example "${blocking[0]!.title}"). Finish or delete those tasks first.`,
+    PROJECT_REPO_IN_USE_ERROR_CODE,
+  );
+}
+
 export async function updateProjectRecord(
   deps: Deps,
   orgId: string,
@@ -270,9 +311,24 @@ export async function updateProjectRecord(
   input: UpdateProjectInput,
 ): Promise<ProjectRow> {
   const updated = await deps.dbScope.forOrg(orgId).transaction(async (tx) => {
-    const prev = await requireProject(orgId, idOrSlug, tx);
+    const found = await requireProject(orgId, idOrSlug, tx);
+    // Row lock first: Start reads the project FOR SHARE when it snapshots the repo set, so a Task
+    // cannot start against the old repository between the in-use check below and the update.
+    const [prev] = await tx
+      .select()
+      .from(projects)
+      .where(and(eq(projects.orgId, orgId), eq(projects.id, found.id)))
+      .for("update")
+      .limit(1);
+    if (!prev) throw new HttpError(404, `Project not found: ${idOrSlug}`);
     if (input.githubInstallationId) {
       await assertInstallationInOrg(tx, orgId, input.githubInstallationId);
+    }
+    if (input.repository) {
+      await assertRepositoryNotInUse(tx, prev, {
+        owner: input.repository.owner ?? prev.owner,
+        repo: input.repository.repo ?? prev.repo,
+      });
     }
 
     const nextConfig = input.config

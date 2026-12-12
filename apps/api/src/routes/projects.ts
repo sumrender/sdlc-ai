@@ -1,5 +1,5 @@
 import { eq } from "drizzle-orm";
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import {
   CreatePreviewSessionSchema,
   CreateProjectSchema,
@@ -17,13 +17,23 @@ import {
   UpdateProjectSettingsSchema,
   UpsertSecretSchema,
   type E2eTriggerSource,
+  type McpTokenRole,
   type ProjectDetail,
   type ProjectSettings,
   type ProjectRepoSummary,
   type ProjectSummary,
   type SandboxImageStatus,
 } from "@sdlc-ai/shared";
-import { assertApiAccess, getAuth } from "../auth/middleware.js";
+import {
+  assertApiAccess,
+  assertOrgWideToken,
+  getApiAuth,
+  getAuth,
+  hasOrgRole,
+  isProjectScopedToken,
+  tokenProjectScope,
+  type AuthContext,
+} from "../auth/middleware.js";
 import type { ProjectRepoRecord } from "../db/repos.js";
 import { organizations } from "../db/schema.js";
 import { env } from "../env.js";
@@ -54,12 +64,29 @@ import { streamPreviewLogsResponse } from "./preview-logs.js";
 export function projectsRoutes(deps: Deps, workflow: WorkflowService) {
   const r = new Hono();
 
+  /**
+   * Auth for `/:projectId/...` routes. Browser sessions pass through; API tokens must hold
+   * `tokenRole`, and project-scoped tokens must cover the addressed project.
+   */
+  async function authorizeProject(c: Context, tokenRole: McpTokenRole): Promise<AuthContext> {
+    const auth = getApiAuth(c, tokenRole);
+    if (isProjectScopedToken(auth)) {
+      const project = await deps.dbScope
+        .forOrg(auth.orgId)
+        .query((tx) => requireProject(auth.orgId, c.req.param("projectId") ?? "", tx));
+      assertApiAccess(auth, tokenRole, project.id);
+    }
+    return auth;
+  }
+
   r.get("/", async (c) => {
-    const auth = getAuth(c);
-    const [allProjects, activeAll] = await Promise.all([
+    const auth = getApiAuth(c, "read");
+    const scope = tokenProjectScope(auth);
+    const [orgProjects, activeAll] = await Promise.all([
       deps.dbScope.forOrg(auth.orgId).query((tx) => listProjects(auth.orgId, tx)),
       workflow.activeTasks(auth.orgId),
     ]);
+    const allProjects = scope ? orgProjects.filter((p) => scope.includes(p.id)) : orgProjects;
     const counts = new Map<string, number>();
     for (const t of activeAll) {
       counts.set(t.projectId, (counts.get(t.projectId) ?? 0) + 1);
@@ -85,41 +112,47 @@ export function projectsRoutes(deps: Deps, workflow: WorkflowService) {
   // TODO: Add an Onboarding Agent endpoint later to inspect a repo and generate ProjectConfigV3 automatically.
 
   r.post("/test-connection", async (c) => {
-    const auth = getAuth(c);
+    const auth = getApiAuth(c, "admin");
+    assertOrgWideToken(auth);
     const input = await parseBody(c.req.raw, TestConnectionSchema);
     return c.json(await deps.registry.testGitHubConnection(auth.orgId, input));
   });
 
   r.post("/", async (c) => {
-    const auth = getAuth(c);
+    // Mirrors MCP `register_project`: tokens must be unrestricted admin and can never carry secrets.
+    const auth = getApiAuth(c, "admin");
+    assertOrgWideToken(auth);
     const input = await parseBody(c.req.raw, CreateProjectSchema);
+    assertSecretWriteAllowed(auth, input.secrets, false);
     const created = await createProjectRecord(deps, auth.orgId, auth.org.slug, input);
     return c.json(await readSettings(deps, workflow, auth.orgId, created.id), 201);
   });
 
   r.get("/:projectId", async (c) => {
-    const auth = getAuth(c);
+    const auth = await authorizeProject(c, "read");
     return c.json(await readSettings(deps, workflow, auth.orgId, c.req.param("projectId")));
   });
 
   r.patch("/:projectId", async (c) => {
-    const auth = getAuth(c);
+    const auth = await authorizeProject(c, "admin");
     const projectId = c.req.param("projectId");
     const input = await parseBody(c.req.raw, UpdateProjectSchema);
+    assertSecretWriteAllowed(auth, input.secrets, true);
     const updated = await updateProjectRecord(deps, auth.orgId, projectId, input);
     return c.json(await readSettings(deps, workflow, auth.orgId, updated.id));
   });
 
   r.put("/:projectId", async (c) => {
-    const auth = getAuth(c);
+    const auth = await authorizeProject(c, "admin");
     const projectId = c.req.param("projectId");
     const input = await parseBody(c.req.raw, UpdateProjectSchema);
+    assertSecretWriteAllowed(auth, input.secrets, true);
     const updated = await updateProjectRecord(deps, auth.orgId, projectId, input);
     return c.json(await readSettings(deps, workflow, auth.orgId, updated.id));
   });
 
   r.patch("/:projectId/settings", async (c) => {
-    const auth = getAuth(c);
+    const auth = await authorizeProject(c, "admin");
     const projectId = c.req.param("projectId");
     const input = await parseBody(c.req.raw, UpdateProjectSettingsSchema);
     const updated = await updateProjectSettingsRecord(deps, auth.orgId, projectId, input);
@@ -127,24 +160,27 @@ export function projectsRoutes(deps: Deps, workflow: WorkflowService) {
   });
 
   r.post("/:projectId/archive", async (c) => {
-    const auth = getAuth(c);
+    const auth = await authorizeProject(c, "admin");
     const archived = await archiveProjectRecord(deps, auth.orgId, c.req.param("projectId"));
     return c.json(await readSettings(deps, workflow, auth.orgId, archived.id));
   });
 
   r.post("/:projectId/restore", async (c) => {
-    const auth = getAuth(c);
+    const auth = await authorizeProject(c, "admin");
     const restored = await restoreProjectRecord(deps, auth.orgId, c.req.param("projectId"));
     return c.json(await readSettings(deps, workflow, auth.orgId, restored.id));
   });
 
   r.delete("/:projectId", async (c) => {
-    const auth = getAuth(c);
+    const auth = await authorizeProject(c, "admin");
+    requireOrgAdmin(auth, "Deleting a project");
     return c.json(await deleteProjectRecord(deps, workflow, auth.orgId, c.req.param("projectId")));
   });
 
+  // Secret mutations are browser-only (getAuth rejects API tokens) and require org admin (ADR 0008).
   r.put("/:projectId/secrets/:name", async (c) => {
     const auth = getAuth(c);
+    requireOrgAdmin(auth, "Managing project secrets");
     const input = await parseBody(c.req.raw, UpsertSecretSchema);
     const meta = await upsertProjectSecretRecord(
       deps,
@@ -158,12 +194,13 @@ export function projectsRoutes(deps: Deps, workflow: WorkflowService) {
 
   r.delete("/:projectId/secrets/:name", async (c) => {
     const auth = getAuth(c);
+    requireOrgAdmin(auth, "Managing project secrets");
     await deleteProjectSecretRecord(deps, auth.orgId, c.req.param("projectId"), c.req.param("name"));
     return c.json({ ok: true });
   });
 
   r.get("/:projectId/config", async (c) => {
-    const auth = getAuth(c);
+    const auth = await authorizeProject(c, "read");
     const projectId = c.req.param("projectId");
     const project = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireProject(auth.orgId, projectId, tx));
     return c.json({
@@ -174,7 +211,7 @@ export function projectsRoutes(deps: Deps, workflow: WorkflowService) {
   });
 
   r.get("/:projectId/preview", async (c) => {
-    const auth = getAuth(c);
+    const auth = getApiAuth(c, "read");
     const projectId = c.req.param("projectId");
     const project = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireProject(auth.orgId, projectId, tx));
     assertApiAccess(auth, "read", project.id);
@@ -183,7 +220,7 @@ export function projectsRoutes(deps: Deps, workflow: WorkflowService) {
   });
 
   r.get("/:projectId/previews", async (c) => {
-    const auth = getAuth(c);
+    const auth = getApiAuth(c, "read");
     const projectId = c.req.param("projectId");
     const project = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireProject(auth.orgId, projectId, tx));
     assertApiAccess(auth, "read", project.id);
@@ -193,7 +230,7 @@ export function projectsRoutes(deps: Deps, workflow: WorkflowService) {
   });
 
   r.post("/:projectId/preview/start", async (c) => {
-    const auth = getAuth(c);
+    const auth = getApiAuth(c, "write");
     const projectId = c.req.param("projectId");
     const project = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireProject(auth.orgId, projectId, tx));
     assertApiAccess(auth, "write", project.id);
@@ -202,7 +239,7 @@ export function projectsRoutes(deps: Deps, workflow: WorkflowService) {
   });
 
   r.post("/:projectId/preview/stop", async (c) => {
-    const auth = getAuth(c);
+    const auth = getApiAuth(c, "write");
     const projectId = c.req.param("projectId");
     const project = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireProject(auth.orgId, projectId, tx));
     assertApiAccess(auth, "write", project.id);
@@ -211,7 +248,7 @@ export function projectsRoutes(deps: Deps, workflow: WorkflowService) {
   });
 
   r.post("/:projectId/preview/extend", async (c) => {
-    const auth = getAuth(c);
+    const auth = getApiAuth(c, "write");
     const projectId = c.req.param("projectId");
     const project = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireProject(auth.orgId, projectId, tx));
     assertApiAccess(auth, "write", project.id);
@@ -223,7 +260,7 @@ export function projectsRoutes(deps: Deps, workflow: WorkflowService) {
   });
 
   r.post("/:projectId/preview/session", async (c) => {
-    const auth = getAuth(c);
+    const auth = getApiAuth(c, "read");
     const projectId = c.req.param("projectId");
     const project = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireProject(auth.orgId, projectId, tx));
     assertApiAccess(auth, "read", project.id);
@@ -235,7 +272,7 @@ export function projectsRoutes(deps: Deps, workflow: WorkflowService) {
   });
 
   r.post("/:projectId/preview/promote", async (c) => {
-    const auth = getAuth(c);
+    const auth = getApiAuth(c, "write");
     const projectId = c.req.param("projectId");
     const project = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireProject(auth.orgId, projectId, tx));
     assertApiAccess(auth, "write", project.id);
@@ -244,7 +281,7 @@ export function projectsRoutes(deps: Deps, workflow: WorkflowService) {
   });
 
   r.get("/:projectId/preview/logs", async (c) => {
-    const auth = getAuth(c);
+    const auth = getApiAuth(c, "read");
     const projectId = c.req.param("projectId");
     const project = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireProject(auth.orgId, projectId, tx));
     assertApiAccess(auth, "read", project.id);
@@ -266,28 +303,28 @@ export function projectsRoutes(deps: Deps, workflow: WorkflowService) {
   });
 
   r.get("/:projectId/preview/main", async (c) => {
-    const auth = getAuth(c);
+    const auth = await authorizeProject(c, "read");
     return c.json(await workflow.preview.getProjectMainPreview(auth.orgId, c.req.param("projectId")));
   });
 
   r.post("/:projectId/preview/main/session", async (c) => {
-    const auth = getAuth(c);
+    const auth = await authorizeProject(c, "read");
     return c.json(await workflow.preview.createProjectMainOpenSession(auth.orgId, c.req.param("projectId")));
   });
 
   r.post("/:projectId/preview/main/demote", async (c) => {
-    const auth = getAuth(c);
+    const auth = await authorizeProject(c, "write");
     return c.json(await workflow.preview.demoteProjectMainPreview(auth.orgId, c.req.param("projectId")));
   });
 
   r.get("/:projectId/image-status", async (c) => {
-    const auth = getAuth(c);
+    const auth = await authorizeProject(c, "read");
     await deps.registry.forProject(auth.orgId, c.req.param("projectId"));
     return c.json(await readSandboxImageStatus(deps));
   });
 
   r.get("/:projectId/github-workflows", async (c) => {
-    const auth = getAuth(c);
+    const auth = await authorizeProject(c, "read");
     const runtime = await deps.registry.forProject(auth.orgId, c.req.param("projectId"));
     const token = await runtime.resolveVcsToken();
     if (!token) {
@@ -319,7 +356,7 @@ export function projectsRoutes(deps: Deps, workflow: WorkflowService) {
   });
 
   r.post("/:projectId/mcp-servers/:serverId/test", async (c) => {
-    const auth = getAuth(c);
+    const auth = await authorizeProject(c, "admin");
     const projectId = c.req.param("projectId");
     const serverId = c.req.param("serverId");
     const runtime = await deps.registry.forProject(auth.orgId, projectId);
@@ -374,7 +411,7 @@ export function projectsRoutes(deps: Deps, workflow: WorkflowService) {
   });
 
   r.get("/:projectId/e2e-runs", async (c) => {
-    const auth = getAuth(c);
+    const auth = getApiAuth(c, "read");
     const projectId = c.req.param("projectId");
     const project = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireProject(auth.orgId, projectId, tx));
     assertApiAccess(auth, "read", project.id);
@@ -384,7 +421,7 @@ export function projectsRoutes(deps: Deps, workflow: WorkflowService) {
   });
 
   r.post("/:projectId/e2e-runs", async (c) => {
-    const auth = getAuth(c);
+    const auth = getApiAuth(c, "write");
     const projectId = c.req.param("projectId");
     const project = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireProject(auth.orgId, projectId, tx));
     assertApiAccess(auth, "write", project.id);
@@ -403,6 +440,32 @@ export function projectsRoutes(deps: Deps, workflow: WorkflowService) {
   });
 
   return r;
+}
+
+/** Org-role gate for browser sessions; API tokens are governed by their token role instead. */
+function requireOrgAdmin(auth: AuthContext, action: string): void {
+  if (auth.authMethod === "token") return;
+  if (!hasOrgRole(auth.role, "admin")) {
+    throw new HttpError(403, `${action} requires admin role or higher`);
+  }
+}
+
+/**
+ * Secret writes embedded in project create/update payloads: never over API tokens, and (for an
+ * existing project) only by org admins, matching the dedicated secret routes.
+ */
+function assertSecretWriteAllowed(
+  auth: AuthContext,
+  secrets: Record<string, unknown> | undefined,
+  requireAdmin: boolean,
+): void {
+  if (!secrets || Object.keys(secrets).length === 0) return;
+  if (auth.authMethod === "token") {
+    throw new HttpError(403, "Secrets cannot be written with an API token; manage them in the browser.");
+  }
+  if (requireAdmin && !hasOrgRole(auth.role, "admin")) {
+    throw new HttpError(403, "Managing project secrets requires admin role or higher");
+  }
 }
 
 async function readSettings(

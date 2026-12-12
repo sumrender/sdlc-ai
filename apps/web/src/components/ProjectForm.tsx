@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
 import { Link } from "@tanstack/react-router";
 import {
   AlertTriangle,
@@ -32,6 +32,7 @@ import {
   type SecretMeta,
   type UpdateProjectInputRaw,
 } from "@sdlc-ai/shared";
+import { ConfirmDialog, type ConfirmRequest } from "~/components/ConfirmDialog";
 import { STAGE_KIND_BADGE } from "~/components/KanbanColumn";
 import { Section } from "~/components/Section";
 import { Badge } from "~/components/ui/badge";
@@ -59,6 +60,7 @@ export type ProjectFormProps =
       submitError: string | null;
       onSubmit: (input: CreateProjectInputRaw) => void;
       onCancel?: () => void;
+      onUnsavedSecretChange?: (unsaved: boolean) => void;
     }
   | {
       mode: "edit";
@@ -67,6 +69,8 @@ export type ProjectFormProps =
       submitError: string | null;
       onSubmit: (input: UpdateProjectInputRaw) => void;
       onCancel?: () => void;
+      /** Reports whether a secret name/value is typed in but not yet saved. */
+      onUnsavedSecretChange?: (unsaved: boolean) => void;
     };
 
 interface DraftSecretRow {
@@ -139,6 +143,7 @@ export function ProjectForm(props: ProjectFormProps) {
   const [newSecretValue, setNewSecretValue] = useState("");
   const [secretError, setSecretError] = useState<string | null>(null);
   const [validationError, setValidationError] = useState<string | null>(null);
+  const [confirmRequest, setConfirmRequest] = useState<ConfirmRequest | null>(null);
   const [hydrated, setHydrated] = useState(false);
 
   useEffect(() => {
@@ -304,8 +309,45 @@ export function ProjectForm(props: ProjectFormProps) {
     setValidationError(null);
   };
 
+  // A secret typed into the name/value fields but not yet saved (edit) or
+  // staged (create). It is not part of the project form's payload, so
+  // submitting or leaving would silently drop it.
+  const hasUnsavedSecret = newSecretName.trim().length > 0 || newSecretValue.length > 0;
+  const reportUnsavedSecret = props.onUnsavedSecretChange;
+  useEffect(() => {
+    reportUnsavedSecret?.(hasUnsavedSecret);
+  }, [hasUnsavedSecret, reportUnsavedSecret]);
+  useEffect(() => () => reportUnsavedSecret?.(false), [reportUnsavedSecret]);
+
+  useEffect(() => {
+    if (!hasUnsavedSecret) return;
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [hasUnsavedSecret]);
+
+  const discardSecretDraft = () => {
+    setNewSecretName("");
+    setNewSecretValue("");
+    setSecretError(null);
+    setValidationError(null);
+  };
+
+  /** Enter in a secret field saves that secret; it must never submit the project form around it. */
+  const handleSecretKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (upsertSecret.isPending) return;
+    saveSecret();
+  };
+
   const saveSecret = () => {
-    const cleanName = newSecretName.trim().toUpperCase();
+    // Secret names are case-sensitive and referenced verbatim from the
+    // project config, so the name is validated as typed, never re-cased.
+    const cleanName = newSecretName.trim();
     const nameParsed = SecretNameSchema.safeParse(cleanName);
     if (!nameParsed.success) {
       setSecretError(nameParsed.error.issues[0]?.message ?? "Invalid secret name");
@@ -340,6 +382,15 @@ export function ProjectForm(props: ProjectFormProps) {
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
     setValidationError(null);
+
+    if (hasUnsavedSecret) {
+      const label = newSecretName.trim() ? `"${newSecretName.trim()}"` : "a secret value";
+      const action = isEdit ? "Save secret" : "Stage secret";
+      const message = `You typed ${label} in the secrets section but have not saved it. Click "${action}" or discard it, then submit again.`;
+      setSecretError(message);
+      setValidationError(message);
+      return;
+    }
 
     if (requiresInstallation && !githubInstallationId) {
       setValidationError("Select a GitHub App installation and repository.");
@@ -1058,8 +1109,20 @@ export function ProjectForm(props: ProjectFormProps) {
                             disabled={deleteSecret.isPending || upsertSecret.isPending}
                             onClick={() => {
                               setSecretError(null);
-                              deleteSecret.mutate(secret.name, {
-                                onError: (err) => setSecretError(err.message),
+                              setConfirmRequest({
+                                title: "Delete project secret",
+                                description: (
+                                  <>
+                                    Permanently delete{" "}
+                                    <span className="font-mono font-medium text-foreground">{secret.name}</span> from this
+                                    project? Tasks and previews that reference it will fail until it is set again
+                                    {orgSecretNames.has(secret.name) ? " (the organization secret of the same name applies instead)" : ""}
+                                    . This cannot be undone.
+                                  </>
+                                ),
+                                confirmLabel: "Delete secret",
+                                pendingLabel: "Deleting…",
+                                run: () => deleteSecret.mutateAsync(secret.name),
                               });
                             }}
                             aria-label={`Delete secret ${secret.name}`}
@@ -1105,7 +1168,11 @@ export function ProjectForm(props: ProjectFormProps) {
                 id="pf-sec-name"
                 data-testid="project-secret-name-input"
                 value={newSecretName}
-                onChange={(e) => setNewSecretName(e.target.value.toUpperCase())}
+                onChange={(e) => setNewSecretName(e.target.value)}
+                onKeyDown={handleSecretKeyDown}
+                autoCapitalize="off"
+                autoCorrect="off"
+                spellCheck={false}
                 placeholder="NPM_TOKEN"
                 className="font-mono text-xs"
               />
@@ -1118,6 +1185,7 @@ export function ProjectForm(props: ProjectFormProps) {
                 autoComplete="off"
                 value={newSecretValue}
                 onChange={(e) => setNewSecretValue(e.target.value)}
+                onKeyDown={handleSecretKeyDown}
                 placeholder="Paste secret value"
                 className="font-mono text-xs"
               />
@@ -1133,6 +1201,21 @@ export function ProjectForm(props: ProjectFormProps) {
               <Plus /> {isEdit ? (upsertSecret.isPending ? "Saving…" : "Save secret") : "Stage secret"}
             </Button>
           </div>
+          {hasUnsavedSecret && (
+            <p className="flex flex-wrap items-center gap-2 text-[11px] text-amber-800" data-testid="project-secret-unsaved-hint">
+              <span>
+                Not saved yet. Press Enter or click {isEdit ? "Save secret" : "Stage secret"} to keep it.
+              </span>
+              <button
+                type="button"
+                onClick={discardSecretDraft}
+                className="font-medium underline underline-offset-2 hover:text-amber-950"
+                data-testid="project-secret-discard-btn"
+              >
+                Discard
+              </button>
+            </p>
+          )}
           {secretError && (
             <p role="alert" className="text-xs text-red-600">
               {secretError}
@@ -1149,7 +1232,28 @@ export function ProjectForm(props: ProjectFormProps) {
 
       <div className="flex flex-wrap items-center justify-end gap-2">
         {props.onCancel && (
-          <Button type="button" variant="outline" onClick={props.onCancel} disabled={props.submitting}>
+          <Button
+            type="button"
+            variant="outline"
+            disabled={props.submitting}
+            onClick={() => {
+              const cancel = props.onCancel;
+              if (!cancel) return;
+              if (!hasUnsavedSecret) {
+                cancel();
+                return;
+              }
+              setConfirmRequest({
+                title: "Discard unsaved secret?",
+                description: "A secret name or value is typed in but has not been saved. Cancelling discards it.",
+                confirmLabel: "Discard and cancel",
+                run: async () => {
+                  discardSecretDraft();
+                  cancel();
+                },
+              });
+            }}
+          >
             Cancel
           </Button>
         )}
@@ -1157,6 +1261,7 @@ export function ProjectForm(props: ProjectFormProps) {
           {props.submitting ? (isEdit ? "Saving…" : "Creating…") : isEdit ? "Save changes" : "Create Project"}
         </Button>
       </div>
+      <ConfirmDialog request={confirmRequest} onClose={() => setConfirmRequest(null)} testId="project-form-confirm" />
     </form>
   );
 }

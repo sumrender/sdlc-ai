@@ -7,6 +7,7 @@
     "dev:local": "pnpm db:up && pnpm dev",
     "build": "pnpm -r build",
     "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test",
     "db:up": "docker compose up -d postgres",
     "db:generate": "pnpm --filter @sdlc-ai/api db:generate",
     "db:migrate": "pnpm --filter @sdlc-ai/api db:migrate",
@@ -20,5 +21,12 @@
     "@playwright/test": "1.62.1",
     "@types/node": "^22.10.0",
     "typescript": "^5.7.0"
+  },
+  "pnpm": {
+    "auditConfig": {
+      "ignoreGhsas": [
+        "GHSA-mrhx-c7xc-m3w5"
+      ]
+    }
   }
 }

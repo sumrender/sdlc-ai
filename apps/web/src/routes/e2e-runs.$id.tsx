@@ -96,7 +96,7 @@ function E2eRunDetailPage() {
             <Button
               variant="destructive"
               size="sm"
-              onClick={() => void cancelMutation.mutateAsync()}
+              onClick={() => cancelMutation.mutate()}
               disabled={cancelMutation.isPending}
             >
               {cancelMutation.isPending ? (
@@ -109,6 +109,12 @@ function E2eRunDetailPage() {
           )}
         </div>
       </header>
+
+      {cancelMutation.isError && (
+        <div role="alert" className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800">
+          Could not cancel the run: {cancelMutation.error.message}
+        </div>
+      )}
 
       {run.error && (
         <div role="alert" className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800">
@@ -213,14 +219,32 @@ function E2eRunDetailPage() {
           ) : null
         }
       >
+        {logsQuery.isError && (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-2 border-b border-red-200 bg-red-50 px-4 py-2 text-xs text-red-800"
+          >
+            <span>
+              Could not load logs: {logsQuery.error.message}
+              {logsQuery.data ? " Showing the last lines that loaded." : ""}
+            </span>
+            <Button variant="outline" size="sm" onClick={() => void logsQuery.refetch()} disabled={logsQuery.isFetching}>
+              Retry
+            </Button>
+          </div>
+        )}
         <pre className="max-h-[420px] overflow-auto bg-zinc-950 p-4 font-mono text-xs leading-relaxed text-zinc-100">
           {logsQuery.data && logsQuery.data.lines.length > 0
             ? logsQuery.data.lines
                 .map((l) => `${l.at} [${l.stream}]${l.source ? ` (${l.source})` : ""} ${l.line}`)
                 .join("\n")
-            : isActive
-              ? "Waiting for sandbox output…"
-              : "No logs captured."}
+            : logsQuery.isError
+              ? "Logs unavailable."
+              : logsQuery.isPending
+                ? "Loading logs…"
+                : isActive
+                  ? "Waiting for sandbox output…"
+                  : "No logs captured."}
         </pre>
       </Section>
 

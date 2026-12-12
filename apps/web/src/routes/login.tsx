@@ -9,15 +9,9 @@ import { Input } from "~/components/ui/input";
 import { Label } from "~/components/ui/label";
 import { ApiRequestError, BE_ORIGIN } from "~/lib/api";
 import { useAuthMe, useDevLogin } from "~/lib/auth-query";
+import { sanitizeReturnTo } from "~/lib/safe-url";
 
 const DEFAULT_FALLBACK_MCP_URL = "https://sdlc.sumrender.in/mcp";
-
-function sanitizeReturnTo(raw: unknown): string {
-  if (typeof raw !== "string") return "/";
-  const trimmed = raw.trim();
-  if (!trimmed.startsWith("/") || trimmed.startsWith("//")) return "/";
-  return trimmed;
-}
 
 export const Route = createFileRoute("/login")({
   validateSearch: (search: Record<string, unknown>): { returnTo?: string } => ({

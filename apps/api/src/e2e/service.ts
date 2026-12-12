@@ -33,7 +33,8 @@ import { HttpError } from "../errors.js";
 import { mintRunTokenForStage } from "../execution/run-tokens.js";
 import type { Deps } from "../pipeline/deps.js";
 import { renderStandaloneE2eComment } from "../pipeline/pr-report.js";
-import { isUuid, requireProject } from "../pipeline/tasks.js";
+import type { ProjectRuntime } from "../integrations/project-registry.js";
+import { isUuid, parseSnapshotConfig, requireProject } from "../pipeline/tasks.js";
 import {
   extractProviderSecretNames,
   FORBIDDEN_WORKER_SECRET_NAMES,
@@ -237,8 +238,105 @@ export class EphemeralE2EService {
     return Boolean(row);
   }
 
+  /** Drops every per-run in-memory entry that is only needed while the run is active. */
+  private releaseRunState(runId: string): void {
+    this.activeRunSpecs.delete(runId);
+    this.runMeta.delete(runId);
+    this.missingOrExitedSince.delete(runId);
+  }
+
+  private buildRunSpec(
+    run: Pick<
+      E2eRunRow,
+      "id" | "ref" | "commitSha" | "pullRequestNumber" | "componentIds" | "capture" | "grep" | "specPaths" | "timeoutSec"
+    >,
+    runtime: ProjectRuntime,
+    config: ProjectConfigV3,
+  ): RunSpec {
+    const base = this.deps.workerControlPlaneUrl;
+    const owner = runtime.primaryRepo.owner;
+    const repo = runtime.primaryRepo.repo;
+    return RunSpecSchema.parse({
+      runId: run.id,
+      runKind: "STANDALONE_E2E",
+      taskId: run.id,
+      projectId: runtime.project.id,
+      stageId: "standalone-e2e",
+      stageKind: "VERIFY_COMPONENT",
+      stageVisit: 1,
+      attempt: 1,
+      repo: {
+        owner,
+        repo,
+        defaultBranch: runtime.primaryRepo.defaultBranch,
+        branchName: null,
+        ref: run.ref,
+        ...(run.commitSha ? { headSha: run.commitSha } : {}),
+      },
+      task: {
+        title: `Standalone E2E (${run.ref})`,
+        description: `Components: ${run.componentIds.join(", ")}`,
+        pullRequestNumber: run.pullRequestNumber,
+      },
+      config,
+      gitProxyUrl: `${base}/internal/proxy/git/${runtime.project.id}/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}.git`,
+      llmProxyUrl: `${base}/internal/proxy/llm`,
+      artifactUploadUrl: `${base}/internal/runs/${run.id}/artifacts`,
+      logUrl: `${base}/internal/runs/${run.id}/logs`,
+      completeUrl: `${base}/internal/runs/${run.id}/complete`,
+      controlUrl: `${base}/internal/runs/${run.id}/control`,
+      stateUrl: `${base}/internal/runs/${run.id}/state`,
+      agentPrompt: null,
+      resolvedSecrets: buildE2eResolvedSecrets(config, run.componentIds, runtime.secrets),
+      componentIds: run.componentIds,
+      commandGateCommands: [],
+      verifyComponentId: null,
+      e2eOptions: {
+        componentIds: run.componentIds,
+        capture: run.capture,
+        grep: run.grep,
+        specPaths: run.specPaths,
+      },
+      reviewerId: null,
+      model: null,
+      timeoutSec: run.timeoutSec,
+    });
+  }
+
+  /**
+   * Returns the spec for an active run. The in-memory copy is lost on an API restart, so for a run
+   * that is still QUEUED/RUNNING the spec is rebuilt from its `e2e_runs` row (which stores the config
+   * snapshot and every launch option) plus the project's current repo and secrets.
+   */
   async getRunSpec(runId: string): Promise<RunSpec | null> {
-    return this.activeRunSpecs.get(runId) ?? null;
+    const cached = this.activeRunSpecs.get(runId);
+    if (cached) return cached;
+    if (!isUuid(runId)) return null;
+
+    const [row] = await this.deps.dbScope.system().query((tx) =>
+      tx.select().from(e2eRuns).where(eq(e2eRuns.id, runId)).limit(1),
+    );
+    if (!row || isTerminalRunStatus(row.status)) return null;
+
+    const config = parseSnapshotConfig(row.configSnapshot);
+    if (!config) return null;
+    const runtime = await this.deps.registry.forProject(row.orgId, row.projectId).catch(() => null);
+    if (!runtime) return null;
+
+    let spec: RunSpec;
+    try {
+      spec = this.buildRunSpec(row, runtime, config);
+    } catch (err) {
+      console.warn(`[e2e] failed to rebuild run spec for ${runId}:`, err);
+      return null;
+    }
+    // Another terminal path may have run while this was being rebuilt; do not resurrect its state.
+    const [current] = await this.deps.dbScope.system().query((tx) =>
+      tx.select({ status: e2eRuns.status }).from(e2eRuns).where(eq(e2eRuns.id, runId)).limit(1),
+    );
+    if (!current || isTerminalRunStatus(current.status)) return null;
+    this.activeRunSpecs.set(runId, spec);
+    return spec;
   }
 
   async getControl(runId: string): Promise<WorkerControlResponse | null> {
@@ -409,56 +507,9 @@ export class EphemeralE2EService {
     });
 
     const created = txResult.row;
-    const resolvedSecrets = buildE2eResolvedSecrets(config, targetComponentIds, runtime.secrets);
     const base = this.deps.workerControlPlaneUrl;
-    const owner = runtime.primaryRepo.owner;
-    const repo = runtime.primaryRepo.repo;
 
-    const spec = RunSpecSchema.parse({
-      runId: created.id,
-      runKind: "STANDALONE_E2E",
-      taskId: created.id,
-      projectId: runtime.project.id,
-      stageId: "standalone-e2e",
-      stageKind: "VERIFY_COMPONENT",
-      stageVisit: 1,
-      attempt: 1,
-      repo: {
-        owner,
-        repo,
-        defaultBranch: runtime.primaryRepo.defaultBranch,
-        branchName: null,
-        ref,
-        ...(commitSha ? { headSha: commitSha } : {}),
-      },
-      task: {
-        title: `Standalone E2E (${ref})`,
-        description: `Components: ${targetComponentIds.join(", ")}`,
-        pullRequestNumber,
-      },
-      config,
-      gitProxyUrl: `${base}/internal/proxy/git/${runtime.project.id}/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}.git`,
-      llmProxyUrl: `${base}/internal/proxy/llm`,
-      artifactUploadUrl: `${base}/internal/runs/${created.id}/artifacts`,
-      logUrl: `${base}/internal/runs/${created.id}/logs`,
-      completeUrl: `${base}/internal/runs/${created.id}/complete`,
-      controlUrl: `${base}/internal/runs/${created.id}/control`,
-      stateUrl: `${base}/internal/runs/${created.id}/state`,
-      agentPrompt: null,
-      resolvedSecrets,
-      componentIds: targetComponentIds,
-      commandGateCommands: [],
-      verifyComponentId: null,
-      e2eOptions: {
-        componentIds: targetComponentIds,
-        capture,
-        grep,
-        specPaths,
-      },
-      reviewerId: null,
-      model: null,
-      timeoutSec,
-    });
+    const spec = this.buildRunSpec(created, runtime, config);
 
     this.activeRunSpecs.set(created.id, spec);
     this.runMeta.set(created.id, {
@@ -497,7 +548,7 @@ export class EphemeralE2EService {
         resources: config.runtime.resources,
         sidecars: config.runtime.sidecars,
         env: config.runtime.env,
-        resolvedSecrets,
+        resolvedSecrets: spec.resolvedSecrets,
         runSpecUrl: `${base}/internal/runs/${created.id}/spec`,
         runToken,
       });
@@ -512,15 +563,22 @@ export class EphemeralE2EService {
             startedAt: now,
             updatedAt: now,
           })
-          .where(and(eq(e2eRuns.orgId, orgId), eq(e2eRuns.id, created.id)))
+          .where(and(eq(e2eRuns.orgId, orgId), eq(e2eRuns.id, created.id), eq(e2eRuns.status, "QUEUED")))
           .returning(),
       );
 
-      return this.toDetailDto(updated ?? created, [], runtime.project.slug);
+      if (!updated) {
+        // The run reached a terminal state while launch() was in flight (cancelled, or a fast worker
+        // already completed). Keep that state, and make sure the execution is not left running.
+        await this.deps.executionPlane.stop(handle.executionRef).catch(() => undefined);
+        this.releaseRunState(created.id);
+        return this.getRun(orgId, created.id);
+      }
+
+      return this.toDetailDto(updated, [], runtime.project.slug);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      this.activeRunSpecs.delete(created.id);
-      this.runMeta.delete(created.id);
+      this.releaseRunState(created.id);
       await this.deps.dbScope
         .forOrg(orgId)
         .query((tx) =>
@@ -532,7 +590,13 @@ export class EphemeralE2EService {
               completedAt: new Date(),
               updatedAt: new Date(),
             })
-            .where(and(eq(e2eRuns.orgId, orgId), eq(e2eRuns.id, created.id))),
+            .where(
+              and(
+                eq(e2eRuns.orgId, orgId),
+                eq(e2eRuns.id, created.id),
+                inArray(e2eRuns.status, ["QUEUED", "RUNNING"]),
+              ),
+            ),
         )
         .catch(() => undefined);
       throw err;
@@ -545,12 +609,19 @@ export class EphemeralE2EService {
       if (!isUuid(runId)) return;
       const [row] = await this.deps.dbScope.system().query((tx) =>
         tx
-          .select({ orgId: e2eRuns.orgId, projectId: e2eRuns.projectId, componentIds: e2eRuns.componentIds })
+          .select({
+            orgId: e2eRuns.orgId,
+            projectId: e2eRuns.projectId,
+            componentIds: e2eRuns.componentIds,
+            status: e2eRuns.status,
+          })
           .from(e2eRuns)
           .where(eq(e2eRuns.id, runId))
           .limit(1),
       );
-      if (!row) return;
+      // Logs arriving after the run settled are dropped: its output is already flushed and its
+      // in-memory state released, and re-creating that state here would leak it forever.
+      if (!row || isTerminalRunStatus(row.status)) return;
       meta = { orgId: row.orgId, projectId: row.projectId, componentIds: row.componentIds };
       this.runMeta.set(runId, meta);
     }
@@ -595,14 +666,20 @@ export class EphemeralE2EService {
     if (!meta && isUuid(input.runId)) {
       const [row] = await this.deps.dbScope.system().query((tx) =>
         tx
-          .select({ orgId: e2eRuns.orgId, projectId: e2eRuns.projectId, componentIds: e2eRuns.componentIds })
+          .select({
+            orgId: e2eRuns.orgId,
+            projectId: e2eRuns.projectId,
+            componentIds: e2eRuns.componentIds,
+            status: e2eRuns.status,
+          })
           .from(e2eRuns)
           .where(eq(e2eRuns.id, input.runId))
           .limit(1),
       );
       if (row) {
         meta = { orgId: row.orgId, projectId: row.projectId, componentIds: row.componentIds };
-        this.runMeta.set(input.runId, meta);
+        // Only cache for active runs so a late upload cannot re-create state for a settled run.
+        if (!isTerminalRunStatus(row.status)) this.runMeta.set(input.runId, meta);
       }
     }
 
@@ -668,6 +745,7 @@ export class EphemeralE2EService {
     const finalStatus: E2eRunRow["status"] = this.cancelledRuns.has(runId)
       ? "CANCELLED"
       : payload.status;
+    let settledStatus: E2eRunRow["status"] = row.status;
 
     if (!isTerminalRunStatus(row.status)) {
       await this.flushLogArtifact(row.orgId, runId).catch((err) => {
@@ -692,9 +770,30 @@ export class EphemeralE2EService {
             completedAt: now,
             updatedAt: now,
           })
-          .where(and(eq(e2eRuns.orgId, row.orgId), eq(e2eRuns.id, runId)))
+          // Status guard: a completion that arrives after the run was cancelled, timed out or failed
+          // by the reconciler must not overwrite that terminal state.
+          .where(
+            and(
+              eq(e2eRuns.orgId, row.orgId),
+              eq(e2eRuns.id, runId),
+              inArray(e2eRuns.status, ["QUEUED", "RUNNING"]),
+            ),
+          )
           .returning(),
       );
+
+      if (updated) {
+        settledStatus = updated.status;
+      } else {
+        const [current] = await this.deps.dbScope.forOrg(row.orgId).query((tx) =>
+          tx
+            .select({ status: e2eRuns.status })
+            .from(e2eRuns)
+            .where(and(eq(e2eRuns.orgId, row.orgId), eq(e2eRuns.id, runId)))
+            .limit(1),
+        );
+        settledStatus = current?.status ?? row.status;
+      }
 
       if (row.executionRef) {
         await this.deps.executionPlane.stop(row.executionRef).catch(() => undefined);
@@ -709,10 +808,9 @@ export class EphemeralE2EService {
       await this.deps.executionPlane.stop(row.executionRef).catch(() => undefined);
     }
 
-    this.activeRunSpecs.delete(runId);
+    this.releaseRunState(runId);
     this.cancelledRuns.delete(runId);
-    this.missingOrExitedSince.delete(runId);
-    this.logEmitter.emit(runId, { kind: "done", status: finalStatus } satisfies E2eLogEvent);
+    this.logEmitter.emit(runId, { kind: "done", status: settledStatus } satisfies E2eLogEvent);
   }
 
   private async postPrCommentForRun(run: E2eRunRow): Promise<void> {
@@ -768,7 +866,7 @@ export class EphemeralE2EService {
       this.cancelledRuns.add(runId);
       await this.flushLogArtifact(orgId, runId).catch(() => undefined);
       const now = new Date();
-      await this.deps.dbScope.forOrg(orgId).query((tx) =>
+      const cancelled = await this.deps.dbScope.forOrg(orgId).query((tx) =>
         tx
           .update(e2eRuns)
           .set({
@@ -777,15 +875,22 @@ export class EphemeralE2EService {
             completedAt: now,
             updatedAt: now,
           })
-          .where(and(eq(e2eRuns.orgId, orgId), eq(e2eRuns.id, runId))),
+          .where(
+            and(eq(e2eRuns.orgId, orgId), eq(e2eRuns.id, runId), inArray(e2eRuns.status, ["QUEUED", "RUNNING"])),
+          )
+          .returning({ id: e2eRuns.id }),
       );
 
       if (row.executionRef) {
         await this.deps.executionPlane.stop(row.executionRef).catch(() => undefined);
       }
-      this.activeRunSpecs.delete(runId);
-      this.missingOrExitedSince.delete(runId);
-      this.logEmitter.emit(runId, { kind: "done", status: "CANCELLED" } satisfies E2eLogEvent);
+      this.releaseRunState(runId);
+      if (cancelled.length > 0) {
+        this.logEmitter.emit(runId, { kind: "done", status: "CANCELLED" } satisfies E2eLogEvent);
+      } else {
+        // The run settled on its own between the read and the update; nothing was cancelled.
+        this.cancelledRuns.delete(runId);
+      }
     }
 
     return this.getRun(orgId, runId);
@@ -998,8 +1103,7 @@ export class EphemeralE2EService {
         if (run.executionRef) {
           await this.deps.executionPlane.stop(run.executionRef).catch(() => undefined);
         }
-        this.activeRunSpecs.delete(run.id);
-        this.missingOrExitedSince.delete(run.id);
+        this.releaseRunState(run.id);
         this.logEmitter.emit(run.id, { kind: "done", status: "TIMED_OUT" } satisfies E2eLogEvent);
         continue;
       }
@@ -1020,7 +1124,7 @@ export class EphemeralE2EService {
                 .where(and(eq(e2eRuns.orgId, run.orgId), eq(e2eRuns.id, run.id), eq(e2eRuns.status, "QUEUED"))),
             )
             .catch(() => undefined);
-          this.activeRunSpecs.delete(run.id);
+          this.releaseRunState(run.id);
           this.logEmitter.emit(run.id, { kind: "done", status: "FAILED" } satisfies E2eLogEvent);
         }
         continue;
@@ -1057,8 +1161,7 @@ export class EphemeralE2EService {
         )
         .catch(() => undefined);
       await this.deps.executionPlane.stop(run.executionRef).catch(() => undefined);
-      this.activeRunSpecs.delete(run.id);
-      this.missingOrExitedSince.delete(run.id);
+      this.releaseRunState(run.id);
       this.logEmitter.emit(run.id, { kind: "done", status: "FAILED" } satisfies E2eLogEvent);
     }
   }

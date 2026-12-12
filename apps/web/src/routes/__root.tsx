@@ -1,4 +1,4 @@
-import { useEffect, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import {
   createRootRouteWithContext,
@@ -16,6 +16,7 @@ import {
   FlaskConical,
   FolderGit2,
   KanbanSquare,
+  Menu,
   Plug,
   Plus,
   Settings as SettingsIcon,
@@ -23,13 +24,16 @@ import {
 import type { AuthMeResponse, BoardTask, ProjectSummary } from "@sdlc-ai/shared";
 import { AppHeader } from "~/components/AppHeader";
 import { BrandMark } from "~/components/BrandMark";
+import { NoOrganizationScreen } from "~/components/NoOrganizationScreen";
 import { OrgSwitcher, SidebarUserFooter } from "~/components/OrgSwitcher";
 import { Button } from "~/components/ui/button";
+import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "~/components/ui/dialog";
 import { ApiRequestError, type ApiClient } from "~/lib/api";
 import { useApi } from "~/lib/api-context";
-import { useAuthMe } from "~/lib/auth-query";
+import { resetClientSessionCache, useAuthMe, useSessionSync } from "~/lib/auth-query";
 import { useE2eRun } from "~/lib/e2e-query";
-import { LAST_PROJECT_STORAGE_KEY, allTasksQueryKey } from "~/lib/query-keys";
+import { LAST_PROJECT_STORAGE_KEY, allTasksQueryKey, authMeQueryKey } from "~/lib/query-keys";
+import { sanitizeReturnTo } from "~/lib/safe-url";
 import { useProjectsQuery } from "~/lib/settings-query";
 import { useTaskQuery } from "~/lib/task-query";
 import { cn } from "~/lib/utils";
@@ -136,17 +140,33 @@ function RootComponent() {
   const isStandaloneAuthedRoute =
     pathname === "/oauth/authorize" || pathname === "/oauth/authorize/";
 
+  const queryClient = useQueryClient();
   const authMe = useAuthMe();
-  const isUnauthorized =
-    authMe.isError && authMe.error instanceof ApiRequestError && authMe.error.status === 401;
+  useSessionSync();
+  const authErrorStatus =
+    authMe.isError && authMe.error instanceof ApiRequestError ? authMe.error.status : null;
+  const isUnauthorized = authErrorStatus === 401;
+  // A valid session whose user belongs to no organization (left or deleted the last one).
+  const isNoOrganization = authErrorStatus === 403;
+  const hasStaleSession = isUnauthorized && authMe.data !== undefined;
+
+  // The session is gone (any request that got a 401 re-validates `/auth/me`,
+  // see router.tsx). Drop the previous user's cached data, including the stale
+  // session payload, so nothing renders as signed-in. `hasStaleSession` turns
+  // false once the reset lands, which makes this run once per expiry.
+  useEffect(() => {
+    if (!hasStaleSession) return;
+    void resetClientSessionCache(queryClient, { announce: false }).then(() =>
+      queryClient.resetQueries({ queryKey: authMeQueryKey }),
+    );
+  }, [hasStaleSession, queryClient]);
 
   useEffect(() => {
     if (isPublicAuthRoute) return;
     if (isUnauthorized) {
-      const returnTo = `${pathname}${searchStr ?? ""}`;
       void navigate({
         to: "/login",
-        search: { returnTo: returnTo.startsWith("/") ? returnTo : "/" },
+        search: { returnTo: sanitizeReturnTo(`${pathname}${searchStr ?? ""}`) },
         replace: true,
       });
     }
@@ -178,6 +198,14 @@ function RootComponent() {
         <div className="flex min-h-screen items-center justify-center bg-background text-sm text-muted-foreground">
           Redirecting to sign in…
         </div>
+      </RootDocument>
+    );
+  }
+
+  if (isNoOrganization) {
+    return (
+      <RootDocument>
+        <NoOrganizationScreen reason={authMe.error instanceof Error ? authMe.error.message : "No organization"} />
       </RootDocument>
     );
   }
@@ -245,7 +273,23 @@ function AuthenticatedShell({ authMe }: { authMe: AuthMeResponse }) {
         onOrgSettings={onOrgSettings}
       />
       <div className="flex min-w-0 flex-1 flex-col">
-        <AppHeader activeProject={activeProject} />
+        <AppHeader
+          activeProject={activeProject}
+          mobileMenu={
+            <MobileNav
+              authMe={authMe}
+              projects={projects}
+              activeProject={activeProject}
+              onSettings={onSettings}
+              onTask={onTask}
+              onBoard={onBoard}
+              onE2e={onE2e}
+              onE2eRun={onE2eRun}
+              onMcpSettings={onMcpSettings}
+              onOrgSettings={onOrgSettings}
+            />
+          }
+        />
         <main className="min-w-0 flex-1">
           <Outlet />
         </main>
@@ -254,18 +298,7 @@ function AuthenticatedShell({ authMe }: { authMe: AuthMeResponse }) {
   );
 }
 
-function Sidebar({
-  authMe,
-  projects,
-  activeProject,
-  onSettings,
-  onTask,
-  onBoard,
-  onE2e,
-  onE2eRun,
-  onMcpSettings,
-  onOrgSettings,
-}: {
+interface SidebarProps {
   authMe: AuthMeResponse;
   projects: readonly ProjectSummary[];
   activeProject: ProjectSummary | null;
@@ -276,7 +309,68 @@ function Sidebar({
   onE2eRun: boolean;
   onMcpSettings: boolean;
   onOrgSettings: boolean;
-}) {
+}
+
+function Sidebar(props: SidebarProps) {
+  return (
+    <aside className="hidden w-60 shrink-0 flex-col border-r border-border bg-card md:flex">
+      <SidebarContent {...props} />
+    </aside>
+  );
+}
+
+/**
+ * The sidebar is hidden below the `md` breakpoint, which used to leave small
+ * screens with no way to change project, reach settings, switch organization
+ * or sign out. This opens the same navigation in a sheet.
+ */
+function MobileNav(props: SidebarProps) {
+  const [open, setOpen] = useState(false);
+  const pathname = useRouterState({ select: (s) => s.location.pathname });
+
+  // Following any link in the sheet closes it.
+  useEffect(() => {
+    setOpen(false);
+  }, [pathname]);
+
+  return (
+    <Dialog open={open} onOpenChange={setOpen}>
+      <DialogTrigger asChild>
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          className="h-8 w-8 shrink-0 px-0 md:hidden"
+          aria-label="Open navigation menu"
+          data-testid="mobile-nav-trigger"
+        >
+          <Menu aria-hidden />
+        </Button>
+      </DialogTrigger>
+      <DialogContent
+        data-testid="mobile-nav"
+        aria-describedby={undefined}
+        className="left-0 top-0 flex h-full w-72 max-w-[85vw] translate-x-0 translate-y-0 flex-col gap-0 overflow-y-auto border-y-0 border-l-0 p-0 data-[state=closed]:zoom-out-100 data-[state=open]:zoom-in-100 sm:rounded-none md:hidden"
+      >
+        <DialogTitle className="sr-only">Navigation</DialogTitle>
+        <SidebarContent {...props} />
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function SidebarContent({
+  authMe,
+  projects,
+  activeProject,
+  onSettings,
+  onTask,
+  onBoard,
+  onE2e,
+  onE2eRun,
+  onMcpSettings,
+  onOrgSettings,
+}: SidebarProps) {
   const activeProjects = projects.filter((p) => p.archivedAt === null);
   const archivedProjects = projects.filter((p) => p.archivedAt !== null);
   const projectSwitchTo = onSettings
@@ -286,7 +380,7 @@ function Sidebar({
       : "/projects/$slug";
 
   return (
-    <aside className="hidden w-60 shrink-0 flex-col border-r border-border bg-card md:flex">
+    <>
       <div className="flex items-center gap-2 border-b border-border px-4 py-3.5">
         <BrandMark size="md" />
         <div className="min-w-0 leading-tight">
@@ -455,7 +549,7 @@ function Sidebar({
       </nav>
 
       <SidebarUserFooter authMe={authMe} />
-    </aside>
+    </>
   );
 }
 

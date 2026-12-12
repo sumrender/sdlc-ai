@@ -12,6 +12,7 @@ import {
   type Component,
   type ProcessSpec,
 } from "@sdlc-ai/shared";
+import { buildChildEnv } from "./child-env.js";
 import type { LogFn } from "./client.js";
 import { resolveSafeRepoPath } from "./env-files.js";
 import { runShell, tailText } from "./shell.js";
@@ -28,7 +29,8 @@ function buildProcessEnv(
   globalEnv: Record<string, string>,
   resolvedProcEnv: Record<string, string>,
 ): NodeJS.ProcessEnv {
-  const merged: NodeJS.ProcessEnv = { ...process.env };
+  // Control-plane credentials (SDLC_*_TOKEN etc.) are never inherited by supervised processes.
+  const merged: NodeJS.ProcessEnv = buildChildEnv();
   // Never leak CI=1 implicitly into supervised dev/preview servers.
   delete merged.CI;
   for (const [k, v] of Object.entries(globalEnv)) {

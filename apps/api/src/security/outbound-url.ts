@@ -279,19 +279,41 @@ export function assertSafeOutboundUrlLiteral(
   return parseAndValidateSyntax(rawUrl, options?.allowLocalhost === true).url;
 }
 
+export interface OutboundResolvedAddress {
+  address: string;
+  family: 4 | 6;
+}
+
+export interface SafeOutboundTarget {
+  url: URL;
+  /** Hostname as validated (lower-cased, unbracketed, no trailing dot). */
+  hostname: string;
+  /**
+   * Addresses that passed validation. Connections MUST be made to one of
+   * these (see `safeFetch`) — resolving the hostname again would reopen the
+   * DNS-rebinding window between check and use.
+   */
+  addresses: OutboundResolvedAddress[];
+}
+
 /**
- * Validates that `rawUrl` is a safe outbound HTTP(S) target and that its DNS
- * resolution does not point to cloud metadata, loopback, link-local, or private IPs.
+ * Validates `rawUrl` and resolves its hostname exactly once, returning the
+ * vetted address set so callers can pin the connection to it.
  */
-export async function assertSafeOutboundUrl(
+export async function resolveSafeOutboundTarget(
   rawUrl: string,
   options?: OutboundUrlOptions,
-): Promise<URL> {
+): Promise<SafeOutboundTarget> {
   const allowLocalhost = options?.allowLocalhost === true;
   const { url, normalizedHost } = parseAndValidateSyntax(rawUrl, allowLocalhost);
 
-  if (net.isIP(normalizedHost) !== 0) {
-    return url;
+  const literalFamily = net.isIP(normalizedHost);
+  if (literalFamily !== 0) {
+    return {
+      url,
+      hostname: normalizedHost,
+      addresses: [{ address: normalizedHost, family: literalFamily === 6 ? 6 : 4 }],
+    };
   }
 
   const lookupFn: OutboundDnsLookupFn = options?.lookupFn ?? dns.lookup;
@@ -309,6 +331,7 @@ export async function assertSafeOutboundUrl(
     throw new HttpError(400, `Outbound hostname "${normalizedHost}" did not resolve to any address`);
   }
 
+  const vetted: OutboundResolvedAddress[] = [];
   for (const entry of addresses) {
     const blockedReason = getBlockedIpReason(entry.address, allowLocalhost);
     if (blockedReason) {
@@ -317,7 +340,22 @@ export async function assertSafeOutboundUrl(
         `Outbound host "${normalizedHost}" resolved to forbidden ${blockedReason} (${entry.address})`,
       );
     }
+    vetted.push({ address: entry.address, family: net.isIP(entry.address) === 6 ? 6 : 4 });
   }
 
-  return url;
+  return { url, hostname: normalizedHost, addresses: vetted };
+}
+
+/**
+ * Validates that `rawUrl` is a safe outbound HTTP(S) target and that its DNS
+ * resolution does not point to cloud metadata, loopback, link-local, or private IPs.
+ *
+ * NOTE: this only validates. A subsequent `fetch(url)` resolves the hostname
+ * again, so use `safeFetch` (security/safe-fetch.ts) to make the request.
+ */
+export async function assertSafeOutboundUrl(
+  rawUrl: string,
+  options?: OutboundUrlOptions,
+): Promise<URL> {
+  return (await resolveSafeOutboundTarget(rawUrl, options)).url;
 }

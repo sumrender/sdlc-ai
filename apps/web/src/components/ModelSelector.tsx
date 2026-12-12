@@ -104,6 +104,10 @@ export function ModelSelector({ activeProject }: { activeProject?: ProjectSummar
     fast: "opencode/deepseek-v4.1-flash-free",
   };
   const currentModels = settingsQuery.data?.project.config.agent.models ?? defaultModels;
+  // Until the project's settings have loaded, `currentModels` is only a
+  // placeholder. Saving then would write that placeholder over the model the
+  // user did not touch, so selection stays disabled until they are known.
+  const settingsReady = settingsQuery.data !== undefined;
 
   const resolvedDev = useMemo(
     () => resolveConfiguredModel(currentModels.developer, availableModels),
@@ -181,6 +185,7 @@ export function ModelSelector({ activeProject }: { activeProject?: ProjectSummar
   };
 
   const handleSelectModel = async (model: AvailableModel) => {
+    if (!settingsReady) return;
     setRefreshError(null);
     const nextModels =
       targetMode === "both"
@@ -210,7 +215,7 @@ export function ModelSelector({ activeProject }: { activeProject?: ProjectSummar
         key={model.id}
         type="button"
         data-testid={`model-option-${model.id}`}
-        disabled={updateSettings.isPending || isArchived}
+        disabled={updateSettings.isPending || isArchived || !settingsReady}
         onClick={() => {
           void handleSelectModel(model);
         }}
@@ -220,7 +225,7 @@ export function ModelSelector({ activeProject }: { activeProject?: ProjectSummar
           isActive
             ? "bg-secondary font-medium text-foreground"
             : "text-foreground/90 hover:bg-secondary/70",
-          (updateSettings.isPending || isArchived) && "cursor-not-allowed opacity-60",
+          (updateSettings.isPending || isArchived || !settingsReady) && "cursor-not-allowed opacity-60",
         )}
       >
         <span className="flex min-w-0 items-center gap-2">
@@ -382,6 +387,29 @@ export function ModelSelector({ activeProject }: { activeProject?: ProjectSummar
             >
               <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" aria-hidden />
               <span>{modelsQuery.data.warning}</span>
+            </div>
+          )}
+
+          {!settingsReady && (
+            <div
+              role={settingsQuery.isError ? "alert" : "status"}
+              data-testid="model-selector-settings-unavailable"
+              className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-900"
+            >
+              <span>
+                {settingsQuery.isError
+                  ? `Could not load this project's current models: ${settingsQuery.error.message}. Model selection is disabled.`
+                  : "Loading this project's current models…"}
+              </span>
+              {settingsQuery.isError && (
+                <button
+                  type="button"
+                  onClick={() => void settingsQuery.refetch()}
+                  className="font-medium underline underline-offset-2"
+                >
+                  Retry
+                </button>
+              )}
             </div>
           )}
 

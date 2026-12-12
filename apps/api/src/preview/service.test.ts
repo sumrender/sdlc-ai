@@ -15,7 +15,7 @@ import { LocalFsArtifactStore } from "../artifacts/store.js";
 import { defaultTenantVault } from "../crypto/vault.js";
 import { closeDb, db, runMigrations } from "../db/index.js";
 import { organizations, projects, taskPreviews, tasks } from "../db/schema.js";
-import { createDbScope } from "../db/tenant.js";
+import { createDbScope, type DbScope, type DbTx } from "../db/tenant.js";
 import { env } from "../env.js";
 import { EventBus } from "../events/bus.js";
 import { FakeExecutionPlane } from "../fakes/index.js";
@@ -285,25 +285,213 @@ describe("PreviewService lifecycle", () => {
       })
       .returning();
 
-    // Ensure no unrelated live previews interfere with this test
-    await db
-      .update(taskPreviews)
-      .set({ status: "STOPPED", stoppedAt: new Date() })
-      .where(eq(taskPreviews.status, "RUNNING"));
+    // Deterministic under parallel test files sharing one database: other files may create (or stop)
+    // previews at any moment, which can only raise the platform-wide count. So org A's occupying
+    // preview is inserted directly, in STARTING (which must count too), instead of being started
+    // through the capped service, and no other test's previews are touched.
+    const [occupying] = await db
+      .insert(taskPreviews)
+      .values({
+        orgId: orgA.orgId,
+        taskId: t1!.id,
+        projectId: projA!.id,
+        slug: `cap${randomUUID().replace(/-/g, "").slice(0, 12)}`,
+        status: "STARTING",
+        branchName: "task/cap-1",
+        targetPort: 5173,
+        expiresAt: new Date(Date.now() + 30 * 60_000),
+      })
+      .returning();
 
-    await previewLimited.startPreview(orgA.orgId, t1!.id);
+    try {
+      await assert.rejects(
+        () => previewLimited.startPreview(orgB.orgId, t2!.id),
+        (err: unknown) => {
+          const httpErr = err as { status?: number; code?: string; message?: string };
+          return (
+            httpErr?.status === 429 &&
+            httpErr?.code === MAX_CONCURRENT_PREVIEWS_ERROR_CODE &&
+            /Platform preview capacity/.test(httpErr?.message ?? "") &&
+            !(httpErr?.message ?? "").includes("Preview Cap A")
+          );
+        },
+      );
+      assert.equal(await previewLimited.getLatestForTask(orgB.orgId, t2!.id), null);
+    } finally {
+      await db.delete(taskPreviews).where(eq(taskPreviews.id, occupying!.id));
+    }
+  });
+
+  it("enforces a per-org preview cap alongside the global cap", async () => {
+    const { deps, config } = setupHarness();
+    // A global cap far above anything parallel test files can create isolates the per-org check.
+    const service = new PreviewService(deps, { maxConcurrentPreviews: 1_000_000, maxConcurrentPreviewsPerOrg: 1 });
+    assert.equal(
+      (new PreviewService(deps, { maxConcurrentPreviews: 1 }) as unknown as { maxConcurrentPreviewsPerOrg: number })
+        .maxConcurrentPreviewsPerOrg,
+      1,
+      "default per-org cap is at least 1",
+    );
+    assert.equal(
+      (new PreviewService(deps, { maxConcurrentPreviews: 5 }) as unknown as { maxConcurrentPreviewsPerOrg: number })
+        .maxConcurrentPreviewsPerOrg,
+      3,
+      "default per-org cap is half the global cap, rounded up",
+    );
+
+    const seedTask = async (label: string, count: number) => {
+      const org = await seedOrg(label);
+      const slug = `${label}-${randomUUID().slice(0, 8)}`;
+      const [proj] = await db
+        .insert(projects)
+        .values({
+          orgId: org.orgId,
+          slug,
+          previewSlug: `${slug}-pv`,
+          name: label,
+          owner: "org",
+          repo: "app",
+          config,
+          configHash: hashProjectConfig(config),
+        })
+        .returning();
+      const rows = await db
+        .insert(tasks)
+        .values(
+          Array.from({ length: count }, (_, i) => ({
+            orgId: org.orgId,
+            projectId: proj!.id,
+            title: `T${i}`,
+            stageId: "human-review",
+            stageKind: "HUMAN_REVIEW" as const,
+            status: "WAITING" as const,
+            branchName: `task/org-cap-${i}`,
+            configHash: proj!.configHash,
+            configSnapshot: config,
+          })),
+        )
+        .returning();
+      return { orgId: org.orgId, taskIds: rows.map((r) => r.id) };
+    };
+
+    const a = await seedTask("prev-orgcap-a", 2);
+    const b = await seedTask("prev-orgcap-b", 1);
+
+    await service.startPreview(a.orgId, a.taskIds[0]!);
     await assert.rejects(
-      () => previewLimited.startPreview(orgB.orgId, t2!.id),
+      () => service.startPreview(a.orgId, a.taskIds[1]!),
       (err: unknown) => {
         const httpErr = err as { status?: number; code?: string; message?: string };
         return (
           httpErr?.status === 429 &&
           httpErr?.code === MAX_CONCURRENT_PREVIEWS_ERROR_CODE &&
-          !(httpErr?.message ?? "").includes("Preview Cap A")
+          /Your organization/.test(httpErr?.message ?? "")
         );
       },
     );
-    await previewLimited.stopPreview(orgA.orgId, t1!.id);
+    // Another org is unaffected by org A being at its cap.
+    const startedB = await service.startPreview(b.orgId, b.taskIds[0]!);
+    assert.equal(startedB.orgId, b.orgId);
+
+    await service.stopPreview(a.orgId, a.taskIds[0]!);
+    await service.stopPreview(b.orgId, b.taskIds[0]!);
+    // Capacity is released once the first preview stops.
+    const again = await service.startPreview(a.orgId, a.taskIds[1]!);
+    assert.equal(again.status, "STARTING");
+    await service.stopPreview(a.orgId, a.taskIds[1]!);
+  });
+
+  it("caps a preview's total lifetime across repeated extensions", async () => {
+    const { deps, config } = setupHarness();
+    const service = new PreviewService(deps, {
+      maxConcurrentPreviews: 1_000_000,
+      maxConcurrentPreviewsPerOrg: 5,
+      maxPreviewTotalLifetimeMinutes: 60,
+    });
+    const org = await seedOrg("prev-life-cap");
+    const slug = `prev-life-cap-${randomUUID().slice(0, 8)}`;
+    const [proj] = await db
+      .insert(projects)
+      .values({
+        orgId: org.orgId,
+        slug,
+        previewSlug: `${slug}-pv`,
+        name: "Lifetime Cap",
+        owner: "org",
+        repo: "app",
+        config,
+        configHash: hashProjectConfig(config),
+      })
+      .returning();
+    const [task] = await db
+      .insert(tasks)
+      .values({
+        orgId: org.orgId,
+        projectId: proj!.id,
+        title: "T",
+        stageId: "human-review",
+        stageKind: "HUMAN_REVIEW",
+        status: "WAITING",
+        branchName: "task/life-cap",
+        configHash: proj!.configHash,
+        configSnapshot: config,
+      })
+      .returning();
+
+    const started = await service.startPreview(org.orgId, task!.id, { ttlMinutes: 30 });
+    const createdMs = new Date(started.createdAt).getTime();
+    const capMs = createdMs + 60 * 60_000;
+
+    const first = await service.extendPreview(org.orgId, task!.id, 20);
+    assert.ok(new Date(first.expiresAt).getTime() < capMs);
+    // 50 + 30 would be 80 minutes: clamped to the 60-minute lifetime.
+    const second = await service.extendPreview(org.orgId, task!.id, 30);
+    assert.equal(new Date(second.expiresAt).getTime(), capMs);
+    await assert.rejects(
+      () => service.extendPreviewById(org.orgId, started.id, 30),
+      (err: unknown) => (err as { status?: number }).status === 409 && /maximum total lifetime/.test(String(err)),
+    );
+    const final = await service.getById(org.orgId, started.id);
+    assert.equal(new Date(final!.expiresAt).getTime(), capMs);
+    await service.stopPreview(org.orgId, task!.id);
+  });
+
+  it("bounds the host cache, rejects invalid slugs before any query, and serves cached misses from memory", async () => {
+    const { deps } = setupHarness();
+    let queries = 0;
+    const countingScope: DbScope = {
+      forOrg: (orgId) => deps.dbScope.forOrg(orgId),
+      system: () => {
+        const inner = deps.dbScope.system();
+        return {
+          transaction: <T>(fn: (tx: DbTx) => Promise<T>) => inner.transaction(fn),
+          query: <T>(fn: (tx: DbTx) => Promise<T>) => {
+            queries += 1;
+            return inner.query(fn);
+          },
+        };
+      },
+    };
+    const service = new PreviewService({ ...deps, dbScope: countingScope }, { hostCacheMaxEntries: 5 });
+
+    for (const bad of ["", "  ", "UPPER_case", "a..b", "-lead", "trail-", "a b", "x".repeat(64), "a/b", "a%00b"]) {
+      assert.equal(await service.resolvePreviewHost(bad), null);
+    }
+    assert.equal(queries, 0, "syntactically invalid slugs never reach the database");
+    assert.equal(service.hostCacheSize, 0, "invalid slugs are not cached");
+
+    for (let i = 0; i < 50; i += 1) {
+      assert.equal(await service.resolvePreviewHost(`missing${randomUUID().replace(/-/g, "").slice(0, 9)}`), null);
+      assert.ok(service.hostCacheSize <= 5, "cache never exceeds its bound");
+    }
+    assert.equal(service.hostCacheSize, 5);
+
+    // A cached miss is served from memory...
+    const miss = `missing${randomUUID().replace(/-/g, "").slice(0, 9)}`;
+    await service.resolvePreviewHost(miss);
+    const afterFirst = queries;
+    await service.resolvePreviewHost(miss);
+    assert.equal(queries, afterFirst);
   });
 
   it("auto-starts preview on HUMAN_REVIEW when enabled and auto-stops on approval", async () => {

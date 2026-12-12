@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import { ProjectConfigV3Schema, type ProjectConfigV3, type RunSpec, type SandboxBootstrapSpec } from "@sdlc-ai/shared";
-import { runSandboxDaemon } from "./daemon.js";
+import { computeRunWatchdogMs, runSandboxDaemon, type DaemonDeps } from "./daemon.js";
 import { ensureDetachedWorktree, setupRepo, syncWorkspaceBranch } from "./git.js";
 import type { AgentHarness } from "./harness/types.js";
 
@@ -386,6 +386,452 @@ describe("runSandboxDaemon", () => {
       const exitCode = await daemonPromise;
       assert.equal(exitCode, 0);
       assert.equal(handoffSaved, true);
+    } finally {
+      daemonAbort.abort();
+      await Promise.race([daemonPromise, new Promise((r) => setTimeout(r, 1000))]);
+    }
+  });
+});
+
+/**
+ * Lightweight daemon fixture: a fake control plane plus stubbed repo/stage
+ * dependencies, for exercising delivery, idle and watchdog behaviour.
+ */
+interface FakeControlPlane {
+  origin: string;
+  /** While true, POST /complete answers 503 (the API task is being replaced). */
+  outage: boolean;
+  completeAttempts: Map<string, Array<{ auth: string | undefined; body: Record<string, unknown> }>>;
+  completions: Map<string, Record<string, unknown>>;
+  heartbeats: Array<{ activeRunIds: string[] }>;
+  runTokenRefreshes: string[];
+  specs: Map<string, RunSpec>;
+  send(cmd: Record<string, unknown>): void;
+  ready: Promise<void>;
+  close(): Promise<void>;
+}
+
+async function startFakeControlPlane(cfg: ProjectConfigV3, idleTimeoutSec: number): Promise<FakeControlPlane> {
+  let sseRes: http.ServerResponse | null = null;
+  let resolveReady!: () => void;
+  let resolveStream!: () => void;
+  const readyPromise = new Promise<void>((r) => (resolveReady = r));
+  const streamPromise = new Promise<void>((r) => (resolveStream = r));
+  const json = (res: http.ServerResponse, status: number, body: unknown): void => {
+    res.writeHead(status, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(body));
+  };
+
+  const plane: FakeControlPlane = {
+    origin: "",
+    outage: false,
+    completeAttempts: new Map(),
+    completions: new Map(),
+    heartbeats: [],
+    runTokenRefreshes: [],
+    specs: new Map(),
+    send(cmd) {
+      assert.ok(sseRes, "daemon has not opened the command stream yet");
+      sseRes.write(`data: ${JSON.stringify(cmd)}\n\n`);
+    },
+    ready: Promise.all([readyPromise, streamPromise]).then(() => undefined),
+    close: () =>
+      new Promise<void>((resolve) => {
+        server.closeAllConnections?.();
+        server.close(() => resolve());
+      }),
+  };
+
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    if (req.method === "GET" && url.pathname === "/internal/sandboxes/sb-1/stream") {
+      res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+      res.write(": connected\n\n");
+      sseRes = res;
+      resolveStream();
+      return;
+    }
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      if (req.method === "GET" && url.pathname === "/internal/sandboxes/sb-1/spec") {
+        const bootstrap: SandboxBootstrapSpec = {
+          sandboxId: "sb-1",
+          taskId: "task-1",
+          projectId: "proj-1",
+          repo: { owner: "o", repo: "r", defaultBranch: "main", branchName: null },
+          config: cfg,
+          sidecarSecrets: {},
+          gitProxyUrl: `${plane.origin}/internal/proxy/git`,
+          llmProxyUrl: `${plane.origin}/internal/proxy/llm`,
+          streamUrl: `${plane.origin}/internal/sandboxes/sb-1/stream`,
+          readyUrl: `${plane.origin}/internal/sandboxes/sb-1/ready`,
+          heartbeatUrl: `${plane.origin}/internal/sandboxes/sb-1/heartbeat`,
+          tokenRefreshUrl: `${plane.origin}/internal/sandboxes/sb-1/token/refresh`,
+          runTokenRefreshUrlTemplate: `${plane.origin}/internal/sandboxes/sb-1/runs/:runId/token/refresh`,
+          idleTimeoutSec,
+        };
+        return json(res, 200, bootstrap);
+      }
+      if (req.method === "POST" && url.pathname === "/internal/sandboxes/sb-1/ready") {
+        resolveReady();
+        return json(res, 200, { ok: true });
+      }
+      if (req.method === "POST" && url.pathname === "/internal/sandboxes/sb-1/heartbeat") {
+        plane.heartbeats.push(JSON.parse(body) as { activeRunIds: string[] });
+        return json(res, 200, { ok: true });
+      }
+      const refreshMatch = url.pathname.match(/^\/internal\/sandboxes\/sb-1\/runs\/([^/]+)\/token\/refresh$/);
+      if (req.method === "POST" && refreshMatch?.[1]) {
+        plane.runTokenRefreshes.push(refreshMatch[1]);
+        return json(res, 200, { token: `fresh-${refreshMatch[1]}`, expiresAt: new Date(Date.now() + 3600_000).toISOString() });
+      }
+      const specMatch = url.pathname.match(/^\/internal\/runs\/([^/]+)\/spec$/);
+      if (req.method === "GET" && specMatch?.[1]) {
+        const spec = plane.specs.get(specMatch[1]);
+        return json(res, spec ? 200 : 404, spec ?? {});
+      }
+      const compMatch = url.pathname.match(/^\/internal\/runs\/([^/]+)\/complete$/);
+      if (req.method === "POST" && compMatch?.[1]) {
+        const rid = compMatch[1];
+        const attempts = plane.completeAttempts.get(rid) ?? [];
+        const parsed = JSON.parse(body) as Record<string, unknown>;
+        attempts.push({ auth: req.headers.authorization, body: parsed });
+        plane.completeAttempts.set(rid, attempts);
+        if (plane.outage) return json(res, 503, { error: "Service Unavailable" });
+        plane.completions.set(rid, parsed);
+        return json(res, 200, { ok: true });
+      }
+      return json(res, 200, { controlState: "RUNNING", commands: [] });
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  plane.origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  return plane;
+}
+
+function makeVerifySpec(plane: FakeControlPlane, cfg: ProjectConfigV3, runId: string): RunSpec {
+  return {
+    runId,
+    runKind: "VERIFY",
+    taskId: "task-1",
+    projectId: "proj-1",
+    stageId: "verify-app",
+    stageKind: "VERIFY_COMPONENT",
+    stageVisit: 1,
+    attempt: 1,
+    repo: { owner: "o", repo: "r", defaultBranch: "main", branchName: "task/1" },
+    task: { title: "T", description: "D", plan: null, pendingFeedback: null, pullRequestNumber: null, pullRequestUrl: null },
+    config: cfg,
+    gitProxyUrl: `${plane.origin}/internal/proxy/git`,
+    llmProxyUrl: `${plane.origin}/internal/proxy/llm`,
+    artifactUploadUrl: `${plane.origin}/internal/runs/${runId}/artifacts`,
+    logUrl: `${plane.origin}/internal/runs/${runId}/logs`,
+    completeUrl: `${plane.origin}/internal/runs/${runId}/complete`,
+    controlUrl: `${plane.origin}/internal/runs/${runId}/control`,
+    stateUrl: `${plane.origin}/internal/runs/${runId}/state`,
+    agentPrompt: null,
+    resolvedSecrets: {},
+    componentIds: ["app"],
+    commandGateCommands: [],
+    verifyComponentId: "app",
+    reviewerId: null,
+    model: null,
+  };
+}
+
+async function waitUntil(predicate: () => boolean, what: string, timeoutMs = 5000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+describe("runSandboxDaemon durability, idle and watchdog", () => {
+  const tempDirs: string[] = [];
+  const planes: FakeControlPlane[] = [];
+
+  afterEach(async () => {
+    await Promise.all(planes.splice(0).map((p) => p.close()));
+    for (const dir of tempDirs.splice(0)) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  function makeTempDir(): string {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sdlc-daemon-dur-"));
+    tempDirs.push(dir);
+    return dir;
+  }
+
+  const noopHarness: AgentHarness = {
+    async run() {
+      return { text: "", sessionId: null, exitCode: 0, timedOut: false };
+    },
+  };
+
+  function baseDeps(base: string, signal: AbortSignal, overrides: DaemonDeps): DaemonDeps {
+    return {
+      signal,
+      harness: noopHarness,
+      stateDir: path.join(base, "state"),
+      resolveCacheDir: () => path.join(base, "cache"),
+      runPreflight: async () => undefined,
+      waitForSidecars: async () => undefined,
+      setupRepo: async () => undefined,
+      syncWorkspaceBranch: async () => null,
+      getHeadSha: async () => null,
+      runSetupCommands: async () => undefined,
+      saveWorkspaceHandoff: async () => true,
+      heartbeatIntervalMs: 15,
+      ...overrides,
+    };
+  }
+
+  it("derives the watchdog budget from each run's configured timeout", () => {
+    const cfg = makeConfig();
+    const min = 60_000;
+    const t = cfg.agent.timeoutMin;
+    assert.equal(computeRunWatchdogMs({ runKind: "DEVELOPER", stageKind: "DEVELOPMENT", config: cfg }), t.development * min * 4 + 30 * min);
+    assert.equal(computeRunWatchdogMs({ runKind: "DEVELOPER", stageKind: "DEVELOPMENT", timeoutSec: 600, config: cfg }), 600_000 * 4 + 30 * min);
+    assert.equal(computeRunWatchdogMs({ runKind: "PLANNER", stageKind: "PLANNING", config: cfg }), t.planning * min * 2 + 15 * min);
+    assert.equal(computeRunWatchdogMs({ runKind: "REVIEWER", stageKind: "AGENT_REVIEW", config: cfg }), t.review * min * 2 + 15 * min);
+    assert.equal(computeRunWatchdogMs({ runKind: "TEST_WRITER", stageKind: "VERIFY_COMPONENT", config: cfg }), t.testWriter * min * 4 + 30 * min);
+    assert.equal(computeRunWatchdogMs({ runKind: "VERIFY", stageKind: "VERIFY_COMPONENT", timeoutSec: 900, config: cfg }), 900_000 + 60 * min);
+    assert.equal(computeRunWatchdogMs({ runKind: "VERIFY", stageKind: "VERIFY_COMPONENT", config: cfg }), 6 * 60 * min);
+    assert.equal(computeRunWatchdogMs({ runKind: "PREVIEW", stageKind: "HUMAN_REVIEW", timeoutSec: 1800, config: cfg }), 1_800_000 + 10 * min);
+    assert.equal(computeRunWatchdogMs({ runKind: "PREVIEW", stageKind: "HUMAN_REVIEW", config: cfg }), 24 * 60 * min);
+  });
+
+  it("keeps a completion that finished during an API outage, stays alive past the idle timeout, and delivers it when the API returns", async () => {
+    const base = makeTempDir();
+    const workspace = path.join(base, "workspace");
+    fs.mkdirSync(workspace, { recursive: true });
+    const cfg = makeConfig();
+    // 1s idle timeout: the outage below lasts longer than that.
+    const plane = await startFakeControlPlane(cfg, 1);
+    planes.push(plane);
+
+    const hadToken = process.env.SDLC_SANDBOX_TOKEN;
+    process.env.SDLC_SANDBOX_TOKEN = "sb-tok";
+    let stageRuns = 0;
+    const daemonAbort = new AbortController();
+    const env: NodeJS.ProcessEnv = {
+      SDLC_SANDBOX_ID: "sb-1",
+      SDLC_SANDBOX_SPEC_URL: `${plane.origin}/internal/sandboxes/sb-1/spec`,
+      SDLC_SANDBOX_TOKEN: "sb-tok",
+      SDLC_WORKSPACE_DIR: workspace,
+    };
+    let exited: number | null = null;
+    const daemonPromise = runSandboxDaemon(
+      env,
+      baseDeps(base, daemonAbort.signal, {
+        completion: { inlineWaitMs: 30, baseDelayMs: 5, maxDelayMs: 40 },
+        executeStage: async () => {
+          stageRuns += 1;
+          return { status: "COMPLETED", exitCode: 0, error: null, commitSha: null };
+        },
+      }),
+    ).then((code) => (exited = code));
+
+    try {
+      await Promise.race([plane.ready, daemonPromise.then(() => Promise.reject(new Error("daemon exited early")))]);
+
+      // The sandbox token lives only in daemon memory from here on.
+      assert.equal(env.SDLC_SANDBOX_TOKEN, undefined);
+      assert.equal(process.env.SDLC_SANDBOX_TOKEN, undefined);
+
+      plane.outage = true;
+      plane.specs.set("r-1", makeVerifySpec(plane, cfg, "r-1"));
+      const start = { type: "START_RUN", runId: "r-1", runSpecUrl: `${plane.origin}/internal/runs/r-1/spec`, runToken: "t-1" };
+      plane.send(start);
+
+      // Far more than the old 3 attempts / ~1.5s, and still not dropped.
+      await waitUntil(() => (plane.completeAttempts.get("r-1")?.length ?? 0) >= 6, "completion retries");
+      assert.equal(plane.completions.has("r-1"), false);
+
+      // Pending completion is mirrored to disk (without the run token).
+      const pendingFile = path.join(base, "state", "sb-1", "completions", "r-1.json");
+      assert.equal(fs.existsSync(pendingFile), true);
+      assert.equal(fs.readFileSync(pendingFile, "utf8").includes("t-1"), false);
+
+      // A redelivered START_RUN must not execute the run a second time.
+      plane.send(start);
+
+      // Outlast the 1s idle timeout: the daemon must neither idle out nor report itself idle.
+      const outageStartedAt = Date.now();
+      plane.heartbeats.length = 0;
+      await new Promise((r) => setTimeout(r, 1400));
+      assert.equal(exited, null, "daemon idled out while a completion was undelivered");
+      assert.ok(plane.heartbeats.length > 0);
+      assert.ok(
+        plane.heartbeats.every((hb) => hb.activeRunIds.includes("r-1")),
+        "heartbeats must keep reporting the run as active until its completion is delivered",
+      );
+      assert.equal(stageRuns, 1);
+      assert.ok(Date.now() - outageStartedAt >= 1400);
+
+      // API task is back.
+      plane.outage = false;
+      await waitUntil(() => plane.completions.has("r-1"), "completion delivery after the outage");
+      assert.equal(plane.completions.get("r-1")?.status, "COMPLETED");
+      assert.equal(plane.completions.get("r-1")?.runId, "r-1");
+      const attempts = plane.completeAttempts.get("r-1") ?? [];
+      assert.ok(attempts.every((a) => a.auth === "Bearer t-1"));
+      // Idempotent: every attempt carried the same payload.
+      assert.ok(attempts.every((a) => JSON.stringify(a.body) === JSON.stringify(attempts[0]?.body)));
+      await waitUntil(() => !fs.existsSync(pendingFile), "pending completion file removal");
+
+      // Once delivered the run is no longer reported active and the normal idle timeout applies again.
+      plane.heartbeats.length = 0;
+      await waitUntil(() => plane.heartbeats.length >= 2, "post-delivery heartbeats");
+      assert.ok(plane.heartbeats.every((hb) => hb.activeRunIds.length === 0));
+      await waitUntil(() => exited !== null, "idle shutdown after delivery", 4000);
+      assert.equal(exited, 0);
+      assert.equal(stageRuns, 1);
+    } finally {
+      daemonAbort.abort();
+      await Promise.race([daemonPromise, new Promise((r) => setTimeout(r, 1000))]);
+      if (hadToken === undefined) delete process.env.SDLC_SANDBOX_TOKEN;
+      else process.env.SDLC_SANDBOX_TOKEN = hadToken;
+    }
+  });
+
+  it("a restarted daemon resends a completion left on disk using a freshly minted run token", async () => {
+    const base = makeTempDir();
+    const workspace = path.join(base, "workspace");
+    fs.mkdirSync(workspace, { recursive: true });
+    const cfg = makeConfig();
+    const plane = await startFakeControlPlane(cfg, 1200);
+    planes.push(plane);
+
+    // What the previous daemon process left behind.
+    const dir = path.join(base, "state", "sb-1", "completions");
+    fs.mkdirSync(dir, { recursive: true });
+    const payload = {
+      runId: "r-old",
+      status: "COMPLETED",
+      exitCode: 0,
+      error: null,
+      opencodeSessionId: null,
+      durationMs: 5,
+      planner: null,
+      review: null,
+      testSummary: null,
+      commandResults: [],
+      commitSha: null,
+      changedFiles: [],
+      artifacts: [],
+      usage: null,
+    };
+    fs.writeFileSync(
+      path.join(dir, "r-old.json"),
+      JSON.stringify({
+        version: 1,
+        runId: "r-old",
+        completeUrl: `${plane.origin}/internal/runs/r-old/complete`,
+        enqueuedAt: Date.now(),
+        payload,
+      }),
+    );
+
+    const daemonAbort = new AbortController();
+    const daemonPromise = runSandboxDaemon(
+      {
+        SDLC_SANDBOX_ID: "sb-1",
+        SDLC_SANDBOX_SPEC_URL: `${plane.origin}/internal/sandboxes/sb-1/spec`,
+        SDLC_SANDBOX_TOKEN: "sb-tok",
+        SDLC_WORKSPACE_DIR: workspace,
+      },
+      baseDeps(base, daemonAbort.signal, {
+        completion: { inlineWaitMs: 30, baseDelayMs: 5, maxDelayMs: 40 },
+        executeStage: async () => ({ status: "FAILED", exitCode: 1, error: "must not run" }),
+      }),
+    );
+
+    try {
+      await waitUntil(() => plane.completions.has("r-old"), "restored completion delivery");
+      assert.deepEqual(plane.completions.get("r-old"), payload);
+      assert.deepEqual(plane.runTokenRefreshes, ["r-old"]);
+      assert.deepEqual(
+        plane.completeAttempts.get("r-old")?.map((a) => a.auth),
+        ["Bearer fresh-r-old"],
+      );
+      await waitUntil(() => !fs.existsSync(path.join(dir, "r-old.json")), "pending file removal");
+    } finally {
+      daemonAbort.abort();
+      await Promise.race([daemonPromise, new Promise((r) => setTimeout(r, 1000))]);
+    }
+  });
+
+  it("watchdog aborts a run that exceeds its budget and evicts one that ignores the abort, so the daemon stops reporting it active", async () => {
+    const base = makeTempDir();
+    const workspace = path.join(base, "workspace");
+    fs.mkdirSync(workspace, { recursive: true });
+    const cfg = makeConfig();
+    const plane = await startFakeControlPlane(cfg, 1200);
+    planes.push(plane);
+
+    const daemonAbort = new AbortController();
+    const daemonPromise = runSandboxDaemon(
+      {
+        SDLC_SANDBOX_ID: "sb-1",
+        SDLC_SANDBOX_SPEC_URL: `${plane.origin}/internal/sandboxes/sb-1/spec`,
+        SDLC_SANDBOX_TOKEN: "sb-tok",
+        SDLC_WORKSPACE_DIR: workspace,
+      },
+      baseDeps(base, daemonAbort.signal, {
+        completion: { inlineWaitMs: 200, baseDelayMs: 5, maxDelayMs: 40 },
+        watchdog: { computeMs: () => 60, graceMs: 60 },
+        executeStage: (ctx) => {
+          if (ctx.spec.runId === "r-slow") {
+            // Well-behaved but too slow: unwinds when aborted.
+            return new Promise((resolve) => {
+              ctx.signal.addEventListener(
+                "abort",
+                () => resolve({ status: "FAILED", exitCode: 1, error: "interrupted" }),
+                { once: true },
+              );
+            });
+          }
+          // Stuck: never settles and ignores the abort signal.
+          return new Promise(() => undefined);
+        },
+      }),
+    );
+
+    try {
+      await Promise.race([plane.ready, daemonPromise.then(() => Promise.reject(new Error("daemon exited early")))]);
+
+      plane.specs.set("r-slow", makeVerifySpec(plane, cfg, "r-slow"));
+      plane.send({ type: "START_RUN", runId: "r-slow", runSpecUrl: `${plane.origin}/internal/runs/r-slow/spec`, runToken: "t-slow" });
+      await waitUntil(() => plane.completions.has("r-slow"), "watchdog completion for the slow run");
+      assert.equal(plane.completions.get("r-slow")?.status, "TIMED_OUT");
+      assert.match(String(plane.completions.get("r-slow")?.error), /watchdog limit/);
+
+      plane.specs.set("r-stuck", makeVerifySpec(plane, cfg, "r-stuck"));
+      plane.send({ type: "START_RUN", runId: "r-stuck", runSpecUrl: `${plane.origin}/internal/runs/r-stuck/spec`, runToken: "t-stuck" });
+      await waitUntil(
+        () => plane.heartbeats.some((hb) => hb.activeRunIds.includes("r-stuck")),
+        "stuck run to be reported active",
+      );
+      await waitUntil(() => plane.completions.has("r-stuck"), "eviction completion for the stuck run");
+      assert.equal(plane.completions.get("r-stuck")?.status, "TIMED_OUT");
+      assert.match(String(plane.completions.get("r-stuck")?.error), /did not stop within/);
+
+      // The stuck entry is gone: the daemon no longer reports itself active.
+      plane.heartbeats.length = 0;
+      await waitUntil(() => plane.heartbeats.length >= 2, "heartbeats after eviction");
+      assert.ok(plane.heartbeats.every((hb) => hb.activeRunIds.length === 0));
+
+      // Shutdown is not blocked by the run that never settled.
+      plane.send({ type: "SHUTDOWN", reason: "test done", saveHandoff: false });
+      const exitCode = await Promise.race([
+        daemonPromise,
+        new Promise<string>((r) => setTimeout(() => r("hung"), 3000)),
+      ]);
+      assert.equal(exitCode, 0);
     } finally {
       daemonAbort.abort();
       await Promise.race([daemonPromise, new Promise((r) => setTimeout(r, 1000))]);

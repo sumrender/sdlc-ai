@@ -618,4 +618,97 @@ describe("project_repos / task_repos schema, backfill, reconcile and dual-write"
     );
     assert.equal(bareRows.length, 0);
   });
+  it("keeps the repo key stable across a rename on every path, and derives it only when the row is created", async () => {
+    await withMigrationLock(async () => {
+      // No row yet: the synthesized fallback and the row the reconcile then creates agree.
+      const lateRow = await makeProject("keylate", { repo: "First.Name" });
+      const synthesized = await scope.forOrg(orgId).query((tx) => loadProjectRepos(tx, lateRow));
+      assert.equal(synthesized[0]!.id, null);
+      assert.equal(synthesized[0]!.key, "first-name");
+      await reconcileRepoRows(rdsSimDb);
+      const created = await scope.forOrg(orgId).query((tx) => loadProjectRepos(tx, lateRow));
+      assert.ok(created[0]!.id);
+      assert.equal(created[0]!.key, synthesized[0]!.key);
+
+      // The row exists and an older instance renames the repository through the legacy columns only.
+      const [renamed] = await scope
+        .system()
+        .transaction((tx) =>
+          tx.update(projects).set({ repo: "Second.Name" }).where(eq(projects.id, lateRow.id)).returning(),
+        );
+      const beforeReconcile = await scope.forOrg(orgId).query((tx) => loadProjectRepos(tx, renamed!));
+      assert.equal(beforeReconcile[0]!.repo, "Second.Name", "coordinates follow the legacy columns");
+      assert.equal(beforeReconcile[0]!.key, "first-name", "the stored key wins over a re-derived one");
+
+      await reconcileRepoRows(rdsSimDb);
+      const [afterReconcile] = await scope
+        .system()
+        .query((tx) => tx.select().from(projectRepos).where(eq(projectRepos.projectId, lateRow.id)));
+      assert.equal(afterReconcile?.repo, "Second.Name");
+      assert.equal(afterReconcile?.key, "first-name", "the reconcile UPDATE never rewrites the key");
+
+      // The dual-write path agrees with the reconcile path.
+      const [renamedAgain] = await scope
+        .system()
+        .transaction((tx) =>
+          tx.update(projects).set({ repo: "Third.Name" }).where(eq(projects.id, lateRow.id)).returning(),
+        );
+      const synced = await scope.forOrg(orgId).transaction((tx) => syncProjectPrimaryRepo(tx, renamedAgain!));
+      assert.equal(synced.repo, "Third.Name");
+      assert.equal(synced.key, "first-name");
+      assert.deepEqual(toRepoSnapshot(await scope.forOrg(orgId).query((tx) => loadProjectRepos(tx, renamedAgain!))), [
+        { key: "first-name", owner: "acme", repo: "Third.Name", defaultBranch: "main" },
+      ]);
+
+      // A project that only gets its row after the rename is keyed by the name it has at that moment.
+      const renamedFirst = await makeProject("keyrenamed", { repo: "Old.Name" });
+      await scope
+        .system()
+        .transaction((tx) => tx.update(projects).set({ repo: "New.Name" }).where(eq(projects.id, renamedFirst.id)));
+      await reconcileRepoRows(rdsSimDb);
+      const [lateKeyed] = await scope
+        .system()
+        .query((tx) => tx.select().from(projectRepos).where(eq(projectRepos.projectId, renamedFirst.id)));
+      assert.equal(lateKeyed?.key, "new-name");
+    });
+  });
+
+  it("boots through a failing repo reconcile (logged, zero counts) while a successful one still reports its counts", async () => {
+    const errors: unknown[][] = [];
+    const originalError = console.error;
+    console.error = (...args: unknown[]) => {
+      errors.push(args);
+    };
+    try {
+      const result = await runMigrations({
+        reconcile: async () => {
+          throw new Error("reconcile exploded");
+        },
+      });
+      assert.deepEqual(result, {
+        projectReposInserted: 0,
+        projectReposUpdated: 0,
+        taskReposInserted: 0,
+        taskReposUpdated: 0,
+      });
+    } finally {
+      console.error = originalError;
+    }
+    assert.ok(
+      errors.some((args) => /REPO RECONCILE FAILED/.test(String(args[0])) && args[1] instanceof Error),
+      "the failure is logged loudly with the error",
+    );
+
+    const passthrough = await runMigrations({
+      reconcile: async () => ({
+        projectReposInserted: 3,
+        projectReposUpdated: 2,
+        taskReposInserted: 1,
+        taskReposUpdated: 0,
+      }),
+    });
+    assert.equal(passthrough.projectReposInserted, 3);
+    // The advisory lock is released on both paths: a plain boot still completes.
+    await runMigrations();
+  });
 });

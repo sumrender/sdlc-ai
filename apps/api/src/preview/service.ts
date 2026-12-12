@@ -26,6 +26,7 @@ import {
   tasks,
   type TaskPreviewRow,
 } from "../db/schema.js";
+import type { DbTx } from "../db/tenant.js";
 import { env } from "../env.js";
 import { HttpError } from "../errors.js";
 import { FakeVcsProvider } from "../fakes/index.js";
@@ -41,7 +42,9 @@ import {
   buildPreviewUrl,
   derivePreviewSigningKey,
   isValidPreviewHostSlug,
+  MAX_DNS_LABEL_LENGTH,
   PREVIEW_AUTH_CALLBACK_PATH,
+  PREVIEW_HOST_SLUG_RE,
   PREVIEW_TASK_SLUG_RE,
   resolvePreviewHostConfig,
   signPreviewTicket,
@@ -50,6 +53,11 @@ import {
 
 const SLUG_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789";
 const SLUG_CACHE_TTL_MS = 2_000;
+/** Misses are cached briefly so repeated lookups of an unknown host do not each hit the database. */
+const NEGATIVE_SLUG_CACHE_TTL_MS = 5_000;
+const DEFAULT_HOST_CACHE_MAX_ENTRIES = 2_000;
+/** Hard cap on how long one preview may stay up, however often it is extended. */
+const DEFAULT_MAX_PREVIEW_TOTAL_LIFETIME_MINUTES = 3 * MAX_PREVIEW_TTL_MINUTES;
 const STARTUP_TIMEOUT_MS = 10 * 60_000;
 const MAX_PREVIEW_LOG_LINES = 1_000;
 const MAX_PREVIEW_LOG_BUFFERS = 20;
@@ -77,6 +85,15 @@ function isPgUniqueViolation(err: unknown): boolean {
 
 export interface PreviewServiceOptions {
   maxConcurrentPreviews?: number;
+  /**
+   * Per-organization cap on STARTING/RUNNING previews, enforced alongside the platform-wide cap so
+   * one org cannot hold all capacity. Defaults to half the global cap (rounded up, at least 1).
+   */
+  maxConcurrentPreviewsPerOrg?: number;
+  /** Maximum minutes a preview may live from creation, across all extensions. */
+  maxPreviewTotalLifetimeMinutes?: number;
+  /** Maximum entries kept in the host-resolution cache (oldest are evicted). */
+  hostCacheMaxEntries?: number;
   hostConfig?: PreviewHostConfig;
   controlPlanePublicUrl?: string;
   reconcileGraceMs?: number;
@@ -124,6 +141,9 @@ export class PreviewService {
   readonly hostConfig: PreviewHostConfig;
   readonly controlPlanePublicUrl: string;
   private readonly maxConcurrentPreviews: number;
+  private readonly maxConcurrentPreviewsPerOrg: number;
+  private readonly maxPreviewTotalLifetimeMs: number;
+  private readonly hostCacheMaxEntries: number;
   private readonly reconcileGraceMs: number;
   private readonly sandboxManager?: TaskSandboxManager;
   private readonly signingKey: Buffer;
@@ -142,10 +162,70 @@ export class PreviewService {
     this.hostConfig = options.hostConfig ?? resolvePreviewHostConfig(env);
     this.controlPlanePublicUrl = (options.controlPlanePublicUrl ?? env.CONTROL_PLANE_URL).replace(/\/+$/, "");
     this.maxConcurrentPreviews = options.maxConcurrentPreviews ?? env.MAX_CONCURRENT_PREVIEWS;
+    this.maxConcurrentPreviewsPerOrg = Math.max(
+      1,
+      Math.floor(options.maxConcurrentPreviewsPerOrg ?? Math.ceil(this.maxConcurrentPreviews / 2)),
+    );
+    this.maxPreviewTotalLifetimeMs =
+      Math.max(1, options.maxPreviewTotalLifetimeMinutes ?? DEFAULT_MAX_PREVIEW_TOTAL_LIFETIME_MINUTES) * 60_000;
+    this.hostCacheMaxEntries = Math.max(1, Math.floor(options.hostCacheMaxEntries ?? DEFAULT_HOST_CACHE_MAX_ENTRIES));
     this.reconcileGraceMs =
       options.reconcileGraceMs ?? deps.executionPlane.capabilities.reconcileGraceMs ?? 15_000;
     this.sandboxManager = options.sandboxManager;
     this.signingKey = derivePreviewSigningKey(deps.runTokenSecret);
+  }
+
+  /** Number of entries currently held by the host-resolution cache (for tests and diagnostics). */
+  get hostCacheSize(): number {
+    return this.hostCache.size;
+  }
+
+  /**
+   * Stores a host resolution while keeping the cache bounded: expired entries are purged first and,
+   * if it is still full, the oldest entries are evicted (the Map iterates in insertion order).
+   */
+  private setHostCacheEntry(key: string, target: ResolvedPreviewTarget | null, nowMs: number): void {
+    this.hostCache.delete(key);
+    if (this.hostCache.size >= this.hostCacheMaxEntries) {
+      for (const [k, entry] of this.hostCache) {
+        if (entry.expiresAtMs <= nowMs) this.hostCache.delete(k);
+      }
+      for (const k of this.hostCache.keys()) {
+        if (this.hostCache.size < this.hostCacheMaxEntries) break;
+        this.hostCache.delete(k);
+      }
+    }
+    const ttlMs = target ? SLUG_CACHE_TTL_MS : NEGATIVE_SLUG_CACHE_TTL_MS;
+    this.hostCache.set(key, { target, expiresAtMs: nowMs + ttlMs });
+  }
+
+  /**
+   * Enforces the platform-wide and per-organization preview caps. Must run inside the transaction
+   * that holds `PREVIEW_START_LOCK_KEY` so concurrent starts cannot both pass.
+   */
+  private async assertPreviewCapacity(tx: DbTx, orgId: string): Promise<void> {
+    const [countRow] = await tx
+      .select({
+        total: sql<number>`count(*)::int`,
+        org: sql<number>`(count(*) filter (where ${taskPreviews.orgId} = ${orgId}))::int`,
+      })
+      .from(taskPreviews)
+      .where(inArray(taskPreviews.status, ["STARTING", "RUNNING"]));
+
+    if ((countRow?.org ?? 0) >= this.maxConcurrentPreviewsPerOrg) {
+      throw new HttpError(
+        429,
+        `Your organization has reached its limit of ${this.maxConcurrentPreviewsPerOrg} concurrent preview(s). Stop one and retry.`,
+        MAX_CONCURRENT_PREVIEWS_ERROR_CODE,
+      );
+    }
+    if ((countRow?.total ?? 0) >= this.maxConcurrentPreviews) {
+      throw new HttpError(
+        429,
+        "Platform preview capacity limit reached. Please retry shortly.",
+        MAX_CONCURRENT_PREVIEWS_ERROR_CODE,
+      );
+    }
   }
 
   private invalidateHostKeys(...keys: Array<string | null | undefined>): void {
@@ -298,12 +378,14 @@ export class PreviewService {
 
   async resolvePreviewHost(hostSlug: string): Promise<ResolvedPreviewTarget | null> {
     const clean = hostSlug.trim().toLowerCase();
-    if (!clean) return null;
+    // Reject anything that cannot be a preview host label before touching the cache or the database.
+    if (!clean || clean.length > MAX_DNS_LABEL_LENGTH || !PREVIEW_HOST_SLUG_RE.test(clean)) return null;
 
     const cached = this.hostCache.get(clean);
     const now = Date.now();
-    if (cached && cached.expiresAtMs > now) {
-      return cached.target;
+    if (cached) {
+      if (cached.expiresAtMs > now) return cached.target;
+      this.hostCache.delete(clean);
     }
 
     const [proj] = await this.deps.dbScope.system().query((tx) =>
@@ -357,7 +439,7 @@ export class PreviewService {
       resolved = row ? { kind: "task", orgId: row.orgId, hostSlug: row.slug, preview: row } : null;
     }
 
-    this.hostCache.set(clean, { target: resolved, expiresAtMs: now + SLUG_CACHE_TTL_MS });
+    this.setHostCacheEntry(clean, resolved, Date.now());
     return resolved;
   }
 
@@ -445,19 +527,7 @@ export class PreviewService {
             return { kind: "existing" as const, row: existing };
           }
 
-          const [countRow] = await tx
-            .select({ count: sql<number>`count(*)::int` })
-            .from(taskPreviews)
-            .where(inArray(taskPreviews.status, ["STARTING", "RUNNING"]));
-
-          const activeCount = countRow?.count ?? 0;
-          if (activeCount >= this.maxConcurrentPreviews) {
-            throw new HttpError(
-              429,
-              "Platform preview capacity limit reached. Please retry shortly.",
-              MAX_CONCURRENT_PREVIEWS_ERROR_CODE,
-            );
-          }
+          await this.assertPreviewCapacity(tx, orgId);
 
           const now = new Date();
           const expiresAt = new Date(now.getTime() + ttlMinutes * 60_000);
@@ -777,19 +847,7 @@ export class PreviewService {
             return { kind: "existing" as const, row: existing };
           }
 
-          const [countRow] = await tx
-            .select({ count: sql<number>`count(*)::int` })
-            .from(taskPreviews)
-            .where(inArray(taskPreviews.status, ["STARTING", "RUNNING"]));
-
-          const activeCount = countRow?.count ?? 0;
-          if (activeCount >= this.maxConcurrentPreviews) {
-            throw new HttpError(
-              429,
-              "Platform preview capacity limit reached. Please retry shortly.",
-              MAX_CONCURRENT_PREVIEWS_ERROR_CODE,
-            );
-          }
+          await this.assertPreviewCapacity(tx, orgId);
 
           const now = new Date();
           const expiresAt = new Date(now.getTime() + ttlMinutes * 60_000);
@@ -1679,7 +1737,15 @@ export class PreviewService {
       }
 
       const nowMs = Date.now();
-      const maxExpiresMs = nowMs + MAX_PREVIEW_TTL_MINUTES * 60_000;
+      // Repeated extensions may never push a preview past its maximum total lifetime.
+      const lifetimeCapMs = row.createdAt.getTime() + this.maxPreviewTotalLifetimeMs;
+      if (lifetimeCapMs <= Math.max(row.expiresAt.getTime(), nowMs)) {
+        throw new HttpError(
+          409,
+          "Preview has reached its maximum total lifetime and cannot be extended. Start a new preview instead.",
+        );
+      }
+      const maxExpiresMs = Math.min(nowMs + MAX_PREVIEW_TTL_MINUTES * 60_000, lifetimeCapMs);
       const baseMs = Math.max(row.expiresAt.getTime(), nowMs);
       const nextExpiresAt = new Date(Math.min(maxExpiresMs, baseMs + minutes * 60_000));
 

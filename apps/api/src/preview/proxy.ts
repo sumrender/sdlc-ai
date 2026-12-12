@@ -30,6 +30,25 @@ export interface PreviewProxyOptions {
   runTokenSecret: RunTokenSecret;
   controlPlaneUrl: string;
   hostConfig: PreviewHostConfig;
+  /** Maximum time to establish the TCP connection to the preview upstream. */
+  upstreamConnectTimeoutMs?: number;
+  /**
+   * Maximum time an HTTP exchange may go without any bytes flowing on the upstream socket. Any data in
+   * either direction resets it, so an SSE stream that keeps sending is never cut; a silent one is.
+   */
+  upstreamIdleTimeoutMs?: number;
+}
+
+const DEFAULT_UPSTREAM_CONNECT_TIMEOUT_MS = 10_000;
+const DEFAULT_UPSTREAM_IDLE_TIMEOUT_MS = 5 * 60_000;
+/** Upper bound on the upstream's HTTP 101 response head buffered while sanitizing an upgrade. */
+const MAX_UPGRADE_RESPONSE_HEAD_BYTES = 64 * 1024;
+
+class UpstreamTimeoutError extends Error {
+  constructor(readonly phase: "connect" | "idle") {
+    super(phase === "connect" ? "connection timed out" : "no data received before the idle timeout");
+    this.name = "UpstreamTimeoutError";
+  }
 }
 
 function escapeHtml(text: string): string {
@@ -116,6 +135,27 @@ export function stripPreviewCookieHeader(cookieHeader: string | string[] | undef
   return kept.length > 0 ? kept.join("; ") : undefined;
 }
 
+/**
+ * Sanitizes `Set-Cookie` headers coming from a preview app before they reach the browser:
+ * - drops cookies that use the proxy's own session cookie name (or the control plane's), and nameless
+ *   cookies, which browsers serialize as a bare value that can impersonate `name=value`;
+ * - removes every `Domain` attribute so cookies are host-only and can never be scoped to the shared
+ *   parent domain, i.e. to sibling preview hosts or the control plane.
+ */
+export function sanitizeUpstreamSetCookie(values: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const raw of values) {
+    const parts = raw.split(";");
+    const pair = parts[0] ?? "";
+    const eqIdx = pair.indexOf("=");
+    const name = eqIdx > 0 ? pair.slice(0, eqIdx).trim() : "";
+    if (!name || STRIPPED_PREVIEW_COOKIE_NAMES.has(name.toLowerCase())) continue;
+    const attrs = parts.slice(1).filter((attr) => !/^\s*domain\s*(=|$)/i.test(attr));
+    out.push([pair, ...attrs].join(";"));
+  }
+  return out;
+}
+
 function rewriteLocationHeader(
   locationValue: string,
   targetPort: number,
@@ -190,12 +230,16 @@ export class PreviewProxy {
   private readonly signingKey: Buffer;
   private readonly controlPlaneUrl: string;
   private readonly hostConfig: PreviewHostConfig;
+  private readonly upstreamConnectTimeoutMs: number;
+  private readonly upstreamIdleTimeoutMs: number;
 
   constructor(options: PreviewProxyOptions) {
     this.resolvePreviewHost = options.resolvePreviewHost;
     this.signingKey = derivePreviewSigningKey(options.runTokenSecret);
     this.controlPlaneUrl = options.controlPlaneUrl.replace(/\/+$/, "");
     this.hostConfig = options.hostConfig;
+    this.upstreamConnectTimeoutMs = Math.max(1, options.upstreamConnectTimeoutMs ?? DEFAULT_UPSTREAM_CONNECT_TIMEOUT_MS);
+    this.upstreamIdleTimeoutMs = Math.max(1, options.upstreamIdleTimeoutMs ?? DEFAULT_UPSTREAM_IDLE_TIMEOUT_MS);
   }
 
   extractSlug(hostHeader: string | undefined): string | null {
@@ -434,7 +478,15 @@ export class PreviewProxy {
 
     await new Promise<void>((resolve) => {
       let settled = false;
+      let connectTimer: NodeJS.Timeout | null = null;
+      const clearConnectTimer = () => {
+        if (connectTimer) {
+          clearTimeout(connectTimer);
+          connectTimer = null;
+        }
+      };
       const done = () => {
+        clearConnectTimer();
         if (!settled) {
           settled = true;
           resolve();
@@ -453,7 +505,11 @@ export class PreviewProxy {
           const responseHeaders: http.OutgoingHttpHeaders = {};
           for (const [key, val] of Object.entries(upstreamRes.headers)) {
             if (val === undefined) continue;
-            if (key.toLowerCase() === "location") {
+            const lowerKey = key.toLowerCase();
+            if (lowerKey === "set-cookie") {
+              const cookies = sanitizeUpstreamSetCookie(Array.isArray(val) ? val : [val]);
+              if (cookies.length > 0) responseHeaders[key] = cookies;
+            } else if (lowerKey === "location") {
               if (Array.isArray(val)) {
                 responseHeaders[key] = val.map((v) => rewriteLocationHeader(v, preview.targetPort, publicOrigin));
               } else {
@@ -476,16 +532,44 @@ export class PreviewProxy {
             if (!res.writableEnded) res.destroy();
             done();
           });
+          // Upstream went away mid-body without a clean end: do not leave the client hanging.
+          upstreamRes.on("close", () => {
+            if (!upstreamRes.complete && !res.writableEnded) res.destroy();
+            done();
+          });
         },
       );
 
+      // Connect timeout: the socket idle timeout below only starts once the connection is up.
+      connectTimer = setTimeout(() => {
+        connectTimer = null;
+        upstreamReq.destroy(new UpstreamTimeoutError("connect"));
+      }, this.upstreamConnectTimeoutMs);
+      connectTimer.unref?.();
+      upstreamReq.on("socket", (upstreamSocket) => {
+        if (!upstreamSocket.connecting) {
+          clearConnectTimer();
+          return;
+        }
+        upstreamSocket.once("connect", clearConnectTimer);
+      });
+      // Idle timeout: a socket timeout fires only after this long with no bytes read or written, so a
+      // long-lived SSE stream or long-poll that keeps producing data is left alone.
+      upstreamReq.setTimeout(this.upstreamIdleTimeoutMs, () => {
+        upstreamReq.destroy(new UpstreamTimeoutError("idle"));
+      });
+
       upstreamReq.on("error", (err) => {
-        if (!res.headersSent) {
+        clearConnectTimer();
+        if (!res.headersSent && !res.destroyed) {
+          const timedOut = err instanceof UpstreamTimeoutError;
           sendHtml(
             res,
-            502,
-            "Preview Connection Failed",
-            `Could not connect to the preview server (${err.message}). Wait a moment or check the preview logs in SDLC-AI.`,
+            timedOut ? 504 : 502,
+            timedOut ? "Preview Timed Out" : "Preview Connection Failed",
+            timedOut
+              ? `The preview server did not respond in time (${err.message}). Wait a moment or check the preview logs in SDLC-AI.`
+              : `Could not connect to the preview server (${err.message}). Wait a moment or check the preview logs in SDLC-AI.`,
             { backUrl: this.backUrl(target, preview) },
           );
         } else if (!res.writableEnded) {
@@ -494,9 +578,15 @@ export class PreviewProxy {
         done();
       });
 
-      req.on("aborted", () => {
-        upstreamReq.destroy();
+      const abortUpstream = () => {
+        if (!upstreamReq.destroyed) upstreamReq.destroy();
         done();
+      };
+      req.on("aborted", abortUpstream);
+      // "close" on the response also fires when the client disconnects after its request was fully
+      // received (mid-SSE / long-poll), which "aborted" on the request does not reliably cover.
+      res.on("close", () => {
+        if (!res.writableFinished) abortUpstream();
       });
 
       if (req.readableEnded) {
@@ -548,8 +638,14 @@ export class PreviewProxy {
 
     const https = isRequestHttps(req, this.hostConfig.scheme);
     const upstream = net.connect({ host: preview.upstreamHost, port: preview.upstreamPort });
+    const connectTimer = setTimeout(() => {
+      upstream.destroy(new Error("Preview upstream connection timed out"));
+    }, this.upstreamConnectTimeoutMs);
+    connectTimer.unref?.();
+    upstream.once("close", () => clearTimeout(connectTimer));
 
     upstream.once("connect", () => {
+      clearTimeout(connectTimer);
       const headerLines: string[] = [];
       let sawHost = false;
       let sawXffHost = false;
@@ -599,7 +695,45 @@ export class PreviewProxy {
         upstream.write(head);
       }
 
-      upstream.pipe(socket);
+      // The upstream's handshake response head is rewritten before the tunnel becomes a raw pipe, so a
+      // preview app cannot use the 101 response to slip past the Set-Cookie sanitization.
+      const headChunks: Buffer[] = [];
+      let headBytes = 0;
+      const onHeadData = (chunk: Buffer) => {
+        headChunks.push(chunk);
+        headBytes += chunk.length;
+        const buffered = Buffer.concat(headChunks, headBytes);
+        const headEnd = buffered.indexOf("\r\n\r\n");
+        if (headEnd === -1) {
+          if (headBytes > MAX_UPGRADE_RESPONSE_HEAD_BYTES) {
+            upstream.off("data", onHeadData);
+            upstream.destroy();
+            if (!socket.destroyed) socket.destroy();
+          }
+          return;
+        }
+        upstream.off("data", onHeadData);
+        upstream.pause();
+        const headText = buffered.subarray(0, headEnd).toString("latin1");
+        const rest = buffered.subarray(headEnd + 4);
+        const lines: string[] = [];
+        for (const line of headText.split("\r\n")) {
+          const match = /^set-cookie\s*:(.*)$/i.exec(line);
+          if (!match) {
+            lines.push(line);
+            continue;
+          }
+          const [kept] = sanitizeUpstreamSetCookie([(match[1] ?? "").trim()]);
+          if (kept !== undefined) lines.push(`Set-Cookie: ${kept}`);
+        }
+        if (!socket.destroyed) {
+          socket.write(Buffer.from(`${lines.join("\r\n")}\r\n\r\n`, "latin1"));
+          if (rest.length > 0) socket.write(rest);
+          upstream.pipe(socket);
+        }
+        upstream.resume();
+      };
+      upstream.on("data", onHeadData);
       socket.pipe(upstream);
     });
 

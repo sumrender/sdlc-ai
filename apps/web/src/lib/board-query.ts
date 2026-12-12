@@ -3,7 +3,7 @@ import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-quer
 import type { BoardTask, EventType, SseMessage } from "@sdlc-ai/shared";
 import { useApi } from "./api-context";
 import { applyEventToTasks } from "./board";
-import { connectEventStream, type EventStreamStatus } from "./event-stream";
+import { connectEventStream, probeWith, type EventStreamStatus } from "./event-stream";
 import { allTasksQueryKey, projectsQueryKey, tasksQueryKey } from "./query-keys";
 
 export { allTasksQueryKey, tasksQueryKey };
@@ -93,7 +93,14 @@ export function useBoardEvents(projectId: string): EventStreamStatus {
         },
         onStatus: setStatus,
       },
-      createEventSource ? { createSource: createEventSource } : {},
+      {
+        // EventSource hides the HTTP status, so before each reconnect ask the
+        // API whether the stream can still exist: a 401 (expired session; the
+        // API client's 401 handler then sends the user to sign in) or a 404
+        // (project deleted) ends it instead of reconnecting forever.
+        probe: probeWith(() => client.getProjectSettings(projectId)),
+        ...(createEventSource ? { createSource: createEventSource } : {}),
+      },
     );
 
     return () => {

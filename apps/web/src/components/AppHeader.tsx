@@ -21,7 +21,16 @@ function isProjectOrTaskPath(pathname: string): boolean {
   return pathname.startsWith("/projects/");
 }
 
-export function AppHeader({ nav, activeProject }: { nav?: ReactNode; activeProject?: ProjectSummary | null }) {
+export function AppHeader({
+  nav,
+  activeProject,
+  mobileMenu,
+}: {
+  nav?: ReactNode;
+  activeProject?: ProjectSummary | null;
+  /** Navigation trigger shown below the `md` breakpoint, where the sidebar is hidden. */
+  mobileMenu?: ReactNode;
+}) {
   const [newTaskOpen, setNewTaskOpen] = useState(false);
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const showProjectPill = isProjectOrTaskPath(pathname) && Boolean(activeProject);
@@ -31,6 +40,7 @@ export function AppHeader({ nav, activeProject }: { nav?: ReactNode; activeProje
     <header className="sticky top-0 z-30 border-b border-border bg-background/85 backdrop-blur-md">
       <div className="flex h-14 items-center gap-3 px-4 lg:px-6">
         <div className="flex min-w-0 items-center gap-2.5">
+          {mobileMenu}
           <span className="flex items-center gap-2 md:hidden">
             <BrandMark size="sm" />
             <span className="text-sm font-semibold tracking-tight">SDLC-AI</span>

@@ -39,6 +39,8 @@ class StubExecutionPlane implements ExecutionPlane {
   readonly stops: string[] = [];
   readonly states = new Map<string, ExecutionStatus>();
   launchDelayMs = 0;
+  inspectError: Error | null = null;
+  inspectCalls = 0;
 
   async launch(req: LaunchRunRequest): Promise<ExecutionHandle> {
     if (this.launchDelayMs > 0) {
@@ -56,6 +58,8 @@ class StubExecutionPlane implements ExecutionPlane {
   }
 
   async inspect(executionRef: string): Promise<ExecutionStatus> {
+    this.inspectCalls += 1;
+    if (this.inspectError) throw this.inspectError;
     return this.states.get(executionRef) ?? { state: "MISSING" };
   }
 
@@ -439,6 +443,270 @@ describe("TaskSandboxManager", () => {
     assert.match(row?.error ?? "", /OOM killed/);
     assert.equal(diedCalls.length, 1);
     assert.equal(diedCalls[0]!.sandboxId, sandbox.id);
+  });
+
+  function makeManager(
+    registry: ProjectRegistry,
+    plane: StubExecutionPlane,
+    options: ConstructorParameters<typeof TaskSandboxManager>[1] = {},
+    onSandboxDied?: (sandboxId: string, reason: string) => Promise<void>,
+  ): TaskSandboxManager {
+    const bus = new EventBus();
+    bus.setDbScope(dbScope);
+    return new TaskSandboxManager(
+      {
+        dbScope,
+        executionPlane: plane,
+        bus,
+        registry,
+        runTokenSecret: secret,
+        workerControlPlaneUrl: "http://127.0.0.1:4100",
+        getRunSpec: async () => null,
+        ...(onSandboxDied ? { onSandboxDied } : {}),
+      },
+      { mode: "persistent", gracefulStopWaitMs: 40, inspectRetryDelayMs: 1, ...options },
+    );
+  }
+
+  async function insertAgentRun(
+    orgId: string,
+    taskId: string,
+    sandbox: { id: string; executionRef: string | null },
+    status: "QUEUED" | "RUNNING",
+  ): Promise<string> {
+    const runId = randomUUID();
+    await db.insert(agentRuns).values({
+      id: runId,
+      orgId,
+      taskId,
+      stageId: "development",
+      stageVisit: 1,
+      agent: "DEVELOPER",
+      model: "opencode/big-pickle",
+      status,
+      attempt: 1,
+      sandboxId: sandbox.id,
+      executionRef: sandbox.executionRef,
+    });
+    return runId;
+  }
+
+  function collectingSink(received: SandboxCommand[]) {
+    return {
+      send: async (cmd: SandboxCommand) => {
+        received.push(cmd);
+      },
+      close: () => undefined,
+    };
+  }
+
+  it("treats a failing inspect as unknown: keeps the warm sandbox and does not fail it during reconcile", async (t) => {
+    const { orgId, task, runtime, config, registry } = await seedProjectAndTask();
+    t.after(async () => {
+      await db.delete(organizations).where(eq(organizations.id, orgId)).catch(() => undefined);
+    });
+    const plane = new StubExecutionPlane();
+    const died: string[] = [];
+    const manager = makeManager(registry, plane, { reconcileGraceMs: 0, inspectAttempts: 3 }, async (id) => {
+      died.push(id);
+    });
+
+    const sandbox = await manager.ensureSandbox(task, runtime, config);
+    plane.inspectError = new Error("ThrottlingException: Rate exceeded");
+    plane.inspectCalls = 0;
+
+    const reused = await manager.ensureSandbox(task, runtime, config);
+    assert.equal(reused.id, sandbox.id, "a throttled inspect must not replace a healthy sandbox");
+    assert.equal(plane.inspectCalls, 3, "inspect is retried before giving up");
+    assert.equal(plane.launches.length, 1);
+    assert.deepEqual(plane.stops, []);
+
+    // reconcileGraceMs is 0, so the old "error => missing" mapping would fail it immediately.
+    await manager.reconcileSandboxes();
+    await manager.reconcileSandboxes();
+    assert.equal((await manager.getSandbox(sandbox.id))?.status, "STARTING");
+    assert.deepEqual(plane.stops, []);
+    assert.deepEqual(died, []);
+
+    // Once inspect answers again and reports the task gone, it is failed as before.
+    plane.inspectError = null;
+    plane.states.delete(sandbox.executionRef!);
+    await manager.reconcileSandboxes();
+    assert.equal((await manager.getSandbox(sandbox.id))?.status, "FAILED");
+    assert.deepEqual(died, [sandbox.id]);
+  });
+
+  it("stops the execution when a sandbox is marked FAILED", async (t) => {
+    const { orgId, task, runtime, config, registry } = await seedProjectAndTask();
+    t.after(async () => {
+      await db.delete(organizations).where(eq(organizations.id, orgId)).catch(() => undefined);
+    });
+    const plane = new StubExecutionPlane();
+    const manager = makeManager(registry, plane, { reconcileGraceMs: 0 });
+
+    const sandbox = await manager.ensureSandbox(task, runtime, config);
+    plane.states.set(sandbox.executionRef!, { state: "MISSING" });
+    await manager.reconcileSandboxes();
+
+    assert.equal((await manager.getSandbox(sandbox.id))?.status, "FAILED");
+    assert.deepEqual(plane.stops, [sandbox.executionRef]);
+  });
+
+  it("does not let heartbeats defer the idle timeout when the sandbox has no active runs", async (t) => {
+    const { orgId, task, runtime, config, registry } = await seedProjectAndTask();
+    t.after(async () => {
+      await db.delete(organizations).where(eq(organizations.id, orgId)).catch(() => undefined);
+    });
+    const plane = new StubExecutionPlane();
+    const manager = makeManager(registry, plane, { idleTimeoutSec: 5 });
+
+    const sandbox = await manager.ensureSandbox(task, runtime, config);
+    await manager.onSandboxReady(sandbox.id, { sandboxId: sandbox.id, setupComponentIds: [], availableSkills: [] });
+
+    const stale = new Date(Date.now() - 60_000);
+    await db.update(taskSandboxes).set({ lastActivityAt: stale }).where(eq(taskSandboxes.id, sandbox.id));
+
+    // Idle heartbeat, and one naming a run the DB does not track: neither is activity.
+    assert.equal(
+      await manager.onSandboxHeartbeat(sandbox.id, { sandboxId: sandbox.id, activeRunIds: [], setupComponentIds: [] }),
+      true,
+    );
+    await manager.onSandboxHeartbeat(sandbox.id, {
+      sandboxId: sandbox.id,
+      activeRunIds: [randomUUID()],
+      setupComponentIds: [],
+    });
+    assert.equal((await manager.getSandbox(sandbox.id))?.lastActivityAt.getTime(), stale.getTime());
+
+    // With a run the DB tracks as active, the heartbeat does count as activity.
+    const runId = await insertAgentRun(orgId, task.id, sandbox, "RUNNING");
+    await manager.onSandboxHeartbeat(sandbox.id, { sandboxId: sandbox.id, activeRunIds: [runId], setupComponentIds: [] });
+    const active = await manager.getSandbox(sandbox.id);
+    assert.equal(active?.status, "ACTIVE");
+    assert.ok(active!.lastActivityAt.getTime() > stale.getTime());
+
+    await db.update(agentRuns).set({ status: "COMPLETED", completedAt: new Date() }).where(eq(agentRuns.id, runId));
+    await db.update(taskSandboxes).set({ lastActivityAt: stale }).where(eq(taskSandboxes.id, sandbox.id));
+    await manager.onSandboxHeartbeat(sandbox.id, { sandboxId: sandbox.id, activeRunIds: [], setupComponentIds: [] });
+
+    await manager.reconcileSandboxes();
+    assert.equal((await manager.getSandbox(sandbox.id))?.status, "STOPPED");
+    assert.deepEqual(plane.stops, [sandbox.executionRef]);
+  });
+
+  it("stops a sandbox with handoff once it exceeds the maximum lifetime, even with an active run", async (t) => {
+    const { orgId, task, runtime, config, registry } = await seedProjectAndTask();
+    t.after(async () => {
+      await db.delete(organizations).where(eq(organizations.id, orgId)).catch(() => undefined);
+    });
+    const plane = new StubExecutionPlane();
+    const manager = makeManager(registry, plane, { idleTimeoutSec: 1200, maxLifetimeSec: 3600 });
+
+    const sandbox = await manager.ensureSandbox(task, runtime, config);
+    await insertAgentRun(orgId, task.id, sandbox, "RUNNING");
+    const received: SandboxCommand[] = [];
+    manager.attachStream(sandbox.id, collectingSink(received));
+
+    await manager.reconcileSandboxes();
+    assert.equal((await manager.getSandbox(sandbox.id))?.status, "STARTING", "young sandbox is left alone");
+
+    await db
+      .update(taskSandboxes)
+      .set({ startedAt: new Date(Date.now() - 3_601_000) })
+      .where(eq(taskSandboxes.id, sandbox.id));
+    await manager.reconcileSandboxes();
+
+    assert.equal((await manager.getSandbox(sandbox.id))?.status, "STOPPED");
+    assert.deepEqual(plane.stops, [sandbox.executionRef]);
+    const shutdown = received.find((cmd) => cmd.type === "SHUTDOWN");
+    assert.ok(shutdown && shutdown.type === "SHUTDOWN");
+    assert.equal(shutdown.saveHandoff, true);
+    assert.match(shutdown.reason, /Maximum sandbox lifetime/);
+  });
+
+  it("never queues commands for a stopped sandbox and bounds the pending queue", async (t) => {
+    const { orgId, task, runtime, config, registry } = await seedProjectAndTask();
+    t.after(async () => {
+      await db.delete(organizations).where(eq(organizations.id, orgId)).catch(() => undefined);
+    });
+    const plane = new StubExecutionPlane();
+    const manager = makeManager(registry, plane, { maxPendingCommands: 3 });
+
+    const sandbox = await manager.ensureSandbox(task, runtime, config);
+    for (let i = 0; i < 5; i += 1) {
+      await manager.sendRunControl(sandbox.id, { type: "RUN_CONTROL", runId: "r1", kind: "STEER", message: `m${i}` });
+    }
+    const received: SandboxCommand[] = [];
+    const detach = manager.attachStream(sandbox.id, collectingSink(received));
+    await new Promise((r) => setTimeout(r, 30));
+    assert.deepEqual(
+      received.map((cmd) => (cmd.type === "RUN_CONTROL" ? cmd.message : cmd.type)),
+      ["m2", "m3", "m4"],
+      "queue keeps only the newest maxPendingCommands entries",
+    );
+    detach();
+
+    await manager.stopSandboxRow(sandbox, "test stop", false, true);
+    await assert.rejects(
+      manager.dispatchRun(sandbox, { runId: randomUUID(), runSpecUrl: "http://x/spec", runToken: "tok" }),
+      /no longer active/,
+    );
+    await manager.sendRunControl(sandbox.id, { type: "RUN_CONTROL", runId: "r1", kind: "STEER", message: "late" });
+
+    const afterStop: SandboxCommand[] = [];
+    manager.attachStream(sandbox.id, collectingSink(afterStop));
+    await new Promise((r) => setTimeout(r, 30));
+    assert.deepEqual(afterStop, [], "nothing was buffered for the stopped sandbox");
+  });
+
+  it("re-dispatches START_RUN after an API restart for runs the daemon does not know about", async (t) => {
+    const { orgId, task, runtime, config, registry } = await seedProjectAndTask();
+    t.after(async () => {
+      await db.delete(organizations).where(eq(organizations.id, orgId)).catch(() => undefined);
+    });
+    const plane = new StubExecutionPlane();
+    const before = makeManager(registry, plane);
+    const sandbox = await before.ensureSandbox(task, runtime, config);
+    await before.onSandboxReady(sandbox.id, { sandboxId: sandbox.id, setupComponentIds: [], availableSkills: [] });
+
+    const lostRunId = await insertAgentRun(orgId, task.id, sandbox, "QUEUED");
+    const knownRunId = await insertAgentRun(orgId, task.id, sandbox, "RUNNING");
+    // The START_RUN for lostRunId was only buffered in the old process and dies with it.
+    await before.dispatchRun(sandbox, { runId: lostRunId, runSpecUrl: "http://old/spec", runToken: "old" });
+    await before.shutdown();
+
+    // "Restart": a fresh manager with empty in-memory state; the daemon re-attaches and heartbeats.
+    const manager = makeManager(registry, plane);
+    const received: SandboxCommand[] = [];
+    manager.attachStream(sandbox.id, collectingSink(received));
+    await manager.onSandboxHeartbeat(sandbox.id, {
+      sandboxId: sandbox.id,
+      activeRunIds: [knownRunId],
+      setupComponentIds: [],
+    });
+
+    assert.equal(received.length, 1);
+    const cmd = received[0]!;
+    assert.ok(cmd.type === "START_RUN");
+    assert.equal(cmd.runId, lostRunId);
+    assert.equal(cmd.runSpecUrl, `http://127.0.0.1:4100/internal/runs/${lostRunId}/spec`);
+    const claims = verifyRunToken(cmd.runToken, secret);
+    assert.equal(claims.runId, lostRunId);
+    assert.equal(claims.orgId, orgId);
+
+    // The next heartbeat may still not list it (daemon is fetching the spec): no duplicate.
+    await manager.onSandboxHeartbeat(sandbox.id, {
+      sandboxId: sandbox.id,
+      activeRunIds: [knownRunId],
+      setupComponentIds: [],
+    });
+    assert.equal(received.length, 1);
+
+    // A run this process dispatched itself is never re-sent by the reconciliation.
+    const freshRunId = await insertAgentRun(orgId, task.id, sandbox, "QUEUED");
+    await manager.dispatchRun(sandbox, { runId: freshRunId, runSpecUrl: "http://new/spec", runToken: "new" });
+    assert.deepEqual(await manager.redispatchUndeliveredRuns(sandbox.id, []), [knownRunId]);
+    assert.equal(received.filter((c) => c.type === "START_RUN" && c.runId === freshRunId).length, 1);
   });
 
   it("syncs live runtime agent models/providers over stale task configSnapshot and updates sandbox configHash", async (t) => {

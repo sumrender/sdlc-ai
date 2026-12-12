@@ -1,5 +1,5 @@
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { organizations } from "../db/schema.js";
 import type { DbExecutor } from "../db/tenant.js";
 import { HttpError } from "../errors.js";
@@ -21,9 +21,46 @@ export interface EncryptedSecretPayload {
   dekVersion: number;
 }
 
+export interface RewrappedDek {
+  orgId: string;
+  dekVersion: number;
+  /** Wrapped DEK as currently stored (under the previous KEK); used as a compare-and-swap guard. */
+  previousEncryptedDek: string;
+  /** The same DEK wrapped under the current KEK. */
+  encryptedDek: string;
+}
+
+/**
+ * Persists a re-wrapped DEK. Must run on its own privileged (system-scope) connection: tenant
+ * transactions run as `sdlc_app`, which has no UPDATE privilege on `organizations`.
+ * Resolves `true` when the stored row was updated.
+ */
+export type RewrappedDekPersister = (input: RewrappedDek) => Promise<boolean>;
+
 export interface TenantVaultOptions {
   cacheTtlMs?: number;
   now?: () => number;
+  /**
+   * When set, a DEK that unwraps with the previous KEK is lazily re-wrapped under the current KEK
+   * and handed to this persister in the background (never blocking or failing the caller).
+   */
+  persistRewrappedDek?: RewrappedDekPersister;
+}
+
+/** Compare-and-swap update of `organizations.encrypted_dek`; `executor` must be system-scoped. */
+export async function persistRewrappedDek(executor: DbExecutor, input: RewrappedDek): Promise<boolean> {
+  const updated = await executor
+    .update(organizations)
+    .set({ encryptedDek: input.encryptedDek })
+    .where(
+      and(
+        eq(organizations.id, input.orgId),
+        eq(organizations.dekVersion, input.dekVersion),
+        eq(organizations.encryptedDek, input.previousEncryptedDek),
+      ),
+    )
+    .returning({ id: organizations.id });
+  return updated.length > 0;
 }
 
 interface CachedDekEntry {
@@ -74,6 +111,8 @@ export class TenantVault {
   private readonly dekCache = new Map<string, CachedDekEntry>();
   private readonly cacheTtlMs: number;
   private readonly now: () => number;
+  private readonly rewrapPersister?: RewrappedDekPersister;
+  private readonly pendingRewraps = new Map<string, Promise<void>>();
 
   constructor(
     private readonly kekProvider: KekProvider,
@@ -81,6 +120,74 @@ export class TenantVault {
   ) {
     this.cacheTtlMs = options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
     this.now = options.now ?? Date.now;
+    this.rewrapPersister = options.persistRewrappedDek;
+  }
+
+  /** Resolves once all in-flight background DEK re-wraps have finished (used by tests and shutdown). */
+  async whenRewrapsSettled(): Promise<void> {
+    await Promise.all([...this.pendingRewraps.values()]);
+  }
+
+  /**
+   * Re-wraps every organization DEK that is still wrapped under the previous KEK. Run this (with a
+   * system-scope executor) after rotating `SECRETS_ENCRYPTION_KEY`, and before the previous key is
+   * removed or rotated again: lazy re-wrapping only reaches organizations that are actively used.
+   */
+  async rewrapStaleDeks(executor: DbExecutor): Promise<{ scanned: number; rewrapped: number; failed: string[] }> {
+    const rows = await executor
+      .select({
+        id: organizations.id,
+        encryptedDek: organizations.encryptedDek,
+        dekVersion: organizations.dekVersion,
+      })
+      .from(organizations);
+
+    let rewrapped = 0;
+    const failed: string[] = [];
+    for (const row of rows) {
+      try {
+        const { dek, needsRewrap } = await this.unwrapWithStatus(row.encryptedDek);
+        if (!needsRewrap) continue;
+        const encryptedDek = await this.kekProvider.wrapDek(dek);
+        const updated = await persistRewrappedDek(executor, {
+          orgId: row.id,
+          dekVersion: row.dekVersion,
+          previousEncryptedDek: row.encryptedDek,
+          encryptedDek,
+        });
+        if (updated) rewrapped += 1;
+      } catch {
+        failed.push(row.id);
+      }
+    }
+    return { scanned: rows.length, rewrapped, failed };
+  }
+
+  private async unwrapWithStatus(encryptedDek: string): Promise<{ dek: Buffer; needsRewrap: boolean }> {
+    if (this.kekProvider.unwrapDekWithStatus) {
+      return this.kekProvider.unwrapDekWithStatus(encryptedDek);
+    }
+    return { dek: await this.kekProvider.unwrapDek(encryptedDek), needsRewrap: false };
+  }
+
+  private scheduleRewrap(orgId: string, dekVersion: number, previousEncryptedDek: string, dek: Buffer): void {
+    const persist = this.rewrapPersister;
+    if (!persist || this.pendingRewraps.has(orgId)) return;
+    const work = (async () => {
+      try {
+        const encryptedDek = await this.kekProvider.wrapDek(dek);
+        await persist({ orgId, dekVersion, previousEncryptedDek, encryptedDek });
+      } catch (err) {
+        console.warn(
+          `[vault] could not re-wrap DEK for organization ${orgId} under the current KEK: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+      } finally {
+        this.pendingRewraps.delete(orgId);
+      }
+    })();
+    this.pendingRewraps.set(orgId, work);
   }
 
   validateConfigured(): void {
@@ -213,7 +320,10 @@ export class TenantVault {
       );
     }
 
-    const dek = await this.kekProvider.unwrapDek(row.encryptedDek);
+    const { dek, needsRewrap } = await this.unwrapWithStatus(row.encryptedDek);
+    if (needsRewrap) {
+      this.scheduleRewrap(orgId, row.dekVersion, row.encryptedDek, dek);
+    }
     this.dekCache.set(orgId, {
       dekVersion: row.dekVersion,
       dek,
@@ -223,4 +333,12 @@ export class TenantVault {
   }
 }
 
-export const defaultTenantVault = new TenantVault(defaultKekProvider);
+export const defaultTenantVault = new TenantVault(defaultKekProvider, {
+  // Lazily imported so the vault stays importable without a database (and to avoid an import cycle).
+  persistRewrappedDek: async (input) => {
+    const [{ db }, { createDbScope }] = await Promise.all([import("../db/index.js"), import("../db/tenant.js")]);
+    return createDbScope(db)
+      .system()
+      .transaction((tx) => persistRewrappedDek(tx, input));
+  },
+});

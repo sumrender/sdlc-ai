@@ -1,8 +1,8 @@
 import crypto from "node:crypto";
-import { and, desc, eq, inArray } from "drizzle-orm";
-import type { CreateMcpTokenInput, McpTokenDto, McpTokenRole } from "@sdlc-ai/shared";
-import { mcpTokens, projects, type McpTokenRow } from "../db/schema.js";
-import type { DbScope } from "../db/tenant.js";
+import { and, desc, eq, inArray, isNull } from "drizzle-orm";
+import type { CreateMcpTokenInput, McpTokenDto, McpTokenRole, OrgMemberRole } from "@sdlc-ai/shared";
+import { mcpOAuthCodes, mcpOAuthGrants, mcpTokens, orgMembers, projects, type McpTokenRow } from "../db/schema.js";
+import type { DbScope, DbTx } from "../db/tenant.js";
 import { HttpError } from "../errors.js";
 
 export const MCP_TOKEN_PREFIX = "sdlc_mcp_";
@@ -36,7 +36,12 @@ export interface AuthenticatedMcpToken {
 
 export interface McpTokenStore {
   listTokens(orgId: string): Promise<McpTokenDto[]>;
-  createToken(orgId: string, input: CreateMcpTokenInput): Promise<{ token: McpTokenDto; rawToken: string }>;
+  /** `createdByUserId` ties the token to the issuing member: it stops working when they leave the org. */
+  createToken(
+    orgId: string,
+    input: CreateMcpTokenInput,
+    createdByUserId?: string | null,
+  ): Promise<{ token: McpTokenDto; rawToken: string }>;
   revokeToken(orgId: string, id: string): Promise<McpTokenDto>;
   deleteToken(orgId: string, id: string): Promise<{ ok: true }>;
   authenticate(rawToken: string): Promise<AuthenticatedMcpToken | null>;
@@ -56,6 +61,73 @@ export function extractTokenPrefix(rawToken: string): string {
 
 export function hasMcpRole(actual: McpTokenRole, required: McpTokenRole): boolean {
   return ROLE_RANK[actual] >= ROLE_RANK[required];
+}
+
+/**
+ * Whether a member holding `orgRole` may hold MCP access of the given shape. Admin-role and
+ * unrestricted (all-project) access require an organization admin or owner (ADR 0008); any member
+ * may hold project-scoped read/write access. Applied when access is issued AND each time it is used.
+ */
+export function orgRoleAllowsMcpAccess(
+  orgRole: OrgMemberRole,
+  role: McpTokenRole,
+  projectIds: readonly string[] | null,
+): boolean {
+  if (role === "admin" || projectIds === null) {
+    return orgRole === "owner" || orgRole === "admin";
+  }
+  return true;
+}
+
+/**
+ * Revokes the MCP access a user issued in an organization: static tokens they created and their
+ * OAuth grants (plus pending authorization codes). With `remainingRole === null` (member removed)
+ * everything is revoked; otherwise (role changed) only access the new role may no longer hold.
+ * Runs inside the caller's transaction so it commits atomically with the membership change.
+ */
+export async function revokeMemberMcpAccess(
+  tx: DbTx,
+  orgId: string,
+  userId: string,
+  remainingRole: OrgMemberRole | null,
+  now: Date = new Date(),
+): Promise<{ revokedTokens: number; revokedGrants: number }> {
+  const exceeds = (row: { role: McpTokenRole; projectIds: string[] | null }): boolean =>
+    remainingRole === null || !orgRoleAllowsMcpAccess(remainingRole, row.role, row.projectIds);
+
+  const tokenRows = await tx
+    .select({ id: mcpTokens.id, role: mcpTokens.role, projectIds: mcpTokens.projectIds })
+    .from(mcpTokens)
+    .where(and(eq(mcpTokens.orgId, orgId), eq(mcpTokens.createdByUserId, userId), isNull(mcpTokens.revokedAt)));
+  const tokenIds = tokenRows.filter(exceeds).map((row) => row.id);
+  if (tokenIds.length > 0) {
+    await tx
+      .update(mcpTokens)
+      .set({ revokedAt: now })
+      .where(and(eq(mcpTokens.orgId, orgId), inArray(mcpTokens.id, tokenIds)));
+  }
+
+  const grantRows = await tx
+    .select({ id: mcpOAuthGrants.id, role: mcpOAuthGrants.role, projectIds: mcpOAuthGrants.projectIds })
+    .from(mcpOAuthGrants)
+    .where(
+      and(eq(mcpOAuthGrants.orgId, orgId), eq(mcpOAuthGrants.userId, userId), isNull(mcpOAuthGrants.revokedAt)),
+    );
+  const grantIds = grantRows.filter(exceeds).map((row) => row.id);
+  if (grantIds.length > 0) {
+    await tx
+      .update(mcpOAuthGrants)
+      .set({ revokedAt: now })
+      .where(and(eq(mcpOAuthGrants.orgId, orgId), inArray(mcpOAuthGrants.id, grantIds)));
+  }
+
+  // Unredeemed authorization codes are re-validated against membership at exchange; dropping them
+  // here just keeps a removed/demoted member from leaving redeemable codes behind.
+  await tx
+    .delete(mcpOAuthCodes)
+    .where(and(eq(mcpOAuthCodes.orgId, orgId), eq(mcpOAuthCodes.userId, userId), isNull(mcpOAuthCodes.usedAt)));
+
+  return { revokedTokens: tokenIds.length, revokedGrants: grantIds.length };
 }
 
 export function canAccessProject(token: AuthenticatedMcpToken, projectId: string): boolean {
@@ -138,6 +210,7 @@ export class DbMcpTokenStore implements McpTokenStore {
   async createToken(
     orgId: string,
     input: CreateMcpTokenInput,
+    createdByUserId: string | null = null,
   ): Promise<{ token: McpTokenDto; rawToken: string }> {
     const projectIds = normalizeProjectIds(input.projectIds);
     const rawToken = generateRawMcpToken();
@@ -168,6 +241,7 @@ export class DbMcpTokenStore implements McpTokenStore {
           tokenHash,
           role: input.role,
           projectIds,
+          createdByUserId,
           expiresAt,
           createdAt: now,
         })
@@ -232,6 +306,23 @@ export class DbMcpTokenStore implements McpTokenStore {
 
     const nowMs = Date.now();
     if (!isTokenActive(row, nowMs)) return null;
+
+    // A token is only as good as its issuer's current membership: it stops authenticating once the
+    // creating member is removed, or demoted below what this token's role/scope requires. Tokens
+    // issued before creator tracking (NULL creator) cannot be attributed and are not checked.
+    const creatorId = row.createdByUserId;
+    if (creatorId) {
+      const [membership] = await this.dbScope.system().query((tx) =>
+        tx
+          .select({ orgRole: orgMembers.role })
+          .from(orgMembers)
+          .where(and(eq(orgMembers.orgId, row.orgId), eq(orgMembers.userId, creatorId)))
+          .limit(1),
+      );
+      if (!membership || !orgRoleAllowsMcpAccess(membership.orgRole, row.role, row.projectIds)) {
+        return null;
+      }
+    }
 
     if (!row.lastUsedAt || nowMs - row.lastUsedAt.getTime() > LAST_USED_TOUCH_INTERVAL_MS) {
       void this.dbScope

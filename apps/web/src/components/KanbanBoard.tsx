@@ -85,9 +85,13 @@ export function KanbanBoard({ projectId, projectSlug, onOpenTask }: KanbanBoardP
   return (
     <div className="flex flex-col gap-3">
       {(streamStatus === "reconnecting" ||
+        streamStatus === "closed" ||
         (start.error && !(start.error instanceof ApiRequestError && start.error.code === MAX_CONCURRENT_TASKS_ERROR_CODE))) && (
         <div role="status" className="flex flex-wrap gap-4 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[13px]">
           {streamStatus === "reconnecting" && <span className="text-amber-800">Live updates disconnected. Reconnecting…</span>}
+          {streamStatus === "closed" && (
+            <span className="text-amber-800">Live updates stopped. Reload the page to reconnect.</span>
+          )}
           {start.error && !(start.error instanceof ApiRequestError && start.error.code === MAX_CONCURRENT_TASKS_ERROR_CODE) && (
             <span className="text-red-700">Start refused: {start.error.message}</span>
           )}

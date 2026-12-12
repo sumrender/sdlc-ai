@@ -8,6 +8,7 @@ import {
   githubInstallations,
   orgMembers,
   projects,
+  users,
   type GitHubInstallationRow,
   type ProjectRow,
 } from "../db/schema.js";
@@ -38,6 +39,7 @@ const AppInstallationDetailSchema = z.object({
   id: z.union([z.number().int(), z.string()]),
   account: z
     .object({
+      id: z.union([z.number().int(), z.string().min(1)]).optional(),
       login: z.string().min(1),
       type: z.string().min(1).default("Organization"),
       avatar_url: z.string().nullable().optional(),
@@ -47,6 +49,18 @@ const AppInstallationDetailSchema = z.object({
   repository_selection: z.string().default("selected"),
   suspended_at: z.string().nullable().optional(),
 });
+
+const AuthenticatedUserSchema = z.object({
+  id: z.union([z.number().int(), z.string().min(1)]),
+  login: z.string().min(1),
+});
+
+const OrgMembershipSchema = z.object({
+  state: z.string(),
+  role: z.string(),
+});
+
+type InstallationAccount = NonNullable<z.infer<typeof AppInstallationDetailSchema>["account"]>;
 
 const InstallationAccessTokenResponseSchema = z.object({
   token: z.string().min(1),
@@ -251,8 +265,33 @@ export class GitHubAppService {
       throw new HttpError(403, "Requires admin role or higher");
     }
 
+    // Load the installation with the App's own credentials first: the account
+    // it belongs to decides which GitHub-side authority the caller must prove.
+    const appJwt = signGitHubAppJwt(appId, privateKey, Math.floor(this.nowMs() / 1000));
+    const loadInstallationDetail = async (): Promise<z.infer<typeof AppInstallationDetailSchema>> => {
+      const detailRes = await fetchImpl(
+        `${GITHUB_API_URL}/app/installations/${encodeURIComponent(input.installationId)}`,
+        {
+          headers: {
+            Authorization: `Bearer ${appJwt}`,
+            Accept: "application/vnd.github+json",
+            "User-Agent": "sdlc-ai",
+          },
+        },
+      );
+      if (!detailRes.ok) {
+        throw new HttpError(502, `Failed to load GitHub App installation (${detailRes.status})`);
+      }
+      const parsed = AppInstallationDetailSchema.safeParse((await detailRes.json()) as unknown);
+      if (!parsed.success || !parsed.data.account) {
+        throw new HttpError(502, "Invalid GitHub App installation metadata");
+      }
+      return parsed.data;
+    };
+
     const verifier = input.verifyUserInstallation ?? this.verifyUserInstallation;
     let verifiedOwnership = false;
+    let parsedDetail: { data: z.infer<typeof AppInstallationDetailSchema> } | null = null;
     if (verifier) {
       verifiedOwnership = await verifier({
         installationId: input.installationId,
@@ -268,30 +307,27 @@ export class GitHubAppService {
         code: input.code,
         fetchFn: fetchImpl,
       });
+      // 1. The installation must be visible to the GitHub user who completed the flow.
       verifiedOwnership = await this.checkUserHasInstallation(userAccessToken, input.installationId, fetchImpl);
+      if (verifiedOwnership) {
+        // 2. Visibility is not authority (any org member with repo access can see an
+        //    installation): the user must administer the account that owns it.
+        parsedDetail = { data: await loadInstallationDetail() };
+        verifiedOwnership = await this.checkUserAdministersAccount({
+          userAccessToken,
+          account: parsedDetail.data.account!,
+          sessionUserId: input.sessionUserId,
+          fetchImpl,
+        });
+      }
     }
 
     if (!verifiedOwnership) {
       throw new HttpError(403, "You do not have permission to link this GitHub App installation");
     }
 
-    const appJwt = signGitHubAppJwt(appId, privateKey, Math.floor(this.nowMs() / 1000));
-    const detailRes = await fetchImpl(
-      `${GITHUB_API_URL}/app/installations/${encodeURIComponent(input.installationId)}`,
-      {
-        headers: {
-          Authorization: `Bearer ${appJwt}`,
-          Accept: "application/vnd.github+json",
-          "User-Agent": "sdlc-ai",
-        },
-      },
-    );
-    if (!detailRes.ok) {
-      throw new HttpError(502, `Failed to load GitHub App installation (${detailRes.status})`);
-    }
-    const parsedDetail = AppInstallationDetailSchema.safeParse((await detailRes.json()) as unknown);
-    if (!parsedDetail.success || !parsedDetail.data.account) {
-      throw new HttpError(502, "Invalid GitHub App installation metadata");
+    if (!parsedDetail) {
+      parsedDetail = { data: await loadInstallationDetail() };
     }
 
     const detail = parsedDetail.data;
@@ -359,6 +395,69 @@ export class GitHubAppService {
       orgId,
       returnTo: sanitizeReturnTo(returnTo),
     };
+  }
+
+  /**
+   * Proves the GitHub user behind `userAccessToken` may administer the account
+   * an installation belongs to:
+   * - the token's GitHub identity must be the signed-in user's GitHub identity;
+   * - User account: the account must BE that GitHub user;
+   * - Organization account: the user must be an active org admin (owner).
+   * Anything else (other account types, API errors) is denied.
+   */
+  private async checkUserAdministersAccount(args: {
+    userAccessToken: string;
+    account: InstallationAccount;
+    sessionUserId: string;
+    fetchImpl: typeof fetch;
+  }): Promise<boolean> {
+    const headers = {
+      Authorization: `Bearer ${args.userAccessToken}`,
+      Accept: "application/vnd.github+json",
+      "User-Agent": "sdlc-ai",
+    };
+
+    const userRes = await args.fetchImpl(`${GITHUB_API_URL}/user`, { headers });
+    if (!userRes.ok) {
+      throw new HttpError(502, `Failed to verify GitHub user identity (${userRes.status})`);
+    }
+    const ghUser = AuthenticatedUserSchema.safeParse((await userRes.json()) as unknown);
+    if (!ghUser.success) {
+      throw new HttpError(502, "Unexpected response from GitHub /user");
+    }
+    const ghUserId = String(ghUser.data.id);
+
+    // Bind the GitHub identity that authorized the install to the signed-in user.
+    // (Dev-mode users carry synthetic, non-numeric GitHub ids and are not comparable.)
+    const sessionGithubId = await this.dbScope.system().query(async (tx) => {
+      const [row] = await tx
+        .select({ githubId: users.githubId })
+        .from(users)
+        .where(eq(users.id, args.sessionUserId))
+        .limit(1);
+      return row?.githubId ?? null;
+    });
+    if (sessionGithubId === null) return false;
+    if (/^\d+$/.test(sessionGithubId) && sessionGithubId !== ghUserId) return false;
+
+    const accountType = args.account.type.toLowerCase();
+    if (accountType === "user") {
+      return args.account.id !== undefined && String(args.account.id) === ghUserId;
+    }
+    if (accountType !== "organization") {
+      return false;
+    }
+
+    const membershipRes = await args.fetchImpl(
+      `${GITHUB_API_URL}/user/memberships/orgs/${encodeURIComponent(args.account.login)}`,
+      { headers },
+    );
+    if (!membershipRes.ok) {
+      // 403/404: not a member, or membership not visible to this token — deny.
+      return false;
+    }
+    const membership = OrgMembershipSchema.safeParse((await membershipRes.json()) as unknown);
+    return membership.success && membership.data.state === "active" && membership.data.role === "admin";
   }
 
   private async checkUserHasInstallation(

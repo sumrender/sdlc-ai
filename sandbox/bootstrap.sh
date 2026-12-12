@@ -202,6 +202,31 @@ fi
 EOF
 chmod 0644 /etc/profile.d/99-sdlc-runtime.sh
 
+# Control-plane credentials must not stay in the process environment: any process in
+# the sandbox (setup/test commands, preview servers, the agent's shell tool) can read
+# /proc/<pid>/environ of PID 1 and of the worker. Hand each token to the worker through
+# a 0600 file that it reads once and deletes, and unset the variable before exec so the
+# environment of PID 1 / the worker never contains it.
+SDLC_CRED_DIR="${SDLC_CRED_DIR:-/tmp/.sdlc-credentials.$$}"
+for cred_var in SDLC_SANDBOX_TOKEN SDLC_RUN_TOKEN; do
+  eval "cred_val=\${${cred_var}:-}"
+  if [ -n "$cred_val" ]; then
+    if (
+      umask 077
+      mkdir -p "$SDLC_CRED_DIR"
+      chmod 0700 "$SDLC_CRED_DIR"
+      printf '%s' "$cred_val" > "${SDLC_CRED_DIR}/${cred_var}"
+    ) 2>/dev/null; then
+      export "${cred_var}_FILE=${SDLC_CRED_DIR}/${cred_var}"
+      unset "$cred_var"
+    else
+      echo "WARN: could not move ${cred_var} out of the environment (${SDLC_CRED_DIR} not writable)" >&2
+    fi
+  fi
+  cred_val=""
+done
+unset cred_val cred_var
+
 cd /workspace
 if [ "$$" -eq 1 ] && [ -x "${RT_BIN}/tini" ]; then
   if [ "$#" -gt 0 ]; then

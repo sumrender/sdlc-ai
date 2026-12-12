@@ -253,10 +253,28 @@ export interface ApiClient {
 export interface ApiClientOptions {
   origin: string;
   fetch?: typeof globalThis.fetch;
+  /**
+   * Called for every 401 response except the session probe itself
+   * (`/auth/me`) and logout, so the app can re-validate the session once and
+   * send the user to sign in when it has expired mid-use.
+   */
+  onUnauthorized?: (path: string) => void;
 }
 
-export function createApiClient({ origin, fetch = globalThis.fetch }: ApiClientOptions): ApiClient {
+export function createApiClient({ origin, fetch = globalThis.fetch, onUnauthorized }: ApiClientOptions): ApiClient {
   const baseOrigin = origin.replace(/\/+$/, "");
+
+  async function toRequestError(res: Response, path: string): Promise<ApiRequestError> {
+    const error = await parseRequestError(res, path);
+    if (error.status === 401 && onUnauthorized && !isSessionProbePath(path)) {
+      try {
+        onUnauthorized(path);
+      } catch {
+        // A failing listener must never mask the original request error.
+      }
+    }
+    return error;
+  }
 
   async function request<T>(path: string, schema: ZodType<T, ZodTypeDef, unknown>, init?: RequestInit): Promise<T> {
     const res = await fetch(`${baseOrigin}${path}`, {
@@ -477,11 +495,35 @@ function testRunReportPath(taskId: string, testRunId: string, filePath: string):
   return `/tasks/${encodeURIComponent(taskId)}/test-runs/${encodeURIComponent(testRunId)}/report/${encoded}`;
 }
 
-async function toRequestError(res: Response, path: string): Promise<ApiRequestError> {
+function isSessionProbePath(path: string): boolean {
+  const pathname = path.split("?")[0];
+  return pathname === API_PATHS.authMe || pathname === API_PATHS.authLogout;
+}
+
+/** Readable fallbacks for error statuses that may arrive without a JSON `{ error }` body (proxy, body-limit, rate limiter). */
+const STATUS_FALLBACK_MESSAGES: Readonly<Record<number, string>> = {
+  401: "Authentication required",
+  403: "You do not have permission to do that",
+  404: "Not found",
+  409: "Conflict: this was changed or already exists. Refresh and try again",
+  413: "The request is too large",
+  429: "Too many requests. Wait a moment and try again",
+  502: "The server is temporarily unavailable",
+  503: "The server is temporarily unavailable",
+  504: "The server took too long to respond",
+};
+
+/**
+ * Builds the error for a non-2xx response. Any status carrying the API's
+ * `{ error, code? }` body surfaces that message and code; otherwise a
+ * status-specific fallback is used so the UI never shows a bare "429 /path".
+ */
+export async function parseRequestError(res: Response, path: string): Promise<ApiRequestError> {
   const body: unknown = await res.json().catch(() => null);
   const parsed = ApiErrorSchema.safeParse(body);
   if (parsed.success) return new ApiRequestError(res.status, parsed.data.error, parsed.data.code);
-  return new ApiRequestError(res.status, `${res.status} ${path}`);
+  const fallback = STATUS_FALLBACK_MESSAGES[res.status];
+  return new ApiRequestError(res.status, fallback ? `${fallback} (${res.status})` : `${res.status} ${path}`);
 }
 
 export const BE_ORIGIN = import.meta.env.VITE_BE_ORIGIN ?? "/api";

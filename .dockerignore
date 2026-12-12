@@ -15,3 +15,18 @@ sandbox/.build
 playwright-report
 test-results
 **/*.log
+
+# Never ship local credentials or tooling state in an image (Dockerfile.api does COPY . .)
+**/*.pem
+**/*.key
+**/*.p12
+**/*.tfstate
+**/*.tfstate.*
+**/*.tfvars
+.claude
+.agents
+.freebuff
+.impeccable
+.github
+docs
+*.md

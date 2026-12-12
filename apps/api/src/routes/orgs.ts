@@ -43,6 +43,7 @@ import {
 import type { DbScope } from "../db/tenant.js";
 import { HttpError } from "../errors.js";
 import type { ProjectRegistry } from "../integrations/project-registry.js";
+import { revokeMemberMcpAccess } from "../mcp/tokens.js";
 import { parseBody } from "./body.js";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -128,6 +129,10 @@ function toOrgInvitationDto(inv: OrgInvitationRow, inviteUrl?: string): OrgInvit
   });
 }
 
+/**
+ * Organization administration is browser-only. Every handler resolves its caller through `getAuth`
+ * or `requireOrgParamAccess`, both of which reject API tokens (`sdlc_mcp_*` / `sdlc_oa_*`) with 403.
+ */
 export function orgRoutes(deps: OrgRoutesDeps): Hono {
   const r = new Hono();
   const requireAuth = createAuthMiddleware({
@@ -302,6 +307,10 @@ export function orgRoutes(deps: OrgRoutesDeps): Hono {
         .where(eq(orgMembers.id, target.id))
         .returning();
 
+      // Revoke MCP tokens / OAuth grants the member issued that their new role may no longer hold
+      // (admin-role or unrestricted access after a demotion to member).
+      await revokeMemberMcpAccess(tx, org.id, targetUserId, input.role, now);
+
       const [user] = await tx
         .select()
         .from(users)
@@ -351,6 +360,8 @@ export function orgRoutes(deps: OrgRoutesDeps): Hono {
       }
 
       await tx.delete(orgMembers).where(eq(orgMembers.id, target.id));
+      // A removed member keeps no programmatic access: revoke every MCP token and OAuth grant they issued.
+      await revokeMemberMcpAccess(tx, org.id, targetUserId, null);
     });
 
     return c.json({ ok: true });

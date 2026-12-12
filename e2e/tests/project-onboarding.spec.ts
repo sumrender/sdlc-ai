@@ -301,6 +301,46 @@ test.describe("Project onboarding, config validation, secrets, and deletion", ()
     await expect(page.getByTestId("project-branch-input")).toHaveValue("main");
     await expect(page.getByTestId("project-test-connection-btn")).toBeEnabled();
 
+    // 3. Submit. Everything above only shows that the picker renders what the
+    // stubs returned; the behaviour that matters is what the form sends. The
+    // create request is intercepted (the installation is fictional, so the
+    // real API must not see it) and its body is asserted: the installation
+    // and repository picked in the UI, the slug and branch the form derived
+    // from them, and the pasted config.
+    await page.getByTestId("project-config-editor").fill(JSON.stringify(SPA_CONFIG, null, 2));
+    await expect(page.getByTestId("project-config-status")).toHaveText("Valid v3 config");
+
+    // The stubbed rejection below is an expected network error in the console.
     monitor.assertNoErrors();
+
+    const createRequests: unknown[] = [];
+    await page.route("**/api/projects", async (route) => {
+      if (route.request().method() !== "POST") {
+        await route.fallback();
+        return;
+      }
+      createRequests.push(route.request().postDataJSON());
+      await route.fulfill({ status: 422, json: { error: "E2E stub: create intercepted" } });
+    });
+
+    const submitBtn = page.getByTestId("project-submit-btn");
+    await expect(submitBtn).toBeEnabled();
+    await submitBtn.click();
+
+    // The API's error message is surfaced and the user stays on the form.
+    await expect(page.getByRole("alert").filter({ hasText: "E2E stub: create intercepted" })).toBeVisible();
+    await expect(page).toHaveURL(/\/projects\/new/);
+    await expect(submitBtn).toBeEnabled();
+
+    expect(createRequests).toHaveLength(1);
+    expect(createRequests[0]).toMatchObject({
+      slug: "fitness",
+      githubInstallationId: installationId,
+      repository: { owner: "acme-org", repo: "fitness", defaultBranch: "main" },
+      config: { version: 3, pipeline: SPA_CONFIG.pipeline.map((stage) => ({ id: stage.id, kind: stage.kind })) },
+    });
+    // No PAT and no secrets were entered, so none may be sent.
+    expect(createRequests[0]).not.toHaveProperty("secrets");
+    expect(createRequests[0]).not.toHaveProperty("githubToken");
   });
 });

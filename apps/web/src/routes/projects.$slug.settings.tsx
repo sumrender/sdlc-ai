@@ -32,6 +32,7 @@ import {
   type StageConfig,
   type UpdateProjectInputRaw,
 } from "@sdlc-ai/shared";
+import { ConfirmDialog, type ConfirmRequest } from "~/components/ConfirmDialog";
 import { DeleteProjectDialog } from "~/components/DeleteProjectDialog";
 import { STAGE_KIND_BADGE } from "~/components/KanbanColumn";
 import { ProjectForm } from "~/components/ProjectForm";
@@ -72,6 +73,9 @@ function ProjectSettingsPage() {
   const { action } = Route.useSearch();
   const query = useProjectSettings(slug);
   const [editing, setEditing] = useState(action === "edit-secrets");
+  const [saving, setSaving] = useState(false);
+  const [unsavedSecret, setUnsavedSecret] = useState(false);
+  const [discardRequest, setDiscardRequest] = useState<ConfirmRequest | null>(null);
 
   useEffect(() => {
     setEditing(action === "edit-secrets");
@@ -108,7 +112,27 @@ function ProjectSettingsPage() {
         </div>
         <div className="flex flex-wrap items-center gap-2">
           {query.data && (
-            <Button variant={editing ? "secondary" : "default"} size="sm" onClick={() => setEditing((v) => !v)}>
+            <Button
+              variant={editing ? "secondary" : "default"}
+              size="sm"
+              disabled={editing && saving}
+              onClick={() => {
+                if (editing && unsavedSecret) {
+                  setDiscardRequest({
+                    title: "Discard unsaved secret?",
+                    description:
+                      "A secret name or value is typed in but has not been saved. Leaving edit mode discards it.",
+                    confirmLabel: "Discard and leave",
+                    run: async () => {
+                      setUnsavedSecret(false);
+                      setEditing(false);
+                    },
+                  });
+                  return;
+                }
+                setEditing((v) => !v);
+              }}
+            >
               {editing ? (
                 <>
                   <X /> Cancel editing
@@ -138,9 +162,15 @@ function ProjectSettingsPage() {
           key={query.data.project.id}
           settings={query.data}
           editing={editing}
-          onDoneEditing={() => setEditing(false)}
+          onDoneEditing={() => {
+            setUnsavedSecret(false);
+            setEditing(false);
+          }}
+          onSavingChange={setSaving}
+          onUnsavedSecretChange={setUnsavedSecret}
         />
       )}
+      <ConfirmDialog request={discardRequest} onClose={() => setDiscardRequest(null)} testId="project-discard-confirm" />
     </div>
   );
 }
@@ -149,16 +179,27 @@ function SettingsContent({
   settings,
   editing,
   onDoneEditing,
+  onSavingChange,
+  onUnsavedSecretChange,
 }: {
   settings: ProjectSettings;
   editing: boolean;
   onDoneEditing: () => void;
+  /** Lets the page header disable "Cancel editing" while the save is in flight. */
+  onSavingChange: (saving: boolean) => void;
+  onUnsavedSecretChange: (unsaved: boolean) => void;
 }) {
   const { project } = settings;
   const updateProject = useUpdateProject(project.id);
   const archiveProject = useArchiveProject(project.id);
   const restoreProject = useRestoreProject(project.id);
   const [deleteOpen, setDeleteOpen] = useState(false);
+
+  const saving = updateProject.isPending;
+  useEffect(() => {
+    onSavingChange(saving);
+    return () => onSavingChange(false);
+  }, [onSavingChange, saving]);
 
   const resetUpdate = updateProject.reset;
   useEffect(() => {
@@ -205,6 +246,7 @@ function SettingsContent({
           submitting={updateProject.isPending}
           submitError={updateProject.isError ? updateProject.error.message : null}
           onSubmit={handleUpdate}
+          onUnsavedSecretChange={onUnsavedSecretChange}
           onCancel={() => {
             updateProject.reset();
             onDoneEditing();
@@ -498,7 +540,7 @@ function SettingsView({
       </Section>
 
       <Section title="Concurrency" aside={<span className="text-xs text-muted-foreground">Starts are blocked at the limit</span>}>
-        <ConcurrencyEditor key={`${project.id}:${settings.maxConcurrentTasks}`} settings={settings} />
+        <ConcurrencyEditor key={project.id} settings={settings} />
       </Section>
 
       <Section title="Runtime & Agent">
@@ -1048,12 +1090,20 @@ function Row({ label, children }: { label: string; children: ReactNode }) {
 }
 
 function ConcurrencyEditor({ settings }: { settings: ProjectSettings }) {
-  const [value, setValue] = useState(String(settings.maxConcurrentTasks));
-  const [savedValue, setSavedValue] = useState(settings.maxConcurrentTasks);
+  const saved = settings.maxConcurrentTasks;
+  const [value, setValue] = useState(String(saved));
   const mutation = useUpdateMaxConcurrentTasks(settings.project.id);
-  const dirty = value !== String(savedValue ?? settings.maxConcurrentTasks);
+  const dirty = value.trim() !== String(saved);
 
-  const parsed = Number.parseInt(value, 10);
+  // Follow the server value (after a save here, or a change made elsewhere).
+  // The editor is deliberately not re-keyed on the limit: remounting on every
+  // save discarded the mutation state, so "Limit saved." could never render.
+  useEffect(() => {
+    setValue(String(saved));
+  }, [saved]);
+
+  // `parseInt` would accept "3.7" (as 3) and "1e1" (as 1); only plain digits are a whole number.
+  const parsed = /^\d+$/.test(value.trim()) ? Number(value.trim()) : Number.NaN;
   const valid = Number.isInteger(parsed) && parsed >= 1 && parsed <= MAX_CONCURRENT_TASKS_LIMIT;
 
   return (
@@ -1080,7 +1130,7 @@ function ConcurrencyEditor({ settings }: { settings: ProjectSettings }) {
           disabled={!dirty || !valid || mutation.isPending}
           onClick={() => {
             if (!valid) return;
-            mutation.mutate(parsed, { onSuccess: (next) => setSavedValue(next.maxConcurrentTasks) });
+            mutation.mutate(parsed);
           }}
         >
           {mutation.isPending ? "Saving…" : "Save"}

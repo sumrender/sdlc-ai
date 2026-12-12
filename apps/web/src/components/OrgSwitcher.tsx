@@ -14,7 +14,9 @@ import {
 } from "~/components/ui/dialog";
 import { Input } from "~/components/ui/input";
 import { Label } from "~/components/ui/label";
+import { useQueryClient } from "@tanstack/react-query";
 import { useLogout, useSwitchOrg } from "~/lib/auth-query";
+import { authMeQueryKey } from "~/lib/query-keys";
 import { useCreateOrg } from "~/lib/org-query";
 import { cn } from "~/lib/utils";
 
@@ -164,6 +166,11 @@ function CreateOrgDialog({
 
   const createOrg = useCreateOrg({ invalidateAuthMe: false });
   const switchOrg = useSwitchOrg();
+  const queryClient = useQueryClient();
+  // An organization that was created but not yet switched into (the switch
+  // failed). A retry must switch to it instead of creating it again, which
+  // would fail with a slug conflict.
+  const createdRef = useRef<{ id: string; name: string; slug: string } | null>(null);
 
   const handleNameChange = (nextName: string) => {
     setName(nextName);
@@ -189,18 +196,36 @@ function CreateOrgDialog({
       }
     }
 
+    let orgId: string;
+    const pending = createdRef.current;
+    if (pending && pending.name === trimmedName && pending.slug === trimmedSlug) {
+      orgId = pending.id;
+    } else {
+      try {
+        const created = await createOrg.mutateAsync({
+          name: trimmedName,
+          ...(trimmedSlug ? { slug: trimmedSlug } : {}),
+        });
+        orgId = created.id;
+        createdRef.current = { id: created.id, name: trimmedName, slug: trimmedSlug };
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+        return;
+      }
+    }
+
     try {
-      const created = await createOrg.mutateAsync({
-        name: trimmedName,
-        ...(trimmedSlug ? { slug: trimmedSlug } : {}),
-      });
-      await switchOrg.mutateAsync({ orgId: created.id });
+      await switchOrg.mutateAsync({ orgId });
+      createdRef.current = null;
       setName("");
       setSlug("");
       setSlugTouched(false);
       onOpenChange(false);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      // The organization exists now: list it in the switcher even though the switch failed.
+      void queryClient.invalidateQueries({ queryKey: authMeQueryKey });
+      const reason = err instanceof Error ? err.message : String(err);
+      setError(`Organization created, but switching to it failed: ${reason}. Submit again to retry the switch.`);
     }
   };
 

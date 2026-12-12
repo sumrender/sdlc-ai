@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
-import { getAuth } from "../auth/middleware.js";
+import { assertApiAccess, getApiAuth, tokenProjectScope } from "../auth/middleware.js";
 import type { DbScope } from "../db/tenant.js";
 import { HttpError } from "../errors.js";
 import { messageProjectId, messageTaskId, type EventBus } from "../events/bus.js";
@@ -12,7 +12,9 @@ export function eventRoutes(eventBus: EventBus, dbScope: DbScope) {
   const r = new Hono();
 
   r.get("/", async (c) => {
-    const auth = getAuth(c);
+    const auth = getApiAuth(c, "read");
+    // Project-scoped tokens only ever receive events for their own projects (null = unrestricted).
+    const scope = tokenProjectScope(auth);
     const taskId = c.req.query("taskId")?.trim() || undefined;
     const rawProjectId = c.req.query("projectId")?.trim() || undefined;
 
@@ -35,6 +37,10 @@ export function eventRoutes(eventBus: EventBus, dbScope: DbScope) {
           if (resolvedProjectId && task.projectId !== resolvedProjectId) {
             throw new HttpError(404, "Task not found");
           }
+          assertApiAccess(auth, "read", task.projectId);
+        }
+        if (resolvedProjectId) {
+          assertApiAccess(auth, "read", resolvedProjectId);
         }
         return resolvedProjectId;
       });
@@ -49,6 +55,7 @@ export function eventRoutes(eventBus: EventBus, dbScope: DbScope) {
         if (message.orgId !== auth.orgId) return;
         if (taskId && messageTaskId(message) !== taskId) return;
         if (projectId && messageProjectId(message) !== projectId) return;
+        if (scope && !scope.includes(messageProjectId(message))) return;
         void stream.writeSSE({ event: message.kind, data: JSON.stringify(message) }).catch(() => undefined);
       });
       stream.onAbort(() => {

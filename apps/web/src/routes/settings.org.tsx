@@ -2,9 +2,7 @@ import { useEffect, useState, type FormEvent } from "react";
 import { createFileRoute } from "@tanstack/react-router";
 import {
   Building2,
-  Check,
   CheckCircle2,
-  Copy,
   ExternalLink,
   Github,
   KeyRound,
@@ -17,12 +15,15 @@ import {
 } from "lucide-react";
 import {
   MAX_CONCURRENT_TASKS_LIMIT,
+  MaxConcurrentTasksSchema,
   ORG_MEMBER_ROLES,
   SecretNameSchema,
   type GitHubInstallationDto,
   type OrgInvitationDto,
   type OrgMemberRole,
 } from "@sdlc-ai/shared";
+import { ConfirmDialog, type ConfirmRequest } from "~/components/ConfirmDialog";
+import { CopyButton } from "~/components/CopyButton";
 import { Section } from "~/components/Section";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
@@ -50,6 +51,7 @@ import {
   useOrgInvitations,
   useOrgMembers,
   useOrgSecrets,
+  useLeaveOrg,
   useRemoveOrgMember,
   useUpdateOrg,
   useUpdateOrgMemberRole,
@@ -63,25 +65,6 @@ export const Route = createFileRoute("/settings/org")({
   }),
   component: OrganizationSettingsPage,
 });
-
-function CopyUrlButton({ value, label = "Copy" }: { value: string; label?: string }) {
-  const [copied, setCopied] = useState(false);
-
-  const handleCopy = () => {
-    if (typeof navigator === "undefined" || !navigator.clipboard) return;
-    void navigator.clipboard.writeText(value).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
-    });
-  };
-
-  return (
-    <Button type="button" variant="outline" size="sm" onClick={handleCopy} className="shrink-0">
-      {copied ? <Check className="h-3.5 w-3.5 text-emerald-600" aria-hidden /> : <Copy className="h-3.5 w-3.5" aria-hidden />}
-      {copied ? "Copied" : label}
-    </Button>
-  );
-}
 
 function OrganizationSettingsPage() {
   const { github_app: githubAppParam } = Route.useSearch();
@@ -204,8 +187,9 @@ function GeneralSection({
   const updateOrg = useUpdateOrg(orgId);
   const deleteOrg = useDeleteOrg(orgId);
 
-  const parsedMax = Number.parseInt(maxConcurrent, 10);
-  const maxValid = Number.isInteger(parsedMax) && parsedMax >= 1 && parsedMax <= MAX_CONCURRENT_TASKS_LIMIT;
+  // `parseInt` would accept "3.7" (as 3) and "1e1" (as 1); only plain digits are a whole number.
+  const parsedMax = /^\d+$/.test(maxConcurrent.trim()) ? Number(maxConcurrent.trim()) : Number.NaN;
+  const maxValid = MaxConcurrentTasksSchema.safeParse(parsedMax).success;
   const canSave = isAdmin && Boolean(name.trim()) && maxValid && !updateOrg.isPending;
 
   const handleSave = (e: FormEvent) => {
@@ -378,13 +362,14 @@ function OrgSecretsSection({ orgId, isAdmin }: { orgId: string; isAdmin: boolean
   const [name, setName] = useState("");
   const [value, setValue] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [confirm, setConfirm] = useState<ConfirmRequest | null>(null);
 
   const secrets = secretsQuery.data?.secrets ?? [];
 
   const handleSave = (e: FormEvent) => {
     e.preventDefault();
     setError(null);
-    const cleanName = name.trim().toUpperCase();
+    const cleanName = name.trim();
     const parsed = SecretNameSchema.safeParse(cleanName);
     if (!parsed.success) {
       setError(parsed.error.issues[0]?.message ?? "Invalid secret name");
@@ -482,8 +467,17 @@ function OrgSecretsSection({ orgId, isAdmin }: { orgId: string; isAdmin: boolean
                             disabled={deleteSecret.isPending || upsertSecret.isPending}
                             onClick={() => {
                               setError(null);
-                              deleteSecret.mutate(sec.name, {
-                                onError: (err) => setError(err.message),
+                              setConfirm({
+                                title: "Delete organization secret",
+                                description: (
+                                  <>
+                                    Permanently delete <span className="font-mono font-medium text-foreground">{sec.name}</span>?
+                                    Every project that inherits it loses the value immediately. This cannot be undone.
+                                  </>
+                                ),
+                                confirmLabel: "Delete secret",
+                                pendingLabel: "Deleting…",
+                                run: () => deleteSecret.mutateAsync(sec.name),
                               });
                             }}
                           >
@@ -509,7 +503,10 @@ function OrgSecretsSection({ orgId, isAdmin }: { orgId: string; isAdmin: boolean
                 id="org-secret-name"
                 data-testid="org-secret-name-input"
                 value={name}
-                onChange={(e) => setName(e.target.value.toUpperCase())}
+                onChange={(e) => setName(e.target.value)}
+                autoCapitalize="off"
+                autoCorrect="off"
+                spellCheck={false}
                 placeholder="ANTHROPIC_API_KEY"
                 className="font-mono text-xs"
               />
@@ -548,6 +545,7 @@ function OrgSecretsSection({ orgId, isAdmin }: { orgId: string; isAdmin: boolean
           </p>
         )}
       </div>
+      <ConfirmDialog request={confirm} onClose={() => setConfirm(null)} testId="org-secret-confirm" />
     </Section>
   );
 }
@@ -566,6 +564,7 @@ function MembersAndInvitationsSection({
   const membersQuery = useOrgMembers(orgId);
   const updateRole = useUpdateOrgMemberRole(orgId);
   const removeMember = useRemoveOrgMember(orgId);
+  const leaveOrg = useLeaveOrg(orgId);
 
   const invitationsQuery = useOrgInvitations(orgId, isAdmin);
   const createInvitation = useCreateOrgInvitation(orgId);
@@ -576,6 +575,7 @@ function MembersAndInvitationsSection({
   const [latestInvite, setLatestInvite] = useState<OrgInvitationDto | null>(null);
   const [memberError, setMemberError] = useState<string | null>(null);
   const [inviteError, setInviteError] = useState<string | null>(null);
+  const [confirm, setConfirm] = useState<ConfirmRequest | null>(null);
 
   const members = membersQuery.data ?? [];
   const invitations = invitationsQuery.data ?? [];
@@ -655,14 +655,28 @@ function MembersAndInvitationsSection({
                             value={m.role}
                             disabled={updateRole.isPending}
                             onChange={(e) => {
+                              // The select stays on the saved role until the change is confirmed and applied.
+                              const nextRole = ORG_MEMBER_ROLES.find((r) => r === e.target.value);
+                              if (!nextRole || nextRole === m.role) return;
                               setMemberError(null);
-                              updateRole.mutate(
-                                {
-                                  userId: m.userId,
-                                  input: { role: e.target.value as OrgMemberRole },
-                                },
-                                { onError: (err) => setMemberError(err.message) },
-                              );
+                              setConfirm({
+                                title: isSelf ? "Change your own role" : "Change member role",
+                                description: (
+                                  <>
+                                    Change{" "}
+                                    <span className="font-mono font-medium text-foreground">@{m.user.githubLogin}</span>{" "}
+                                    from <span className="font-medium text-foreground">{m.role}</span> to{" "}
+                                    <span className="font-medium text-foreground">{nextRole}</span>?
+                                    {isSelf && nextRole !== "owner"
+                                      ? " You will lose owner access and cannot undo this yourself."
+                                      : " Their access changes immediately."}
+                                  </>
+                                ),
+                                confirmLabel: "Change role",
+                                pendingLabel: "Saving…",
+                                destructive: isSelf && nextRole !== "owner",
+                                run: () => updateRole.mutateAsync({ userId: m.userId, input: { role: nextRole } }),
+                              });
                             }}
                             className="h-7 rounded border border-input bg-background px-2 text-xs"
                           >
@@ -686,16 +700,44 @@ function MembersAndInvitationsSection({
                               type="button"
                               variant="ghost"
                               size="sm"
-                              disabled={removeMember.isPending}
+                              disabled={removeMember.isPending || leaveOrg.isPending}
                               onClick={() => {
                                 setMemberError(null);
-                                removeMember.mutate(m.userId, {
-                                  onError: (err) => setMemberError(err.message),
-                                });
+                                setConfirm(
+                                  isSelf
+                                    ? {
+                                        title: "Leave organization",
+                                        description:
+                                          "You will immediately lose access to this organization's projects, tasks, secrets and MCP tokens. To come back, an admin has to invite you again.",
+                                        confirmLabel: "Leave organization",
+                                        pendingLabel: "Leaving…",
+                                        run: () => leaveOrg.mutateAsync(m.userId),
+                                      }
+                                    : {
+                                        title: "Remove member",
+                                        description: (
+                                          <>
+                                            Remove{" "}
+                                            <span className="font-mono font-medium text-foreground">
+                                              @{m.user.githubLogin}
+                                            </span>{" "}
+                                            from this organization? They lose access immediately.
+                                          </>
+                                        ),
+                                        confirmLabel: "Remove member",
+                                        pendingLabel: "Removing…",
+                                        run: () => removeMember.mutateAsync(m.userId),
+                                      },
+                                );
                               }}
-                              aria-label={`Remove ${m.user.githubLogin}`}
+                              aria-label={isSelf ? "Leave organization" : `Remove ${m.user.githubLogin}`}
+                              data-testid={isSelf ? "org-leave-btn" : undefined}
                             >
-                              <Trash2 className="h-3.5 w-3.5 text-red-600" />
+                              {isSelf ? (
+                                <span className="text-red-600">Leave</span>
+                              ) : (
+                                <Trash2 className="h-3.5 w-3.5 text-red-600" />
+                              )}
                             </Button>
                           )}
                         </td>
@@ -773,15 +815,31 @@ function MembersAndInvitationsSection({
                 className="flex flex-wrap items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50/70 p-3 text-xs text-emerald-950"
               >
                 <span className="font-medium">Shareable invite link (shown once):</span>
-                <code className="min-w-0 flex-1 break-all rounded border border-emerald-300 bg-white px-2.5 py-1 font-mono text-[11px] text-foreground">
+                <code
+                  id="org-invite-created-url"
+                  className="min-w-0 flex-1 select-all break-all rounded border border-emerald-300 bg-white px-2.5 py-1 font-mono text-[11px] text-foreground"
+                >
                   {latestInvite.inviteUrl}
                 </code>
-                <CopyUrlButton value={latestInvite.inviteUrl} label="Copy Invite URL" />
+                <CopyButton value={latestInvite.inviteUrl} label="Copy Invite URL" fallbackTargetId="org-invite-created-url" />
               </div>
             )}
 
             {invitationsQuery.isPending ? (
               <p className="text-xs text-muted-foreground">Loading invitations…</p>
+            ) : invitationsQuery.isError ? (
+              <div role="alert" className="flex flex-wrap items-center gap-2 text-xs text-red-600">
+                <span>Could not load invitations: {invitationsQuery.error.message}</span>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => void invitationsQuery.refetch()}
+                  disabled={invitationsQuery.isFetching}
+                >
+                  Retry
+                </Button>
+              </div>
             ) : invitations.length > 0 ? (
               <div className="overflow-x-auto rounded-lg border border-border">
                 <table className="w-full text-xs">
@@ -828,7 +886,21 @@ function MembersAndInvitationsSection({
                               size="sm"
                               aria-label="Revoke invitation"
                               disabled={deleteInvitation.isPending}
-                              onClick={() => deleteInvitation.mutate(inv.id)}
+                              onClick={() =>
+                                setConfirm({
+                                  title: "Revoke invitation",
+                                  description: (
+                                    <>
+                                      Revoke the invitation for{" "}
+                                      <span className="font-medium text-foreground">{inv.email ?? "anyone with the link"}</span>?
+                                      The link stops working immediately.
+                                    </>
+                                  ),
+                                  confirmLabel: "Revoke invitation",
+                                  pendingLabel: "Revoking…",
+                                  run: () => deleteInvitation.mutateAsync(inv.id),
+                                })
+                              }
                             >
                               <Trash2 className="h-3.5 w-3.5 text-red-600" />
                             </Button>
@@ -845,6 +917,7 @@ function MembersAndInvitationsSection({
           </div>
         )}
       </div>
+      <ConfirmDialog request={confirm} onClose={() => setConfirm(null)} testId="org-member-confirm" />
     </Section>
   );
 }
@@ -865,6 +938,7 @@ function GitHubAppSection({
   const [connecting, setConnecting] = useState(false);
   const [connectError, setConnectError] = useState<string | null>(null);
   const [previewInstId, setPreviewInstId] = useState<string | null>(null);
+  const [confirm, setConfirm] = useState<ConfirmRequest | null>(null);
 
   const installations = installationsQuery.data ?? [];
 
@@ -935,21 +1009,31 @@ function GitHubAppSection({
                 previewOpen={previewInstId === inst.id}
                 onTogglePreview={() => setPreviewInstId((prev) => (prev === inst.id ? null : inst.id))}
                 disconnecting={deleteInstallation.isPending}
-                onDisconnect={() => {
-                  if (previewInstId === inst.id) setPreviewInstId(null);
-                  deleteInstallation.mutate(inst.id);
-                }}
+                onDisconnect={() =>
+                  setConfirm({
+                    title: "Disconnect GitHub App installation",
+                    description: (
+                      <>
+                        Disconnect <span className="font-medium text-foreground">{inst.accountLogin}</span> from this
+                        organization? Projects that use its repositories can no longer clone, push or open pull requests
+                        until it is connected again.
+                      </>
+                    ),
+                    confirmLabel: "Disconnect",
+                    pendingLabel: "Disconnecting…",
+                    run: async () => {
+                      await deleteInstallation.mutateAsync(inst.id);
+                      setPreviewInstId((prev) => (prev === inst.id ? null : prev));
+                    },
+                  })
+                }
               />
             ))}
           </div>
         )}
 
-        {deleteInstallation.isError && (
-          <p role="alert" className="text-xs text-red-600">
-            {deleteInstallation.error.message}
-          </p>
-        )}
       </div>
+      <ConfirmDialog request={confirm} onClose={() => setConfirm(null)} testId="github-installation-confirm" />
     </Section>
   );
 }

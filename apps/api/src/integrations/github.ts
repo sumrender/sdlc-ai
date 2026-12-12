@@ -93,6 +93,21 @@ function isBranchMissingError(err: unknown): boolean {
   return status === 404 || status === 422;
 }
 
+/** Statuses GitHub uses to refuse a merge (not mergeable, head changed, already merged). */
+function isMergeRejectedError(err: unknown): boolean {
+  if (typeof err !== "object" || err === null) return false;
+  const status = (err as { status?: unknown }).status;
+  return status === 405 || status === 409 || status === 422;
+}
+
+/** GitHub's 422 for a PR whose head has nothing the base lacks. */
+function isNoCommitsBetweenError(err: unknown): boolean {
+  if (typeof err !== "object" || err === null) return false;
+  if ((err as { status?: unknown }).status !== 422) return false;
+  const message = err instanceof Error ? err.message : "";
+  return /no commits between/i.test(message);
+}
+
 const FAILED_CHECK_CONCLUSIONS = new Set(["failure", "timed_out", "action_required", "cancelled"]);
 
 function stripYamlInlineComment(raw: string): string {
@@ -301,6 +316,12 @@ export class GitHubVcsProvider implements VcsProvider {
       });
       return { number: created.number, url: created.html_url, created: true };
     } catch (err) {
+      if (isNoCommitsBetweenError(err)) {
+        throw new GitHubApiError(
+          `Cannot open a pull request: branch "${input.head}" has no commits that "${input.base}" lacks (nothing was pushed, or the changes are already on "${input.base}").`,
+          422,
+        );
+      }
       throw redactError(err, token);
     }
   }
@@ -325,6 +346,7 @@ export class GitHubVcsProvider implements VcsProvider {
         head: data.head.ref,
         base: data.base.ref,
         merged: data.merged_at != null,
+        mergeCommitSha: data.merged_at != null ? (data.merge_commit_sha ?? null) : null,
       };
     } catch (err) {
       throw redactError(err, token);
@@ -366,9 +388,15 @@ export class GitHubVcsProvider implements VcsProvider {
     }
   }
 
+  /**
+   * Idempotent merge: a PR that is already merged (an earlier attempt landed but its result was never
+   * persisted) resolves to its existing merge commit instead of failing. GitHub answers a repeated merge
+   * with 405/409/422 depending on the PR's state, so the PR itself is re-read rather than the message parsed.
+   */
   async mergePr(input: VcsMergePrInput, token: string): Promise<{ sha: string }> {
+    let octokit: Octokit | null = null;
     try {
-      const octokit = this.client(token);
+      octokit = this.client(token);
       const { data } = await octokit.rest.pulls.merge({
         owner: input.owner,
         repo: input.repo,
@@ -381,6 +409,15 @@ export class GitHubVcsProvider implements VcsProvider {
       }
       return { sha: data.sha };
     } catch (err) {
+      if (octokit && isMergeRejectedError(err)) {
+        const existing = await octokit.rest.pulls
+          .get({ owner: input.owner, repo: input.repo, pull_number: input.pullNumber })
+          .then((res) => res.data)
+          .catch(() => null);
+        if (existing?.merged_at != null && existing.merge_commit_sha) {
+          return { sha: existing.merge_commit_sha };
+        }
+      }
       throw redactError(err, token);
     }
   }

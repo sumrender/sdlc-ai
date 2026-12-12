@@ -10,7 +10,8 @@ import {
   type PricingTier,
 } from "@sdlc-ai/shared";
 import { z } from "zod";
-import { assertSafeOutboundUrl, type OutboundDnsLookupFn } from "../security/outbound-url.js";
+import type { OutboundDnsLookupFn } from "../security/outbound-url.js";
+import { safeFetch } from "../security/safe-fetch.js";
 
 export const DEFAULT_OPENCODE_GO_BASE_URL = "https://opencode.ai/zen/go/v1";
 export const DEFAULT_OPENCODE_BASE_URL = "https://opencode.ai/zen/v1";
@@ -295,7 +296,7 @@ async function fetchProviderCatalog(
   provider: OpenCodeCatalogProvider,
   baseUrl: string,
   apiKey: string,
-  fetchImpl: typeof globalThis.fetch,
+  injectedFetch: typeof globalThis.fetch | undefined,
   lookupFn?: OutboundDnsLookupFn,
 ): Promise<CatalogFetchOutcome> {
   if (!apiKey) {
@@ -306,19 +307,25 @@ async function fetchProviderCatalog(
   try {
     const isCustomBaseUrl =
       baseUrl !== DEFAULT_OPENCODE_GO_BASE_URL && baseUrl !== DEFAULT_OPENCODE_BASE_URL;
-    if (isCustomBaseUrl) {
-      await assertSafeOutboundUrl(endpoint, lookupFn ? { lookupFn } : undefined);
-    }
-
-    const res = await fetchImpl(endpoint, {
-      method: "GET",
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        Accept: "application/json",
-      },
-      redirect: "error",
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    });
+    const headers = {
+      Authorization: `Bearer ${apiKey}`,
+      Accept: "application/json",
+    };
+    const signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+    // Tenant-supplied base URLs go through safeFetch, which validates the target
+    // and pins the connection to the validated address (no DNS rebinding window).
+    const res = isCustomBaseUrl
+      ? await safeFetch(
+          endpoint,
+          { method: "GET", headers, signal },
+          { ...(lookupFn ? { lookupFn } : {}), ...(injectedFetch ? { fetchImpl: injectedFetch } : {}) },
+        )
+      : await (injectedFetch ?? globalThis.fetch)(endpoint, {
+          method: "GET",
+          headers,
+          redirect: "error",
+          signal,
+        });
 
     if (!res.ok) {
       return { ok: false, warning: `${label} returned HTTP ${res.status}.` };
@@ -431,7 +438,7 @@ export async function listAvailableOpenCodeModels(
     }
   }
 
-  const fetchImpl = options.fetch ?? globalThis.fetch;
+  const fetchImpl = options.fetch;
   const [goSettled, zenSettled] = await Promise.allSettled([
     fetchProviderCatalog("OpenCode Go", "opencode-go", cleanGoBaseUrl, goKey, fetchImpl, options.lookupFn),
     fetchProviderCatalog("OpenCode Zen", "opencode", cleanZenBaseUrl, zenKey, fetchImpl, options.lookupFn),

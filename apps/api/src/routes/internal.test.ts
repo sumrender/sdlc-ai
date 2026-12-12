@@ -17,11 +17,13 @@ import {
 } from "@sdlc-ai/shared";
 import { LocalFsArtifactStore } from "../artifacts/store.js";
 import { mintRunTokenForStage, signRunToken, signSandboxToken } from "../execution/run-tokens.js";
+import type { RunLiveness } from "../security/run-liveness.js";
 import {
   createInternalRouter,
   resolveConfiguredLlmProvider,
   type InternalRouterDeps,
   type RecordArtifactInput,
+  type UnattributedProxyUsage,
 } from "./internal.js";
 
 const SECRET = "test-internal-router-secret-32-bytes";
@@ -1693,5 +1695,400 @@ describe("multi-tenant LLM provider & SSRF hardening", () => {
     assert.equal(stored.text, "Running with <REDACTED>");
     assert.deepEqual(stored.toolInput, { env: { DB_PASS: "<REDACTED>" } });
     assert.equal(stored.toolOutput, "connected using <REDACTED>");
+  });
+});
+
+function devRunToken(): string {
+  return mintRunTokenForStage(
+    {
+      runId: "run-1",
+      orgId: ORG_ID,
+      taskId: "task-1",
+      projectId: "proj-1",
+      stageId: "dev",
+      stageKind: "DEVELOPMENT",
+      allowedBranch: "task/1-widget",
+    },
+    SECRET,
+  );
+}
+
+function chunkedBytes(totalBytes: number, chunkBytes = 1024): ReadableStream<Uint8Array> {
+  let sent = 0;
+  return new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (sent >= totalBytes) {
+        controller.close();
+        return;
+      }
+      const size = Math.min(chunkBytes, totalBytes - sent);
+      sent += size;
+      controller.enqueue(new Uint8Array(size).fill(120));
+    },
+  });
+}
+
+const flushAsync = () => new Promise<void>((resolve) => setTimeout(resolve, 10));
+
+describe("request body caps on worker callbacks", () => {
+  it("rejects oversized log and chat batches with 413 (declared and chunked) before parsing", async () => {
+    const { router, state } = createTestRouter({ maxWorkerBatchBytes: 512 });
+    const token = devRunToken();
+    const bigBatch = JSON.stringify({
+      runId: "run-1",
+      entries: [{ seq: 0, stream: "stdout", line: "x".repeat(2000), at: new Date().toISOString() }],
+    });
+
+    const declared = await router.request("/internal/runs/run-1/logs", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", "Content-Length": String(bigBatch.length) },
+      body: bigBatch,
+    });
+    assert.equal(declared.status, 413);
+
+    const chunked = await router.request(
+      new Request("http://localhost/internal/runs/run-1/logs", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: chunkedBytes(4096, 128),
+        duplex: "half",
+      } as RequestInit),
+    );
+    assert.equal(chunked.status, 413);
+
+    const chat = await router.request("/internal/runs/run-1/chat", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ runId: "run-1", events: [], pad: "y".repeat(2000) }),
+    });
+    assert.equal(chat.status, 413);
+    assert.equal(state.logs.length, 0);
+    assert.equal(state.chats.length, 0);
+
+    const ok = await router.request("/internal/runs/run-1/logs", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        runId: "run-1",
+        entries: [{ seq: 0, stream: "stdout", line: "small", at: new Date().toISOString() }],
+      }),
+    });
+    assert.equal(ok.status, 200);
+    assert.equal(state.logs.length, 1);
+  });
+
+  it("caps raw, JSON and multipart artifact uploads at maxArtifactBytes and stores nothing when exceeded", async () => {
+    const { router, state } = createTestRouter({ maxArtifactBytes: 2048 });
+    const token = devRunToken();
+    const rawHeaders = {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/octet-stream",
+      "X-Artifact-Type": "LOG",
+      "X-Artifact-Name": "big.bin",
+    };
+
+    const rawDeclared = await router.request("/internal/runs/run-1/artifacts", {
+      method: "POST",
+      headers: { ...rawHeaders, "Content-Length": "4096" },
+      body: new Uint8Array(4096),
+    });
+    assert.equal(rawDeclared.status, 413);
+
+    const rawChunked = await router.request(
+      new Request("http://localhost/internal/runs/run-1/artifacts", {
+        method: "POST",
+        headers: rawHeaders,
+        body: chunkedBytes(8192, 512),
+        duplex: "half",
+      } as RequestInit),
+    );
+    assert.equal(rawChunked.status, 413);
+
+    const jsonTooBig = await router.request("/internal/runs/run-1/artifacts", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ type: "LOG", name: "big.txt", content: "z".repeat(4096) }),
+    });
+    assert.equal(jsonTooBig.status, 413);
+
+    const form = new FormData();
+    form.append("type", "LOG");
+    form.append("name", "big-form.bin");
+    form.append("file", new Blob([new Uint8Array(4096)]), "big-form.bin");
+    // Serialize the form first so the request carries plain bytes, like a real socket would.
+    const encodedForm = new Request("http://localhost/", { method: "POST", body: form });
+    const multipartTooBig = await router.request("/internal/runs/run-1/artifacts", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": encodedForm.headers.get("content-type") ?? "",
+      },
+      body: new Uint8Array(await encodedForm.arrayBuffer()),
+    });
+    assert.equal(multipartTooBig.status, 413);
+    assert.equal(state.artifactsRecorded.length, 0);
+
+    const fits = await router.request("/internal/runs/run-1/artifacts", {
+      method: "POST",
+      headers: rawHeaders,
+      body: new Uint8Array(1024),
+    });
+    assert.equal(fits.status, 201);
+    assert.equal(state.artifactsRecorded.length, 1);
+    assert.equal(state.artifactsRecorded[0]!.sizeBytes, 1024);
+  });
+});
+
+describe("run tokens are bound to run liveness", () => {
+  function setup(initial: RunLiveness) {
+    let liveness: RunLiveness = initial;
+    const harness = createTestRouter({
+      getRunLiveness: async (runId) => (runId === "run-1" ? liveness : { state: "unknown" }),
+      runCompletionGraceMs: 60_000,
+      resolveMcpServer: async () => ({
+        id: "docs",
+        url: "https://mcp.example.com/mcp",
+        headers: {},
+        secretsToRedact: [],
+        stages: ["DEVELOPMENT"],
+        timeoutMs: 10_000,
+        enabled: true,
+      }),
+    });
+    return {
+      ...harness,
+      set: (next: RunLiveness) => {
+        liveness = next;
+      },
+    };
+  }
+
+  const refAdvert = "/internal/proxy/git/proj-1/acme/widget.git/info/refs?service=git-upload-pack";
+  const pushBody = () =>
+    buildReceivePackBody([`${"0".repeat(40)} ${"a".repeat(40)} refs/heads/task/1-widget`]);
+
+  it("serves spec, git, LLM, MCP and artifacts while the run is active", async () => {
+    const { router, state } = setup({ state: "active" });
+    const token = devRunToken();
+    const bearer = { Authorization: `Bearer ${token}` };
+    const basic = { Authorization: `Basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}` };
+
+    assert.equal((await router.request("/internal/runs/run-1/spec", { headers: bearer })).status, 200);
+    assert.equal((await router.request(refAdvert, { headers: basic })).status, 200);
+    const push = await router.request("/internal/proxy/git/proj-1/acme/widget.git/git-receive-pack", {
+      method: "POST",
+      headers: { ...basic, "Content-Type": "application/x-git-receive-pack-request" },
+      body: pushBody(),
+    });
+    assert.equal(push.status, 200);
+    const llm = await router.request("/internal/proxy/llm/openai/chat/completions", {
+      method: "POST",
+      headers: { ...bearer, "Content-Type": "application/json" },
+      body: "{}",
+    });
+    assert.equal(llm.status, 200);
+    const mcp = await router.request("/internal/proxy/mcp/docs", {
+      method: "POST",
+      headers: { ...bearer, "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+    });
+    assert.equal(mcp.status, 200);
+    assert.equal(state.upstreamCalls.length, 4);
+  });
+
+  it("rejects spec (resolvedSecrets), git read/push, LLM and MCP for a finished run even though the token has not expired", async () => {
+    for (const ended of [
+      { state: "ended", endedAt: new Date(Date.now() - 5_000) },
+      { state: "ended", endedAt: null },
+      { state: "unknown" },
+    ] satisfies RunLiveness[]) {
+      const { router, state } = setup(ended);
+      const token = devRunToken();
+      const bearer = { Authorization: `Bearer ${token}` };
+      const basic = { Authorization: `Basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}` };
+
+      const specRes = await router.request("/internal/runs/run-1/spec", { headers: bearer });
+      assert.equal(specRes.status, 403);
+      assert.deepEqual(await specRes.json(), { error: "Run is not active", code: "RUN_NOT_ACTIVE" });
+
+      assert.equal((await router.request(refAdvert, { headers: basic })).status, 403);
+      const push = await router.request("/internal/proxy/git/proj-1/acme/widget.git/git-receive-pack", {
+        method: "POST",
+        headers: { ...basic, "Content-Type": "application/x-git-receive-pack-request" },
+        body: pushBody(),
+      });
+      assert.equal(push.status, 403);
+
+      const llm = await router.request("/internal/proxy/llm/openai/chat/completions", {
+        method: "POST",
+        headers: { ...bearer, "Content-Type": "application/json" },
+        body: "{}",
+      });
+      assert.equal(llm.status, 403);
+
+      const mcp = await router.request("/internal/proxy/mcp/docs", {
+        method: "POST",
+        headers: { ...bearer, "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+      });
+      assert.equal(mcp.status, 403);
+      assert.equal(state.upstreamCalls.length, 0, "nothing may reach an upstream for a dead run");
+    }
+  });
+
+  it("accepts final artifact uploads only within the completion grace window; logs and /complete stay accepted", async () => {
+    const { router, state, set } = setup({ state: "ended", endedAt: new Date(Date.now() - 10_000) });
+    const token = devRunToken();
+    const upload = () =>
+      router.request("/internal/runs/run-1/artifacts", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "text/plain",
+          "X-Artifact-Type": "LOG",
+          "X-Artifact-Name": "final.log",
+        },
+        body: "final output",
+      });
+
+    assert.equal((await upload()).status, 201, "10s after completion is inside the 60s grace");
+    assert.equal(state.artifactsRecorded.length, 1);
+
+    set({ state: "ended", endedAt: new Date(Date.now() - 120_000) });
+    assert.equal((await upload()).status, 403, "grace expired");
+    set({ state: "ended", endedAt: null });
+    assert.equal((await upload()).status, 403, "unknown end time gets no grace");
+    assert.equal(state.artifactsRecorded.length, 1);
+
+    // Normal completion ordering is untouched: trailing logs and the completion post still land.
+    const logs = await router.request("/internal/runs/run-1/logs", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        runId: "run-1",
+        entries: [{ seq: 0, stream: "stdout", line: "bye", at: new Date().toISOString() }],
+      }),
+    });
+    assert.equal(logs.status, 200);
+    const complete = await router.request("/internal/runs/run-1/complete", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ runId: "run-1", status: "COMPLETED", exitCode: 0, durationMs: 5 }),
+    });
+    assert.equal(complete.status, 200);
+    assert.equal(state.completions.length, 1);
+  });
+});
+
+describe("LLM proxy usage accounting", () => {
+  const usageBody = JSON.stringify({ id: "r", usage: { prompt_tokens: 120, completion_tokens: 30 } });
+
+  function setup(activeRunIds: string[], responseBody = usageBody) {
+    const billed: Array<{ runId: string; inputTokens: number; outputTokens: number }> = [];
+    const unattributed: UnattributedProxyUsage[] = [];
+    const upstreamBodies: string[] = [];
+    const config = buildSampleConfig();
+    const { router } = createTestRouter({
+      onProxyUsage: async (runId, delta) => {
+        billed.push({ runId, inputTokens: delta.inputTokens, outputTokens: delta.outputTokens });
+      },
+      onUnattributedProxyUsage: (event) => {
+        unattributed.push(event);
+      },
+      sandbox: {
+        getBootstrapSpec: async () => null,
+        isSandboxActive: async (id) => id === "sbx-1",
+        resolveSandboxMcpContext: async () => ({
+          projectId: "proj-1",
+          config,
+          activeRunSpecs: activeRunIds.map((id) => buildSampleSpec(id)),
+        }),
+        onSandboxReady: async () => true,
+        onSandboxHeartbeat: async () => true,
+        attachStream: () => () => undefined,
+        refreshSandboxToken: async () => null,
+        refreshRunToken: async () => null,
+      },
+      fetch: async (_input, init) => {
+        upstreamBodies.push(init?.body ? Buffer.from(await new Response(init.body).arrayBuffer()).toString("utf8") : "");
+        return new Response(responseBody, { status: 200, headers: { "content-type": "application/json" } });
+      },
+    });
+    const sandboxToken = signSandboxToken(
+      { orgId: ORG_ID, sandboxId: "sbx-1", taskId: "task-1", projectId: "proj-1" },
+      SECRET,
+    );
+    const call = async (token: string, provider = "openai", body = "{}") => {
+      const res = await router.request(`/internal/proxy/llm/${provider}/chat/completions`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body,
+      });
+      assert.equal(res.status, 200);
+      await res.text();
+      await flushAsync();
+    };
+    return { call, sandboxToken, billed, unattributed, upstreamBodies };
+  }
+
+  it("bills sandbox-token traffic to the sandbox's single active run", async () => {
+    const { call, sandboxToken, billed, unattributed } = setup(["run-solo"]);
+    await call(sandboxToken);
+    assert.deepEqual(billed, [{ runId: "run-solo", inputTokens: 120, outputTokens: 30 }]);
+    assert.equal(unattributed.length, 0);
+  });
+
+  it("records sandbox-token usage against the sandbox/task when zero or several runs are active", async () => {
+    for (const runIds of [[], ["run-a", "run-b"]]) {
+      const { call, sandboxToken, billed, unattributed } = setup(runIds);
+      await call(sandboxToken);
+      assert.equal(billed.length, 0, "must not be misattributed to an arbitrary run");
+      assert.equal(unattributed.length, 1);
+      const event = unattributed[0]!;
+      assert.equal(event.reason, "sandbox_no_single_run");
+      assert.equal(event.sandboxId, "sbx-1");
+      assert.equal(event.taskId, "task-1");
+      assert.equal(event.orgId, ORG_ID);
+      assert.equal(event.runId, null);
+      assert.deepEqual(event.candidateRunIds, runIds);
+      assert.equal(event.usage.inputTokens, 120);
+      assert.equal(event.usage.outputTokens, 30);
+    }
+  });
+
+  it("records an explicit gap when a run-token response carries no usage block", async () => {
+    const { call, billed, unattributed } = setup([], JSON.stringify({ id: "no-usage" }));
+    await call(devRunToken());
+    assert.equal(billed.length, 0);
+    assert.equal(unattributed.length, 1);
+    assert.equal(unattributed[0]!.reason, "no_usage_reported");
+    assert.equal(unattributed[0]!.runId, "run-1");
+  });
+
+  it("asks known OpenAI-compatible upstreams for stream usage, and leaves custom upstreams and explicit client choices alone", async () => {
+    const { call, upstreamBodies } = setup([]);
+    const token = devRunToken();
+
+    await call(token, "openai", '{"model":"gpt-x","stream":true,"messages":[]}');
+    assert.deepEqual(JSON.parse(upstreamBodies[0]!), {
+      stream_options: { include_usage: true },
+      model: "gpt-x",
+      stream: true,
+      messages: [],
+    });
+
+    // Non-streamed request: untouched.
+    await call(token, "openai", '{"model":"gpt-x","messages":[]}');
+    assert.equal(upstreamBodies[1], '{"model":"gpt-x","messages":[]}');
+
+    // Client already decided: untouched.
+    const explicit = '{"model":"gpt-x","stream":true,"stream_options":{"include_usage":false}}';
+    await call(token, "openai", explicit);
+    assert.equal(upstreamBodies[2], explicit);
+
+    // Custom (tenant-configured) upstream may not understand stream_options: untouched.
+    const custom = '{"model":"agnes-1","stream":true,"messages":[]}';
+    await call(token, "agnes", custom);
+    assert.equal(upstreamBodies[3], custom);
   });
 });

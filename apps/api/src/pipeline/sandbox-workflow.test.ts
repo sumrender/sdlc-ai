@@ -334,4 +334,98 @@ describe("WorkflowService persistent 1-container-per-task lifecycle", () => {
     const deletedSandboxes = await db.select().from(taskSandboxes).where(eq(taskSandboxes.id, sandbox.id));
     assert.equal(deletedSandboxes.length, 0); // cascaded with task delete
   });
+  it("logs instead of raising an unhandled rejection when a pause control cannot reach the sandbox", async (t) => {
+    const orgId = randomUUID();
+    const orgSlug = `pwf-ctl-${orgId.slice(0, 6)}`;
+    const dek = await defaultTenantVault.generateWrappedDek();
+    await db.insert(organizations).values({
+      id: orgId,
+      slug: orgSlug,
+      name: `Org ${orgSlug}`,
+      encryptedDek: dek.encryptedDek,
+      dekVersion: dek.dekVersion,
+    });
+    createdOrgIds.push(orgId);
+
+    const projectId = randomUUID();
+    const slug = `pwf-ctl-${projectId.slice(0, 8)}`;
+    const config = ProjectConfigV3Schema.parse({
+      version: 3,
+      runtime: { image: "sdlc-ai-sandbox:local" },
+      components: [{ id: "api", name: "API" }],
+      pipeline: [{ id: "planning", name: "Planning", kind: "PLANNING", requireApproval: false }],
+    });
+    await db.insert(projects).values({
+      id: projectId,
+      orgId,
+      slug,
+      previewSlug: `${slug}-pv`,
+      name: "Control Delivery Test",
+      owner: "acme",
+      repo: "widget",
+      defaultBranch: "main",
+      config,
+      configHash: hashProjectConfig(config),
+    });
+
+    const registry = new ProjectRegistry({
+      fakes: true,
+      env,
+      dbScope,
+      vault: defaultTenantVault,
+      vcsProvider: new FakeVcsProvider(),
+      loadSecrets: async () => ({ GITHUB_TOKEN: "ghp_fake" }),
+    });
+    const deps = createDeps({
+      db,
+      dbScope,
+      vault: defaultTenantVault,
+      bus: new EventBus(),
+      executionPlane: new PersistentStubPlane(),
+      artifacts: new LocalFsArtifactStore(path.join(os.tmpdir(), `sdlc-pwf-ctl-${Date.now()}`)),
+      registry,
+      runTokenSecret: "persistent-workflow-test-secret",
+    });
+    const workflow = new WorkflowService(deps, {
+      controlPlanePublicUrl: "http://127.0.0.1:4100",
+      sandboxManagerEnabled: true,
+      sandboxIdleTimeoutSec: 1200,
+    });
+
+    const task = await workflow.createTask(orgId, { projectId, title: "Pause me", description: "d" });
+    await workflow.start(orgId, task.id);
+    const [plannerRun] = await db.select().from(agentRuns).where(eq(agentRuns.taskId, task.id));
+    assert.ok(plannerRun?.sandboxId, "the planner run is bound to a sandbox");
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const warnings: unknown[][] = [];
+    const originalWarn = console.warn;
+    console.warn = (...args: unknown[]) => {
+      warnings.push(args);
+    };
+    let controlCalls = 0;
+    workflow.sandboxManager.sendRunControl = async () => {
+      controlCalls += 1;
+      throw new Error("sandbox stream is gone");
+    };
+    t.after(() => {
+      process.off("unhandledRejection", onUnhandled);
+      console.warn = originalWarn;
+    });
+
+    await workflow.pauseTask(orgId, task.id);
+    await new Promise((r) => setTimeout(r, 50));
+    console.warn = originalWarn;
+
+    assert.equal(controlCalls, 1);
+    assert.deepEqual(unhandled, []);
+    assert.ok(
+      warnings.some((args) => /PAUSE control for run .* was not delivered/.test(String(args[0]))),
+      "the delivery failure is logged",
+    );
+
+    await workflow.deleteTask(orgId, task.id, { closeIssue: false, closePullRequest: false });
+  });
 });

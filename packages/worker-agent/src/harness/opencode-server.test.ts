@@ -39,6 +39,8 @@ describe("OpenCodeServerHarness", () => {
       emit: (event: Record<string, unknown>) => void,
     ) => Promise<void> | void;
     onInterrupt?: (sessionId: string) => void;
+    /** Runs after a session is created but before the HTTP response is written. */
+    onSessionCreated?: (sessionId: string) => void;
     sessionLookup?: (sessionId: string) => Record<string, unknown> | null;
     messagesLookup?: (sessionId: string) => Array<Record<string, unknown>>;
   }) {
@@ -86,6 +88,7 @@ describe("OpenCodeServerHarness", () => {
           seq += 1;
           const id = `ses_test_${seq}`;
           sessions.set(id, { id, agent: String(parsed.agent ?? "default") });
+          options.onSessionCreated?.(id);
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ data: { id } }));
           return;
@@ -147,6 +150,7 @@ describe("OpenCodeServerHarness", () => {
     return {
       srv,
       sseClients,
+      sessions,
       emit,
       async start(): Promise<string> {
         await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", resolve));
@@ -252,10 +256,16 @@ describe("OpenCodeServerHarness", () => {
   it("aborts one session cleanly without interrupting sibling concurrent sessions", async () => {
     const repoDir = makeRepoDir();
     const interrupted: string[] = [];
+    const ac = new AbortController();
 
     const mock = createMockOpenCodeServer({
       onPrompt: (sid, prompt, emit) => {
-        if (prompt === "abort-me") return;
+        if (prompt === "abort-me") {
+          // Deterministic: abort exactly when the server has accepted the prompt,
+          // i.e. while the session is executing (no wall-clock race with session creation).
+          ac.abort();
+          return;
+        }
         setTimeout(() => {
           emit({
             type: "session.text.ended",
@@ -272,9 +282,6 @@ describe("OpenCodeServerHarness", () => {
     const mgr = new OpenCodeServerManager({ baseUrl, password: "pw" });
     managers.push(mgr);
     const harness = new OpenCodeServerHarness(mgr);
-
-    const ac = new AbortController();
-    setTimeout(() => ac.abort(), 30);
 
     const [abortedRes, survivorRes] = await Promise.all([
       harness.run({
@@ -309,11 +316,98 @@ describe("OpenCodeServerHarness", () => {
     ]);
 
     assert.equal(abortedRes.cancelled, true);
-    assert.equal(interrupted.length, 1);
-    assert.equal(interrupted[0], abortedRes.sessionId);
+    assert.ok(abortedRes.sessionId);
+    // The interrupt may be re-sent once the in-flight prompt request settles; every
+    // interrupt must target the aborted session and never the sibling.
+    assert.ok(interrupted.length >= 1);
+    assert.deepEqual([...new Set(interrupted)], [abortedRes.sessionId]);
     assert.equal(survivorRes.cancelled, false);
     assert.equal(survivorRes.exitCode, 0);
     assert.equal(survivorRes.text, "Sibling survived");
+  });
+
+  it("interrupts the session server-side when the abort lands while the session is still being created", async () => {
+    const repoDir = makeRepoDir();
+    const interrupted: string[] = [];
+    const prompts: string[] = [];
+    const ac = new AbortController();
+
+    const mock = createMockOpenCodeServer({
+      onPrompt: (_sid, prompt) => {
+        prompts.push(prompt);
+      },
+      onInterrupt: (sid) => {
+        interrupted.push(sid);
+      },
+      // Abort after the server created the session but before the harness learns its id.
+      onSessionCreated: () => ac.abort(),
+    });
+    const baseUrl = await mock.start();
+    const mgr = new OpenCodeServerManager({ baseUrl, password: "pw" });
+    managers.push(mgr);
+    const harness = new OpenCodeServerHarness(mgr);
+
+    const res = await harness.run({
+      runId: "r-early-abort",
+      repoDir,
+      agentName: "sdlc-reviewer-a",
+      agentDescription: "A",
+      agentRolePrompt: "A",
+      permissionMode: "read-only",
+      model: "opencode/big-pickle",
+      prompt: "never-sent",
+      llmProxyUrl: "http://127.0.0.1:9999/llm",
+      runToken: "tok-a",
+      timeoutMs: 5_000,
+      signal: ac.signal,
+      onLine: () => undefined,
+    });
+
+    assert.equal(res.cancelled, true);
+    assert.equal(mock.sessions.size, 1);
+    const [createdId] = [...mock.sessions.keys()];
+    assert.equal(res.sessionId, createdId);
+    // The session was created server-side, so it must have been interrupted, and no prompt may start it.
+    assert.deepEqual(interrupted, [createdId]);
+    assert.deepEqual(prompts, []);
+  });
+
+  it("creates no session at all when the run is already aborted before it starts", async () => {
+    const repoDir = makeRepoDir();
+    const prompts: string[] = [];
+    const mock = createMockOpenCodeServer({
+      onPrompt: (_sid, prompt) => {
+        prompts.push(prompt);
+      },
+    });
+    const baseUrl = await mock.start();
+    const mgr = new OpenCodeServerManager({ baseUrl, password: "pw" });
+    managers.push(mgr);
+    const harness = new OpenCodeServerHarness(mgr);
+
+    const ac = new AbortController();
+    ac.abort();
+    const res = await harness.run({
+      runId: "r-pre-aborted",
+      repoDir,
+      agentName: "sdlc-reviewer-a",
+      agentDescription: "A",
+      agentRolePrompt: "A",
+      permissionMode: "read-only",
+      model: "opencode/big-pickle",
+      prompt: "never-sent",
+      llmProxyUrl: "http://127.0.0.1:9999/llm",
+      runToken: "tok-a",
+      timeoutMs: 5_000,
+      signal: ac.signal,
+      onLine: () => undefined,
+    });
+
+    assert.equal(res.cancelled, true);
+    assert.equal(res.sessionId, null);
+    assert.equal(mock.sessions.size, 0);
+    assert.deepEqual(prompts, []);
+    assert.equal(fs.existsSync(path.join(repoDir, ".opencode")), false);
   });
 
   it("reconciles completion via GET /api/session/:id when SSE drops and reconnects", async () => {

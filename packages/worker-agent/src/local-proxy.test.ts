@@ -133,4 +133,124 @@ describe("LocalProxy", () => {
     });
     assert.equal(blockedMcp.status, 403);
   });
+  it("always uses the run token on the run-pinned path, including with concurrent runs, and refuses unknown runs", async () => {
+    const upstream = await startUpstream();
+    const proxy = new LocalProxy({
+      llmProxyUrl: `${upstream.url}/internal/proxy/llm`,
+      getSandboxToken: () => "sb-tok",
+    });
+    proxies.push(proxy);
+    await proxy.start();
+
+    proxy.registerRun({ runId: "rev-1", stageKind: "AGENT_REVIEW", runToken: "rev-tok-1", allowedMcpServers: new Set() });
+    proxy.registerRun({ runId: "rev-2", stageKind: "AGENT_REVIEW", runToken: "rev-tok-2", allowedMcpServers: new Set() });
+    const headers = { Authorization: `Bearer ${proxy.localApiKey}` };
+
+    assert.equal(proxy.llmBaseUrlForRun("rev-1"), `${proxy.llmBaseUrl}/run/rev-1`);
+    for (const [runId, token] of [
+      ["rev-1", "rev-tok-1"],
+      ["rev-2", "rev-tok-2"],
+    ] as const) {
+      const res = await fetch(`${proxy.llmBaseUrlForRun(runId)}/anthropic/v1/messages`, { method: "POST", headers, body: "{}" });
+      assert.equal(res.status, 200);
+      const seen = upstream.captured.at(-1);
+      assert.equal(seen?.auth, `Bearer ${token}`);
+      assert.equal(seen?.url, "/internal/proxy/llm/anthropic/v1/messages");
+      assert.equal(seen?.stageKind, undefined);
+    }
+
+    // A refreshed token is picked up on the pinned path too.
+    proxy.updateRunToken("rev-2", "rev-tok-2b");
+    await fetch(`${proxy.llmBaseUrlForRun("rev-2")}/anthropic/v1/messages`, { method: "POST", headers, body: "{}" });
+    assert.equal(upstream.captured.at(-1)?.auth, "Bearer rev-tok-2b");
+
+    // A pinned path never falls back to another run's token or to the sandbox token.
+    const before = upstream.captured.length;
+    proxy.unregisterRun("rev-1");
+    const gone = await fetch(`${proxy.llmBaseUrlForRun("rev-1")}/anthropic/v1/messages`, { method: "POST", headers, body: "{}" });
+    assert.equal(gone.status, 403);
+    const unknown = await fetch(`${proxy.llmBaseUrlForRun("nope")}/anthropic/v1/messages`, { method: "POST", headers, body: "{}" });
+    assert.equal(unknown.status, 403);
+    assert.equal(upstream.captured.length, before);
+  });
+
+  it("attributes concurrent sessions to their own run via the OpenCode session header", async () => {
+    const upstream = await startUpstream();
+    const proxy = new LocalProxy({
+      llmProxyUrl: `${upstream.url}/internal/proxy/llm`,
+      mcpProxyUrl: `${upstream.url}/internal/proxy/mcp`,
+      getSandboxToken: () => "sb-tok",
+    });
+    proxies.push(proxy);
+    await proxy.start();
+
+    proxy.registerRun({ runId: "rev-1", stageKind: "AGENT_REVIEW", runToken: "rev-tok-1", allowedMcpServers: new Set(["docs"]) });
+    proxy.registerRun({ runId: "rev-2", stageKind: "AGENT_REVIEW", runToken: "rev-tok-2", allowedMcpServers: new Set(["docs"]) });
+    proxy.bindSession("rev-1", "ses_a");
+    proxy.bindSession("rev-2", "ses_b");
+    proxy.bindSession("not-registered", "ses_c");
+
+    const call = async (base: string, session?: string): Promise<string | undefined> => {
+      const res = await fetch(base, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${proxy.localApiKey}`, ...(session ? { "x-opencode-session": session } : {}) },
+        body: "{}",
+      });
+      assert.equal(res.status, 200);
+      return upstream.captured.at(-1)?.auth;
+    };
+
+    assert.equal(await call(`${proxy.llmBaseUrl}/opencode/v1/chat/completions`, "ses_a"), "Bearer rev-tok-1");
+    assert.equal(await call(`${proxy.llmBaseUrl}/opencode/v1/chat/completions`, "ses_b"), "Bearer rev-tok-2");
+    assert.equal(await call(`${proxy.mcpBaseUrl}/docs`, "ses_b"), "Bearer rev-tok-2");
+    // Unknown / unbound session with two candidate runs: shared sandbox token, never a guess.
+    assert.equal(await call(`${proxy.llmBaseUrl}/opencode/v1/chat/completions`, "ses_c"), "Bearer sb-tok");
+    assert.equal(await call(`${proxy.llmBaseUrl}/opencode/v1/chat/completions`), "Bearer sb-tok");
+
+    // Bindings die with the run.
+    proxy.unregisterRun("rev-1");
+    assert.equal(await call(`${proxy.llmBaseUrl}/opencode/v1/chat/completions`, "ses_a"), "Bearer rev-tok-2");
+  });
+
+  it("ignores runs that never call an LLM (preview/verify) when attributing LLM traffic", async () => {
+    const upstream = await startUpstream();
+    const proxy = new LocalProxy({
+      llmProxyUrl: `${upstream.url}/internal/proxy/llm`,
+      mcpProxyUrl: `${upstream.url}/internal/proxy/mcp`,
+      getSandboxToken: () => "sb-tok",
+    });
+    proxies.push(proxy);
+    await proxy.start();
+
+    // A long-lived preview plus one agent run used to mean "2 active runs" -> sandbox token (unmetered).
+    proxy.registerRun({ runId: "preview", stageKind: "HUMAN_REVIEW", runToken: "prev-tok", allowedMcpServers: new Set(), usesLlm: false });
+    proxy.registerRun({ runId: "dev", stageKind: "DEVELOPMENT", runToken: "dev-tok", allowedMcpServers: new Set(["github"]) });
+    const headers = { Authorization: `Bearer ${proxy.localApiKey}` };
+
+    const llm = await fetch(`${proxy.llmBaseUrl}/openai/v1/chat/completions`, { method: "POST", headers, body: "{}" });
+    assert.equal(llm.status, 200);
+    assert.equal(upstream.captured.at(-1)?.auth, "Bearer dev-tok");
+
+    // MCP: exactly one active run is allowed to use this server, so it is that run's traffic.
+    const mcp = await fetch(`${proxy.mcpBaseUrl}/github`, { method: "POST", headers, body: "{}" });
+    assert.equal(mcp.status, 200);
+    assert.equal(upstream.captured.at(-1)?.auth, "Bearer dev-tok");
+  });
+
+  it("refuses unattributable requests when there is no sandbox token to fall back to (one-shot worker)", async () => {
+    const upstream = await startUpstream();
+    const proxy = new LocalProxy({ llmProxyUrl: `${upstream.url}/internal/proxy/llm` });
+    proxies.push(proxy);
+    await proxy.start();
+    const headers = { Authorization: `Bearer ${proxy.localApiKey}` };
+
+    const idle = await fetch(`${proxy.llmBaseUrl}/openai/v1/chat/completions`, { method: "POST", headers, body: "{}" });
+    assert.equal(idle.status, 403);
+    assert.equal(upstream.captured.length, 0);
+
+    proxy.registerRun({ runId: "r-1", stageKind: "DEVELOPMENT", runToken: "run-tok", allowedMcpServers: new Set() });
+    const pinned = await fetch(`${proxy.llmBaseUrlForRun("r-1")}/openai/v1/chat/completions`, { method: "POST", headers, body: "{}" });
+    assert.equal(pinned.status, 200);
+    assert.equal(upstream.captured.at(-1)?.auth, "Bearer run-tok");
+  });
 });

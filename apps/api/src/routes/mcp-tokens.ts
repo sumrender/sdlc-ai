@@ -8,6 +8,8 @@ import { parseBody } from "./body.js";
 export function mcpTokensRoutes(store: McpTokenStore): Hono {
   const r = new Hono();
 
+  // MCP token management is browser-only: `getAuth` rejects API-token callers on every route here.
+
   r.get("/", async (c) => {
     const auth = getAuth(c);
     const tokens = await store.listTokens(auth.orgId);
@@ -22,7 +24,7 @@ export function mcpTokensRoutes(store: McpTokenStore): Hono {
         throw new HttpError(403, "Creating an admin or unrestricted MCP token requires admin role or higher");
       }
     }
-    const created = await store.createToken(auth.orgId, input);
+    const created = await store.createToken(auth.orgId, input, auth.user.id);
     return c.json(created, 201);
   });
 

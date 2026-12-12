@@ -6,6 +6,7 @@ import { agentRuns, e2eRuns, projects, taskPreviews, taskSandboxes, testRuns } f
 import type { DbScope } from "./db/tenant.js";
 import { env } from "./env.js";
 import { bus } from "./events/bus.js";
+import { ConnectionDrainer } from "./middleware/shutdown-drain.js";
 import { createDeps } from "./pipeline/deps.js";
 import { isControlPlaneTestRunRef } from "./pipeline/github-checks.js";
 import { WorkflowService } from "./pipeline/workflow.js";
@@ -14,6 +15,30 @@ import { createApp } from "./routes/app.js";
 
 const DEPLOY_POLL_MS = 5_000;
 const RECONCILE_INTERVAL_MS = 10_000;
+// ECS sends SIGTERM and then SIGKILL after stopTimeout (default 30s). Give
+// in-flight requests most of that, and always exit on our own before the kill.
+const SHUTDOWN_DRAIN_TIMEOUT_MS = 15_000;
+const SHUTDOWN_HARD_DEADLINE_MS = 25_000;
+
+type ShutdownFn = (reason: string, exitCode: number) => void;
+let requestShutdown: ShutdownFn | null = null;
+
+// A rejected promise nobody awaited must not take the whole control plane (and
+// every tenant's in-flight work) down: log it and keep serving.
+process.on("unhandledRejection", (reason) => {
+  console.error("[api] unhandledRejection (process kept alive):", reason);
+});
+
+// After an uncaught exception the process state is undefined: stop accepting
+// work, drain what is in flight, and exit non-zero so ECS replaces the task.
+process.on("uncaughtException", (err, origin) => {
+  console.error(`[api] uncaughtException (${origin}) — shutting down:`, err);
+  if (requestShutdown) {
+    requestShutdown("uncaughtException", 1);
+  } else {
+    process.exit(1);
+  }
+});
 
 async function collectActiveExecutionRefs(dbScope: DbScope): Promise<Set<string>> {
   const [liveAgents, liveTests, livePreviews, liveSandboxes, liveE2eRuns] = await dbScope.system().query((tx) =>
@@ -106,8 +131,10 @@ async function main(): Promise<void> {
   });
 
   const honoListener = getRequestListener(app.fetch);
+  const drainer = new ConnectionDrainer();
   const server = http.createServer((req, res) => {
     if (previewProxy.extractSlug(req.headers.host)) {
+      drainer.track(req, res, { longLived: true });
       void previewProxy.handleHttp(req, res).catch((err) => {
         console.error("[api] preview proxy HTTP error:", err);
         if (!res.headersSent) {
@@ -119,10 +146,12 @@ async function main(): Promise<void> {
       });
       return;
     }
+    drainer.track(req, res);
     return honoListener(req, res);
   });
 
   server.on("upgrade", (req, socket, head) => {
+    drainer.trackUpgrade(socket);
     void previewProxy
       .handleUpgrade(req, socket, head)
       .then((handled) => {
@@ -138,13 +167,31 @@ async function main(): Promise<void> {
   let deployTicker: ReturnType<typeof setInterval> | null = null;
   let reconcileTicker: ReturnType<typeof setInterval> | null = null;
   let shuttingDown = false;
-  const shutdown = () => {
+  const shutdown: ShutdownFn = (reason, exitCode) => {
     if (shuttingDown) return;
     shuttingDown = true;
+    console.log(`[api] shutting down (${reason})`);
     if (deployTicker) clearInterval(deployTicker);
     if (reconcileTicker) clearInterval(reconcileTicker);
-    server.close();
+
+    // Never outlive the orchestrator's kill deadline, whatever hangs below.
+    const hardDeadline = setTimeout(() => {
+      console.error("[api] shutdown hard deadline reached — exiting");
+      process.exit(exitCode === 0 ? 1 : exitCode);
+    }, SHUTDOWN_HARD_DEADLINE_MS);
+    hardDeadline.unref();
+
     void (async () => {
+      try {
+        // Stop accepting connections, close SSE/preview streams, and wait
+        // (bounded) for in-flight handlers BEFORE the bus/DB go away under them.
+        const result = await drainer.drain(server, SHUTDOWN_DRAIN_TIMEOUT_MS);
+        if (!result.drained) {
+          console.warn(`[api] shutdown: ${result.abandoned} request(s) still in flight after drain timeout`);
+        }
+      } catch (err) {
+        console.error("[api] shutdown: HTTP drain failed:", err);
+      }
       try {
         await workflow.flushAllPendingStops();
         await workflow.sandboxManager.shutdown();
@@ -154,12 +201,13 @@ async function main(): Promise<void> {
       }
       await bus.close().catch(() => undefined);
       await closeDb().catch(() => undefined);
-      process.exit(0);
+      process.exit(exitCode);
     })();
   };
+  requestShutdown = shutdown;
 
-  process.on("SIGINT", shutdown);
-  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", () => shutdown("SIGINT", 0));
+  process.on("SIGTERM", () => shutdown("SIGTERM", 0));
 
   // Bind HTTP listener BEFORE recovery spawns containers so workers can reach
   // `/internal/sandboxes/:id/spec` on their first attempt.

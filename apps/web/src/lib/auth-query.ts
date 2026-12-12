@@ -1,17 +1,104 @@
+import { useEffect } from "react";
 import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
-import type { DevLoginInput, SwitchOrgInput } from "@sdlc-ai/shared";
+import type { AuthMeResponse, DevLoginInput, SwitchOrgInput } from "@sdlc-ai/shared";
 import { useApi } from "./api-context";
 import { LAST_PROJECT_STORAGE_KEY, authMeQueryKey } from "./query-keys";
+import { sanitizeReturnTo } from "./safe-url";
+import { announceSessionChange, getSessionSync } from "./session-sync";
 
-export async function resetClientSessionCache(queryClient: QueryClient): Promise<void> {
+/**
+ * Drops every cached query except the session itself. Call after anything
+ * that changes the signed-in user or the active organization. By default the
+ * user's other tabs are told to do the same (see `useSessionSync`).
+ */
+export async function resetClientSessionCache(
+  queryClient: QueryClient,
+  options: {
+    /** Set false when reacting to another tab's announcement, to avoid echoing it back. */
+    announce?: boolean;
+    /** Queries that are not tied to the user or organization and should survive (matched on `queryKey[0]`). */
+    keep?: readonly string[];
+  } = {},
+): Promise<void> {
   if (typeof window !== "undefined") {
     window.localStorage.removeItem(LAST_PROJECT_STORAGE_KEY);
   }
-  await queryClient.cancelQueries();
+  const extraKeep = new Set<unknown>(options.keep ?? []);
+  const keep = new Set<unknown>([authMeQueryKey[0], ...extraKeep]);
+  // An in-flight session read is cancelled as well: it may carry the previous
+  // organization and would otherwise land after the caller sets the new one.
+  await queryClient.cancelQueries({ predicate: (query) => !extraKeep.has(query.queryKey[0]) });
   queryClient.removeQueries({
-    predicate: (query) => query.queryKey[0] !== authMeQueryKey[0],
+    predicate: (query) => !keep.has(query.queryKey[0]),
   });
+  if (options.announce !== false) announceSessionChange();
+}
+
+const ORG_SCOPED_PATH = /^\/(?:tasks|e2e-runs|projects)\//;
+
+/** Routes that show one organization's resource and make no sense after the active organization changed. */
+export function isOrgScopedPath(pathname: string): boolean {
+  return ORG_SCOPED_PATH.test(pathname) && !/^\/projects\/new\/?$/.test(pathname);
+}
+
+/**
+ * Applies a session change made in another tab: re-reads the session, then
+ * resets every other query so mounted screens reload under the new context.
+ * Returns whether the active organization changed. A 401 from the session
+ * read is left for the root route, which redirects to sign-in.
+ */
+export async function applyRemoteSessionChange(
+  queryClient: QueryClient,
+): Promise<{ orgChanged: boolean; signedOut: boolean }> {
+  const previousOrgId = queryClient.getQueryData<AuthMeResponse>(authMeQueryKey)?.activeOrg.id ?? null;
+  if (typeof window !== "undefined") {
+    window.localStorage.removeItem(LAST_PROJECT_STORAGE_KEY);
+  }
+  await queryClient.cancelQueries({ predicate: (query) => query.queryKey[0] !== authMeQueryKey[0] });
+  await queryClient.refetchQueries({ queryKey: authMeQueryKey });
+  const state = queryClient.getQueryState<AuthMeResponse>(authMeQueryKey);
+  const signedOut = state?.status === "error";
+  const nextOrgId = signedOut ? null : (state?.data?.activeOrg.id ?? null);
+  const orgChanged = previousOrgId !== nextOrgId;
+  if (signedOut) {
+    queryClient.removeQueries({ predicate: (query) => query.queryKey[0] !== authMeQueryKey[0] });
+  } else {
+    await queryClient.resetQueries({ predicate: (query) => query.queryKey[0] !== authMeQueryKey[0] });
+  }
+  return { orgChanged, signedOut };
+}
+
+/** Mount once (root route): keeps this tab in step with session changes made in other tabs. */
+export function useSessionSync(): void {
+  const queryClient = useQueryClient();
+  const navigate = useNavigate();
+
+  useEffect(() => {
+    const sync = getSessionSync();
+    if (!sync) return;
+    let running = false;
+    let queued = false;
+    const run = async () => {
+      if (running) {
+        queued = true;
+        return;
+      }
+      running = true;
+      try {
+        do {
+          queued = false;
+          const { orgChanged, signedOut } = await applyRemoteSessionChange(queryClient);
+          if (orgChanged && !signedOut && isOrgScopedPath(window.location.pathname)) {
+            void navigate({ to: "/" });
+          }
+        } while (queued);
+      } finally {
+        running = false;
+      }
+    };
+    return sync.subscribe(() => void run());
+  }, [navigate, queryClient]);
 }
 
 /** Client-only session & active organization query (`retry: false`). */
@@ -71,7 +158,7 @@ export function useDevLogin(options?: { navigateTo?: string | null }) {
       await resetClientSessionCache(queryClient);
       queryClient.setQueryData(authMeQueryKey, authMe);
       if (options?.navigateTo !== null) {
-        void navigate({ href: options?.navigateTo ?? "/" });
+        void navigate({ href: sanitizeReturnTo(options?.navigateTo ?? "/") });
       }
     },
   });

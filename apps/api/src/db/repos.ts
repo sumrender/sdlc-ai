@@ -45,6 +45,13 @@ type LegacyRepoColumns = Pick<ProjectRow, "owner" | "repo" | "defaultBranch" | "
 /**
  * Repo key derived from the repository name. The SQL in migration 0006 and in `reconcileRepoRows`
  * mirrors this expression, so a row created by either path has the same key.
+ *
+ * Key semantics (ADR 0009, MULTI_REPO_PLAN section 1): the key is a STABLE identifier. Config, the
+ * workspace layout and Task snapshots refer to a repository by key, so the key is derived from the
+ * repository name exactly once, when the `project_repos` row is created, and is never rewritten when
+ * the repository is later renamed or re-pointed (`syncProjectPrimaryRepo` and the reconcile UPDATE
+ * leave it alone on purpose). The stored row is authoritative. `legacyPrimaryRepo` only stands in
+ * while no row exists, and yields the key that row will be created with.
  */
 export function repoKeyFromName(repo: string): string {
   const slug = repo
@@ -235,6 +242,7 @@ export async function syncProjectPrimaryRepo(tx: DbExecutor, project: ProjectRow
   ) {
     return primary;
   }
+  // `key` is deliberately not updated: it is stable across renames (see `repoKeyFromName`).
   const [updated] = await tx
     .update(projectRepos)
     .set({
@@ -415,6 +423,7 @@ async function reconcileRepoRowsOnce(database: Db): Promise<RepoReconcileResult>
       RETURNING id
     `);
 
+    // `key` is deliberately not re-derived here: it is stable across renames (see `repoKeyFromName`).
     const updatedProjectRepos = await tx.execute(sql`
       UPDATE project_repos r
       SET owner = p.owner, repo = p.repo, default_branch = p.default_branch,

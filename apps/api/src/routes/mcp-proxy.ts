@@ -9,6 +9,7 @@ import {
   type StageKind,
 } from "@sdlc-ai/shared";
 import { HttpError } from "../errors.js";
+import { safeFetch } from "../security/safe-fetch.js";
 import {
   assertSafeOutboundUrl,
   assertSafeOutboundUrlLiteral,
@@ -327,10 +328,19 @@ function extractJsonRpcErrorMessage(msg: JsonObject): string | null {
  */
 export async function probeMcpServer(
   server: ResolvedMcpServer,
-  fetchFn: typeof fetch = fetch,
+  fetchFn?: typeof fetch,
   timeoutMs = 10_000,
   lookupFn?: OutboundDnsLookupFn,
 ): Promise<McpServerTestResult> {
+  // Every probe request validates the target and connects only to the validated
+  // address (no second DNS resolution); `fetchFn` is a test seam.
+  const pinnedFetch = (
+    init: { method: string; headers: Record<string, string>; body: string; signal: AbortSignal },
+  ): Promise<Response> =>
+    safeFetch(server.url, init, {
+      ...(lookupFn ? { lookupFn } : {}),
+      ...(fetchFn ? { fetchImpl: fetchFn } : {}),
+    });
   const startedAt = Date.now();
   const baseHeaders: Record<string, string> = {
     ...server.headers,
@@ -339,13 +349,11 @@ export async function probeMcpServer(
   };
 
   try {
-    await assertSafeMcpUpstreamAddress(server.url, lookupFn ? { lookupFn } : undefined);
-
     const initController = new AbortController();
     const initTimer = setTimeout(() => initController.abort(), timeoutMs);
     let initRes: Response;
     try {
-      initRes = await fetchFn(server.url, {
+      initRes = await pinnedFetch({
         method: "POST",
         headers: baseHeaders,
         body: JSON.stringify({
@@ -358,7 +366,6 @@ export async function probeMcpServer(
             clientInfo: { name: "sdlc-ai-probe", version: "1.0.0" },
           },
         }),
-        redirect: "error",
         signal: initController.signal,
       });
     } finally {
@@ -419,11 +426,10 @@ export async function probeMcpServer(
     // Best-effort initialized notification; some lightweight servers return 202/204 or ignore notifications.
     const notifController = new AbortController();
     const notifTimer = setTimeout(() => notifController.abort(), Math.min(timeoutMs, 3_000));
-    await fetchFn(server.url, {
+    await pinnedFetch({
       method: "POST",
       headers: sessionHeaders,
       body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
-      redirect: "error",
       signal: notifController.signal,
     })
       .then((r) => r.body?.cancel().catch(() => undefined))
@@ -434,11 +440,10 @@ export async function probeMcpServer(
     const listTimer = setTimeout(() => listController.abort(), timeoutMs);
     let listRes: Response;
     try {
-      listRes = await fetchFn(server.url, {
+      listRes = await pinnedFetch({
         method: "POST",
         headers: sessionHeaders,
         body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
-        redirect: "error",
         signal: listController.signal,
       });
     } finally {

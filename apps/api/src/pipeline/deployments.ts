@@ -37,7 +37,15 @@ export async function pollDeploymentsForStage(
 
   const rt = runtime ?? (await deps.registry.forProject(orgId, task.projectId));
   const config = parseSnapshotConfig(task.configSnapshot) ?? rt.config;
-  const vcsToken = await rt.resolveVcsToken();
+  // A failing token mint must not abort the poll: the caller's failed / timed-out checks run on the
+  // rows returned here, and providers that need no GitHub token keep working.
+  let vcsToken: string | undefined;
+  let vcsTokenError: string | null = null;
+  try {
+    vcsToken = await rt.resolveVcsToken();
+  } catch (err) {
+    vcsTokenError = errorMessage(err);
+  }
   const now = new Date();
   const eventScope = { orgId, projectId: task.projectId };
 
@@ -116,10 +124,13 @@ export async function pollDeploymentsForStage(
         );
       }
     } catch (err) {
+      const error = vcsTokenError
+        ? `${errorMessage(err)} (GitHub token unavailable: ${vcsTokenError})`
+        : errorMessage(err);
       await deps.dbScope.forOrg(orgId).query((tx) =>
         tx
           .update(deployments)
-          .set({ error: errorMessage(err), lastPolledAt: now })
+          .set({ error, lastPolledAt: now })
           .where(and(eq(deployments.orgId, orgId), eq(deployments.id, d.id))),
       );
     }

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { createFileRoute } from "@tanstack/react-router";
 import { AlertTriangle, CheckCircle2, Loader2, Plug, ShieldCheck, XCircle } from "lucide-react";
@@ -9,8 +9,8 @@ import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import { Label } from "~/components/ui/label";
 import { useApi } from "~/lib/api-context";
-import { useAuthMe } from "~/lib/auth-query";
-import { authMeQueryKey, projectsQueryKey } from "~/lib/query-keys";
+import { resetClientSessionCache, useAuthMe } from "~/lib/auth-query";
+import { authMeQueryKey } from "~/lib/query-keys";
 import { useProjectsQuery } from "~/lib/settings-query";
 import { cn } from "~/lib/utils";
 
@@ -28,6 +28,8 @@ interface OAuthAuthorizeSearch {
 function asOptionalString(v: unknown): string | undefined {
   return typeof v === "string" && v.trim().length > 0 ? v : undefined;
 }
+
+const OAUTH_CONTEXT_QUERY_KEY = "oauth-authorize-context";
 
 export const Route = createFileRoute("/oauth/authorize")({
   validateSearch: (search: Record<string, unknown>): OAuthAuthorizeSearch => ({
@@ -79,7 +81,7 @@ function OAuthAuthorizePage() {
   }, [search]);
 
   const contextQuery = useQuery({
-    queryKey: ["oauth-authorize-context", searchParams.toString()],
+    queryKey: [OAUTH_CONTEXT_QUERY_KEY, searchParams.toString()],
     queryFn: () => client.getOAuthAuthorizeContext(searchParams),
     enabled: Boolean(authMe.data),
     retry: false,
@@ -92,11 +94,20 @@ function OAuthAuthorizePage() {
   const [selectedProjectIds, setSelectedProjectIds] = useState<string[]>([]);
   const [actionError, setActionError] = useState<string | null>(null);
 
+  // The grant is issued for the session's active organization, so the
+  // selection follows it, including when another tab switches organization.
+  const activeOrgId = authMe.data?.activeOrg.id;
+  const previousActiveOrgId = useRef<string | undefined>(undefined);
   useEffect(() => {
-    if (authMe.data?.activeOrg.id && !selectedOrgId) {
-      setSelectedOrgId(authMe.data.activeOrg.id);
+    if (!activeOrgId) return;
+    setSelectedOrgId(activeOrgId);
+    if (previousActiveOrgId.current && previousActiveOrgId.current !== activeOrgId) {
+      // Project choices belong to the previous organization.
+      setScopeAll(true);
+      setSelectedProjectIds([]);
     }
-  }, [authMe.data?.activeOrg.id, selectedOrgId]);
+    previousActiveOrgId.current = activeOrgId;
+  }, [activeOrgId]);
 
   useEffect(() => {
     if (contextQuery.data && !roleInitialized) {
@@ -119,14 +130,23 @@ function OAuthAuthorizePage() {
 
   const switchOrgMutation = useMutation({
     mutationFn: (orgId: string) => client.switchOrg({ orgId }),
-    onSuccess: (updatedMe) => {
+    onSuccess: async (updatedMe) => {
+      // Choosing an organization here switches the session's active
+      // organization for every tab. Drop everything cached for the previous
+      // one (keeping this page's own authorization request) and tell the other
+      // tabs, exactly like the sidebar organization switcher does.
+      await resetClientSessionCache(queryClient, { keep: [OAUTH_CONTEXT_QUERY_KEY] });
       queryClient.setQueryData(authMeQueryKey, updatedMe);
       setSelectedOrgId(updatedMe.activeOrg.id);
       setScopeAll(true);
       setSelectedProjectIds([]);
-      void queryClient.invalidateQueries({ queryKey: projectsQueryKey });
     },
-    onError: (err) => setActionError(err instanceof Error ? err.message : String(err)),
+    onError: (err) => {
+      // The session is still on the previous organization: show that one again
+      // so the consent cannot be approved against an organization that is not active.
+      setSelectedOrgId(authMe.data?.activeOrg.id ?? "");
+      setActionError(err instanceof Error ? err.message : String(err));
+    },
   });
 
   const approveMutation = useMutation({

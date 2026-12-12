@@ -223,12 +223,13 @@ export async function resolveRequestAuth(c: Context, deps: AuthMiddlewareDeps): 
       createdAt: now,
       updatedAt: now,
     };
-    const role: OrgMemberRole = token.role === "admin" ? "admin" : "member";
+    // A token never carries an organization role above "member": its privileges are expressed only by
+    // `tokenRole` + `tokenProjectIds`, which routes must opt into via `getApiAuth` / `assertApiAccess`.
     return {
       user: syntheticUser,
       org,
       orgId: org.id,
-      role,
+      role: "member",
       sessionId: null,
       authMethod: "token",
       tokenRole: token.role,
@@ -310,6 +311,18 @@ export async function resolveRequestAuth(c: Context, deps: AuthMiddlewareDeps): 
   throw new HttpError(401, "Authentication required");
 }
 
+/** Token-authenticated requests whose handler declared a required token role via `getApiAuth`. */
+const tokenAccessDeclared = new WeakSet<AuthContext>();
+/** Project-scoped token requests whose handler consulted the token's project scope. */
+const tokenScopeEnforced = new WeakSet<AuthContext>();
+
+const TOKEN_NOT_ALLOWED_MESSAGE =
+  "This endpoint is not available to API tokens; sign in via the browser.";
+
+export function isProjectScopedToken(auth: AuthContext): boolean {
+  return auth.authMethod === "token" && auth.tokenProjectIds !== null && auth.tokenProjectIds !== undefined;
+}
+
 export function createAuthMiddleware(deps: AuthMiddlewareDeps): MiddlewareHandler {
   return async (c, next) => {
     if (c.get(AUTH_CONTEXT_KEY)) {
@@ -319,10 +332,22 @@ export function createAuthMiddleware(deps: AuthMiddlewareDeps): MiddlewareHandle
     const auth = await resolveRequestAuth(c, deps);
     c.set(AUTH_CONTEXT_KEY, auth);
     await next();
+
+    // Fail-closed backstop for token auth: a handler that produced a successful response without
+    // declaring a token role (`getApiAuth`), or without consulting the project scope of a
+    // project-scoped token, must not leak its response.
+    if (auth.authMethod === "token" && c.res.status < 400) {
+      if (!tokenAccessDeclared.has(auth)) {
+        throw new HttpError(403, TOKEN_NOT_ALLOWED_MESSAGE);
+      }
+      if (isProjectScopedToken(auth) && !tokenScopeEnforced.has(auth)) {
+        throw new HttpError(403, "API token is scoped to specific projects and cannot access this endpoint");
+      }
+    }
   };
 }
 
-export function getAuth(c: Context): AuthContext {
+function readAuth(c: Context): AuthContext {
   const auth = c.get(AUTH_CONTEXT_KEY) as AuthContext | undefined;
   if (!auth) {
     throw new HttpError(401, "Authentication required");
@@ -330,23 +355,69 @@ export function getAuth(c: Context): AuthContext {
   return auth;
 }
 
+/**
+ * Returns the request's auth context for browser (session / dev) callers only.
+ *
+ * API tokens (`sdlc_mcp_*`, `sdlc_oa_*`) are rejected with 403: token access is default-deny and a
+ * route must opt in explicitly with `getApiAuth(c, requiredTokenRole)`.
+ */
+export function getAuth(c: Context): AuthContext {
+  const auth = readAuth(c);
+  if (auth.authMethod === "token") {
+    throw new HttpError(403, TOKEN_NOT_ALLOWED_MESSAGE);
+  }
+  return auth;
+}
+
+/**
+ * Returns the auth context for a route that is also available to API tokens, enforcing the token's
+ * role. Callers must additionally enforce project scope with `assertApiAccess(auth, role, projectId)`
+ * (single resource), `tokenProjectScope(auth)` (list filtering) or `assertOrgWideToken(auth)`;
+ * otherwise project-scoped tokens are denied by the auth middleware.
+ */
+export function getApiAuth(c: Context, requiredTokenRole: McpTokenRole): AuthContext {
+  const auth = readAuth(c);
+  if (auth.authMethod !== "token") return auth;
+  const actualRole = auth.tokenRole ?? "read";
+  if (!hasMcpRole(actualRole, requiredTokenRole)) {
+    throw new HttpError(403, `API token lacks required "${requiredTokenRole}" role`);
+  }
+  tokenAccessDeclared.add(auth);
+  return auth;
+}
+
 export function hasOrgRole(actual: OrgMemberRole, minimum: OrgMemberRole): boolean {
   return ROLE_RANK[actual] >= ROLE_RANK[minimum];
 }
 
+/** Enforces the token's role and, when `projectId` is given, its project scope. No-op for browser auth. */
 export function assertApiAccess(auth: AuthContext, requiredRole: McpTokenRole, projectId?: string): void {
   if (auth.authMethod !== "token") return;
   const actualRole = auth.tokenRole ?? "read";
   if (!hasMcpRole(actualRole, requiredRole)) {
     throw new HttpError(403, `API token lacks required "${requiredRole}" role`);
   }
-  if (
-    projectId &&
-    auth.tokenProjectIds !== null &&
-    auth.tokenProjectIds !== undefined &&
-    !auth.tokenProjectIds.includes(projectId)
-  ) {
+  if (projectId === undefined) return;
+  if (isProjectScopedToken(auth) && !auth.tokenProjectIds?.includes(projectId)) {
     throw new HttpError(403, `API token does not have access to project ${projectId}`);
+  }
+  tokenScopeEnforced.add(auth);
+}
+
+/**
+ * Project IDs a list/stream response must be restricted to, or `null` when unrestricted
+ * (browser auth or an org-wide token). Calling this records that the scope was consulted.
+ */
+export function tokenProjectScope(auth: AuthContext): readonly string[] | null {
+  if (!isProjectScopedToken(auth)) return null;
+  tokenScopeEnforced.add(auth);
+  return auth.tokenProjectIds ?? [];
+}
+
+/** Rejects project-scoped tokens on organization-wide actions (e.g. creating a project). */
+export function assertOrgWideToken(auth: AuthContext): void {
+  if (isProjectScopedToken(auth)) {
+    throw new HttpError(403, "API token is scoped to specific projects; this action requires an unrestricted token");
   }
 }
 

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState, type KeyboardEvent } from "react";
 import { Check, Copy, Info, ShieldCheck, Sparkles, Terminal } from "lucide-react";
 import { buildMcpSetupPrompt } from "../../../../packages/shared/src/mcp-prompt";
 import { DEFAULT_MCP_URL, INBOUND_MCP_TOOLS } from "../data/site-content";
+import { nextTabIndex } from "../lib/tabs";
 import { cn } from "../lib/utils";
 import { Badge } from "./ui/Badge";
 import { CopyButton } from "./ui/CopyButton";
@@ -93,12 +94,14 @@ export function TryMcpSection({ mcpUrl = DEFAULT_MCP_URL }: TryMcpSectionProps) 
   };
 
   const handleTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>, idx: number) => {
-    if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
+    const nextIdx = nextTabIndex(event.key, idx, CLIENT_TABS.length);
+    if (nextIdx === null) return;
     event.preventDefault();
-    const nextIdx =
-      event.key === "ArrowRight" ? (idx + 1) % CLIENT_TABS.length : (idx - 1 + CLIENT_TABS.length) % CLIENT_TABS.length;
     const nextTab = CLIENT_TABS[nextIdx];
-    if (nextTab) setActiveTab(nextTab.id);
+    if (!nextTab) return;
+    setActiveTab(nextTab.id);
+    // Roving tabindex: focus has to follow the selection.
+    document.getElementById(`try-mcp-tab-${nextTab.id}`)?.focus();
   };
 
   return (

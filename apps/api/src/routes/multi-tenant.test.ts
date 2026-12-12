@@ -33,6 +33,7 @@ import { FakeExecutionPlane } from "../fakes/index.js";
 import { ProjectRegistry } from "../integrations/project-registry.js";
 import { DbMcpTokenStore } from "../mcp/tokens.js";
 import { createDeps } from "../pipeline/deps.js";
+import type { RunLivenessProbe } from "../security/run-liveness.js";
 import { WorkflowService } from "../pipeline/workflow.js";
 import { createApp } from "./app.js";
 
@@ -128,6 +129,7 @@ describe("Phase 5B-2: Multi-tenant API, RLS, SSE, MCP, and Proxy isolation", () 
     allowPlatformLlmFallback?: boolean;
     lookupFn?: (hostname: string, options: { all: true }) => Promise<Array<{ address: string; family: number }>>;
     fetchFn?: typeof fetch;
+    getRunLiveness?: RunLivenessProbe;
   }) {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "sdlc-mt-test-"));
     tempDirs.push(tempDir);
@@ -165,6 +167,7 @@ describe("Phase 5B-2: Multi-tenant API, RLS, SSE, MCP, and Proxy isolation", () 
       allowPlatformLlmFallback: opts?.allowPlatformLlmFallback ?? false,
       lookupFn: opts?.lookupFn,
       fetchFn: opts?.fetchFn,
+      getRunLiveness: opts?.getRunLiveness,
     });
 
     return { app, bus, deps, workflow, tokenStore, artifactsStore };
@@ -814,6 +817,8 @@ describe("Phase 5B-2: Multi-tenant API, RLS, SSE, MCP, and Proxy isolation", () 
         return [{ address: "93.184.216.34", family: 4 }];
       },
       fetchFn: mockFetch,
+      // The run token below is minted for a synthetic run id with no DB row.
+      getRunLiveness: async () => ({ state: "active" }),
     });
 
     const orgA = await seedTenant("llm-proxy");
@@ -885,6 +890,7 @@ describe("Phase 5B-2: Multi-tenant API, RLS, SSE, MCP, and Proxy isolation", () 
       allowPlatformLlmFallback: false,
       lookupFn: async () => [{ address: "93.184.216.34", family: 4 }],
       fetchFn: mockFetch,
+      getRunLiveness: async () => ({ state: "active" }),
     });
     const strictRes = await strictApp.request("/internal/proxy/llm/opencode/chat/completions", {
       method: "POST",

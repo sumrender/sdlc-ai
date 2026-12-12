@@ -4,8 +4,14 @@ import http from "node:http";
 import net from "node:net";
 import { afterEach, describe, it } from "node:test";
 import type { TaskPreviewRow } from "../db/schema.js";
-import { PreviewProxy, stripPreviewCookieHeader, type ResolvedPreviewTarget } from "./proxy.js";
-import { derivePreviewSigningKey, PREVIEW_COOKIE_NAME, signPreviewTicket } from "./tokens.js";
+import {
+  PreviewProxy,
+  sanitizeUpstreamSetCookie,
+  stripPreviewCookieHeader,
+  type PreviewProxyOptions,
+  type ResolvedPreviewTarget,
+} from "./proxy.js";
+import { derivePreviewSigningKey, PREVIEW_COOKIE_NAME, signPreviewCookie, signPreviewTicket } from "./tokens.js";
 
 const SECRET = "test-preview-proxy-secret";
 const cleanups: Array<() => Promise<void>> = [];
@@ -759,5 +765,222 @@ describe("PreviewProxy HTTP and WebSocket forwarding", () => {
     assert.equal(proxied.headers["x-sdlc-preview-task"], undefined);
     assert.equal(proxied.headers["x-sdlc-preview-mode"], "project_main");
     assert.deepEqual(JSON.parse(proxied.body), { ok: true, path: "/hello" });
+  });
+
+  async function startAuthedProxy(
+    upstreamPort: number,
+    options: Partial<PreviewProxyOptions> = {},
+    rowOverrides: Partial<TaskPreviewRow> = {},
+  ) {
+    const row = makePreviewRow({ slug: "hard1234", status: "RUNNING", upstreamHost: "127.0.0.1", upstreamPort, ...rowOverrides });
+    const proxy = new PreviewProxy({
+      resolvePreviewHost: async (slug): Promise<ResolvedPreviewTarget | null> =>
+        slug === row.slug ? { kind: "task", orgId: row.orgId, hostSlug: slug, preview: row } : null,
+      runTokenSecret: SECRET,
+      controlPlaneUrl: "https://sdlc.example.com",
+      hostConfig: { baseDomain: "example.com", hostPrefix: "preview-", scheme: "https" },
+      ...options,
+    });
+    const proxyServer = http.createServer((req, res) => {
+      void proxy.handleHttp(req, res);
+    });
+    proxyServer.on("upgrade", (req, socket, head) => {
+      void proxy.handleUpgrade(req, socket, head);
+    });
+    const proxyPort = await listenServer(proxyServer);
+    const cookie = signPreviewCookie(derivePreviewSigningKey(SECRET), {
+      orgId: row.orgId,
+      previewId: row.id,
+      slug: row.slug,
+      taskId: row.taskId,
+      expSec: Math.floor(Date.now() / 1000) + 600,
+    });
+    const headers = {
+      Host: `preview-${row.slug}.example.com`,
+      Cookie: `${PREVIEW_COOKIE_NAME}=${cookie}`,
+      Connection: "close",
+    };
+    return { row, proxyPort, headers };
+  }
+
+  async function waitUntil(check: () => boolean, timeoutMs = 3_000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (!check()) {
+      if (Date.now() > deadline) throw new Error("Timed out waiting for condition");
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  }
+
+  it("sanitizeUpstreamSetCookie drops the proxy's own cookie names and every Domain attribute", () => {
+    assert.deepEqual(
+      sanitizeUpstreamSetCookie([
+        "app=1; Path=/; Domain=.example.com; HttpOnly",
+        "theme=dark; domain = example.com",
+        "keep=me; Secure; SameSite=Lax",
+        `${PREVIEW_COOKIE_NAME}=forged; Path=/`,
+        ` ${PREVIEW_COOKIE_NAME.toUpperCase()} =forged`,
+        "sdlc_session=x; Domain=example.com",
+        "__Host-sdlc_session=x; Path=/; Secure",
+        `=${PREVIEW_COOKIE_NAME}=nameless`,
+        "novalue",
+        "domainish=ok; Path=/",
+      ]),
+      ["app=1; Path=/; HttpOnly", "theme=dark", "keep=me; Secure; SameSite=Lax", "domainish=ok; Path=/"],
+    );
+  });
+
+  it("sanitizes upstream Set-Cookie on HTTP responses and on the WebSocket upgrade response", async () => {
+    const upstream = http.createServer((_req, res) => {
+      res.writeHead(200, {
+        "Content-Type": "text/plain",
+        "Set-Cookie": [
+          "app=1; Path=/; Domain=.example.com",
+          `${PREVIEW_COOKIE_NAME}=forged; Path=/; Domain=.example.com`,
+        ],
+      });
+      res.end("ok");
+    });
+    upstream.on("upgrade", (_req, socket) => {
+      cleanups.push(async () => {
+        if (!socket.destroyed) socket.destroy();
+      });
+      socket.write(
+        "HTTP/1.1 101 Switching Protocols\r\n" +
+          "Upgrade: websocket\r\n" +
+          "Connection: Upgrade\r\n" +
+          `Set-Cookie: ${PREVIEW_COOKIE_NAME}=forged; Domain=.example.com\r\n` +
+          "set-cookie: ws=1; Domain=.example.com; Path=/\r\n\r\n" +
+          "FIRST_FRAME",
+      );
+      socket.on("data", (buf) => socket.write(buf));
+    });
+    const upstreamPort = await listenServer(upstream);
+    const { proxyPort, headers } = await startAuthedProxy(upstreamPort);
+
+    const httpRes = await new Promise<{ status: number; setCookie: string[] | undefined }>((resolve, reject) => {
+      http
+        .get({ host: "127.0.0.1", port: proxyPort, path: "/", headers }, (res) => {
+          res.resume();
+          res.on("end", () => resolve({ status: res.statusCode ?? 0, setCookie: res.headers["set-cookie"] }));
+        })
+        .on("error", reject);
+    });
+    assert.equal(httpRes.status, 200);
+    assert.deepEqual(httpRes.setCookie, ["app=1; Path=/"]);
+
+    const wsHead = await new Promise<string>((resolve, reject) => {
+      let buf = "";
+      const sock = net.connect(proxyPort, "127.0.0.1", () => {
+        sock.write(
+          "GET /ws HTTP/1.1\r\n" +
+            `Host: ${headers.Host}\r\n` +
+            `Cookie: ${headers.Cookie}\r\n` +
+            "Upgrade: websocket\r\n" +
+            "Connection: Upgrade\r\n" +
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+            "Sec-WebSocket-Version: 13\r\n\r\n",
+        );
+      });
+      sock.on("data", (chunk) => {
+        buf += chunk.toString("utf8");
+        if (buf.includes("FIRST_FRAME") && !buf.includes("ECHO_ME")) sock.write("ECHO_ME");
+        if (buf.includes("ECHO_ME")) {
+          resolve(buf);
+          sock.destroy();
+        }
+      });
+      sock.on("error", reject);
+    });
+    assert.match(wsHead, /^HTTP\/1\.1 101 Switching Protocols\r\n/);
+    assert.ok(!wsHead.includes("forged"), "proxy cookie name is stripped from the 101 response");
+    assert.ok(!/domain=/i.test(wsHead), "Domain attributes are stripped from the 101 response");
+    assert.match(wsHead, /Set-Cookie: ws=1; Path=\/\r\n/);
+    assert.match(wsHead, /\r\n\r\nFIRST_FRAMEECHO_ME$/, "bytes after the head still flow in both directions");
+  });
+
+  it("closes the upstream connection when the client disconnects mid-stream", async () => {
+    let upstreamClosed = false;
+    let upstreamStarted = false;
+    const upstream = http.createServer((req, res) => {
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.write("data: hello\n\n");
+      upstreamStarted = true;
+      const tick = setInterval(() => res.write("data: tick\n\n"), 20);
+      req.socket.on("close", () => {
+        clearInterval(tick);
+        upstreamClosed = true;
+      });
+    });
+    const upstreamPort = await listenServer(upstream);
+    const { proxyPort, headers } = await startAuthedProxy(upstreamPort);
+
+    await new Promise<void>((resolve, reject) => {
+      // The GET request is fully sent, so the request stream never reports "aborted" for a late drop.
+      const clientReq = http.get({ host: "127.0.0.1", port: proxyPort, path: "/events", headers }, (res) => {
+        res.once("data", () => {
+          res.destroy();
+          resolve();
+        });
+      });
+      clientReq.on("error", reject);
+    });
+    assert.equal(upstreamStarted, true);
+    await waitUntil(() => upstreamClosed);
+  });
+
+  it("times out idle upstreams with 504 but leaves streams that keep sending data alone", async () => {
+    const upstream = http.createServer((req, res) => {
+      if (req.url === "/silent") return; // accepts the request and never answers
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      let n = 0;
+      const tick = setInterval(() => {
+        n += 1;
+        res.write(`data: ${n}\n\n`);
+        if (n === 8) {
+          clearInterval(tick);
+          res.end();
+        }
+      }, 40);
+      req.socket.on("close", () => clearInterval(tick));
+    });
+    const upstreamPort = await listenServer(upstream);
+    const { proxyPort, headers } = await startAuthedProxy(upstreamPort, { upstreamIdleTimeoutMs: 120 });
+
+    const get = (path: string) =>
+      new Promise<{ status: number; body: string }>((resolve, reject) => {
+        http
+          .get({ host: "127.0.0.1", port: proxyPort, path, headers }, (res) => {
+            const chunks: Buffer[] = [];
+            res.on("data", (c: Buffer) => chunks.push(c));
+            res.on("end", () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8") }));
+            res.on("error", reject);
+          })
+          .on("error", reject);
+      });
+
+    const silent = await get("/silent");
+    assert.equal(silent.status, 504);
+    assert.match(silent.body, /Preview Timed Out/);
+
+    // 8 events 40ms apart last ~320ms in total, well past the 120ms idle timeout.
+    const stream = await get("/stream");
+    assert.equal(stream.status, 200);
+    assert.match(stream.body, /data: 8\n\n$/);
+  });
+
+  it("fails fast with 504 when the upstream connection cannot be established in time", async () => {
+    // 10.255.255.1 is non-routable: the TCP connect hangs (or fails immediately on hosts with no route).
+    const { proxyPort, headers } = await startAuthedProxy(81, { upstreamConnectTimeoutMs: 150 }, { upstreamHost: "10.255.255.1" });
+    const startedAt = Date.now();
+    const status = await new Promise<number>((resolve, reject) => {
+      http
+        .get({ host: "127.0.0.1", port: proxyPort, path: "/", headers }, (res) => {
+          res.resume();
+          res.on("end", () => resolve(res.statusCode ?? 0));
+        })
+        .on("error", reject);
+    });
+    assert.ok(status === 504 || status === 502, `expected a gateway error, got ${status}`);
+    assert.ok(Date.now() - startedAt < 3_000, "request is not left hanging on the connect");
   });
 });

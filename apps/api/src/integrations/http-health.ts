@@ -1,6 +1,7 @@
 import type { DeployTargetConfig } from "@sdlc-ai/shared";
 import type { DeployPollContext, DeployPollResult, DeployProvider } from "../ports.js";
-import { assertSafeOutboundUrl } from "../security/outbound-url.js";
+import { HttpError } from "../errors.js";
+import { safeFetch } from "../security/safe-fetch.js";
 import { matchesCommitSha, resolveConfigString, safeSecretError } from "./deploy-utils.js";
 
 const REQUEST_TIMEOUT_MS = 10_000;
@@ -35,8 +36,6 @@ export class HttpHealthDeployProvider implements DeployProvider {
     commitSha: string,
     context: DeployPollContext,
   ): Promise<DeployPollResult> {
-    const fetchFn = context.fetch ?? fetch;
-
     let healthUrl: string | null;
     try {
       healthUrl =
@@ -70,28 +69,23 @@ export class HttpHealthDeployProvider implements DeployProvider {
       };
     }
 
-    let validatedUrl: string;
-    try {
-      validatedUrl = (await assertSafeOutboundUrl(httpUrl)).toString();
-    } catch (err) {
-      return {
-        status: "FAILED",
-        url: null,
-        providerRef: null,
-        error: safeSecretError(err, context.secrets),
-      };
-    }
+    const validatedUrl = httpUrl;
 
     const shaHeader = target.config.shaHeader?.trim() || null;
     const shaJsonPath = target.config.shaJsonPath?.trim() || null;
 
     try {
-      const res = await fetchFn(validatedUrl, {
-        method: "GET",
-        headers: { Accept: "application/json, text/plain, */*" },
-        redirect: "error",
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-      });
+      // safeFetch validates the target and pins the connection to the validated
+      // address (no second DNS resolution), and never follows redirects.
+      const res = await safeFetch(
+        validatedUrl,
+        {
+          method: "GET",
+          headers: { Accept: "application/json, text/plain, */*" },
+          signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        },
+        context.fetch ? { fetchImpl: context.fetch } : {},
+      );
 
       if (!res.ok) {
         await res.body?.cancel().catch(() => undefined);
@@ -148,6 +142,15 @@ export class HttpHealthDeployProvider implements DeployProvider {
         providerRef: commitSha,
       };
     } catch (err) {
+      if (err instanceof HttpError) {
+        // Forbidden / unresolvable outbound target: a configuration error, not a pending deploy.
+        return {
+          status: "FAILED",
+          url: null,
+          providerRef: null,
+          error: safeSecretError(err, context.secrets),
+        };
+      }
       return {
         status: "BUILDING",
         url: validatedUrl,

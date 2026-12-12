@@ -28,17 +28,29 @@ import {
 import { toRepoSnapshot } from "../db/repos.js";
 import type { DbScope } from "../db/tenant.js";
 import { env } from "../env.js";
-import { errorMessage } from "../errors.js";
+import { SandboxError, errorMessage } from "../errors.js";
 import type { EventBus } from "../events/bus.js";
 import type { ProjectRegistry, ProjectRuntime } from "../integrations/project-registry.js";
 import { acquireTaskLock, isUuid, parseRepoSnapshot, parseSnapshotConfig } from "../pipeline/tasks.js";
-import type { ExecutionPlane } from "../ports.js";
+import type { ExecutionPlane, ExecutionStatus } from "../ports.js";
 import { mintRunTokenForStage, signSandboxToken, type RunTokenSecret } from "./run-tokens.js";
 
 const SANDBOX_ACTIVE_STATUSES = ["STARTING", "ACTIVE", "IDLE"] as const;
 const DEFAULT_SANDBOX_TOKEN_TTL_SEC = 3600;
 const DEFAULT_GRACEFUL_STOP_WAIT_MS = 5_000;
 const GRACEFUL_STOP_POLL_MS = 200;
+/** Hard cap on how long one sandbox container may live, however busy it is. */
+const DEFAULT_SANDBOX_MAX_LIFETIME_SEC = 24 * 60 * 60;
+/** Upper bound on commands buffered for one sandbox whose stream is not attached. */
+const DEFAULT_MAX_PENDING_COMMANDS = 200;
+const DEFAULT_INSPECT_ATTEMPTS = 3;
+const DEFAULT_INSPECT_RETRY_DELAY_MS = 250;
+
+/**
+ * Outcome of inspecting a sandbox execution. `ok: false` means the backend call itself failed
+ * (throttling, network): the execution state is unknown and must never be read as "gone".
+ */
+type SandboxInspectResult = { ok: true; status: ExecutionStatus } | { ok: false; error: unknown };
 
 export const FORBIDDEN_WORKER_SECRET_NAMES = new Set([
   "GITHUB_TOKEN",
@@ -194,6 +206,13 @@ export interface TaskSandboxManagerOptions {
   reconcileGraceMs?: number;
   gracefulStopWaitMs?: number;
   tokenTtlSec?: number;
+  /** Hard maximum lifetime of one sandbox container; it is stopped with handoff once exceeded. */
+  maxLifetimeSec?: number;
+  /** Maximum commands buffered per sandbox while its stream is detached (oldest are dropped). */
+  maxPendingCommands?: number;
+  /** How often `ensureSandbox` retries a failing `inspect` before assuming the sandbox is still alive. */
+  inspectAttempts?: number;
+  inspectRetryDelayMs?: number;
 }
 
 function delayMs(ms: number): Promise<void> {
@@ -216,12 +235,21 @@ export class TaskSandboxManager {
   private readonly reconcileGraceMs: number;
   private readonly gracefulStopWaitMs: number;
   private readonly tokenTtlSec: number;
+  private readonly maxLifetimeMs: number;
+  private readonly maxPendingCommands: number;
+  private readonly inspectAttempts: number;
+  private readonly inspectRetryDelayMs: number;
 
   private readonly ensureChains = new Map<string, Promise<TaskSandboxRow>>();
   private readonly stopChains = new Map<string, Promise<void>>();
   private readonly missingSince = new Map<string, number>();
   private readonly activeStreams = new Map<string, SandboxStreamSink>();
   private readonly pendingCommands = new Map<string, SandboxCommand[]>();
+  /**
+   * Run ids this process has handed a START_RUN for, per sandbox. Empty after an API restart, which is
+   * how `redispatchUndeliveredRuns` recognises runs whose START_RUN was lost with the old process.
+   */
+  private readonly dispatchedRuns = new Map<string, Set<string>>();
 
   constructor(deps: TaskSandboxManagerDeps, options: TaskSandboxManagerOptions = {}) {
     this.deps = deps;
@@ -231,6 +259,33 @@ export class TaskSandboxManager {
     this.reconcileGraceMs = options.reconcileGraceMs ?? deps.executionPlane.capabilities.reconcileGraceMs ?? 15_000;
     this.gracefulStopWaitMs = options.gracefulStopWaitMs ?? DEFAULT_GRACEFUL_STOP_WAIT_MS;
     this.tokenTtlSec = options.tokenTtlSec ?? DEFAULT_SANDBOX_TOKEN_TTL_SEC;
+    this.maxLifetimeMs = Math.max(1, options.maxLifetimeSec ?? DEFAULT_SANDBOX_MAX_LIFETIME_SEC) * 1000;
+    this.maxPendingCommands = Math.max(1, options.maxPendingCommands ?? DEFAULT_MAX_PENDING_COMMANDS);
+    this.inspectAttempts = Math.max(1, options.inspectAttempts ?? DEFAULT_INSPECT_ATTEMPTS);
+    this.inspectRetryDelayMs = Math.max(0, options.inspectRetryDelayMs ?? DEFAULT_INSPECT_RETRY_DELAY_MS);
+  }
+
+  /**
+   * Inspects an execution without collapsing a failed call into "missing": a thrown `inspect`
+   * (e.g. throttled DescribeTasks) is reported as `ok: false` so callers can skip instead of stopping.
+   */
+  private async inspectExecution(executionRef: string, attempts = 1): Promise<SandboxInspectResult> {
+    let lastError: unknown = null;
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
+      if (attempt > 0 && this.inspectRetryDelayMs > 0) await delayMs(this.inspectRetryDelayMs);
+      try {
+        return { ok: true, status: await this.deps.executionPlane.inspect(executionRef) };
+      } catch (err) {
+        lastError = err;
+      }
+    }
+    return { ok: false, error: lastError };
+  }
+
+  private forgetSandboxState(sandboxId: string): void {
+    this.pendingCommands.delete(sandboxId);
+    this.dispatchedRuns.delete(sandboxId);
+    this.missingSince.delete(sandboxId);
   }
 
   isEnabled(): boolean {
@@ -415,8 +470,16 @@ export class TaskSandboxManager {
 
       if (existing) {
         if (existing.configHash === configHash && existing.executionRef) {
-          const status = await this.deps.executionPlane.inspect(existing.executionRef).catch(() => null);
-          if (status?.state === "RUNNING") {
+          const inspected = await this.inspectExecution(existing.executionRef, this.inspectAttempts);
+          if (!inspected.ok) {
+            // Unknown state is not "gone": keep the warm sandbox. If it really died, the reconciler
+            // fails it once inspect answers again and the pipeline reconciler settles its runs.
+            console.warn(
+              `[sandbox-manager] inspect failed for sandbox ${existing.id}; reusing it:`,
+              errorMessage(inspected.error),
+            );
+          }
+          if (!inspected.ok || inspected.status.state === "RUNNING") {
             const [touched] = await this.deps.dbScope.forOrg(orgId).query((tx) =>
               tx
                 .update(taskSandboxes)
@@ -426,7 +489,7 @@ export class TaskSandboxManager {
             );
             return touched ?? existing;
           }
-          await this.stopSandboxRow(existing, `Sandbox exited (${status?.state ?? "UNREACHABLE"})`, false, true);
+          await this.stopSandboxRow(existing, `Sandbox exited (${inspected.status.state})`, false, true);
         } else {
           const reason = existing.configHash !== configHash ? "Runtime config changed" : "Missing execution ref";
           await this.stopSandboxRow(existing, reason, existing.configHash !== configHash, !existing.executionRef);
@@ -435,9 +498,9 @@ export class TaskSandboxManager {
 
       const sandboxId = randomUUID();
       const now = new Date();
-      const { inserted, efsAccessPointId } = await this.deps.dbScope.forOrg(orgId).transaction(async (tx) => {
+      const { inserted, efsAccessPointId, superseded } = await this.deps.dbScope.forOrg(orgId).transaction(async (tx) => {
         await acquireTaskLock(tx, task.id);
-        await tx
+        const supersededRows = await tx
           .update(taskSandboxes)
           .set({ status: "STOPPED", stoppedAt: now })
           .where(
@@ -446,7 +509,8 @@ export class TaskSandboxManager {
               eq(taskSandboxes.taskId, task.id),
               inArray(taskSandboxes.status, [...SANDBOX_ACTIVE_STATUSES]),
             ),
-          );
+          )
+          .returning({ id: taskSandboxes.id, executionRef: taskSandboxes.executionRef });
 
         const [orgRow] = await tx
           .select({ efsAccessPointId: organizations.efsAccessPointId })
@@ -469,8 +533,28 @@ export class TaskSandboxManager {
             startedAt: now,
           })
           .returning();
-        return { inserted: row!, efsAccessPointId: orgRow?.efsAccessPointId ?? undefined };
+        return {
+          inserted: row!,
+          efsAccessPointId: orgRow?.efsAccessPointId ?? undefined,
+          superseded: supersededRows,
+        };
       });
+
+      // A sandbox that became active between the check above and the lock is superseded here:
+      // drop its in-memory state and stop its execution so it cannot linger untracked.
+      for (const old of superseded) {
+        this.forgetSandboxState(old.id);
+        const oldStream = this.activeStreams.get(old.id);
+        if (oldStream) {
+          this.activeStreams.delete(old.id);
+          oldStream.close();
+        }
+        if (old.executionRef) {
+          await this.deps.executionPlane.stop(old.executionRef).catch((err) => {
+            console.warn(`[sandbox-manager] Failed stopping superseded sandbox ${old.id}:`, errorMessage(err));
+          });
+        }
+      }
 
       const base = this.deps.workerControlPlaneUrl.replace(/\/+$/, "");
       const sandboxSpecUrl = `${base}/internal/sandboxes/${sandboxId}/spec`;
@@ -527,6 +611,7 @@ export class TaskSandboxManager {
         return updated ?? inserted;
       } catch (err) {
         const msg = errorMessage(err);
+        this.forgetSandboxState(sandboxId);
         await this.deps.dbScope.forOrg(orgId).query((tx) =>
           tx
             .update(taskSandboxes)
@@ -549,9 +634,32 @@ export class TaskSandboxManager {
         // Fall through to queue so the next SSE reconnect receives the command.
       }
     }
-    const queue = this.pendingCommands.get(sandboxId) ?? [];
-    queue.push(command);
-    this.pendingCommands.set(sandboxId, queue);
+    this.queueCommands(sandboxId, [command]);
+  }
+
+  /** Appends to a sandbox's pending queue, keeping it within `maxPendingCommands` (oldest dropped). */
+  private queueCommands(sandboxId: string, commands: readonly SandboxCommand[], position: "back" | "front" = "back"): void {
+    const current = this.pendingCommands.get(sandboxId) ?? [];
+    const queue = position === "front" ? [...commands, ...current] : [...current, ...commands];
+    const overflow = queue.length - this.maxPendingCommands;
+    if (overflow > 0) {
+      const dropped = queue.splice(0, overflow);
+      console.warn(
+        `[sandbox-manager] pending command queue for sandbox ${sandboxId} is full; dropped ${dropped.length} oldest command(s)`,
+      );
+      for (const cmd of dropped) {
+        // Forget a dropped START_RUN so the heartbeat reconciliation can re-dispatch that run.
+        if (cmd.type === "START_RUN") this.dispatchedRuns.get(sandboxId)?.delete(cmd.runId);
+      }
+    }
+    if (queue.length > 0) this.pendingCommands.set(sandboxId, queue);
+    else this.pendingCommands.delete(sandboxId);
+  }
+
+  private markRunDispatched(sandboxId: string, runId: string): void {
+    const set = this.dispatchedRuns.get(sandboxId) ?? new Set<string>();
+    set.add(runId);
+    this.dispatchedRuns.set(sandboxId, set);
   }
 
   async dispatchRun(
@@ -560,7 +668,7 @@ export class TaskSandboxManager {
   ): Promise<void> {
     const now = new Date();
     const nextStatus = sandbox.status === "IDLE" ? "ACTIVE" : sandbox.status;
-    await this.deps.dbScope.forOrg(sandbox.orgId).query((tx) =>
+    const touched = await this.deps.dbScope.forOrg(sandbox.orgId).query((tx) =>
       tx
         .update(taskSandboxes)
         .set({
@@ -573,9 +681,15 @@ export class TaskSandboxManager {
             eq(taskSandboxes.id, sandbox.id),
             inArray(taskSandboxes.status, [...SANDBOX_ACTIVE_STATUSES]),
           ),
-        ),
+        )
+        .returning({ id: taskSandboxes.id }),
     );
+    if (touched.length === 0) {
+      // Never buffer a START_RUN for a sandbox that already stopped: nothing would ever drain it.
+      throw new SandboxError(`Sandbox ${sandbox.id} is no longer active; cannot dispatch run ${input.runId}`);
+    }
 
+    this.markRunDispatched(sandbox.id, input.runId);
     await this.enqueueOrSend(sandbox.id, {
       type: "START_RUN",
       runId: input.runId,
@@ -589,21 +703,24 @@ export class TaskSandboxManager {
     command: Extract<SandboxCommand, { type: "RUN_CONTROL" }>,
     orgId?: string,
   ): Promise<void> {
+    if (!isUuid(sandboxId)) return;
     const resolvedOrgId = orgId ?? (await this.getSandbox(sandboxId))?.orgId;
-    if (resolvedOrgId) {
-      await this.deps.dbScope.forOrg(resolvedOrgId).query((tx) =>
-        tx
-          .update(taskSandboxes)
-          .set({ lastActivityAt: new Date() })
-          .where(
-            and(
-              eq(taskSandboxes.orgId, resolvedOrgId),
-              eq(taskSandboxes.id, sandboxId),
-              inArray(taskSandboxes.status, [...SANDBOX_ACTIVE_STATUSES]),
-            ),
+    if (!resolvedOrgId) return;
+    const touched = await this.deps.dbScope.forOrg(resolvedOrgId).query((tx) =>
+      tx
+        .update(taskSandboxes)
+        .set({ lastActivityAt: new Date() })
+        .where(
+          and(
+            eq(taskSandboxes.orgId, resolvedOrgId),
+            eq(taskSandboxes.id, sandboxId),
+            inArray(taskSandboxes.status, [...SANDBOX_ACTIVE_STATUSES]),
           ),
-      );
-    }
+        )
+        .returning({ id: taskSandboxes.id }),
+    );
+    // A control for a stopped/unknown sandbox has no recipient; queueing it would leak the entry.
+    if (touched.length === 0) return;
     await this.enqueueOrSend(sandboxId, command);
   }
 
@@ -650,8 +767,9 @@ export class TaskSandboxManager {
     });
   }
 
-  async onRunCompleted(sandboxId: string | null | undefined, _runId: string): Promise<void> {
+  async onRunCompleted(sandboxId: string | null | undefined, runId: string): Promise<void> {
     if (!sandboxId || !isUuid(sandboxId)) return;
+    this.dispatchedRuns.get(sandboxId)?.delete(runId);
     const row = await this.getSandbox(sandboxId);
     if (!row || !SANDBOX_ACTIVE_STATUSES.includes(row.status as (typeof SANDBOX_ACTIVE_STATUSES)[number])) {
       return;
@@ -737,8 +855,10 @@ export class TaskSandboxManager {
       return false;
     }
 
-    const activeDbCount =
-      payload.activeRunIds.length > 0 ? payload.activeRunIds.length : await this.countActiveRunsOnSandbox(row.orgId, sandboxId);
+    // The DB is the authority on whether the sandbox has work. A heartbeat is only liveness: it must
+    // not push `lastActivityAt` forward on its own, or an idle sandbox would never reach its idle
+    // timeout. Run ids the daemon reports but the DB no longer tracks do not count as activity either.
+    const activeDbCount = await this.countActiveRunsOnSandbox(row.orgId, sandboxId);
     const nextStatus = payload.activeRunIds.length > 0 || activeDbCount > 0 ? "ACTIVE" : "IDLE";
     const now = new Date();
 
@@ -749,7 +869,7 @@ export class TaskSandboxManager {
           ...(row.status !== "STARTING" || nextStatus === "ACTIVE" ? { status: nextStatus } : {}),
           ...(payload.workspaceHeadSha !== undefined ? { workspaceHeadSha: payload.workspaceHeadSha } : {}),
           ...(payload.setupComponentIds.length > 0 ? { setupComponentIds: payload.setupComponentIds } : {}),
-          lastActivityAt: now,
+          ...(activeDbCount > 0 ? { lastActivityAt: now } : {}),
         })
         .where(
           and(
@@ -761,7 +881,96 @@ export class TaskSandboxManager {
         .returning(),
     );
 
+    if (updated && activeDbCount > 0) {
+      await this.redispatchUndeliveredRuns(sandboxId, payload.activeRunIds).catch((err) => {
+        console.warn(`[sandbox-manager] run re-dispatch failed for sandbox ${sandboxId}:`, errorMessage(err));
+      });
+    }
+
     return Boolean(updated);
+  }
+
+  /**
+   * Re-sends START_RUN for runs the DB still expects to execute on `sandboxId` (agent/test runs
+   * QUEUED or RUNNING, previews STARTING) that the daemon does not report as active and that this
+   * process never dispatched, i.e. commands lost with a previous API process. Runs this process
+   * already dispatched (sent or still queued) are left alone. The daemon ignores a START_RUN for a
+   * run it is executing or has completed, so a redundant re-send is harmless.
+   *
+   * Called from every heartbeat; `daemonActiveRunIds` is the heartbeat's `activeRunIds`.
+   * Returns the run ids that were re-dispatched.
+   */
+  async redispatchUndeliveredRuns(sandboxId: string, daemonActiveRunIds: readonly string[]): Promise<string[]> {
+    const sandbox = await this.getSandbox(sandboxId);
+    if (!sandbox || !SANDBOX_ACTIVE_STATUSES.includes(sandbox.status as (typeof SANDBOX_ACTIVE_STATUSES)[number])) {
+      return [];
+    }
+    if (this.stopChains.has(sandboxId)) return [];
+
+    const orgId = sandbox.orgId;
+    const expected = await this.deps.dbScope.forOrg(orgId).query(async (tx) => {
+      const [agents, tests, previews] = await Promise.all([
+        tx
+          .select({ id: agentRuns.id })
+          .from(agentRuns)
+          .where(
+            and(
+              eq(agentRuns.orgId, orgId),
+              eq(agentRuns.sandboxId, sandboxId),
+              inArray(agentRuns.status, ["QUEUED", "RUNNING"]),
+            ),
+          ),
+        tx
+          .select({ id: testRuns.id })
+          .from(testRuns)
+          .where(
+            and(
+              eq(testRuns.orgId, orgId),
+              eq(testRuns.sandboxId, sandboxId),
+              inArray(testRuns.status, ["QUEUED", "RUNNING"]),
+            ),
+          ),
+        tx
+          .select({ id: taskPreviews.id })
+          .from(taskPreviews)
+          .where(
+            and(
+              eq(taskPreviews.orgId, orgId),
+              eq(taskPreviews.sandboxId, sandboxId),
+              eq(taskPreviews.status, "STARTING"),
+            ),
+          ),
+      ]);
+      return [...agents, ...tests, ...previews].map((r) => r.id);
+    });
+
+    const known = new Set<string>(daemonActiveRunIds);
+    const dispatched = this.dispatchedRuns.get(sandboxId);
+    const base = this.deps.workerControlPlaneUrl.replace(/\/+$/, "");
+    const redispatched: string[] = [];
+
+    for (const runId of expected) {
+      if (known.has(runId) || dispatched?.has(runId)) continue;
+      const refreshed = await this.refreshRunToken(sandboxId, runId);
+      if (!refreshed) continue;
+      // Re-check after the awaits: a concurrent dispatchRun may have delivered it meanwhile.
+      if (this.dispatchedRuns.get(sandboxId)?.has(runId)) continue;
+      this.markRunDispatched(sandboxId, runId);
+      await this.enqueueOrSend(sandboxId, {
+        type: "START_RUN",
+        runId,
+        runSpecUrl: `${base}/internal/runs/${runId}/spec`,
+        runToken: refreshed.token,
+      });
+      redispatched.push(runId);
+    }
+
+    if (redispatched.length > 0) {
+      console.warn(
+        `[sandbox-manager] re-dispatched ${redispatched.length} run(s) unknown to sandbox ${sandboxId}: ${redispatched.join(", ")}`,
+      );
+    }
+    return redispatched;
   }
 
   /**
@@ -782,17 +991,13 @@ export class TaskSandboxManager {
         for (let i = 0; i < queued.length; i += 1) {
           const cmd = queued[i]!;
           if (this.activeStreams.get(sandboxId) !== sink) {
-            const remaining = queued.slice(i);
-            const currentQueue = this.pendingCommands.get(sandboxId) ?? [];
-            this.pendingCommands.set(sandboxId, [...remaining, ...currentQueue]);
+            await this.requeueUndelivered(sandboxId, queued.slice(i));
             return;
           }
           try {
             await sink.send(cmd);
           } catch {
-            const remaining = queued.slice(i);
-            const currentQueue = this.pendingCommands.get(sandboxId) ?? [];
-            this.pendingCommands.set(sandboxId, [...remaining, ...currentQueue]);
+            await this.requeueUndelivered(sandboxId, queued.slice(i));
             return;
           }
         }
@@ -804,6 +1009,17 @@ export class TaskSandboxManager {
         this.activeStreams.delete(sandboxId);
       }
     };
+  }
+
+  /** Puts commands a stream failed to deliver back at the head of the queue, unless the sandbox is gone. */
+  private async requeueUndelivered(sandboxId: string, remaining: readonly SandboxCommand[]): Promise<void> {
+    if (remaining.length === 0) return;
+    const stillActive = await this.isSandboxActive(sandboxId).catch(() => true);
+    if (!stillActive) {
+      this.forgetSandboxState(sandboxId);
+      return;
+    }
+    this.queueCommands(sandboxId, remaining, "front");
   }
 
   async refreshSandboxToken(sandboxId: string): Promise<{ token: string; expiresAt: string } | null> {
@@ -1027,8 +1243,9 @@ export class TaskSandboxManager {
         });
         const deadline = Date.now() + this.gracefulStopWaitMs;
         while (Date.now() < deadline) {
-          const status = await this.deps.executionPlane.inspect(row.executionRef).catch(() => null);
-          if (!status || status.state !== "RUNNING") break;
+          // A failed inspect says nothing about the container: keep waiting out the grace window.
+          const inspected = await this.inspectExecution(row.executionRef);
+          if (inspected.ok && inspected.status.state !== "RUNNING") break;
           await delayMs(Math.min(GRACEFUL_STOP_POLL_MS, Math.max(10, deadline - Date.now())));
         }
       }
@@ -1044,8 +1261,7 @@ export class TaskSandboxManager {
         this.activeStreams.delete(row.id);
         stream.close();
       }
-      this.pendingCommands.delete(row.id);
-      this.missingSince.delete(row.id);
+      this.forgetSandboxState(row.id);
 
       const now = new Date();
       const [updated] = await this.deps.dbScope.forOrg(row.orgId).query((tx) =>
@@ -1088,6 +1304,20 @@ export class TaskSandboxManager {
         .where(inArray(taskSandboxes.status, [...SANDBOX_ACTIVE_STATUSES])),
     );
 
+    // Drop in-memory state for sandboxes that are no longer active (stopped or failed by any path).
+    const activeIds = new Set(rows.map((row) => row.id));
+    const tracked = new Set([
+      ...this.pendingCommands.keys(),
+      ...this.dispatchedRuns.keys(),
+      ...this.missingSince.keys(),
+    ]);
+    for (const sandboxId of tracked) {
+      if (activeIds.has(sandboxId)) continue;
+      // Re-read: a sandbox created after the snapshot above is active and must keep its queue.
+      const stillActive = await this.isSandboxActive(sandboxId).catch(() => true);
+      if (!stillActive) this.forgetSandboxState(sandboxId);
+    }
+
     for (const row of rows) {
       if (this.stopChains.has(row.id)) continue;
 
@@ -1099,20 +1329,37 @@ export class TaskSandboxManager {
         continue;
       }
 
-      const status = await this.deps.executionPlane.inspect(row.executionRef).catch(() => null);
-      if (!status || status.state === "EXITED" || status.state === "MISSING") {
+      const inspected = await this.inspectExecution(row.executionRef);
+      if (!inspected.ok) {
+        // Transient backend error (e.g. throttled DescribeTasks): the state is unknown, so neither
+        // fail nor reap this cycle. Mirrors the pipeline's reconcileActiveRuns, which skips on throw.
+        console.warn(
+          `[sandbox-manager] inspect failed for sandbox ${row.id}; skipping this reconcile cycle:`,
+          errorMessage(inspected.error),
+        );
+        continue;
+      }
+      const status = inspected.status;
+      if (status.state === "EXITED" || status.state === "MISSING") {
         const firstSeen = this.missingSince.get(row.id) ?? Date.now();
         this.missingSince.set(row.id, firstSeen);
-        const graceMs = status?.state === "EXITED" ? 0 : this.reconcileGraceMs;
+        const graceMs = status.state === "EXITED" ? 0 : this.reconcileGraceMs;
         if (Date.now() - firstSeen >= graceMs) {
           this.missingSince.delete(row.id);
-          const reason = status?.error ?? `Sandbox exited unexpectedly (${status?.state ?? "MISSING"})`;
+          const reason = status.error ?? `Sandbox exited unexpectedly (${status.state})`;
           await this.markSandboxFailed(row, reason);
         }
         continue;
       }
 
       this.missingSince.delete(row.id);
+
+      if (Date.now() - row.startedAt.getTime() >= this.maxLifetimeMs) {
+        // Hard cap regardless of activity. Runs still on it are settled by the pipeline reconciler
+        // once the execution is gone; the next run for the task provisions a fresh sandbox.
+        await this.stopSandboxRow(row, "Maximum sandbox lifetime reached", true, false);
+        continue;
+      }
 
       const activeCount = await this.countActiveRunsOnSandbox(row.orgId, row.id);
       if (activeCount === 0) {
@@ -1130,7 +1377,15 @@ export class TaskSandboxManager {
       this.activeStreams.delete(row.id);
       stream.close();
     }
-    this.pendingCommands.delete(row.id);
+    this.forgetSandboxState(row.id);
+
+    // A FAILED row is no longer tracked by anything, so make sure its execution is not left running
+    // (e.g. an ECS task that is unhealthy but alive). Stopping an already-gone execution is a no-op.
+    if (row.executionRef) {
+      await this.deps.executionPlane.stop(row.executionRef).catch((err) => {
+        console.warn(`[sandbox-manager] Failed stopping failed sandbox ${row.id} (${row.executionRef}):`, errorMessage(err));
+      });
+    }
 
     const [updated] = await this.deps.dbScope.forOrg(row.orgId).query((tx) =>
       tx
@@ -1163,5 +1418,6 @@ export class TaskSandboxManager {
       stream.close();
     }
     this.pendingCommands.clear();
+    this.dispatchedRuns.clear();
   }
 }

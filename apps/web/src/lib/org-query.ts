@@ -1,3 +1,4 @@
+import { useRef } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import type {
@@ -114,6 +115,26 @@ export function useRemoveOrgMember(orgId: string) {
   });
 }
 
+/**
+ * Removes the current user from the organization. Their session no longer
+ * has access to it, so every cached query is dropped, the session is re-read
+ * (the API falls back to another membership, or reports that none is left)
+ * and the app returns to the dashboard.
+ */
+export function useLeaveOrg(orgId: string) {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  const navigate = useNavigate();
+  return useMutation({
+    mutationFn: (currentUserId: string) => client.removeOrgMember(orgId, currentUserId),
+    onSuccess: async () => {
+      await resetClientSessionCache(queryClient);
+      await queryClient.refetchQueries({ queryKey: authMeQueryKey });
+      void navigate({ to: "/" });
+    },
+  });
+}
+
 export function useOrgInvitations(orgId: string | undefined, enabled = true) {
   const { client } = useApi();
   return useQuery({
@@ -150,11 +171,23 @@ export function useAcceptInvitation() {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
 
+  // An invitation can be accepted once. If the follow-up organization switch
+  // fails, a retry must not POST accept again (it would be rejected as already
+  // used), so remember which organization each token resolved to.
+  const acceptedOrgIds = useRef(new Map<string, string>());
+
   return useMutation({
     mutationFn: async (token: string) => {
-      const accepted = await client.acceptInvitation(token);
-      const authMe = await client.switchOrg({ orgId: accepted.org.id });
-      return { accepted, authMe };
+      let orgId = acceptedOrgIds.current.get(token);
+      if (orgId === undefined) {
+        const accepted = await client.acceptInvitation(token);
+        orgId = accepted.org.id;
+        acceptedOrgIds.current.set(token, orgId);
+        // Membership changed even if the switch below fails.
+        void queryClient.invalidateQueries({ queryKey: orgsQueryKey });
+      }
+      const authMe = await client.switchOrg({ orgId });
+      return { orgId, authMe };
     },
     onSuccess: async ({ authMe }) => {
       await resetClientSessionCache(queryClient);

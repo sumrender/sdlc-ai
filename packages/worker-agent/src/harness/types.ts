@@ -49,6 +49,8 @@ export interface HarnessRunOptions {
   control?: RunControlMonitor;
   onLine: (line: string, stream?: WorkerLogStream) => void;
   onChatEvent?: (event: HarnessChatEvent) => void;
+  /** Reports every OpenCode session this run creates or resumes (used to attribute proxy traffic). */
+  onSessionId?: (sessionId: string) => void;
 }
 
 export interface HarnessResult {

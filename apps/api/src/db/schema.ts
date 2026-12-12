@@ -855,6 +855,8 @@ export const mcpTokens = pgTable(
     tokenHash: text("token_hash").notNull().unique(),
     role: mcpTokenRoleEnum("role").notNull().default("write"),
     projectIds: jsonb("project_ids").$type<string[] | null>().default(null),
+    // Member who issued the token. Null for tokens created before creator tracking existed.
+    createdByUserId: uuid("created_by_user_id").references(() => users.id, { onDelete: "cascade" }),
     expiresAt: ts("expires_at"),
     lastUsedAt: ts("last_used_at"),
     revokedAt: ts("revoked_at"),
@@ -863,6 +865,7 @@ export const mcpTokens = pgTable(
   (t) => [
     index("mcp_tokens_org_created_idx").on(t.orgId, t.createdAt),
     index("mcp_tokens_created_at_idx").on(t.createdAt),
+    index("mcp_tokens_org_creator_idx").on(t.orgId, t.createdByUserId),
   ],
 );
 
@@ -1002,6 +1005,7 @@ export const mcpOAuthGrants = pgTable(
   (t) => [
     index("mcp_oauth_grants_org_created_idx").on(t.orgId, t.createdAt),
     index("mcp_oauth_grants_prev_refresh_idx").on(t.previousRefreshTokenHash),
+    index("mcp_oauth_grants_org_user_idx").on(t.orgId, t.userId),
   ],
 );
 

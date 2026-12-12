@@ -42,12 +42,23 @@ test.describe("Agent logs, pause/resume/steer, and token/cost tracking", () => {
     const created = (await createRes.json()) as { id: string };
     createdTaskIds.push(created.id);
 
+    // The Task must not be started before this page is subscribed to its event
+    // stream, or the first live lines are missed. The API registers the
+    // subscriber before it sends the SSE response headers, so the 200 on the
+    // task-scoped /events request is the exact "subscribed" signal (no sleep).
+    // The listener is armed before navigating so the response cannot be missed.
+    const taskStreamSubscribed = page.waitForResponse((res) => {
+      const url = new URL(res.url());
+      return (
+        url.pathname.endsWith("/events") && url.searchParams.get("taskId") === created.id && res.status() === 200
+      );
+    });
+
     await page.goto(`/tasks/${created.id}`);
     await expect(page.getByRole("heading", { level: 1, name: taskTitle })).toBeVisible();
     await expect(page.getByRole("log", { name: "Agent activity" })).toBeVisible();
+    await taskStreamSubscribed;
 
-    // Give the SSE EventSource effect a brief beat to subscribe before triggering start
-    await page.waitForTimeout(300);
     const startRes = await request.post(`${API_BASE_URL}/api/tasks/${created.id}/start`);
     expect(startRes.ok()).toBe(true);
 
