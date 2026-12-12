@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
+import { after, before, describe, it } from "node:test";
 import { GetLogEventsCommand } from "@aws-sdk/client-cloudwatch-logs";
 import {
   DescribeTasksCommand,
@@ -156,6 +156,16 @@ function makeRequest(overrides: Partial<LaunchRunRequest> = {}): LaunchRunReques
 }
 
 describe("EcsExecutor", () => {
+  // The executor's poll sleeps are unref'd (correct in production, where the HTTP
+  // server keeps the process alive). Hold the event loop open for the tests.
+  let keepAlive: ReturnType<typeof setInterval> | undefined;
+  before(() => {
+    keepAlive = setInterval(() => undefined, 1_000);
+  });
+  after(() => {
+    if (keepAlive) clearInterval(keepAlive);
+  });
+
   it("advertises restart-surviving capabilities", () => {
     const executor = makeExecutor(new FakeEcs());
     assert.equal(executor.kind, "ecs");

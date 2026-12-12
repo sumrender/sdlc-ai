@@ -787,8 +787,9 @@ function interruptibleSleep(
       signal?.removeEventListener("abort", done);
       resolve();
     };
+    // Deliberately ref'd: an awaited backoff must keep the process alive, otherwise a
+    // one-shot worker with no other handles exits mid-retry and loses the completion.
     const timer = setTimeout(done, ms);
-    timer.unref?.();
     signal?.addEventListener("abort", done, { once: true });
     registerWake?.(done);
   });

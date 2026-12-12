@@ -1341,7 +1341,8 @@ describe("task sandbox internal routes and proxy auth", () => {
     );
     assert.equal(gitPushProbe.status, 403);
 
-    // LLM proxy: allowed with sandboxToken and must NOT attribute usage to a single run
+    // LLM proxy: allowed with sandboxToken; with exactly one active run on the sandbox
+    // the usage is attributed to that run (recorded after the response body ends).
     const llmSbx = await router.request("/internal/proxy/llm/openai/chat/completions", {
       method: "POST",
       headers: { Authorization: `Bearer ${sbxToken}`, "Content-Type": "application/json" },
@@ -1349,7 +1350,10 @@ describe("task sandbox internal routes and proxy auth", () => {
     });
     assert.equal(llmSbx.status, 200);
     await llmSbx.text();
-    assert.equal(usageDeltas.length, 0);
+    for (let i = 0; i < 100 && usageDeltas.length === 0; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.equal(usageDeltas.length, 1);
 
     // MCP proxy: enforces active run's stage allowlist on sandboxToken
     const mcpAllowed = await router.request("/internal/proxy/mcp/docs-dev", {
