@@ -200,7 +200,7 @@ function OAuthAuthorizePage() {
   return (
     <div className="flex min-h-screen items-center justify-center bg-background p-4">
       <div className="flex w-full max-w-lg flex-col gap-4">
-        <div className="flex items-center justify-between px-1">
+        <div className="flex flex-wrap items-center justify-between gap-2 px-1">
           <div className="flex items-center gap-2.5">
             <BrandMark size="lg" />
             <div>
@@ -245,9 +245,9 @@ function OAuthAuthorizePage() {
           {contextQuery.data && selectedOrg && (
             <div className="flex flex-col gap-4">
               <div className="rounded-md border border-border bg-secondary/30 p-3 text-xs">
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-semibold text-foreground">{contextQuery.data.clientName}</span>
-                  <span className="font-mono text-[10px] text-muted-foreground">{contextQuery.data.clientId}</span>
+                  <span className="min-w-0 truncate font-mono text-[10px] text-muted-foreground">{contextQuery.data.clientId}</span>
                 </div>
                 <p className="mt-1 break-all font-mono text-[11px] text-muted-foreground">
                   Callback: {contextQuery.data.redirectUri}

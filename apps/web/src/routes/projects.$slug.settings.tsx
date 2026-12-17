@@ -313,14 +313,14 @@ function SettingsView({
   return (
     <div className="grid gap-3 lg:grid-cols-2">
       <Section title="Project">
-        <dl className="grid grid-cols-[8rem_minmax(0,1fr)] gap-y-2.5 text-sm">
+        <dl className="grid gap-y-2.5 text-sm sm:grid-cols-[8rem_minmax(0,1fr)]">
           <Row label="Name">{project.name}</Row>
           <Row label="Slug">
-            <span className="font-mono text-xs">{project.slug}</span>
+            <span className="break-all font-mono text-xs">{project.slug}</span>
           </Row>
           <Row label="Repository">
-            <a href={repoUrl} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 font-mono text-xs text-blue-700 hover:underline">
-              {project.owner}/{project.repo} <ExternalLink className="h-3 w-3" aria-hidden />
+            <a href={repoUrl} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 break-all font-mono text-xs text-blue-700 hover:underline">
+              {project.owner}/{project.repo} <ExternalLink className="h-3 w-3 shrink-0" aria-hidden />
             </a>
           </Row>
           <Row label="Default branch">
@@ -336,7 +336,7 @@ function SettingsView({
             <Row label="Main Preview">
               <div className="flex flex-col gap-1">
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-mono text-xs">{mainPreviewOrigin}</span>
+                  <span className="break-all font-mono text-xs">{mainPreviewOrigin}</span>
                   <Button
                     type="button"
                     size="sm"
@@ -610,7 +610,7 @@ function SettingsView({
             <Row label="Global setup">
               <ul className="flex flex-col gap-1">
                 {config.runtime.globalSetup.map((cmd, idx) => (
-                  <li key={`${cmd.name}-${idx}`} className="rounded bg-secondary px-2 py-0.5 font-mono text-[11px]">
+                  <li key={`${cmd.name}-${idx}`} className="overflow-x-auto rounded bg-secondary px-2 py-0.5 font-mono text-[11px]">
                     $ {cmd.command}
                   </li>
                 ))}

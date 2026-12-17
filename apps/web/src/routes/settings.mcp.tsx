@@ -417,7 +417,7 @@ function McpAccessPage() {
               type="button"
               onClick={() => setAuthSnippetMode("oauth")}
               className={cn(
-                "rounded px-2 py-0.5 font-medium transition-colors",
+                "whitespace-nowrap rounded px-2 py-0.5 font-medium transition-colors",
                 authSnippetMode === "oauth"
                   ? "bg-background text-foreground shadow-sm"
                   : "text-muted-foreground hover:text-foreground",
@@ -429,7 +429,7 @@ function McpAccessPage() {
               type="button"
               onClick={() => setAuthSnippetMode("bearer")}
               className={cn(
-                "rounded px-2 py-0.5 font-medium transition-colors",
+                "whitespace-nowrap rounded px-2 py-0.5 font-medium transition-colors",
                 authSnippetMode === "bearer"
                   ? "bg-background text-foreground shadow-sm"
                   : "text-muted-foreground hover:text-foreground",
@@ -465,7 +465,7 @@ function McpAccessPage() {
               size="sm"
               data-testid="copy-mcp-setup-prompt-btn"
               onClick={() => void handleCopySetupPrompt()}
-              className="shrink-0"
+              className="h-auto min-h-8 max-w-full whitespace-normal py-1.5 text-left sm:shrink-0 sm:whitespace-nowrap"
             >
               {setupPromptStatus === "copied" ? (
                 <Check className="h-3.5 w-3.5 text-emerald-400" aria-hidden />
@@ -510,7 +510,7 @@ function McpAccessPage() {
         </div>
         <p className="mt-2.5 text-xs text-muted-foreground">
           Supports <strong>1-click OAuth 2.1 + PKCE</strong> sign-in (with automatic discovery at{" "}
-          <code className="rounded bg-secondary px-1 py-0.5 font-mono">/.well-known/oauth-protected-resource</code>) as
+          <code className="break-all rounded bg-secondary px-1 py-0.5 font-mono">/.well-known/oauth-protected-resource</code>) as
           well as static <code className="rounded bg-secondary px-1 py-0.5 font-mono">sdlc_mcp_...</code> Bearer tokens
           for CI. Encrypted secrets and human-review approvals/merges remain strictly browser-only.
         </p>
@@ -525,7 +525,7 @@ function McpAccessPage() {
                 type="button"
                 onClick={() => setAuthSnippetMode("oauth")}
                 className={cn(
-                  "rounded px-2 py-0.5 font-medium transition-colors",
+                  "whitespace-nowrap rounded px-2 py-0.5 font-medium transition-colors",
                   authSnippetMode === "oauth"
                     ? "bg-background text-foreground shadow-sm"
                     : "text-muted-foreground hover:text-foreground",
@@ -537,7 +537,7 @@ function McpAccessPage() {
                 type="button"
                 onClick={() => setAuthSnippetMode("bearer")}
                 className={cn(
-                  "rounded px-2 py-0.5 font-medium transition-colors",
+                  "whitespace-nowrap rounded px-2 py-0.5 font-medium transition-colors",
                   authSnippetMode === "bearer"
                     ? "bg-background text-foreground shadow-sm"
                     : "text-muted-foreground hover:text-foreground",
@@ -560,7 +560,7 @@ function McpAccessPage() {
                   type="button"
                   onClick={() => setActiveTab(id)}
                   className={cn(
-                    "rounded-md px-2.5 py-1 text-xs font-medium transition-colors",
+                    "whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium transition-colors",
                     activeTab === id
                       ? "bg-secondary text-foreground"
                       : "text-muted-foreground hover:bg-secondary/50 hover:text-foreground",

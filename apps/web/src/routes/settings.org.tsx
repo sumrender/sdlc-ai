@@ -83,7 +83,7 @@ function OrganizationSettingsPage() {
   const isOwner = role === "owner";
 
   return (
-    <div className="mx-auto flex w-full max-w-5xl flex-col gap-4 p-4 lg:p-6">
+    <div className="mx-auto flex w-full max-w-5xl min-w-0 flex-col gap-4 p-4 lg:p-6">
       <header className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <div className="flex items-center gap-2 text-[13px] text-muted-foreground">
@@ -1074,8 +1074,8 @@ function InstallationCard({
           ) : (
             <Github className="h-5 w-5 text-muted-foreground" aria-hidden />
           )}
-          <div>
-            <div className="flex items-center gap-1.5">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-1.5">
               <span className="font-semibold text-foreground">{installation.accountLogin}</span>
               <Badge variant="outline" className="text-[10px]">
                 {installation.accountType}

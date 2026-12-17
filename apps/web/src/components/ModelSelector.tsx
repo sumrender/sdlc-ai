@@ -276,12 +276,16 @@ export function ModelSelector({ activeProject }: { activeProject?: ProjectSummar
         )}
       >
         <Cpu className="h-3.5 w-3.5 shrink-0 text-[#f6821f]" aria-hidden />
-        {!isSplit && <TierBadge tier={devTier} />}
-        <span className="max-w-[11rem] truncate font-mono text-[11px] sm:max-w-[15rem]">
+        {!isSplit && (
+          <span className="hidden sm:inline-flex">
+            <TierBadge tier={devTier} />
+          </span>
+        )}
+        <span className="max-w-[6.5rem] truncate font-mono text-[11px] sm:max-w-[11rem] lg:max-w-[15rem]">
           {triggerDisplayLabel}
         </span>
         {isSplit && (
-          <Badge className="border-amber-300 bg-amber-100 px-1.5 py-0 text-[10px] font-semibold text-amber-800">
+          <Badge className="hidden border-amber-300 bg-amber-100 px-1.5 py-0 text-[10px] font-semibold text-amber-800 sm:inline-flex">
             Dev/Fast
           </Badge>
         )}
@@ -296,7 +300,7 @@ export function ModelSelector({ activeProject }: { activeProject?: ProjectSummar
           role="dialog"
           aria-label="Select AI Model"
           data-testid="model-selector-menu"
-          className="absolute right-0 top-full z-50 mt-1.5 w-[21rem] rounded-xl border border-border bg-card p-3 shadow-xl sm:w-[25rem]"
+          className="fixed inset-x-3 top-14 z-50 mt-1.5 ml-auto max-w-[25rem] rounded-xl border border-border bg-card p-3 shadow-xl sm:absolute sm:inset-x-auto sm:right-0 sm:top-full sm:ml-0 sm:w-[25rem]"
         >
           <div className="flex items-start justify-between gap-2 border-b border-border pb-2.5">
             <div className="min-w-0 flex-1 space-y-1 text-[11px]">
@@ -351,7 +355,7 @@ export function ModelSelector({ activeProject }: { activeProject?: ProjectSummar
                   disabled={updateSettings.isPending}
                   onClick={() => handleTargetModeChange(mode.id)}
                   className={cn(
-                    "rounded-md px-2 py-0.5 font-medium transition-colors",
+                    "whitespace-nowrap rounded-md px-2 py-0.5 font-medium transition-colors",
                     targetMode === mode.id
                       ? "bg-card text-foreground shadow-xs"
                       : "text-muted-foreground hover:text-foreground",

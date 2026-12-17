@@ -115,7 +115,7 @@ export function TryMcpSection({ mcpUrl = DEFAULT_MCP_URL }: TryMcpSectionProps) 
             <p className="mt-2.5 max-w-[68ch] text-[15px] leading-relaxed text-muted-foreground">
               Connect Claude, Codex, Grok Build, OpenCode, or any compatible client directly to our hosted server. OAuth
               2.1 + PKCE auto-discovers via{" "}
-              <code className="rounded bg-secondary px-1.5 py-0.5 font-mono text-xs text-foreground">
+              <code className="break-all rounded bg-secondary px-1.5 py-0.5 font-mono text-xs text-foreground">
                 /.well-known/oauth-protected-resource
               </code>{" "}
               so you sign in once in the browser—zero API keys to copy.
@@ -129,9 +129,9 @@ export function TryMcpSection({ mcpUrl = DEFAULT_MCP_URL }: TryMcpSectionProps) 
         <div className="bp-bezel-outer mt-8">
           <div className="bp-bezel-inner overflow-hidden">
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border bg-secondary/50 px-4 py-3 sm:px-5">
-              <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
-                <span className="text-xs font-semibold text-foreground">Endpoint</span>
-                <code className="min-w-0 truncate rounded-md border border-border bg-card px-2.5 py-1 font-mono text-xs text-foreground">
+              <div className="flex min-w-0 max-w-full flex-1 flex-wrap items-center gap-2">
+                <span className="shrink-0 text-xs font-semibold text-foreground">Endpoint</span>
+                <code className="min-w-0 max-w-full truncate rounded-md border border-border bg-card px-2.5 py-1 font-mono text-xs text-foreground">
                   {mcpUrl}
                 </code>
                 <CopyButton value={mcpUrl} label="Copy URL" />
@@ -156,7 +156,7 @@ export function TryMcpSection({ mcpUrl = DEFAULT_MCP_URL }: TryMcpSectionProps) 
                       onClick={() => setActiveTab(tab.id)}
                       onKeyDown={(e) => handleTabKeyDown(e, idx)}
                       className={cn(
-                        "rounded-md px-3 py-1 text-xs font-medium transition-colors",
+                        "whitespace-nowrap rounded-md px-3 py-1 text-xs font-medium transition-colors",
                         selected ? "bg-card text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground",
                       )}
                     >
@@ -184,7 +184,7 @@ export function TryMcpSection({ mcpUrl = DEFAULT_MCP_URL }: TryMcpSectionProps) 
                   data-testid="try-mcp-copy-setup-prompt-btn"
                   onClick={() => void handleCopySetupPrompt()}
                   className={cn(
-                    "inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-3.5 text-xs font-medium shadow-sm transition-colors",
+                    "inline-flex min-h-8 max-w-full items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-left text-xs font-medium shadow-sm transition-colors sm:shrink-0 sm:whitespace-nowrap",
                     promptCopyStatus === "copied"
                       ? "bg-emerald-600 text-white"
                       : promptCopyStatus === "failed"
@@ -193,9 +193,9 @@ export function TryMcpSection({ mcpUrl = DEFAULT_MCP_URL }: TryMcpSectionProps) 
                   )}
                 >
                   {promptCopyStatus === "copied" ? (
-                    <Check className="h-3.5 w-3.5" aria-hidden />
+                    <Check className="h-3.5 w-3.5 shrink-0" aria-hidden />
                   ) : (
-                    <Sparkles className="h-3.5 w-3.5" aria-hidden />
+                    <Sparkles className="h-3.5 w-3.5 shrink-0" aria-hidden />
                   )}
                   <span>
                     {promptCopyStatus === "copied"
@@ -204,7 +204,7 @@ export function TryMcpSection({ mcpUrl = DEFAULT_MCP_URL }: TryMcpSectionProps) 
                         ? "Copy failed"
                         : "Copy Prompt to Setup MCP in Your Agent"}
                   </span>
-                  {promptCopyStatus === "idle" && <Copy className="h-3.5 w-3.5 opacity-80" aria-hidden />}
+                  {promptCopyStatus === "idle" && <Copy className="h-3.5 w-3.5 shrink-0 opacity-80" aria-hidden />}
                 </button>
               </div>
               <details className="mt-2.5 text-xs">
@@ -244,7 +244,7 @@ export function TryMcpSection({ mcpUrl = DEFAULT_MCP_URL }: TryMcpSectionProps) 
                     <span>
                       Using Claude Desktop or claude.ai? Open{" "}
                       <strong className="font-medium text-foreground">Settings &rarr; Connectors</strong> and paste{" "}
-                      <code className="rounded bg-card px-1.5 py-0.5 font-mono text-foreground">{mcpUrl}</code> as a
+                      <code className="break-all rounded bg-card px-1.5 py-0.5 font-mono text-foreground">{mcpUrl}</code> as a
                       custom remote MCP server.
                     </span>
                   </div>

@@ -47,10 +47,10 @@ function E2eRunDetailPage() {
   }
 
   return (
-    <div className="mx-auto flex max-w-6xl flex-col gap-5 p-4 lg:p-6">
+    <div className="mx-auto flex w-full max-w-6xl min-w-0 flex-col gap-5 p-4 lg:p-6">
       <header className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <nav aria-label="Breadcrumb" className="flex items-center gap-1.5 text-[13px] text-muted-foreground">
+        <div className="min-w-0">
+          <nav aria-label="Breadcrumb" className="flex flex-wrap items-center gap-1.5 text-[13px] text-muted-foreground">
             {run.projectSlug ? (
               <>
                 <Link to="/projects/$slug" params={{ slug: run.projectSlug }} className="hover:text-foreground hover:underline">
@@ -67,7 +67,7 @@ function E2eRunDetailPage() {
           </nav>
           <div className="mt-2 flex flex-wrap items-center gap-2.5">
             <Badge variant={RUN_BADGE_VARIANT[run.status]}>{run.status}</Badge>
-            <h1 className="text-2xl font-medium tracking-[-0.025em]">
+            <h1 className="break-all text-2xl font-medium tracking-[-0.025em]">
               E2E: <span className="font-mono text-base">{run.ref}</span>
             </h1>
             {run.commitSha && (

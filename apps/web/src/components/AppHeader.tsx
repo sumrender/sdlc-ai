@@ -38,25 +38,30 @@ export function AppHeader({
 
   return (
     <header className="sticky top-0 z-30 border-b border-border bg-background/85 backdrop-blur-md">
-      <div className="flex h-14 items-center gap-3 px-4 lg:px-6">
-        <div className="flex min-w-0 items-center gap-2.5">
+      <div className="flex h-14 items-center gap-2 px-3 sm:gap-3 sm:px-4 lg:px-6">
+        <div className="flex min-w-0 items-center gap-2 sm:gap-2.5">
           {mobileMenu}
-          <span className="flex items-center gap-2 md:hidden">
+          <span className="flex shrink-0 items-center gap-2 whitespace-nowrap md:hidden">
             <BrandMark size="sm" />
-            <span className="text-sm font-semibold tracking-tight">SDLC-AI</span>
+            <span className={activeProject ? "hidden text-sm font-semibold tracking-tight sm:inline" : "text-sm font-semibold tracking-tight"}>
+              SDLC-AI
+            </span>
           </span>
           {showProjectPill && activeProject ? (
-            <span className="hidden rounded-full border border-border bg-card px-2.5 py-0.5 font-mono text-[11px] font-medium text-foreground shadow-sm sm:inline-flex">
+            <span
+              title={`${activeProject.owner}/${activeProject.repo}`}
+              className="hidden max-w-[14rem] truncate rounded-full border border-border bg-card px-2.5 py-0.5 font-mono text-[11px] font-medium text-foreground shadow-sm sm:inline-block lg:max-w-[22rem]"
+            >
               {activeProject.owner}/{activeProject.repo}
             </span>
           ) : (
-            <span className="hidden text-xs font-medium tracking-tight text-muted-foreground sm:inline-flex">
+            <span className="hidden whitespace-nowrap text-xs font-medium tracking-tight text-muted-foreground sm:inline-flex">
               {sectionLabel}
             </span>
           )}
         </div>
         {nav}
-        <div className="ml-auto flex items-center gap-2">
+        <div className="ml-auto flex shrink-0 items-center gap-1.5 sm:gap-2">
           <ModelSelector activeProject={activeProject} />
           <Button size="sm" onClick={() => setNewTaskOpen(true)} disabled={!activeProject || activeProject.archivedAt !== null}>
             <Plus /> New Task

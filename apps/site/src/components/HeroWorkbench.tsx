@@ -97,11 +97,11 @@ export function HeroWorkbench({
         <div className="flex justify-center">
           <a
             href="#try-mcp"
-            className="inline-flex items-center gap-2 rounded-full border border-border bg-card px-3.5 py-1 text-xs font-medium text-muted-foreground shadow-sm transition-colors hover:border-brand/40 hover:text-foreground"
+            className="inline-flex max-w-full items-center gap-2 rounded-2xl border border-border bg-card px-3.5 py-1.5 text-center text-xs font-medium text-muted-foreground shadow-sm transition-colors hover:border-brand/40 hover:text-foreground sm:rounded-full sm:py-1"
           >
-            <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" aria-hidden />
+            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500" aria-hidden />
             <span>Hosted OAuth 2.1 MCP server live — try free with Claude, Codex, Grok Build &amp; OpenCode</span>
-            <ArrowRight className="h-3 w-3 text-brand" aria-hidden />
+            <ArrowRight className="h-3 w-3 shrink-0 text-brand" aria-hidden />
           </a>
         </div>
 
@@ -119,18 +119,18 @@ export function HeroWorkbench({
               <>
                 <a
                   href={dashboardUrl}
-                  className="inline-flex h-10 items-center gap-1.5 rounded-full bg-primary px-5 text-sm font-medium text-primary-foreground shadow-sm transition-colors hover:bg-primary/90"
+                  className="inline-flex h-10 items-center gap-1.5 whitespace-nowrap rounded-full bg-primary px-5 text-sm font-medium text-primary-foreground shadow-sm transition-colors hover:bg-primary/90"
                 >
                   <span>Continue to Dashboard</span>
-                  <ArrowRight className="h-4 w-4" aria-hidden />
+                  <ArrowRight className="h-4 w-4 shrink-0" aria-hidden />
                 </a>
                 {githubOAuthEnabled && (
                   <a
                     href={signInUrl}
                     data-testid="github-oauth-login-btn"
-                    className="inline-flex h-10 items-center gap-2 rounded-full border border-border bg-card px-4 text-sm font-medium text-foreground shadow-sm transition-colors hover:bg-secondary"
+                    className="inline-flex h-10 items-center gap-2 whitespace-nowrap rounded-full border border-border bg-card px-4 text-sm font-medium text-foreground shadow-sm transition-colors hover:bg-secondary"
                   >
-                    <Github className="h-4 w-4" aria-hidden />
+                    <Github className="h-4 w-4 shrink-0" aria-hidden />
                     <span>Switch account</span>
                   </a>
                 )}
@@ -139,9 +139,9 @@ export function HeroWorkbench({
               <a
                 href={signInUrl}
                 data-testid="github-oauth-login-btn"
-                className="inline-flex h-10 items-center gap-2 rounded-full bg-primary px-5 text-sm font-medium text-primary-foreground shadow-sm transition-colors hover:bg-primary/90"
+                className="inline-flex h-10 items-center gap-2 whitespace-nowrap rounded-full bg-primary px-5 text-sm font-medium text-primary-foreground shadow-sm transition-colors hover:bg-primary/90"
               >
-                <Github className="h-4 w-4" aria-hidden />
+                <Github className="h-4 w-4 shrink-0" aria-hidden />
                 <span>Sign in with GitHub</span>
               </a>
             ) : (
@@ -151,19 +151,19 @@ export function HeroWorkbench({
                 title={OAUTH_DISABLED_REASON}
                 aria-describedby="github-oauth-disabled-note"
                 data-testid="github-oauth-login-disabled-btn"
-                className="inline-flex h-10 cursor-not-allowed items-center gap-2 rounded-full bg-primary/50 px-5 text-sm font-medium text-primary-foreground/85"
+                className="inline-flex h-10 cursor-not-allowed items-center gap-2 whitespace-nowrap rounded-full bg-primary/50 px-5 text-sm font-medium text-primary-foreground/85"
               >
-                <Github className="h-4 w-4" aria-hidden />
+                <Github className="h-4 w-4 shrink-0" aria-hidden />
                 <span>Sign in with GitHub</span>
               </button>
             )}
 
             <a
               href="#try-mcp"
-              className="inline-flex h-10 items-center gap-2 rounded-full border border-brand bg-card px-5 text-sm font-medium text-brand shadow-sm transition-colors hover:bg-brand-soft"
+              className="inline-flex h-10 items-center gap-2 whitespace-nowrap rounded-full border border-brand bg-card px-5 text-sm font-medium text-brand shadow-sm transition-colors hover:bg-brand-soft"
             >
               <span>Connect via MCP</span>
-              <span className="flex -space-x-1" aria-hidden>
+              <span className="flex shrink-0 -space-x-1" aria-hidden>
                 <span className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-brand-soft font-mono text-[9px] font-semibold text-brand ring-1 ring-card">
                   C
                 </span>
@@ -180,9 +180,9 @@ export function HeroWorkbench({
               href={DEMO_VIDEO_URL}
               target="_blank"
               rel="noreferrer"
-              className="inline-flex h-10 items-center gap-1.5 rounded-full border border-border bg-card px-4 text-sm font-medium text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
+              className="inline-flex h-10 items-center gap-1.5 whitespace-nowrap rounded-full border border-border bg-card px-4 text-sm font-medium text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
             >
-              <Play className="h-3.5 w-3.5 text-brand" aria-hidden />
+              <Play className="h-3.5 w-3.5 shrink-0 text-brand" aria-hidden />
               <span>Demo</span>
             </a>
           </div>
@@ -215,7 +215,7 @@ export function HeroWorkbench({
                 </span>
               </div>
 
-              <div role="tablist" aria-label="Product workbench tabs" className="flex items-center gap-1 rounded-lg bg-secondary p-0.5">
+              <div role="tablist" aria-label="Product workbench tabs" className="flex max-w-full items-center gap-1 overflow-x-auto rounded-lg bg-secondary p-0.5">
                 {TABS.map((tab, idx) => {
                   const selected = activeTab === tab.id;
                   return (
@@ -230,7 +230,7 @@ export function HeroWorkbench({
                       onClick={() => setActiveTab(tab.id)}
                       onKeyDown={(e) => handleTabKeyDown(e, idx)}
                       className={cn(
-                        "rounded-md px-3 py-1 text-xs font-medium transition-colors",
+                        "shrink-0 whitespace-nowrap rounded-md px-3 py-1 text-xs font-medium transition-colors",
                         selected ? "bg-card text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground",
                       )}
                     >
@@ -287,14 +287,14 @@ export function HeroWorkbench({
                 </div>
 
                 {/* Hardware Console Readout */}
-                <div className="mt-4 rounded-xl border border-white/10 bg-console p-4 text-stone-200">
+                <div className="mt-4 overflow-hidden rounded-xl border border-white/10 bg-console p-4 text-stone-200">
                   <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-2.5 font-mono text-[11px]">
-                    <span className="text-orange-400">{activeStage.logHeaderLeft}</span>
-                    <span className="tabular text-emerald-400">{activeStage.logHeaderRight}</span>
+                    <span className="min-w-0 break-words text-orange-400">{activeStage.logHeaderLeft}</span>
+                    <span className="min-w-0 break-words tabular text-emerald-400">{activeStage.logHeaderRight}</span>
                   </div>
                   <div className="mt-3 space-y-1.5 font-mono text-xs leading-relaxed text-stone-300">
                     {activeStage.logLines.map((line) => (
-                      <div key={line}>{line}</div>
+                      <div key={line} className="break-words">{line}</div>
                     ))}
                   </div>
                   <div className="mt-4 grid gap-2 border-t border-white/10 pt-3 sm:grid-cols-3">
@@ -416,7 +416,7 @@ export function HeroWorkbench({
                   <div className="rounded-xl border border-white/10 bg-console p-4 font-mono text-xs text-stone-200 lg:col-span-2">
                     <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-2.5">
                       <span className="text-[11px] text-stone-400">SERVICE LOGS · SECRET-REDACTED</span>
-                      <div className="flex items-center gap-1">
+                      <div className="flex flex-wrap items-center gap-1">
                         {(["all", "web", "api", "postgres"] as const).map((svc) => (
                           <button
                             key={svc}
@@ -439,7 +439,7 @@ export function HeroWorkbench({
                         <div key={`${entry.at}-${entry.service}`} className="flex gap-2">
                           <span className="shrink-0 text-stone-500">{entry.at}</span>
                           <span className="shrink-0 text-orange-400">[{entry.service}]</span>
-                          <span className="text-stone-200">{entry.line}</span>
+                          <span className="min-w-0 break-words text-stone-200">{entry.line}</span>
                         </div>
                       ))}
                     </div>

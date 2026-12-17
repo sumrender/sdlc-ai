@@ -43,7 +43,7 @@ export function PricingQuickstartSection() {
               <div className="mt-6 flex flex-wrap gap-2.5">
                 <a
                   href="#try-mcp"
-                  className="inline-flex h-9 items-center rounded-full bg-brand px-4 text-xs font-medium text-white shadow-sm transition-colors hover:bg-brand/90"
+                  className="inline-flex h-9 items-center whitespace-nowrap rounded-full bg-brand px-4 text-xs font-medium text-white shadow-sm transition-colors hover:bg-brand/90"
                 >
                   Connect MCP Client
                 </a>
@@ -51,10 +51,10 @@ export function PricingQuickstartSection() {
                   href={GITHUB_REPO_URL}
                   target="_blank"
                   rel="noreferrer"
-                  className="inline-flex h-9 items-center gap-1 rounded-full border border-border bg-card px-4 text-xs font-medium text-foreground transition-colors hover:bg-secondary"
+                  className="inline-flex h-9 items-center gap-1 whitespace-nowrap rounded-full border border-border bg-card px-4 text-xs font-medium text-foreground transition-colors hover:bg-secondary"
                 >
                   <span>Source on GitHub</span>
-                  <ArrowUpRight className="h-3.5 w-3.5 text-muted-foreground" aria-hidden />
+                  <ArrowUpRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden />
                 </a>
               </div>
             </div>
@@ -79,8 +79,8 @@ export function PricingQuickstartSection() {
                       <p className="text-xs font-semibold text-foreground">{entry.label}</p>
                       <p className="text-[11px] text-muted-foreground">{entry.note}</p>
                     </div>
-                    <div className="flex shrink-0 items-center justify-between gap-2 rounded-lg bg-console px-3 py-1.5 text-stone-100">
-                      <code className="font-mono text-xs">{entry.command}</code>
+                    <div className="flex min-w-0 max-w-full items-center justify-between gap-2 rounded-lg bg-console px-3 py-1.5 text-stone-100 sm:shrink-0">
+                      <code className="min-w-0 overflow-x-auto whitespace-nowrap font-mono text-xs">{entry.command}</code>
                       <CopyButton value={entry.command} label="Copy" tone="dark" />
                     </div>
                   </div>

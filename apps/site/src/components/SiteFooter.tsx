@@ -41,14 +41,14 @@ export function SiteFooter() {
             }}
           />
           <div className="relative z-10 flex flex-col items-center">
-            <div className="font-matrix text-4xl font-bold tracking-[0.18em] text-white/20 sm:text-6xl">
+            <div className="font-matrix text-3xl font-bold tracking-[0.18em] text-white/20 sm:text-6xl">
               SDLC &middot; AI
             </div>
             <a
               href="#try-mcp"
-              className="mt-5 inline-flex items-center gap-2 rounded-full border border-orange-500/40 bg-orange-500/15 px-4 py-1.5 text-xs font-medium text-orange-300 transition-colors hover:bg-orange-500/25"
+              className="mt-5 inline-flex max-w-full items-center gap-2 rounded-2xl border border-orange-500/40 bg-orange-500/15 px-4 py-1.5 text-center text-xs font-medium text-orange-300 transition-colors hover:bg-orange-500/25 sm:rounded-full"
             >
-              <span className="h-1.5 w-1.5 rounded-full bg-orange-400" aria-hidden />
+              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-orange-400" aria-hidden />
               <span>Connect your coding agent via OAuth 2.1 MCP &rarr;</span>
             </a>
           </div>

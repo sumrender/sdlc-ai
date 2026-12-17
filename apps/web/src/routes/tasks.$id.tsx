@@ -153,7 +153,7 @@ function TaskDetailView({ task, live }: { task: TaskDetail; live: ReturnType<typ
             </div>
           )}
         </div>
-        <div className="flex shrink-0 flex-col items-end gap-2">
+        <div className="flex min-w-0 max-w-full flex-col items-start gap-2 sm:shrink-0 sm:items-end">
           {live.streamStatus === "reconnecting" && (
             <span role="status" className="rounded-md border border-amber-200 bg-amber-50 px-2 py-1 text-xs text-amber-800">
               Live updates disconnected. Reconnecting…
@@ -236,7 +236,7 @@ function TaskDetailView({ task, live }: { task: TaskDetail; live: ReturnType<typ
       </Section>
 
       <div className="grid gap-3 lg:grid-cols-3">
-        <div className="flex flex-col gap-3 lg:col-span-2">
+        <div className="flex min-w-0 flex-col gap-3 lg:col-span-2">
           <Section title="Agent chat" flush>
             <AgentActivity task={task} activity={live.activity} onOpenLog={openRunLog} />
           </Section>
@@ -273,7 +273,7 @@ function TaskDetailView({ task, live }: { task: TaskDetail; live: ReturnType<typ
             <DeploymentStatus deployments={task.deployments} />
           </Section>
         </div>
-        <div className="flex flex-col gap-3">
+        <div className="flex min-w-0 flex-col gap-3">
           <Section title="GitHub">
             <GitHubLinks task={task} />
             {diffs.length > 0 && (

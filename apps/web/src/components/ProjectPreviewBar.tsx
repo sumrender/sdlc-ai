@@ -286,7 +286,7 @@ export function ProjectPreviewBar({ project, mainPreview }: ProjectPreviewBarPro
               <Pin className="h-3 w-3" aria-hidden />
               Main Preview
             </Badge>
-            <span className="font-mono text-xs text-foreground" title={mainUrl}>
+            <span className="min-w-0 break-all font-mono text-xs text-foreground" title={mainUrl}>
               {formatHost(mainUrl)}
             </span>
             <CopyOriginButton copied={copiedOrigin} onClick={() => void handleCopyOrigin()} />
@@ -375,7 +375,7 @@ export function ProjectPreviewBar({ project, mainPreview }: ProjectPreviewBarPro
                   </>
                 ) : preview.status === "RUNNING" || preview.status === "STARTING" ? (
                   <>
-                    <span className="font-mono text-xs text-foreground" title={preview.url}>
+                    <span className="min-w-0 break-all font-mono text-xs text-foreground" title={preview.url}>
                       {formatHost(preview.url)}
                     </span>
                     {mainUrl && <CopyOriginButton copied={copiedOrigin} onClick={() => void handleCopyOrigin()} />}

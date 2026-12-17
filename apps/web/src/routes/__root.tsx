@@ -350,7 +350,7 @@ function MobileNav(props: SidebarProps) {
       <DialogContent
         data-testid="mobile-nav"
         aria-describedby={undefined}
-        className="left-0 top-0 flex h-full w-72 max-w-[85vw] translate-x-0 translate-y-0 flex-col gap-0 overflow-y-auto border-y-0 border-l-0 p-0 data-[state=closed]:zoom-out-100 data-[state=open]:zoom-in-100 sm:rounded-none md:hidden"
+        className="left-0 top-0 flex h-full max-h-none w-72 max-w-[85vw] translate-x-0 translate-y-0 flex-col gap-0 overflow-y-auto rounded-none border-y-0 border-l-0 p-0 data-[state=closed]:zoom-out-100 data-[state=open]:zoom-in-100 md:hidden"
       >
         <DialogTitle className="sr-only">Navigation</DialogTitle>
         <SidebarContent {...props} />

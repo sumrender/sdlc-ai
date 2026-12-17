@@ -333,7 +333,7 @@ function ProjectE2ePage() {
               </div>
             )}
 
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div className="flex flex-col gap-1.5">
                 <Label htmlFor="e2e-video">Video Capture</Label>
                 <select
@@ -372,7 +372,7 @@ function ProjectE2ePage() {
               Generate Playwright HTML Report
             </label>
 
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div className="flex flex-col gap-1.5">
                 <Label htmlFor="e2e-grep">Playwright --grep (optional)</Label>
                 <Input

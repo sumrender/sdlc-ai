@@ -33,7 +33,7 @@ export function CopyButton({ value, label = "Copy", tone = "light", className }:
       onClick={() => void handleCopy()}
       aria-label={status === "copied" ? "Copied to clipboard" : label}
       className={cn(
-        "inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition-colors",
+        "inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 text-xs font-medium transition-colors",
         tone === "dark"
           ? "border-white/15 bg-white/10 text-stone-200 hover:bg-white/20 hover:text-white"
           : "border-border bg-card text-muted-foreground hover:bg-secondary hover:text-foreground",
