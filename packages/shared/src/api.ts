@@ -1,7 +1,6 @@
 import { z } from "zod";
 import {
   DEFAULT_MAX_CONCURRENT_TASKS,
-  MAX_CONCURRENT_TASKS_LIMIT,
   MAX_PREVIEW_TTL_MINUTES,
   MIN_PREVIEW_TTL_MINUTES,
   MaxConcurrentTasksSchema,

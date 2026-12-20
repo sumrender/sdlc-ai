@@ -5,6 +5,7 @@ import { closeDb, runMigrations } from "./db/index.js";
 import { agentRuns, e2eRuns, projects, taskPreviews, taskSandboxes, testRuns } from "./db/schema.js";
 import type { DbScope } from "./db/tenant.js";
 import { env } from "./env.js";
+import { errorMessage } from "./errors.js";
 import { bus } from "./events/bus.js";
 import { ConnectionDrainer } from "./middleware/shutdown-drain.js";
 import { createDeps } from "./pipeline/deps.js";
@@ -198,13 +199,13 @@ async function main(): Promise<void> {
         await deps.executionPlane.onControlPlaneShutdown();
       } catch (err) {
         // Best-effort sweep: keep shutting down, but leave a trace of what failed.
-        console.warn("[api] shutdown: stop/sandbox sweep failed:", err);
+        console.warn("[api] shutdown: stop/sandbox sweep failed:", errorMessage(err));
       }
       await bus.close().catch((err: unknown) => {
-        console.warn("[api] shutdown: event bus close failed:", err);
+        console.warn("[api] shutdown: event bus close failed:", errorMessage(err));
       });
       await closeDb().catch((err: unknown) => {
-        console.warn("[api] shutdown: database close failed:", err);
+        console.warn("[api] shutdown: database close failed:", errorMessage(err));
       });
       process.exit(exitCode);
     })();

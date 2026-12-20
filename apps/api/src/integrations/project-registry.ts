@@ -490,7 +490,10 @@ export class ProjectRegistry {
       fast: config.agent.models.fast || this.options.env.MODEL_FAST,
     };
 
-    const primaryRepo = repos.find((r) => r.isPrimary) ?? repos[0]!;
+    const primaryRepo = repos.find((r) => r.isPrimary) ?? repos[0];
+    if (!primaryRepo) {
+      throw new Error(`Project ${project.id} has no repositories configured`);
+    }
 
     const resolveVcsToken = async (repoKey?: string): Promise<string> => {
       const target = repoKey === undefined ? primaryRepo : repos.find((r) => r.key === repoKey);
