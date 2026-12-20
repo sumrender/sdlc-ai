@@ -72,6 +72,9 @@ importers:
 
   apps/site:
     dependencies:
+      '@sdlc-ai/shared':
+        specifier: workspace:*
+        version: link:../../packages/shared
       class-variance-authority:
         specifier: ^0.7.1
         version: 0.7.1
@@ -136,6 +139,9 @@ importers:
       '@sdlc-ai/shared':
         specifier: workspace:*
         version: link:../../packages/shared
+      '@sdlc-ai/site':
+        specifier: workspace:*
+        version: link:../site
       '@tanstack/react-query':
         specifier: ^5.62.0
         version: 5.108.7(@types/react@19.3.3)(react@19.3.1)

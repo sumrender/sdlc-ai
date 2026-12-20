@@ -2,7 +2,7 @@ import { useEffect, useState, type FormEvent } from "react";
 import { createFileRoute } from "@tanstack/react-router";
 import { KeyRound } from "lucide-react";
 import { API_PATHS, OrgSlugSchema } from "@sdlc-ai/shared";
-import { LandingPage } from "../../../site/src/LandingPage";
+import { LandingPage } from "@sdlc-ai/site/landing";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import { Input } from "~/components/ui/input";

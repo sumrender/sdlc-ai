@@ -1,5 +1,6 @@
-import { useState, type KeyboardEvent, type ReactNode } from "react";
+import { useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { ArrowRight, Github, Pin, PinOff, Play } from "lucide-react";
+import { sanitizeReturnTo } from "@sdlc-ai/shared";
 import {
   DEFAULT_SIGN_IN_URL,
   DEMO_VIDEO_URL,
@@ -7,7 +8,6 @@ import {
   HERO_PREVIEW_LOGS,
   type PreviewLogEntry,
 } from "../data/site-content";
-import { sanitizeReturnTo } from "../lib/safe-url";
 import { nextTabIndex } from "../lib/tabs";
 import { cn } from "../lib/utils";
 import { Badge } from "./ui/Badge";
@@ -49,6 +49,7 @@ export function HeroWorkbench({
   const [ttlMinutes, setTtlMinutes] = useState<number>(28);
   const [isMainPinned, setIsMainPinned] = useState<boolean>(true);
   const [serviceFilter, setServiceFilter] = useState<LogServiceFilter>("all");
+  const tabRefs = useRef(new Map<WorkbenchTabId, HTMLButtonElement>());
 
   const activeStage = HERO_PIPELINE_STAGES.find((s) => s.id === selectedStageId) ?? HERO_PIPELINE_STAGES[0];
   const visibleLogs =
@@ -63,7 +64,7 @@ export function HeroWorkbench({
     setActiveTab(nextTab.id);
     // Roving tabindex: focus has to follow the selection, otherwise it stays on
     // a tab that just became tabIndex=-1 and the next arrow key goes nowhere.
-    document.getElementById(`wb-tab-${nextTab.id}`)?.focus();
+    tabRefs.current.get(nextTab.id)?.focus();
   };
 
   return (
@@ -222,6 +223,10 @@ export function HeroWorkbench({
                     <button
                       key={tab.id}
                       id={`wb-tab-${tab.id}`}
+                      ref={(node) => {
+                        if (node) tabRefs.current.set(tab.id, node);
+                        else tabRefs.current.delete(tab.id);
+                      }}
                       type="button"
                       role="tab"
                       aria-selected={selected}

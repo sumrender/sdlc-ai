@@ -15,6 +15,7 @@
     "@radix-ui/react-label": "^2.1.7",
     "@radix-ui/react-slot": "^1.2.3",
     "@sdlc-ai/shared": "workspace:*",
+    "@sdlc-ai/site": "workspace:*",
     "@tanstack/react-query": "^5.62.0",
     "@tanstack/react-router": "^1.170.0",
     "@tanstack/react-start": "~1.168.61",

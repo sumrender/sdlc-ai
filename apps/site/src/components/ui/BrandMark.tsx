@@ -22,7 +22,7 @@ export function BrandMark({ size = "md", className }: { size?: "sm" | "md" | "lg
         <linearGradient id={gradientId} x1="2" y1="2" x2="30" y2="30" gradientUnits="userSpaceOnUse">
           <stop offset="0%" stopColor="#ff9b3d" />
           <stop offset="55%" stopColor="#f6821f" />
-          <stop offset="100%" stopColor="#ea580c" />
+          <stop offset="100%" stopColor="#dc6406" />
         </linearGradient>
       </defs>
       <rect width="32" height="32" rx="8" fill={`url(#${gradientId})`} />

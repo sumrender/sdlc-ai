@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { sanitizeReturnTo } from "@sdlc-ai/shared";
 import { CorePillarsSection } from "./components/CorePillarsSection";
 import { HeroWorkbench } from "./components/HeroWorkbench";
 import { McpSecuritySection } from "./components/McpSecuritySection";
@@ -6,7 +7,6 @@ import { PricingQuickstartSection } from "./components/PricingQuickstartSection"
 import { SiteFooter } from "./components/SiteFooter";
 import { SiteHeader } from "./components/SiteHeader";
 import { TryMcpSection } from "./components/TryMcpSection";
-import { sanitizeReturnTo } from "./lib/safe-url";
 import { DEFAULT_MCP_URL, DEFAULT_SIGN_IN_URL } from "./data/site-content";
 
 export interface LandingPageProps {

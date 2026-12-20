@@ -1,6 +1,5 @@
 /**
- * The single same-origin path sanitiser lives in the marketing site package
- * (which the web app already imports for the landing page) so both apps share
- * one implementation.
+ * The single same-origin path sanitiser lives in `@sdlc-ai/shared` so the web
+ * app, marketing site and API share one implementation.
  */
-export { safeSameOriginPath, sanitizeReturnTo, type SameOriginPathOptions } from "../../../site/src/lib/safe-url";
+export { safeSameOriginPath, sanitizeReturnTo, type SameOriginPathOptions } from "@sdlc-ai/shared";

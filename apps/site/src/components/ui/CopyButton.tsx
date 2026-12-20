@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
 import { Check, Copy } from "lucide-react";
+import { useCopyToClipboard } from "../../lib/use-copy-to-clipboard";
 import { cn } from "../../lib/utils";
 
 export interface CopyButtonProps {
@@ -10,28 +10,13 @@ export interface CopyButtonProps {
 }
 
 export function CopyButton({ value, label = "Copy", tone = "light", className }: CopyButtonProps) {
-  const [status, setStatus] = useState<"idle" | "copied" | "failed">("idle");
-
-  useEffect(() => {
-    if (status === "idle") return;
-    const id = window.setTimeout(() => setStatus("idle"), 1800);
-    return () => window.clearTimeout(id);
-  }, [status]);
-
-  const handleCopy = async () => {
-    try {
-      await navigator.clipboard.writeText(value);
-      setStatus("copied");
-    } catch {
-      setStatus("failed");
-    }
-  };
+  const { status, copy } = useCopyToClipboard(1800);
 
   return (
     <>
       <button
         type="button"
-        onClick={() => void handleCopy()}
+        onClick={() => void copy(value)}
         aria-label={status === "copied" ? "Copied to clipboard" : label}
         className={cn(
           "inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 text-xs font-medium transition-colors",

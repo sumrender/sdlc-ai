@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useState, type KeyboardEvent } from "react";
+import { useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { Check, Copy, Info, ShieldCheck, Sparkles, Terminal } from "lucide-react";
-import { buildMcpSetupPrompt } from "../../../../packages/shared/src/mcp-prompt";
+import { buildMcpClientSnippets, buildMcpSetupPrompt } from "@sdlc-ai/shared";
 import { DEFAULT_MCP_URL, INBOUND_MCP_TOOLS } from "../data/site-content";
 import { nextTabIndex } from "../lib/tabs";
+import { useCopyToClipboard } from "../lib/use-copy-to-clipboard";
 import { cn } from "../lib/utils";
 import { Badge } from "./ui/Badge";
 import { CopyButton } from "./ui/CopyButton";
@@ -21,25 +22,12 @@ export interface TryMcpSectionProps {
   mcpUrl?: string;
 }
 
-function buildSnippets(mcpUrl: string) {
-  const claudeCli = `claude mcp add --transport http sdlc-ai "${mcpUrl}"`;
-  const claudeJson = JSON.stringify({ mcpServers: { "sdlc-ai": { type: "http", url: mcpUrl } } }, null, 2);
-  const codexCli = `codex mcp add sdlc-ai --url "${mcpUrl}"`;
-  const codexToml = `[mcp_servers.sdlc-ai]\nurl = "${mcpUrl}"`;
-  const grokJson = JSON.stringify({ mcpServers: { "sdlc-ai": { type: "http", url: mcpUrl } } }, null, 2);
-  const opencodeJson = JSON.stringify({ mcp: { "sdlc-ai": { type: "remote", url: mcpUrl } } }, null, 2);
-  const opencodeAuthCli = "opencode mcp auth sdlc-ai";
-  const genericJson = JSON.stringify({ mcpServers: { "sdlc-ai": { type: "http", url: mcpUrl } } }, null, 2);
-
+/** Client snippets the shared builder doesn't cover (Codex, OpenCode auth). */
+function buildSiteOnlySnippets(mcpUrl: string) {
   return {
-    claudeCli,
-    claudeJson,
-    codexCli,
-    codexToml,
-    grokJson,
-    opencodeJson,
-    opencodeAuthCli,
-    genericJson,
+    codexCli: `codex mcp add sdlc-ai --url "${mcpUrl}"`,
+    codexToml: `[mcp_servers.sdlc-ai]\nurl = "${mcpUrl}"`,
+    opencodeAuthCli: "opencode mcp auth sdlc-ai",
   };
 }
 
@@ -70,28 +58,19 @@ function DarkCodePanel({
 
 export function TryMcpSection({ mcpUrl = DEFAULT_MCP_URL }: TryMcpSectionProps) {
   const [activeTab, setActiveTab] = useState<ClientTabId>("claude");
-  const [promptCopyStatus, setPromptCopyStatus] = useState<"idle" | "copied" | "failed">("idle");
-  const snippets = buildSnippets(mcpUrl);
-  const setupPrompt = useMemo(() => buildMcpSetupPrompt({ mcpUrl, authMode: "oauth" }), [mcpUrl]);
-
-  useEffect(() => {
-    if (promptCopyStatus === "idle") return;
-    const id = window.setTimeout(() => setPromptCopyStatus("idle"), 2000);
-    return () => window.clearTimeout(id);
-  }, [promptCopyStatus]);
-
-  const handleCopySetupPrompt = async () => {
-    try {
-      if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) {
-        setPromptCopyStatus("failed");
-        return;
-      }
-      await navigator.clipboard.writeText(setupPrompt);
-      setPromptCopyStatus("copied");
-    } catch {
-      setPromptCopyStatus("failed");
-    }
+  const { status: promptCopyStatus, copy: copyPrompt } = useCopyToClipboard(2000);
+  const tabRefs = useRef(new Map<ClientTabId, HTMLButtonElement>());
+  const shared = buildMcpClientSnippets(mcpUrl);
+  const snippets = {
+    ...buildSiteOnlySnippets(mcpUrl),
+    claudeCli: shared.oauthClaudeCli,
+    claudeJson: shared.oauthClaudeJson,
+    // Grok Build and generic clients take the same `mcpServers` HTTP block as Claude.
+    grokJson: shared.oauthClaudeJson,
+    opencodeJson: shared.oauthOpencodeJson,
+    genericJson: shared.oauthClaudeJson,
   };
+  const setupPrompt = useMemo(() => buildMcpSetupPrompt({ mcpUrl, authMode: "oauth" }), [mcpUrl]);
 
   const handleTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>, idx: number) => {
     const nextIdx = nextTabIndex(event.key, idx, CLIENT_TABS.length);
@@ -101,7 +80,7 @@ export function TryMcpSection({ mcpUrl = DEFAULT_MCP_URL }: TryMcpSectionProps) 
     if (!nextTab) return;
     setActiveTab(nextTab.id);
     // Roving tabindex: focus has to follow the selection.
-    document.getElementById(`try-mcp-tab-${nextTab.id}`)?.focus();
+    tabRefs.current.get(nextTab.id)?.focus();
   };
 
   return (
@@ -148,6 +127,10 @@ export function TryMcpSection({ mcpUrl = DEFAULT_MCP_URL }: TryMcpSectionProps) 
                     <button
                       key={tab.id}
                       id={`try-mcp-tab-${tab.id}`}
+                      ref={(node) => {
+                        if (node) tabRefs.current.set(tab.id, node);
+                        else tabRefs.current.delete(tab.id);
+                      }}
                       type="button"
                       role="tab"
                       aria-selected={selected}
@@ -182,7 +165,7 @@ export function TryMcpSection({ mcpUrl = DEFAULT_MCP_URL }: TryMcpSectionProps) 
                 <button
                   type="button"
                   data-testid="try-mcp-copy-setup-prompt-btn"
-                  onClick={() => void handleCopySetupPrompt()}
+                  onClick={() => void copyPrompt(setupPrompt)}
                   className={cn(
                     "inline-flex min-h-8 max-w-full items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-left text-xs font-medium shadow-sm transition-colors sm:shrink-0 sm:whitespace-nowrap",
                     promptCopyStatus === "copied"

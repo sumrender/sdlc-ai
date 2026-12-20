@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { ArrowRight, ArrowUpRight, Menu, X } from "lucide-react";
+import { sanitizeReturnTo } from "@sdlc-ai/shared";
 import { DEFAULT_SIGN_IN_URL, GITHUB_REPO_URL, SITE_NAV_ITEMS } from "../data/site-content";
-import { sanitizeReturnTo } from "../lib/safe-url";
 import { cn } from "../lib/utils";
 import { BrandMark } from "./ui/BrandMark";
 
