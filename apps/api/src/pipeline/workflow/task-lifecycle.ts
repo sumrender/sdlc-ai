@@ -26,11 +26,12 @@ import {
   type TaskRow,
 } from "../../db/schema.js";
 import { loadProjectRepos, syncProjectPrimaryRepo, toRepoSnapshot } from "../../db/repos.js";
+import { requireReturnedRow } from "../../db/returning.js";
 import { TenantArtifactStore } from "../../artifacts/store.js";
-import { env } from "../../env.js";
 import { HttpError, errorMessage } from "../../errors.js";
 import { renderBranchName } from "../../integrations/github.js";
 import type { ProjectRuntime } from "../../integrations/project-registry.js";
+import { resolveVcsTokenOrFake } from "../../integrations/vcs-token.js";
 import {
   acquireTaskLock,
   emitStageTransitionEvents,
@@ -121,8 +122,9 @@ export class TaskLifecycleService {
           token,
         )
         .catch(() => undefined);
-      await this.emitTaskCreated(task!);
-      return task!;
+      const created = requireReturnedRow(task, "task insert");
+      await this.emitTaskCreated(created);
+      return created;
     }
 
     if (input.issueRef) {
@@ -174,11 +176,13 @@ export class TaskLifecycleService {
           token,
         )
         .catch(() => undefined);
-      await this.emitTaskCreated(task!);
-      return task!;
+      const created = requireReturnedRow(task, "task insert");
+      await this.emitTaskCreated(created);
+      return created;
     }
 
-    if (!input.title) throw new HttpError(400, "title: Required");
+    const title = input.title;
+    if (!title) throw new HttpError(400, "title: Required");
 
     const [task] = await orgDb.query((tx) =>
       tx
@@ -187,7 +191,7 @@ export class TaskLifecycleService {
           id,
           orgId,
           projectId: project.id,
-          title: input.title!,
+          title,
           description: input.description,
           stageId: "TODO",
           stageKind: "TODO",
@@ -201,8 +205,9 @@ export class TaskLifecycleService {
     );
 
     this.ctx.deps.bus.bindTaskScope(id, orgId, project.id);
-    await this.emitTaskCreated(task!);
-    return task!;
+    const created = requireReturnedRow(task, "task insert");
+    await this.emitTaskCreated(created);
+    return created;
   }
 
   private async emitTaskCreated(task: TaskRow): Promise<void> {
@@ -358,7 +363,7 @@ export class TaskLifecycleService {
     let currentTask = updatedTask;
 
     if (config.vcs.createIssueOnTask && !currentTask.issueNumber) {
-      const token = (await runtime.resolveVcsToken().catch(() => "")) || (env.SDLC_FAKES ? "fake-token" : "");
+      const token = await resolveVcsTokenOrFake(runtime, `task ${currentTask.id}`);
       if (token) {
         try {
           const issue = await runtime.vcs.createIssue(
@@ -572,7 +577,7 @@ export class TaskLifecycleService {
       throw new HttpError(409, "Pipeline has no DEVELOPMENT stage to retry on a new branch.");
     }
 
-    const token = (await runtime.resolveVcsToken().catch(() => "")) || (env.SDLC_FAKES ? "fake-token" : "");
+    const token = await resolveVcsTokenOrFake(runtime, `task ${task.id}`);
     let candidate = nextRetryBranchName(
       task.branchName,
       task.id,
@@ -817,7 +822,7 @@ export class TaskLifecycleService {
       (input.closeIssue && task.issueNumber)
     ) {
       const runtime = await this.ctx.deps.registry.forProject(orgId, task.projectId);
-      const token = (await runtime.resolveVcsToken().catch(() => "")) || (env.SDLC_FAKES ? "fake-token" : "");
+      const token = await resolveVcsTokenOrFake(runtime, `task ${task.id}`);
       if (token) {
         if (input.closePullRequest && task.pullRequestNumber && !task.mergedCommitSha) {
           await runtime.vcs

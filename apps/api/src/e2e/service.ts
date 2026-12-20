@@ -29,11 +29,12 @@ import {
   type E2eRunRow,
 } from "../db/schema.js";
 import { env } from "../env.js";
-import { HttpError } from "../errors.js";
+import { errorMessage, HttpError } from "../errors.js";
 import { mintRunTokenForStage } from "../execution/run-tokens.js";
 import type { Deps } from "../pipeline/deps.js";
 import { renderStandaloneE2eComment } from "../pipeline/pr-report.js";
 import type { ProjectRuntime } from "../integrations/project-registry.js";
+import { resolveVcsTokenOrFake } from "../integrations/vcs-token.js";
 import { isUuid, parseSnapshotConfig, requireProject } from "../pipeline/tasks.js";
 import {
   extractProviderSecretNames,
@@ -414,7 +415,7 @@ export class EphemeralE2EService {
     let commitSha = input.commitSha?.trim() || null;
 
     if (!ref && pullRequestNumber !== null) {
-      const token = (await runtime.resolveVcsToken().catch(() => "")) || (env.SDLC_FAKES ? "fake-token" : "");
+      const token = await resolveVcsTokenOrFake(runtime, "E2E run setup");
       if (token) {
         const pr = await runtime.vcs
           .getPullRequest(
@@ -439,7 +440,7 @@ export class EphemeralE2EService {
       if (/^[0-9a-f]{40}$/i.test(ref)) {
         commitSha = ref;
       } else {
-        const token = (await runtime.resolveVcsToken().catch(() => "")) || (env.SDLC_FAKES ? "fake-token" : "");
+        const token = await resolveVcsTokenOrFake(runtime, "E2E run setup");
         if (token) {
           commitSha = await runtime.vcs
             .getBranchHeadSha(
@@ -815,10 +816,13 @@ export class EphemeralE2EService {
 
   private async postPrCommentForRun(run: E2eRunRow): Promise<void> {
     if (!run.pullRequestNumber) return;
-    const runtime = await this.deps.registry.forProject(run.orgId, run.projectId).catch(() => null);
+    const runtime = await this.deps.registry.forProject(run.orgId, run.projectId).catch((err: unknown) => {
+      console.warn(`[e2e] project runtime unavailable for PR comment on ${run.id}: ${errorMessage(err)}`);
+      return null;
+    });
     if (!runtime) return;
 
-    const token = (await runtime.resolveVcsToken().catch(() => "")) || (env.SDLC_FAKES ? "fake-token" : "");
+    const token = await resolveVcsTokenOrFake(runtime, `E2E run ${run.id}`);
     if (!token) return;
 
     const arts = await this.deps.dbScope.forOrg(run.orgId).query((tx) =>

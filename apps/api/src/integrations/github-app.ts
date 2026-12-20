@@ -61,6 +61,8 @@ const OrgMembershipSchema = z.object({
 });
 
 type InstallationAccount = NonNullable<z.infer<typeof AppInstallationDetailSchema>["account"]>;
+/** Installation metadata after `account` was checked present. */
+type InstallationDetail = z.infer<typeof AppInstallationDetailSchema> & { account: InstallationAccount };
 
 const InstallationAccessTokenResponseSchema = z.object({
   token: z.string().min(1),
@@ -268,7 +270,7 @@ export class GitHubAppService {
     // Load the installation with the App's own credentials first: the account
     // it belongs to decides which GitHub-side authority the caller must prove.
     const appJwt = signGitHubAppJwt(appId, privateKey, Math.floor(this.nowMs() / 1000));
-    const loadInstallationDetail = async (): Promise<z.infer<typeof AppInstallationDetailSchema>> => {
+    const loadInstallationDetail = async (): Promise<InstallationDetail> => {
       const detailRes = await fetchImpl(
         `${GITHUB_API_URL}/app/installations/${encodeURIComponent(input.installationId)}`,
         {
@@ -283,15 +285,16 @@ export class GitHubAppService {
         throw new HttpError(502, `Failed to load GitHub App installation (${detailRes.status})`);
       }
       const parsed = AppInstallationDetailSchema.safeParse((await detailRes.json()) as unknown);
-      if (!parsed.success || !parsed.data.account) {
+      const account = parsed.success ? parsed.data.account : undefined;
+      if (!parsed.success || !account) {
         throw new HttpError(502, "Invalid GitHub App installation metadata");
       }
-      return parsed.data;
+      return { ...parsed.data, account };
     };
 
     const verifier = input.verifyUserInstallation ?? this.verifyUserInstallation;
     let verifiedOwnership = false;
-    let parsedDetail: { data: z.infer<typeof AppInstallationDetailSchema> } | null = null;
+    let parsedDetail: { data: InstallationDetail } | null = null;
     if (verifier) {
       verifiedOwnership = await verifier({
         installationId: input.installationId,
@@ -315,7 +318,7 @@ export class GitHubAppService {
         parsedDetail = { data: await loadInstallationDetail() };
         verifiedOwnership = await this.checkUserAdministersAccount({
           userAccessToken,
-          account: parsedDetail.data.account!,
+          account: parsedDetail.data.account,
           sessionUserId: input.sessionUserId,
           fetchImpl,
         });
@@ -351,9 +354,9 @@ export class GitHubAppService {
         .values({
           orgId,
           installationId: installationIdStr,
-          accountLogin: detail.account!.login,
-          accountType: detail.account!.type,
-          accountAvatarUrl: detail.account!.avatar_url ?? null,
+          accountLogin: detail.account.login,
+          accountType: detail.account.type,
+          accountAvatarUrl: detail.account.avatar_url ?? null,
           repositorySelection: detail.repository_selection,
           suspendedAt,
           installedByUserId: input.sessionUserId,
@@ -363,9 +366,9 @@ export class GitHubAppService {
         .onConflictDoUpdate({
           target: githubInstallations.installationId,
           set: {
-            accountLogin: detail.account!.login,
-            accountType: detail.account!.type,
-            accountAvatarUrl: detail.account!.avatar_url ?? null,
+            accountLogin: detail.account.login,
+            accountType: detail.account.type,
+            accountAvatarUrl: detail.account.avatar_url ?? null,
             repositorySelection: detail.repository_selection,
             suspendedAt,
             installedByUserId: input.sessionUserId,

@@ -7,10 +7,12 @@ import { createAuthMiddleware, getAuth } from "../auth/middleware.js";
 import { sessionCookieName } from "../auth/session.js";
 import { env, isDockerExecutionPlane } from "../env.js";
 import { sql } from "drizzle-orm";
-import { HttpError } from "../errors.js";
+import { errorMessage, HttpError } from "../errors.js";
 import { FakeExecutionPlane } from "../fakes/index.js";
 import { GitHubApiError } from "../integrations/github.js";
 import { resolveAvailableModelsForOrg } from "../integrations/models-resolver.js";
+import type { ProjectRuntime } from "../integrations/project-registry.js";
+import { resolveVcsTokenOrEmpty } from "../integrations/vcs-token.js";
 import {
   createOAuthProtectedRouter,
   createOAuthPublicHandlers,
@@ -38,6 +40,7 @@ import { fakeMcpServerProbe } from "./mcp-probe.js";
 import { mcpTokensRoutes } from "./mcp-tokens.js";
 import { orgRoutes, userOnlyBootstrapAuthRoutes } from "./orgs.js";
 import { projectsRoutes } from "./projects.js";
+import { createRunDispatcher } from "./run-dispatcher.js";
 import { taskRoutes } from "./tasks.js";
 
 export { parseBody, readJson };
@@ -126,29 +129,16 @@ export function createApp(workflow: WorkflowService, options: CreateAppOptions =
   const deps: Deps = workflow.deps;
   const app = new Hono();
 
+  const runDispatcher = createRunDispatcher(workflow);
+
+  // Composition root: the in-process fake plane has no HTTP hop, so wire its callbacks directly.
   if (deps.executionPlane instanceof FakeExecutionPlane) {
     deps.executionPlane.setCallbacks({
-      getRunSpec: async (runId) =>
-        (await workflow.getRunSpec(runId)) ??
-        (await workflow.preview.getRunSpecForPreview(runId)) ??
-        (await workflow.e2e.getRunSpec(runId)),
-      onLogs: async (runId, batch) =>
-        (await workflow.preview.isPreviewRun(runId))
-          ? workflow.preview.onPreviewLogs(runId, batch)
-          : (await workflow.e2e.isE2eRun(runId))
-            ? workflow.e2e.onLogs(runId, batch)
-            : workflow.onWorkerLogs(runId, batch),
+      getRunSpec: runDispatcher.getRunSpec,
+      onLogs: runDispatcher.onLogs,
       onChat: (runId, batch) => workflow.onWorkerChat(runId, batch),
-      onComplete: async (runId, payload) =>
-        (await workflow.preview.isPreviewRun(runId))
-          ? workflow.preview.onPreviewComplete(runId, payload)
-          : (await workflow.e2e.isE2eRun(runId))
-            ? workflow.e2e.onComplete(runId, payload)
-            : workflow.onWorkerComplete(runId, payload),
-      getRunControl: async (runId) =>
-        (await workflow.getWorkerControl(runId)) ??
-        (await workflow.preview.getPreviewControl(runId)) ??
-        (await workflow.e2e.getControl(runId)),
+      onComplete: runDispatcher.onComplete,
+      getRunControl: runDispatcher.getRunControl,
       onRunState: (runId, report) => workflow.handleWorkerState(runId, report),
       onProxyUsage: (runId, delta) => workflow.recordProxyUsage(runId, delta),
       onPreviewReady: (runId, payload) => workflow.preview.onPreviewReady(runId, payload),
@@ -308,6 +298,16 @@ export function createApp(workflow: WorkflowService, options: CreateAppOptions =
       }
     : {};
 
+  // Worker callbacks degrade to "unconfigured" when a project runtime cannot load, but a DB or vault
+  // failure must still be visible in the logs.
+  const runtimeOrNull = (orgId: string, projectId: string, purpose: string): Promise<ProjectRuntime | null> =>
+    deps.registry.forProject(orgId, projectId).catch((err: unknown) => {
+      console.warn(
+        `[internal] project runtime unavailable for ${purpose} (org ${orgId}, project ${projectId}): ${errorMessage(err)}`,
+      );
+      return null;
+    });
+
   const internalRouter = createInternalRouter({
     runTokenSecret: deps.runTokenSecret,
     artifacts: deps.artifacts,
@@ -323,39 +323,23 @@ export function createApp(workflow: WorkflowService, options: CreateAppOptions =
       // and queryable in the logs rather than losing it.
       console.warn(`[llm-proxy] unattributed-usage ${JSON.stringify(event)}`);
     },
-    getRunSpec: async (runId) =>
-      (await workflow.getRunSpec(runId)) ??
-      (await workflow.preview.getRunSpecForPreview(runId)) ??
-      (await workflow.e2e.getRunSpec(runId)),
+    getRunSpec: runDispatcher.getRunSpec,
     getSecretsForRun: (orgId, projectId, runId) => workflow.getSecretsForRun(orgId, projectId, runId),
-    onLogs: async (runId, batch) =>
-      (await workflow.preview.isPreviewRun(runId))
-        ? workflow.preview.onPreviewLogs(runId, batch)
-        : (await workflow.e2e.isE2eRun(runId))
-          ? workflow.e2e.onLogs(runId, batch)
-          : workflow.onWorkerLogs(runId, batch),
+    onLogs: runDispatcher.onLogs,
     onChat: (runId, batch) => workflow.onWorkerChat(runId, batch),
     recordArtifact: async (input) =>
       input.runScope === "e2e" || (await workflow.e2e.isE2eRun(input.runId))
         ? workflow.e2e.recordArtifact(input)
         : workflow.recordArtifact(input),
-    onComplete: async (runId, payload) =>
-      (await workflow.preview.isPreviewRun(runId))
-        ? workflow.preview.onPreviewComplete(runId, payload)
-        : (await workflow.e2e.isE2eRun(runId))
-          ? workflow.e2e.onComplete(runId, payload)
-          : workflow.onWorkerComplete(runId, payload),
-    getRunControl: async (runId) =>
-      (await workflow.getWorkerControl(runId)) ??
-      (await workflow.preview.getPreviewControl(runId)) ??
-      (await workflow.e2e.getControl(runId)),
+    onComplete: runDispatcher.onComplete,
+    getRunControl: runDispatcher.getRunControl,
     onRunState: (runId, report) => workflow.handleWorkerState(runId, report),
     onProxyUsage: (runId, delta) => workflow.recordProxyUsage(runId, delta),
     onPreviewReady: (runId, payload) => workflow.preview.onPreviewReady(runId, payload),
     getProjectGitTarget: async (orgId, projectId) => {
-      const runtime = await deps.registry.forProject(orgId, projectId).catch(() => null);
+      const runtime = await runtimeOrNull(orgId, projectId, "git proxy");
       if (!runtime) return null;
-      const githubToken = await runtime.resolveVcsToken().catch(() => "");
+      const githubToken = await resolveVcsTokenOrEmpty(runtime, "git proxy");
       if (!githubToken) return null;
       return {
         owner: runtime.primaryRepo.owner,
@@ -364,7 +348,7 @@ export function createApp(workflow: WorkflowService, options: CreateAppOptions =
       };
     },
     resolveLlmProvider: async (orgId, projectId, provider) => {
-      const runtime = await deps.registry.forProject(orgId, projectId).catch(() => null);
+      const runtime = await runtimeOrNull(orgId, projectId, "LLM proxy");
       return resolveConfiguredLlmProvider(
         provider,
         runtime?.config ?? null,
@@ -373,7 +357,7 @@ export function createApp(workflow: WorkflowService, options: CreateAppOptions =
       );
     },
     resolveMcpServer: async (orgId, projectId, serverId, configOverride) => {
-      const runtime = await deps.registry.forProject(orgId, projectId).catch(() => null);
+      const runtime = await runtimeOrNull(orgId, projectId, "MCP proxy");
       if (!runtime) return null;
       return resolveConfiguredMcpServer(serverId, configOverride ?? runtime.config, runtime.secrets);
     },

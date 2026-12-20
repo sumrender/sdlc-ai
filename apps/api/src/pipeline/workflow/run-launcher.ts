@@ -24,6 +24,7 @@ import { env } from "../../env.js";
 import { HttpError, errorMessage } from "../../errors.js";
 import { mintRunTokenForStage } from "../../execution/run-tokens.js";
 import type { ProjectRuntime } from "../../integrations/project-registry.js";
+import { FAKE_VCS_TOKEN, resolveVcsTokenOrFake } from "../../integrations/vcs-token.js";
 import { formatPipelineVerificationSummary, type RecordedCheckSummary } from "../pr-report.js";
 import {
   acquireTaskLock,
@@ -651,7 +652,7 @@ export class RunLauncher {
   }
 
   async resolveChangedFiles(task: TaskRow, runtime: ProjectRuntime): Promise<string[] | null> {
-    const token = (await runtime.resolveVcsToken().catch(() => "")) || (env.SDLC_FAKES ? "fake-token" : "");
+    const token = await resolveVcsTokenOrFake(runtime, `task ${task.id}`);
     if (!token) return null;
 
     if (task.pullRequestNumber) {
@@ -689,7 +690,7 @@ export class RunLauncher {
   async requireVcsToken(runtime: ProjectRuntime): Promise<string> {
     const token = await runtime.resolveVcsToken();
     if (token && token.trim().length > 0) return token;
-    if (env.SDLC_FAKES) return "fake-token";
+    if (runtime.vcsIsFake) return FAKE_VCS_TOKEN;
     throw new HttpError(
       422,
       `Missing GitHub App installation for ${runtime.primaryRepo.owner}/${runtime.primaryRepo.repo}. Connect one in Project Settings.`,

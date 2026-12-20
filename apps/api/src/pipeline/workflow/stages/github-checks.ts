@@ -2,9 +2,9 @@ import { randomUUID } from "node:crypto";
 import { and, desc, eq, inArray } from "drizzle-orm";
 import type { ProjectConfigV3, StageConfig } from "@sdlc-ai/shared";
 import { tasks, testRuns, type TaskRow } from "../../../db/schema.js";
-import { env } from "../../../env.js";
 import { errorMessage } from "../../../errors.js";
 import type { ProjectRuntime } from "../../../integrations/project-registry.js";
+import { resolveVcsTokenOrFake } from "../../../integrations/vcs-token.js";
 import {
   describeGitHubChecksCommand,
   evaluateGitHubChecks,
@@ -46,7 +46,7 @@ export class GitHubChecksStageHandler implements StageHandler<"GITHUB_CHECKS"> {
       return;
     }
 
-    const token = (await runtime.resolveVcsToken().catch(() => "")) || (env.SDLC_FAKES ? "fake-token" : "");
+    const token = await resolveVcsTokenOrFake(runtime, `task ${activeTask.id}`);
     if (!token) {
       await orgDb.query((tx) =>
         failTask(
@@ -241,7 +241,7 @@ export class GitHubChecksStageHandler implements StageHandler<"GITHUB_CHECKS"> {
 
     if (!run) return;
 
-    const token = (await runtime.resolveVcsToken().catch(() => "")) || (env.SDLC_FAKES ? "fake-token" : "");
+    const token = await resolveVcsTokenOrFake(runtime, `task ${task.id} test run ${run.id}`);
     if (!token) {
       const msg = "GITHUB_CHECKS requires a connected GitHub App installation in Project Settings";
       await orgDb.query(async (tx) => {

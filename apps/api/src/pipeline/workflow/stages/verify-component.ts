@@ -3,7 +3,7 @@ import type { ProjectConfigV3, StageConfig } from "@sdlc-ai/shared";
 import { agentRuns, type TaskRow, artifacts } from "../../../db/schema.js";
 import { renderBranchName } from "../../../integrations/github.js";
 import type { ProjectRuntime } from "../../../integrations/project-registry.js";
-import { env } from "../../../env.js";
+import { resolveVcsTokenOrFake } from "../../../integrations/vcs-token.js";
 import { failTask, updateTask, getTask, setStatus } from "../../tasks.js";
 import { renderVerificationComment } from "../../pr-report.js";
 import { formatFailureFeedback } from "../helpers.js";
@@ -162,7 +162,7 @@ export class VerifyComponentStageHandler implements StageHandler<"VERIFY_COMPONE
         controlPlaneUrl: this.ctx.controlPlanePublicUrl,
       });
 
-      const token = (await runtime.resolveVcsToken().catch(() => "")) || (env.SDLC_FAKES ? "fake-token" : "");
+      const token = await resolveVcsTokenOrFake(runtime, `task ${task.id} test run ${run.id}`);
       if (token) {
         const posted = await runtime.vcs
           .commentOnPr(

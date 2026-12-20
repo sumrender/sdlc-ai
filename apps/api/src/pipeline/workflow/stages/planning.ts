@@ -1,5 +1,6 @@
 import { and, desc, eq, notInArray } from "drizzle-orm";
 import type { ProjectConfigV3, StageConfig } from "@sdlc-ai/shared";
+import { requireReturnedRow } from "../../../db/returning.js";
 import { approvals, questions, type TaskRow, tasks } from "../../../db/schema.js";
 import type { ProjectRuntime } from "../../../integrations/project-registry.js";
 import { setStatus, failTask, toQuestionDto } from "../../tasks.js";
@@ -82,7 +83,8 @@ export class PlanningStageHandler implements StageHandler<"PLANNING"> {
     const orgDb = this.ctx.deps.dbScope.forOrg(orgId);
     const scope = { orgId, projectId: task.projectId };
     const planner = payload.planner;
-    if (planner?.question && planner.question.text.trim().length > 0) {
+    const question = planner?.question;
+    if (question && question.text.trim().length > 0) {
       const q = await orgDb.query(async (tx) => {
         const [insertedQ] = await tx
           .insert(questions)
@@ -92,12 +94,12 @@ export class PlanningStageHandler implements StageHandler<"PLANNING"> {
             stageId: stage.id,
             stageVisit: task.stageVisit,
             agentRunId: run.id,
-            text: planner.question!.text.trim(),
-            options: planner.question!.options ?? null,
+            text: question.text.trim(),
+            options: question.options ?? null,
             status: "PENDING",
           })
           .returning();
-        return insertedQ!;
+        return requireReturnedRow(insertedQ, "question insert");
       });
       await this.ctx.deps.bus.emit(
         task.id,
@@ -109,11 +111,12 @@ export class PlanningStageHandler implements StageHandler<"PLANNING"> {
       return;
     }
 
-    if (planner?.plan && planner.plan.trim().length > 0) {
+    const plan = planner?.plan;
+    if (plan && plan.trim().length > 0) {
       const planResult = await orgDb.query(async (tx) => {
         const [updatedTask] = await tx
           .update(tasks)
-          .set({ plan: planner.plan!.trim(), pendingFeedback: null, updatedAt: new Date() })
+          .set({ plan: plan.trim(), pendingFeedback: null, updatedAt: new Date() })
           .where(
             and(
               eq(tasks.orgId, orgId),
@@ -136,19 +139,20 @@ export class PlanningStageHandler implements StageHandler<"PLANNING"> {
             status: "PENDING",
           })
           .returning();
-        return { updatedTask, approval: ap! };
+        return { updatedTask, approval: requireReturnedRow(ap, "plan approval insert") };
       });
       if (!planResult) return;
 
-      if (planResult.approval) {
+      const approval = planResult.approval;
+      if (approval) {
         await this.ctx.deps.bus.emit(
           task.id,
           "APPROVAL_REQUESTED",
-          { approvalId: planResult.approval.id, stageId: stage.id, stageVisit: task.stageVisit },
+          { approvalId: approval.id, stageId: stage.id, stageVisit: task.stageVisit },
           scope,
         );
         await orgDb.query((tx) =>
-          setStatus(planResult.updatedTask, "WAITING", { approvalId: planResult.approval!.id }, tx, this.ctx.deps.bus),
+          setStatus(planResult.updatedTask, "WAITING", { approvalId: approval.id }, tx, this.ctx.deps.bus),
         );
         return;
       }

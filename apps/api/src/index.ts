@@ -196,11 +196,16 @@ async function main(): Promise<void> {
         await workflow.flushAllPendingStops();
         await workflow.sandboxManager.shutdown();
         await deps.executionPlane.onControlPlaneShutdown();
-      } catch {
-        // Ignore best-effort shutdown sweep errors.
+      } catch (err) {
+        // Best-effort sweep: keep shutting down, but leave a trace of what failed.
+        console.warn("[api] shutdown: stop/sandbox sweep failed:", err);
       }
-      await bus.close().catch(() => undefined);
-      await closeDb().catch(() => undefined);
+      await bus.close().catch((err: unknown) => {
+        console.warn("[api] shutdown: event bus close failed:", err);
+      });
+      await closeDb().catch((err: unknown) => {
+        console.warn("[api] shutdown: database close failed:", err);
+      });
       process.exit(exitCode);
     })();
   };

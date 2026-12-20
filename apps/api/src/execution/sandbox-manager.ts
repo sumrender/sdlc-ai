@@ -293,7 +293,8 @@ export class TaskSandboxManager {
   }
 
   private withEnsureChain(taskId: string, fn: () => Promise<TaskSandboxRow>): Promise<TaskSandboxRow> {
-    const prev = this.ensureChains.get(taskId) ?? Promise.resolve(undefined as unknown as TaskSandboxRow);
+    // Chain after the previous ensure for this task, whatever its outcome; only ordering matters here.
+    const prev: Promise<unknown> = this.ensureChains.get(taskId) ?? Promise.resolve();
     const run = prev.then(fn, fn);
     const cleanup = run.then(
       () => undefined,

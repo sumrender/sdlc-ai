@@ -31,29 +31,17 @@ import {
 import { syncProjectPrimaryRepo } from "../db/repos.js";
 import type { DbExecutor, DbScope } from "../db/tenant.js";
 import { env } from "../env.js";
+import { findPgError } from "../db/errors.js";
+import { requireReturnedRow } from "../db/returning.js";
 import { HttpError } from "../errors.js";
 import { MAX_DNS_LABEL_LENGTH } from "../preview/tokens.js";
 import type { Deps } from "./deps.js";
 import { requireProject } from "./tasks.js";
 import type { WorkflowService } from "./workflow.js";
 
-// Not `isPgUniqueViolation` (db/errors.ts): this also reads the violated constraint name off the same nested error.
 function extractPgUniqueInfo(err: unknown): { isUnique: boolean; constraint?: string } {
-  let current: unknown = err;
-  for (let i = 0; i < 5 && current && typeof current === "object"; i += 1) {
-    const rec = current as { code?: unknown; constraint?: unknown; constraint_name?: unknown; cause?: unknown };
-    if (rec.code === "23505") {
-      const constraint =
-        typeof rec.constraint === "string"
-          ? rec.constraint
-          : typeof rec.constraint_name === "string"
-            ? rec.constraint_name
-            : undefined;
-      return { isUnique: true, constraint };
-    }
-    current = rec.cause;
-  }
-  return { isUnique: false };
+  const unique = findPgError(err, (code) => code === "23505");
+  return unique ? { isUnique: true, constraint: unique.constraint } : { isUnique: false };
 }
 
 function sanitizePreviewSlugBase(orgSlug: string, projectSlug: string, maxLen: number): string {
@@ -131,10 +119,11 @@ async function assertNoRunningTasks(
     .from(tasks)
     .where(and(eq(tasks.orgId, orgId), eq(tasks.projectId, projectId), eq(tasks.status, "RUNNING")))
     .limit(1);
-  if (running.length > 0) {
+  const [firstRunning] = running;
+  if (firstRunning) {
     throw new HttpError(
       409,
-      `Cannot ${actionLabel} project while task "${running[0]!.title}" is RUNNING. Stop it first.`,
+      `Cannot ${actionLabel} project while task "${firstRunning.title}" is RUNNING. Stop it first.`,
     );
   }
 }
@@ -242,7 +231,7 @@ export async function createProjectRecord(
           })
           .returning();
 
-        const row = created!;
+        const row = requireReturnedRow(created, "project insert");
         await syncProjectPrimaryRepo(tx, row);
         await applySecretWrites(deps.vault, tx, orgId, row.id, input.secrets);
         return row;
@@ -296,12 +285,13 @@ async function assertRepositoryNotInUse(
       ),
     )
     .limit(50);
-  if (blocking.length === 0) return;
+  const [firstBlocking] = blocking;
+  if (!firstBlocking) return;
 
   const count = blocking.length === 50 ? "50+" : String(blocking.length);
   throw new HttpError(
     409,
-    `Cannot change the repository of "${prev.name}" from ${prev.owner}/${prev.repo} to ${next.owner}/${next.repo}: ${count} unfinished task(s) have work in the current repository (for example "${blocking[0]!.title}"). Finish or delete those tasks first.`,
+    `Cannot change the repository of "${prev.name}" from ${prev.owner}/${prev.repo} to ${next.owner}/${next.repo}: ${count} unfinished task(s) have work in the current repository (for example "${firstBlocking.title}"). Finish or delete those tasks first.`,
     PROJECT_REPO_IN_USE_ERROR_CODE,
   );
 }
@@ -356,9 +346,10 @@ export async function updateProjectRecord(
       .where(and(eq(projects.orgId, orgId), eq(projects.id, prev.id)))
       .returning();
 
-    await syncProjectPrimaryRepo(tx, row!);
+    const updated = requireReturnedRow(row, "project update");
+    await syncProjectPrimaryRepo(tx, updated);
     await applySecretWrites(deps.vault, tx, orgId, prev.id, input.secrets);
-    return row!;
+    return updated;
   });
 
   deps.registry.invalidateProject(updated.id);
@@ -421,7 +412,7 @@ export async function updateProjectSettingsRecord(
       .where(and(eq(projects.orgId, orgId), eq(projects.id, project.id)))
       .returning();
 
-    return row!;
+    return requireReturnedRow(row, "project update");
   });
 
   deps.registry.invalidateProject(updated.id);
@@ -442,7 +433,7 @@ export async function archiveProjectRecord(
       .set({ archivedAt: now, updatedAt: now })
       .where(and(eq(projects.orgId, orgId), eq(projects.id, project.id)))
       .returning();
-    return row!;
+    return requireReturnedRow(row, "project archive");
   });
   deps.registry.invalidateProject(updated.id);
   return updated;
@@ -461,7 +452,7 @@ export async function restoreProjectRecord(
       .set({ archivedAt: null, updatedAt: now })
       .where(and(eq(projects.orgId, orgId), eq(projects.id, project.id)))
       .returning();
-    return row!;
+    return requireReturnedRow(row, "project unarchive");
   });
   deps.registry.invalidateProject(updated.id);
   return updated;
@@ -639,9 +630,10 @@ export async function upsertProjectSecretRecord(
       .set({ updatedAt: now })
       .where(and(eq(projects.orgId, orgId), eq(projects.id, project.id)));
 
+    const secret = requireReturnedRow(row, "project secret upsert");
     return {
       projectId: project.id,
-      meta: { name: row!.name, hint: row!.hint, updatedAt: row!.updatedAt.toISOString() },
+      meta: { name: secret.name, hint: secret.hint, updatedAt: secret.updatedAt.toISOString() },
     };
   });
 

@@ -1,6 +1,7 @@
 import { and, asc, eq, isNull, sql } from "drizzle-orm";
 import type { RepoSnapshotEntry } from "@sdlc-ai/shared";
 import { HttpError } from "../errors.js";
+import { findPgError } from "./errors.js";
 import type { Db } from "./index.js";
 import { projectRepos, projects, taskRepos, type ProjectRepoRow, type ProjectRow, type TaskRow } from "./schema.js";
 import type { DbExecutor } from "./tenant.js";
@@ -399,14 +400,8 @@ export async function reconcileRepoRows(database: Db): Promise<RepoReconcileResu
 const RECONCILE_MAX_ATTEMPTS = 5;
 const RETRYABLE_PG_CODES = new Set(["23503", "23505", "40001", "40P01"]);
 
-// Not `isPgUniqueViolation` (db/errors.ts): this matches a set of retryable codes, not only 23505.
 function isRetryableReconcileError(err: unknown): boolean {
-  let current: unknown = err;
-  for (let depth = 0; depth < 5 && current && typeof current === "object"; depth += 1) {
-    if ("code" in current && typeof current.code === "string" && RETRYABLE_PG_CODES.has(current.code)) return true;
-    current = "cause" in current ? current.cause : undefined;
-  }
-  return false;
+  return findPgError(err, (code) => RETRYABLE_PG_CODES.has(code)) !== null;
 }
 
 async function reconcileRepoRowsOnce(database: Db): Promise<RepoReconcileResult> {

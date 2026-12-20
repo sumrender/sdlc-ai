@@ -28,6 +28,7 @@ import { GitHubActionsDeployProvider } from "./github-actions.js";
 import { GitHubVcsProvider } from "./github.js";
 import { HttpHealthDeployProvider } from "./http-health.js";
 import { RenderDeployProvider } from "./render.js";
+import { FAKE_VCS_TOKEN } from "./vcs-token.js";
 
 export interface EncryptedSecretRow {
   name: string;
@@ -57,6 +58,11 @@ export interface ProjectRuntime {
   primaryRepo: ProjectRepoRecord;
   /** Mints a VCS token for the named repo; no argument means the primary repo. */
   resolveVcsToken(repoKey?: string): Promise<string>;
+  /**
+   * True when `vcs` is an in-memory fake (the registry runs in fakes mode). Callers use this instead
+   * of reading `SDLC_FAKES`, so fakes stay confined to the composition root.
+   */
+  vcsIsFake: boolean;
   models: { developer: string; fast: string };
   sandboxImage: string;
 }
@@ -156,6 +162,14 @@ function createLiveDeployProvider(kind: DeployProviderKind): DeployProvider {
 }
 
 export class ProjectRegistry {
+  /**
+   * Whether this registry hands out in-memory fakes (VCS, deploy providers, model list) instead of
+   * live integrations. Chosen once at the composition root; consumers read it here, not `SDLC_FAKES`.
+   */
+  get isFakes(): boolean {
+    return this.options.fakes;
+  }
+
   private readonly cache = new Map<string, Omit<ProjectRuntime, "project">>();
   private readonly vault: TenantVault;
   private readonly liveVcs: VcsProvider;
@@ -495,7 +509,7 @@ export class ProjectRegistry {
         return secrets.GITHUB_TOKEN;
       }
       if (this.options.fakes) {
-        return "fake-token";
+        return FAKE_VCS_TOKEN;
       }
       return "";
     };
@@ -523,6 +537,7 @@ export class ProjectRegistry {
         repos,
         primaryRepo,
         resolveVcsToken,
+        vcsIsFake: true,
         models,
         sandboxImage,
       };
@@ -543,6 +558,7 @@ export class ProjectRegistry {
       repos,
       primaryRepo,
       resolveVcsToken,
+      vcsIsFake: false,
       models,
       sandboxImage,
     };

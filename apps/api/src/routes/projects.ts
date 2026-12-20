@@ -35,7 +35,6 @@ import {
 } from "../auth/middleware.js";
 import type { ProjectRepoRecord } from "../db/repos.js";
 import { organizations, type ProjectRow } from "../db/schema.js";
-import { env } from "../env.js";
 import { errorMessage, HttpError } from "../errors.js";
 import type { ProjectRuntime } from "../integrations/project-registry.js";
 import type { Deps } from "../pipeline/deps.js";
@@ -509,7 +508,7 @@ async function readSettings(
     secrets: metaBundle.secretsMeta,
     orgSecrets: metaBundle.orgSecretsMeta,
     sandboxImageStatus,
-    fakes: env.SDLC_FAKES,
+    fakes: runtime.vcsIsFake,
     activeTasks,
     activeTaskCount: activeTasks.length,
     maxConcurrentTasks: project.maxConcurrentTasks,

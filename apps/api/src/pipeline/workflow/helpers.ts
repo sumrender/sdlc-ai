@@ -167,7 +167,8 @@ export function nextRetryBranchName(
 
 
 export function orConditions(conditions: ReturnType<typeof eq>[]) {
-  return conditions.length === 1 ? conditions[0]! : sql`(${sql.join(conditions, sql` OR `)})`;
+  const [only] = conditions;
+  return conditions.length === 1 && only ? only : sql`(${sql.join(conditions, sql` OR `)})`;
 }
 
 export function formatReviewRejectFeedback(header: string, reviewRows: readonly ReviewRow[]): string {

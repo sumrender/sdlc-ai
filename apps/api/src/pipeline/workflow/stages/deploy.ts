@@ -1,9 +1,9 @@
 import { and, eq } from "drizzle-orm";
 import type { ProjectConfigV3, StageConfig } from "@sdlc-ai/shared";
 import { deployments, type TaskRow } from "../../../db/schema.js";
-import { env } from "../../../env.js";
 import { errorMessage } from "../../../errors.js";
 import type { ProjectRuntime } from "../../../integrations/project-registry.js";
+import { resolveVcsTokenOrFake } from "../../../integrations/vcs-token.js";
 import { TIMEOUTS } from "../../deps.js";
 import { isTerminalDeployment, pollDeploymentsForStage } from "../../deployments.js";
 import { failTask } from "../../tasks.js";
@@ -46,7 +46,7 @@ export class DeployStageHandler implements StageHandler<"DEPLOY"> {
     if (existingRows.length === 0) {
       let commitSha = task.mergedCommitSha;
       if (!commitSha) {
-        const token = (await runtime.resolveVcsToken().catch(() => "")) || (env.SDLC_FAKES ? "fake-token" : "");
+        const token = await resolveVcsTokenOrFake(runtime, `task ${task.id}`);
         if (!token) {
           await orgDb.query((tx) =>
             failTask(

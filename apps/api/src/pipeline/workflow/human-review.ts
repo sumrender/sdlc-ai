@@ -9,6 +9,7 @@ import type {
   UpdateReviewInput,
   Verdict,
 } from "@sdlc-ai/shared";
+import { requireReturnedRow } from "../../db/returning.js";
 import { approvals, questions, reviews, tasks, type ReviewRow, type TaskRow } from "../../db/schema.js";
 import type { DbExecutor } from "../../db/tenant.js";
 import { HttpError, errorMessage } from "../../errors.js";
@@ -253,7 +254,8 @@ export class HumanReviewService {
 
       // HUMAN_REVIEW
       if (input.decision === "REJECTED") {
-        const targetDev = devStage!;
+        const targetDev = devStage;
+        if (!targetDev) throw new HttpError(409, "Pipeline has no earlier DEVELOPMENT stage to reject back to.");
         const visit = await nextStageVisit(taskId, targetDev.id, tx);
         const [requeued] = await tx
           .update(tasks)
@@ -611,7 +613,7 @@ export class HumanReviewService {
         if (input.verdict !== undefined) patch.verdict = input.verdict as Verdict;
         if (input.findings !== undefined) patch.findings = input.findings as Finding[];
         const [updated] = await tx.update(reviews).set(patch).where(eq(reviews.id, review.id)).returning();
-        effective = updated!;
+        effective = requireReturnedRow(updated, "review edit");
         reviewEdited = true;
       }
 

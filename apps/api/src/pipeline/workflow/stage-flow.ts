@@ -172,7 +172,8 @@ export class StageFlow {
       return;
     }
 
-    const nextStage = config.pipeline[idx + 1]!;
+    const nextStage = config.pipeline[idx + 1];
+    if (!nextStage) throw new Error(`Stage ${task.stageId} has no successor in the pipeline`);
     await this.jumpToStage(task, runtime, config, nextStage);
   }
 

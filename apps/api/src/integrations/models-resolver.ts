@@ -48,7 +48,7 @@ export async function resolveAvailableModelsForOrg(opts: {
   }
 
   return listAvailableOpenCodeModels({
-    fakes: env.SDLC_FAKES,
+    fakes: opts.deps.registry.isFakes,
     goBaseUrl,
     zenBaseUrl,
     goApiKey: goResolved?.apiKey,

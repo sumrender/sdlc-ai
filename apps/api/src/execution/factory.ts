@@ -61,6 +61,14 @@ function defaultWorkerControlPlaneUrl(env: Env): string {
   return `http://127.0.0.1:${env.PORT}`;
 }
 
+/** The one place an `EfsAccessPointManager` is built (per-org EFS access points for ECS workers). */
+export function createEfsAccessPointManager(
+  efs: { fileSystemId: string; region: string },
+  dbScope: DbScope,
+): EfsAccessPointManager {
+  return new EfsAccessPointManager({ fileSystemId: efs.fileSystemId, region: efs.region, dbScope });
+}
+
 function createExecutionPlane(
   env: Env,
   db: Db,
@@ -82,11 +90,7 @@ function createExecutionPlane(
     const dbScope = deps.dbScope ?? createDbScope(db);
     const efsAccessPointManager =
       deps.efsAccessPointManager ??
-      new EfsAccessPointManager({
-        fileSystemId: config.ECS_EFS_FILE_SYSTEM_ID,
-        region: config.AWS_REGION,
-        dbScope,
-      });
+      createEfsAccessPointManager({ fileSystemId: config.ECS_EFS_FILE_SYSTEM_ID, region: config.AWS_REGION }, dbScope);
     return new EcsExecutor({
       client: new ECSClient({ region: config.AWS_REGION }) as unknown as EcsClientLike,
       logsClient: new CloudWatchLogsClient({ region: config.AWS_REGION }) as unknown as CloudWatchLogsClientLike,
@@ -126,11 +130,10 @@ export function createExecutionContext(
   const efsAccessPointManager =
     overrides.efsAccessPointManager ??
     (env.EXECUTION_PLANE === "ecs" && env.ECS_EFS_FILE_SYSTEM_ID && env.AWS_REGION
-      ? new EfsAccessPointManager({
-          fileSystemId: env.ECS_EFS_FILE_SYSTEM_ID,
-          region: env.AWS_REGION,
-          dbScope: overrides.dbScope ?? createDbScope(db),
-        })
+      ? createEfsAccessPointManager(
+          { fileSystemId: env.ECS_EFS_FILE_SYSTEM_ID, region: env.AWS_REGION },
+          overrides.dbScope ?? createDbScope(db),
+        )
       : undefined);
 
   const executionPlane =

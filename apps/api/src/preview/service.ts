@@ -32,6 +32,7 @@ import type { DbTx } from "../db/tenant.js";
 import { env } from "../env.js";
 import { HttpError } from "../errors.js";
 import type { ProjectRuntime } from "../integrations/project-registry.js";
+import { resolveVcsTokenOrEmpty } from "../integrations/vcs-token.js";
 import { mintRunTokenForStage } from "../execution/run-tokens.js";
 import type { TaskSandboxManager } from "../execution/sandbox-manager.js";
 import type { Deps } from "../pipeline/deps.js";
@@ -68,8 +69,8 @@ const PREVIEW_START_LOCK_KEY = 424_243;
 function generatePreviewSlug(): string {
   const bytes = randomBytes(8);
   let out = "";
-  for (let i = 0; i < 8; i += 1) {
-    out += SLUG_ALPHABET[bytes[i]! % SLUG_ALPHABET.length];
+  for (const byte of bytes) {
+    out += SLUG_ALPHABET[byte % SLUG_ALPHABET.length];
   }
   return out;
 }
@@ -97,12 +98,9 @@ export interface PreviewServiceOptions {
   isFakeVcs?: (runtime: ProjectRuntime, vcsToken: string) => boolean;
 }
 
-/** Token the project registry mints for every project when it runs in fakes mode. */
-const FAKE_VCS_TOKEN = "fake-token";
-
-/** Fake VCS when the process runs with `SDLC_FAKES`, or the registry handed out its fakes-mode token. */
-export function defaultIsFakeVcs(_runtime: ProjectRuntime, vcsToken: string): boolean {
-  return env.SDLC_FAKES || vcsToken === FAKE_VCS_TOKEN;
+/** Fake VCS when the project registry built the runtime in fakes mode. */
+export function defaultIsFakeVcs(runtime: ProjectRuntime, _vcsToken: string): boolean {
+  return runtime.vcsIsFake;
 }
 
 export function toTaskPreviewDto(
@@ -572,10 +570,11 @@ export class PreviewService {
               startedAt: now,
             })
             .returning();
+          if (!inserted) throw new Error("Preview insert returned no row");
 
           return {
             kind: "created" as const,
-            row: inserted!,
+            row: inserted,
             efsAccessPointId: orgRow?.efsAccessPointId ?? undefined,
           };
         });
@@ -874,7 +873,7 @@ export class PreviewService {
     const owner = runtime.primaryRepo.owner;
     const repo = runtime.primaryRepo.repo;
 
-    const token = await runtime.resolveVcsToken().catch(() => "");
+    const token = await resolveVcsTokenOrEmpty(runtime, `project preview on ${branchName}`);
     const isFakes = this.isFakeVcs(runtime, token);
     if (!isFakes && !token) {
       throw new HttpError(
@@ -921,12 +920,13 @@ export class PreviewService {
     );
     if (!row) return null;
 
-    const task = row.taskId
+    const rowTaskId = row.taskId;
+    const task = rowTaskId
       ? await this.deps.dbScope.forOrg(row.orgId).query(async (tx) => {
           const [found] = await tx
             .select()
             .from(tasks)
-            .where(and(eq(tasks.orgId, row.orgId), eq(tasks.id, row.taskId!)))
+            .where(and(eq(tasks.orgId, row.orgId), eq(tasks.id, rowTaskId)))
             .limit(1);
           return found ?? null;
         })
@@ -1295,12 +1295,13 @@ export class PreviewService {
     if (!row) {
       throw new HttpError(404, "Preview not found");
     }
-    const configSnapshot = row.taskId
+    const rowTaskId = row.taskId;
+    const configSnapshot = rowTaskId
       ? await this.deps.dbScope.forOrg(orgId).query(async (tx) => {
           const [t] = await tx
             .select({ configSnapshot: tasks.configSnapshot })
             .from(tasks)
-            .where(and(eq(tasks.orgId, orgId), eq(tasks.id, row.taskId!)))
+            .where(and(eq(tasks.orgId, orgId), eq(tasks.id, rowTaskId)))
             .limit(1);
           return t?.configSnapshot ?? null;
         })
@@ -1434,17 +1435,18 @@ export class PreviewService {
         )
         .catch(() => undefined);
       await this.sandboxManager.onRunCompleted(row.sandboxId, row.id).catch(() => undefined);
-      if (row.taskId) {
+      const rowTaskId = row.taskId;
+      if (rowTaskId) {
         const [taskRow] = await this.deps.dbScope.forOrg(orgId).query((tx) =>
           tx
             .select({ stageKind: tasks.stageKind })
             .from(tasks)
-            .where(and(eq(tasks.orgId, orgId), eq(tasks.id, row.taskId!)))
+            .where(and(eq(tasks.orgId, orgId), eq(tasks.id, rowTaskId)))
             .limit(1),
         );
         if (taskRow?.stageKind === "DONE") {
           await this.sandboxManager
-            .stopSandboxForTask(orgId, row.taskId, reason, { saveHandoff: false })
+            .stopSandboxForTask(orgId, rowTaskId, reason, { saveHandoff: false })
             .catch(() => undefined);
         }
       }
@@ -1731,8 +1733,9 @@ export class PreviewService {
         .set({ isMain: true, promotedAt: new Date() })
         .where(and(eq(taskPreviews.orgId, orgId), eq(taskPreviews.id, row.id)))
         .returning();
+      if (!promoted) throw new Error(`Preview ${row.id} disappeared while promoting`);
 
-      return { kind: "promoted" as const, row: promoted!, displaced };
+      return { kind: "promoted" as const, row: promoted, displaced };
     });
 
     this.invalidateHostKeys(
@@ -1878,7 +1881,8 @@ export class PreviewService {
       }
     }
 
-    const latest = rows.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())[0]!;
+    // `rows` is non-empty here; keep the first of equally recent rows, as the stable sort did.
+    const latest = rows.reduce((best, r) => (r.createdAt.getTime() > best.createdAt.getTime() ? r : best));
     return this.toDtoAsync(latest);
   }
 

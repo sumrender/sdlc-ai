@@ -1,5 +1,6 @@
 import { and, desc, eq } from "drizzle-orm";
 import type { ProjectConfigV3, StageConfig } from "@sdlc-ai/shared";
+import { requireReturnedRow } from "../../../db/returning.js";
 import { approvals, type TaskRow } from "../../../db/schema.js";
 import type { ProjectRuntime } from "../../../integrations/project-registry.js";
 import { setStatus } from "../../tasks.js";
@@ -47,7 +48,7 @@ export class HumanReviewStageHandler implements StageHandler<"HUMAN_REVIEW"> {
           status: "PENDING",
         })
         .returning();
-      return { existing: undefined, approval: created! };
+      return { existing: undefined, approval: requireReturnedRow(created, "approval insert") };
     });
 
     if (!existing) {
