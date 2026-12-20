@@ -121,7 +121,7 @@ export function OrgSwitcher({ authMe }: { authMe: AuthMeResponse }) {
         ref={triggerRef}
         type="button"
         data-testid="org-switcher-trigger"
-        aria-label="Switch organization"
+        aria-label={`Switch organization (${activeOrg.name})`}
         aria-expanded={open}
         aria-haspopup="menu"
         onClick={() => setOpen((v) => !v)}

@@ -131,7 +131,7 @@ export function useSwitchOrg(options?: { navigateTo?: string | null }) {
 }
 
 /** Revokes the session cookie, resets caches, and navigates to `/login`. */
-export function useLogout() {
+export function useLogout(options?: { returnTo?: string }) {
   const { client } = useApi();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
@@ -141,7 +141,8 @@ export function useLogout() {
     onSuccess: async () => {
       await resetClientSessionCache(queryClient);
       queryClient.removeQueries({ queryKey: authMeQueryKey });
-      void navigate({ to: "/login" });
+      const returnTo = options?.returnTo ? sanitizeReturnTo(options.returnTo) : undefined;
+      void navigate(returnTo ? { to: "/login", search: { returnTo } } : { to: "/login" });
     },
   });
 }

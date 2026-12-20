@@ -105,10 +105,9 @@ function ProjectBoardPage() {
               type="button"
               size="sm"
               onClick={() => setNewTaskOpen(true)}
-              aria-label="Add task to project"
             >
               <Plus className="h-3.5 w-3.5" aria-hidden />
-              New Task
+              Add task
             </Button>
             <Button asChild variant="outline" size="sm">
               <Link to="/projects/$slug/e2e" params={{ slug }} search={{ launch: true }}>
@@ -131,8 +130,9 @@ function ProjectBoardPage() {
       {project.config.preview?.enabled && (
         <ProjectPreviewBar project={project} mainPreview={mainPreview ?? null} />
       )}
-      <div className="overflow-x-auto rounded-lg border border-border bg-card">
+      <div className="overflow-hidden rounded-lg border border-border bg-card">
         <KanbanBoard
+          key={project.id}
           projectId={project.id}
           projectSlug={slug}
           projectSettings={settings.data}

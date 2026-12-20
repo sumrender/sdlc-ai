@@ -8,6 +8,7 @@ import { Markdown } from "~/components/Markdown";
 import { Section } from "~/components/Section";
 import { Badge, type BadgeProps } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
+import { COPY_FAILED_HINT, useCopyToClipboard } from "~/lib/clipboard";
 import {
   E2E_LOG_LINES_LIMIT,
   formatCaptureSummary,
@@ -37,6 +38,10 @@ export const Route = createFileRoute("/e2e-runs/$id")({
 
 function E2eRunDetailPage() {
   const { id } = Route.useParams();
+  return <E2eRunDetailContent key={id} id={id} />;
+}
+
+function E2eRunDetailContent({ id }: { id: string }) {
   const navigate = useNavigate();
   const runQuery = useE2eRun(id);
   const run = runQuery.data;
@@ -51,9 +56,8 @@ function E2eRunDetailPage() {
   const [selectedArtifact, setSelectedArtifact] = useState<E2eRunArtifactDto | null>(null);
   const [confirmRequest, setConfirmRequest] = useState<ConfirmRequest | null>(null);
   const [followTail, setFollowTail] = useState(true);
-  const [copiedLogs, setCopiedLogs] = useState(false);
+  const logsCopy = useCopyToClipboard();
   const logPreRef = useRef<HTMLPreElement | null>(null);
-  const copyTimerRef = useRef<number | null>(null);
 
   const logLines = logsQuery.data?.lines ?? [];
   const formattedLogs = useMemo(
@@ -68,14 +72,6 @@ function E2eRunDetailPage() {
     if (!followTail || !logPreRef.current) return;
     logPreRef.current.scrollTop = logPreRef.current.scrollHeight;
   }, [followTail, formattedLogs]);
-
-  useEffect(() => {
-    return () => {
-      if (copyTimerRef.current !== null) {
-        window.clearTimeout(copyTimerRef.current);
-      }
-    };
-  }, []);
 
   if (runQuery.isPending) {
     return <p className="p-6 text-sm text-muted-foreground">Loading E2E run…</p>;
@@ -126,20 +122,8 @@ function E2eRunDetailPage() {
   };
 
   const handleCopyLogs = async () => {
-    if (!formattedLogs || typeof navigator === "undefined" || !navigator.clipboard) return;
-    try {
-      await navigator.clipboard.writeText(formattedLogs);
-      setCopiedLogs(true);
-      if (copyTimerRef.current !== null) {
-        window.clearTimeout(copyTimerRef.current);
-      }
-      copyTimerRef.current = window.setTimeout(() => {
-        setCopiedLogs(false);
-        copyTimerRef.current = null;
-      }, 2_000);
-    } catch {
-      // Ignore clipboard permission errors.
-    }
+    if (!formattedLogs) return;
+    await logsCopy.copy(formattedLogs);
   };
 
   const requestCancel = () => {
@@ -378,7 +362,7 @@ function E2eRunDetailPage() {
               onClick={() => void handleCopyLogs()}
               disabled={!formattedLogs}
             >
-              {copiedLogs ? (
+              {logsCopy.state === "copied" ? (
                 <>
                   <Check className="h-3.5 w-3.5" aria-hidden /> Copied
                 </>
@@ -391,6 +375,11 @@ function E2eRunDetailPage() {
           </div>
         }
       >
+        {logsCopy.state === "failed" && (
+          <p role="alert" className="border-b border-red-200 bg-red-50 px-4 py-2 text-xs text-red-700">
+            {COPY_FAILED_HINT}
+          </p>
+        )}
         {logsQuery.isError && (
           <div
             role="alert"

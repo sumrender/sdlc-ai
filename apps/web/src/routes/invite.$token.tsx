@@ -14,11 +14,11 @@ export const Route = createFileRoute("/invite/$token")({
 
 function InviteAcceptPage() {
   const { token } = Route.useParams();
+  const invitePath = `/invite/${encodeURIComponent(token)}`;
   const authMe = useAuthMe();
   const acceptMutation = useAcceptInvitation();
-  const logout = useLogout();
+  const logout = useLogout({ returnTo: invitePath });
 
-  const invitePath = `/invite/${encodeURIComponent(token)}`;
   const githubSignInUrl = `${BE_ORIGIN}${API_PATHS.authGithub}?returnTo=${encodeURIComponent(invitePath)}`;
   const authErrorStatus =
     authMe.isError && authMe.error instanceof ApiRequestError ? authMe.error.status : null;

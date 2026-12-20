@@ -276,7 +276,7 @@ function FatalSessionErrorScreen({
     try {
       await client.logout();
       await resetClientSessionCache(queryClient);
-      await queryClient.resetQueries({ queryKey: authMeQueryKey });
+      queryClient.removeQueries({ queryKey: authMeQueryKey });
       void navigate({ to: "/login", replace: true });
     } catch (err) {
       setLogoutError(err instanceof Error ? err.message : "Could not sign out");

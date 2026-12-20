@@ -335,6 +335,7 @@ function DangerZoneSection({ orgId, orgSlug }: { orgId: string; orgSlug: string 
   const deleteOrg = useDeleteOrg(orgId);
 
   const handleOpenChange = (open: boolean) => {
+    if (!open && deleteOrg.isPending) return;
     setDeleteOpen(open);
     deleteOrg.reset();
     if (!open) {

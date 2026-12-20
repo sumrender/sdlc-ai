@@ -18,7 +18,7 @@ export function Section({ id, title, aside, children, className, flush }: Sectio
     <section
       id={id}
       className={cn(
-        "scroll-mt-20 flex min-w-0 flex-col overflow-hidden rounded-xl border border-border bg-card shadow-[0_1px_2px_rgba(20,18,16,0.03)]",
+        "scroll-mt-28 flex min-w-0 flex-col overflow-hidden rounded-xl border border-border bg-card shadow-[0_1px_2px_rgba(20,18,16,0.03)]",
         className,
       )}
     >

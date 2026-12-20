@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { useNavigate } from "@tanstack/react-router";
+import { Link, useNavigate } from "@tanstack/react-router";
 import { Play } from "lucide-react";
 import { DUPLICATE_TASK_ERROR_CODE } from "@sdlc-ai/shared";
 import { Button } from "~/components/ui/button";
@@ -9,7 +9,7 @@ import { Input } from "~/components/ui/input";
 import { Label } from "~/components/ui/label";
 import { Textarea } from "~/components/ui/textarea";
 import { useApi } from "~/lib/api-context";
-import { upsertTask } from "~/lib/board-query";
+import { tasksQueryKey, upsertTask } from "~/lib/board-query";
 import { ApiRequestError } from "~/lib/api";
 import { projectsQueryKey, useProjectsQuery } from "~/lib/settings-query";
 import { draftUsesExistingRef, parseNewTaskDraft } from "~/lib/task-input";
@@ -34,6 +34,7 @@ export function NewTaskDialog({
   const [issueRef, setIssueRef] = useState("");
   const [pullRef, setPullRef] = useState("");
   const [force, setForce] = useState(false);
+  const [startFailure, setStartFailure] = useState<{ taskId: string; message: string } | null>(null);
 
   useEffect(() => {
     if (open && defaultProjectId) {
@@ -62,32 +63,41 @@ export function NewTaskDialog({
 
   const create = useMutation({
     mutationFn: async (opts?: { force?: boolean; startImmediately?: boolean }) => {
+      setStartFailure(null);
       const check = buildInput(opts?.force);
       if (!check.success) throw new Error(check.error.issues[0]?.message ?? "Title is required");
       const created = await client.createTask(check.data);
       upsertTask(queryClient, created);
+      void queryClient.invalidateQueries({ queryKey: tasksQueryKey(created.projectId) });
       void queryClient.invalidateQueries({ queryKey: projectsQueryKey });
       if (!opts?.startImmediately) {
-        return created;
+        return { task: created };
       }
       try {
         const started = await client.startTask(created.id);
         upsertTask(queryClient, started);
+        void queryClient.invalidateQueries({ queryKey: tasksQueryKey(created.projectId) });
         void queryClient.invalidateQueries({ queryKey: projectsQueryKey });
         void queryClient.invalidateQueries({ queryKey: ["project-settings"] });
-        return started;
-      } catch {
-        // Task was created, even if immediate start was refused (e.g. concurrency limit);
-        // navigate to the task so the user can inspect or start it.
-        return created;
+        return { task: started };
+      } catch (err) {
+        void queryClient.invalidateQueries({ queryKey: tasksQueryKey(created.projectId) });
+        void queryClient.invalidateQueries({ queryKey: projectsQueryKey });
+        void queryClient.invalidateQueries({ queryKey: ["project-settings"] });
+        const message = err instanceof Error ? err.message : "Could not start task";
+        return { task: created, startError: message };
       }
     },
-    onSuccess: (task, vars) => {
+    onSuccess: ({ task, startError }, vars) => {
       setTitle("");
       setDescription("");
       setIssueRef("");
       setPullRef("");
       setForce(false);
+      if (startError) {
+        setStartFailure({ taskId: task.id, message: startError });
+        return;
+      }
       onOpenChange(false);
       if (vars?.startImmediately) {
         void navigate({ to: "/tasks/$id", params: { id: task.id } });
@@ -99,6 +109,7 @@ export function NewTaskDialog({
   const handleOpenChange = (nextOpen: boolean) => {
     if (!nextOpen) {
       setForce(false);
+      setStartFailure(null);
       create.reset();
     }
     onOpenChange(nextOpen);
@@ -180,6 +191,22 @@ export function NewTaskDialog({
               placeholder={usingExisting ? "Copied from GitHub on create" : undefined}
             />
           </div>
+          {startFailure && (
+            <div
+              role="alert"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900"
+            >
+              <span>Task created, but could not start automatically: {startFailure.message}</span>
+              <Link
+                to="/tasks/$id"
+                params={{ id: startFailure.taskId }}
+                onClick={() => handleOpenChange(false)}
+                className="font-medium underline"
+              >
+                Open task
+              </Link>
+            </div>
+          )}
           {create.error && (
             <p role="alert" className="text-sm text-red-600">
               {create.error.message}

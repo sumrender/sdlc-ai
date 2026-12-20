@@ -956,12 +956,9 @@ export function AgentActivity({ task, activity, onOpenLog }: AgentActivityProps)
                 title={hasSkills ? "Browse skills and commands" : "No skills configured in this repository"}
                 onClick={() => {
                   if (!hasSkills) return;
-                  setSkillMenuOpen((open) => {
-                    const next = !open;
-                    if (next) setDismissedSlashQuery(null);
-                    else if (slashQuery !== null) setDismissedSlashQuery(slashQuery);
-                    return next;
-                  });
+                  const next = !autocompleteVisible;
+                  setSkillMenuOpen(next);
+                  setDismissedSlashQuery(next ? null : slashQuery);
                 }}
                 className={cn(
                   "inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50",
@@ -1047,15 +1044,18 @@ export function AgentActivity({ task, activity, onOpenLog }: AgentActivityProps)
               onKeyDown={handleInputKeyDown}
               placeholder="Steer the agent or type / for skills… (Shift+Enter for newline)"
               aria-label="Steering guidance"
-              role="combobox"
-              aria-autocomplete="list"
-              aria-expanded={autocompleteVisible}
-              aria-controls={autocompleteVisible ? skillsListboxId : undefined}
-              aria-activedescendant={
-                autocompleteVisible && filteredSkills[skillHighlightIdx]
-                  ? skillOptionId(skillHighlightIdx)
-                  : undefined
-              }
+              {...(hasSkills
+                ? {
+                    role: "combobox" as const,
+                    "aria-autocomplete": "list" as const,
+                    "aria-expanded": autocompleteVisible,
+                    "aria-controls": autocompleteVisible ? skillsListboxId : undefined,
+                    "aria-activedescendant":
+                      autocompleteVisible && filteredSkills[skillHighlightIdx]
+                        ? skillOptionId(skillHighlightIdx)
+                        : undefined,
+                  }
+                : {})}
               maxLength={4000}
               disabled={steerMutation.isPending}
               className="min-h-8 max-h-32 flex-1 resize-none overflow-y-auto px-3 py-1.5 text-xs leading-5"

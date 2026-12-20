@@ -51,10 +51,11 @@ export function QuestionDialog({ task, question, open, onOpenChange }: QuestionD
   };
 
   const handleRadioKeyDown = (e: KeyboardEvent<HTMLButtonElement>, index: number) => {
-    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp" && e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
     e.preventDefault();
     const total = options.length + 1;
-    const nextIndex = e.key === "ArrowDown" ? (index + 1) % total : (index - 1 + total) % total;
+    const delta = e.key === "ArrowDown" || e.key === "ArrowRight" ? 1 : -1;
+    const nextIndex = (index + delta + total) % total;
     const nextValue = nextIndex < options.length ? options[nextIndex]! : OTHER_OPTION;
     setSelected(nextValue);
     radioRefs.current[nextIndex]?.focus();
@@ -123,7 +124,6 @@ export function QuestionDialog({ task, question, open, onOpenChange }: QuestionD
                   value={freeText}
                   onChange={(e) => setFreeText(e.target.value)}
                   placeholder="Write your own answer…"
-                  autoFocus
                 />
               </div>
             )}

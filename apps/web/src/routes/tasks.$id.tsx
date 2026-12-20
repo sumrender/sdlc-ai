@@ -123,14 +123,14 @@ function TaskDetailView({ task, live }: { task: TaskDetail; live: ReturnType<typ
     { id: "reviews", label: "Reviews", highlight: false },
     { id: "tests", label: "Tests", highlight: false },
     ...(showPreview ? [{ id: "preview", label: "Preview", highlight: false }] : []),
-    { id: "logs", label: "Logs", highlight: false },
     { id: "runs", label: "Runs", highlight: false },
+    { id: "events", label: "Events", highlight: false },
   ];
 
   const decisionSection = isDecisionIdle ? (
     <div
       id="decision"
-      className="scroll-mt-20 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-card/60 px-3.5 py-2 text-xs text-muted-foreground"
+      className="scroll-mt-28 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-card/60 px-3.5 py-2 text-xs text-muted-foreground"
     >
       <span className="font-semibold text-foreground">Decision</span>
       <span>No pending approval right now. Approvals appear during PLANNING (when required) and HUMAN REVIEW.</span>
@@ -254,7 +254,7 @@ function TaskDetailView({ task, live }: { task: TaskDetail; live: ReturnType<typ
       <nav
         aria-label="Task sections"
         data-testid="task-jump-nav"
-        className="sticky top-0 z-10 flex items-center gap-1 overflow-x-auto rounded-lg border border-border bg-background/95 px-2 py-1.5 backdrop-blur supports-[backdrop-filter]:bg-background/80"
+        className="sticky top-14 z-20 flex items-center gap-1 overflow-x-auto rounded-lg border border-border bg-background/95 px-2 py-1.5 backdrop-blur supports-[backdrop-filter]:bg-background/80"
       >
         {jumpLinks.map((item) => (
           <a
@@ -353,7 +353,7 @@ function TaskDetailView({ task, live }: { task: TaskDetail; live: ReturnType<typ
           <Section id="runs" title="Runs">
             <RunHistory task={task} onOpenLog={openRunLog} />
           </Section>
-          <Section id="logs" title="Events">
+          <Section id="events" title="Events">
             <EventTimeline events={task.events} />
           </Section>
         </div>

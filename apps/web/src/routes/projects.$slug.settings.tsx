@@ -372,7 +372,7 @@ function SettingsView({
       <nav
         aria-label="Settings sections"
         data-testid="settings-jump-nav"
-        className="sticky top-0 z-10 flex flex-wrap items-center gap-1 rounded-lg border border-border bg-background/95 px-2.5 py-1.5 text-xs backdrop-blur supports-[backdrop-filter]:bg-background/80 lg:col-span-2"
+        className="sticky top-14 z-20 flex flex-wrap items-center gap-1 rounded-lg border border-border bg-background/95 px-2.5 py-1.5 text-xs backdrop-blur supports-[backdrop-filter]:bg-background/80 lg:col-span-2"
       >
         {SETTINGS_JUMP_SECTIONS.map((sec) => (
           <a
@@ -385,7 +385,7 @@ function SettingsView({
         ))}
       </nav>
 
-      <Section id="overview" title="Project" className="scroll-mt-16">
+      <Section id="overview" title="Project" className="scroll-mt-28">
         <dl className="grid gap-y-2.5 text-sm sm:grid-cols-[8rem_minmax(0,1fr)]">
           <Row label="Name">{project.name}</Row>
           <Row label="Slug">
@@ -622,7 +622,7 @@ function SettingsView({
         )}
       </Section>
 
-      <Section id="concurrency" title="Concurrency" className="scroll-mt-16" aside={<span className="text-xs text-muted-foreground">Starts are blocked at the limit</span>}>
+      <Section id="concurrency" title="Concurrency" className="scroll-mt-28" aside={<span className="text-xs text-muted-foreground">Starts are blocked at the limit</span>}>
         <ConcurrencyEditor key={project.id} settings={settings} />
       </Section>
 
@@ -731,7 +731,7 @@ function SettingsView({
       <Section
         id="secrets"
         title="Project Secrets"
-        className="scroll-mt-16 lg:col-span-2"
+        className="scroll-mt-28 lg:col-span-2"
         aside={
           <span className="flex items-center gap-1 text-xs text-muted-foreground">
             <KeyRound className="h-3.5 w-3.5" aria-hidden /> Encrypted at rest · write-only
@@ -837,7 +837,7 @@ function SettingsView({
         </div>
       </Section>
 
-      <Section id="danger-zone" title="Danger Zone" className="scroll-mt-16 lg:col-span-2">
+      <Section id="danger-zone" title="Danger Zone" className="scroll-mt-28 lg:col-span-2">
         <div className="flex flex-col gap-3">
           {project.archivedAt === null && (
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border p-3">
@@ -999,7 +999,7 @@ function GitHubWorkflowsSection({
     <Section
       id="workflows"
       title="GitHub PR Workflows"
-      className="scroll-mt-16 lg:col-span-2"
+      className="scroll-mt-28 lg:col-span-2"
       aside={
         <div className="flex items-center gap-2">
           {githubOk && !isPending && (
@@ -1283,7 +1283,7 @@ function McpServersSection({
     <Section
       id="mcp"
       title="MCP Tool Servers"
-      className="scroll-mt-16 lg:col-span-2"
+      className="scroll-mt-28 lg:col-span-2"
       aside={<span className="text-xs text-muted-foreground">{servers.length} configured</span>}
     >
       {servers.length === 0 ? (

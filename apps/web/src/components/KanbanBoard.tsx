@@ -65,7 +65,11 @@ export function KanbanBoard({
   const tasksQuery = useTasksQuery(projectId);
   const settingsQuery = useProjectSettings(projectSettings ? undefined : projectId);
   const streamStatus = useBoardEvents(projectId);
-  const [blockedAlert, setBlockedAlert] = useState<{ title: string; description: string } | null>(null);
+  const [blockedAlert, setBlockedAlert] = useState<{
+    title: string;
+    description: string;
+    limitScope?: "project" | "org";
+  } | null>(null);
   const [filter, setFilter] = useState<BoardFilter>("all");
   const [searchQuery, setSearchQuery] = useState("");
   const [showAllDone, setShowAllDone] = useState(false);
@@ -78,12 +82,13 @@ export function KanbanBoard({
     setShowAllDone(false);
   }, [projectId]);
 
-  const openLimitAlert = (reason: string) =>
-    setBlockedAlert({ title: "Max task limit reached", description: reason });
-  const openBlockedAlert = (reason: string, projectArchived: boolean) =>
+  const openLimitAlert = (reason: string, limitScope?: "project" | "org") =>
+    setBlockedAlert({ title: "Max task limit reached", description: reason, limitScope });
+  const openBlockedAlert = (reason: string, projectArchived: boolean, limitScope?: "project" | "org") =>
     setBlockedAlert({
       title: projectArchived ? "Project is archived" : "Cannot start task",
       description: reason,
+      limitScope,
     });
 
   const start = useMutation({
@@ -95,7 +100,8 @@ export function KanbanBoard({
     },
     onError: (error) => {
       if (error instanceof ApiRequestError && error.code === MAX_CONCURRENT_TASKS_ERROR_CODE) {
-        openLimitAlert(error.message);
+        const limitScope = /organization/i.test(error.message) ? "org" : "project";
+        openLimitAlert(error.message, limitScope);
       }
     },
   });
@@ -272,7 +278,7 @@ export function KanbanBoard({
         <div className="relative flex items-center">
           <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-muted-foreground" aria-hidden />
           <Input
-            type="search"
+            type="text"
             aria-label="Filter tasks by title"
             placeholder="Filter by title…"
             value={searchQuery}
@@ -308,8 +314,13 @@ export function KanbanBoard({
             <AlertDialogCancel>Close</AlertDialogCancel>
             <AlertDialogAction
               onClick={() => {
+                const isOrgLimit = blockedAlert?.limitScope === "org";
                 setBlockedAlert(null);
-                void navigate({ to: "/projects/$slug/settings", params: { slug: projectSlug } });
+                if (isOrgLimit) {
+                  void navigate({ to: "/settings/org" });
+                } else {
+                  void navigate({ to: "/projects/$slug/settings", params: { slug: projectSlug } });
+                }
               }}
             >
               Go to Settings
@@ -319,7 +330,8 @@ export function KanbanBoard({
       </AlertDialog>
 
       <LayoutGroup>
-        <div className="flex min-w-max gap-3 p-4 lg:p-5">
+        <div className="overflow-x-auto">
+          <div className="flex min-w-max gap-3 p-4 lg:p-5">
           {columns.map((column) => {
             const isTruncatableDone = column.kind === "DONE" && column.tasks.length > DONE_COLLAPSE_LIMIT;
             const visibleTasks =
@@ -356,36 +368,46 @@ export function KanbanBoard({
                   </p>
                 ) : (
                   <>
-                    {visibleTasks.map((task) => (
-                      <TaskCard
-                        key={task.id}
-                        task={task}
-                        start={
-                          task.stageKind === "TODO"
-                            ? {
-                                availability: boardStartAvailability(tasks, task, limit, {
-                                  projectArchived,
-                                  orgActiveTaskCount,
-                                  maxOrgConcurrentTasks,
-                                }),
-                                onStart: () => {
-                                  clearStartError();
-                                  start.mutate(task.id);
-                                },
-                                onBlocked: (reason) => {
-                                  clearStartError();
-                                  openBlockedAlert(reason, projectArchived);
-                                },
-                                pending: start.isPending && start.variables === task.id,
-                              }
-                            : undefined
-                        }
-                        onOpen={() => {
-                          clearStartError();
-                          onOpenTask?.(task);
-                        }}
-                      />
-                    ))}
+                    {visibleTasks.map((task) => {
+                      const availability =
+                        task.stageKind === "TODO"
+                          ? boardStartAvailability(tasks, task, limit, {
+                              projectArchived,
+                              orgActiveTaskCount,
+                              maxOrgConcurrentTasks,
+                            })
+                          : undefined;
+                      return (
+                        <TaskCard
+                          key={task.id}
+                          task={task}
+                          start={
+                            availability
+                              ? {
+                                  availability,
+                                  onStart: () => {
+                                    clearStartError();
+                                    start.mutate(task.id);
+                                  },
+                                  onBlocked: (reason) => {
+                                    clearStartError();
+                                    openBlockedAlert(
+                                      reason,
+                                      projectArchived,
+                                      !availability.allowed ? availability.limitScope : undefined,
+                                    );
+                                  },
+                                  pending: start.isPending && start.variables === task.id,
+                                }
+                              : undefined
+                          }
+                          onOpen={() => {
+                            clearStartError();
+                            onOpenTask?.(task);
+                          }}
+                        />
+                      );
+                    })}
                     {isTruncatableDone && (
                       <button
                         type="button"
@@ -400,6 +422,7 @@ export function KanbanBoard({
               </KanbanColumn>
             );
           })}
+          </div>
         </div>
       </LayoutGroup>
     </div>

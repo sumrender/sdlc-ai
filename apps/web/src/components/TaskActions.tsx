@@ -56,6 +56,12 @@ export function TaskActions({ task, projectConfig }: TaskActionsProps) {
   const stageName = resolveStageName(task.stageId, task.stageKind, effectiveConfig);
   const canStart = task.stageKind === "TODO" && task.status === "READY";
 
+  const handleCloseConfirm = () => {
+    setConfirmRequest(null);
+    stop.reset();
+    retryNewBranch.reset();
+  };
+
   if (
     !canStart &&
     !actions.retry.allowed &&
@@ -71,7 +77,7 @@ export function TaskActions({ task, projectConfig }: TaskActionsProps) {
         deleteOpen={deleteOpen}
         setDeleteOpen={setDeleteOpen}
         confirmRequest={confirmRequest}
-        setConfirmRequest={setConfirmRequest}
+        onCloseConfirm={handleCloseConfirm}
         others={null}
       />
     );
@@ -94,7 +100,7 @@ export function TaskActions({ task, projectConfig }: TaskActionsProps) {
       deleteOpen={deleteOpen}
       setDeleteOpen={setDeleteOpen}
       confirmRequest={confirmRequest}
-      setConfirmRequest={setConfirmRequest}
+      onCloseConfirm={handleCloseConfirm}
       others={
         <div className="flex flex-wrap items-center gap-2">
           {canStart && (
@@ -192,7 +198,7 @@ export function TaskActions({ task, projectConfig }: TaskActionsProps) {
               <Undo2 /> {sendBack.isPending ? "Sending back…" : "Send back to Development"}
             </Button>
           )}
-          {error && (
+          {error && confirmRequest === null && (
             <span role="alert" className="text-xs text-red-600">
               {error.message}
             </span>
@@ -208,7 +214,7 @@ interface WithDeleteProps {
   deleteOpen: boolean;
   setDeleteOpen: (open: boolean) => void;
   confirmRequest: ConfirmRequest | null;
-  setConfirmRequest: (request: ConfirmRequest | null) => void;
+  onCloseConfirm: () => void;
   others: ReactNode | null;
 }
 
@@ -217,7 +223,7 @@ function TaskActionsWithDelete({
   deleteOpen,
   setDeleteOpen,
   confirmRequest,
-  setConfirmRequest,
+  onCloseConfirm,
   others,
 }: WithDeleteProps) {
   return (
@@ -235,7 +241,7 @@ function TaskActionsWithDelete({
       <DeleteTaskDialog task={task} open={deleteOpen} onOpenChange={setDeleteOpen} key={deleteOpen ? "open" : "closed"} />
       <ConfirmDialog
         request={confirmRequest}
-        onClose={() => setConfirmRequest(null)}
+        onClose={onCloseConfirm}
         testId="task-action-confirm-dialog"
       />
     </div>

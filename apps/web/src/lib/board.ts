@@ -36,23 +36,28 @@ export interface BoardStartAvailabilityOptions {
   maxOrgConcurrentTasks?: number;
 }
 
+export type BoardStartAvailability =
+  | { allowed: true }
+  | { allowed: false; reason: string; limitScope?: "project" | "org" };
+
 /** Checks whether a TODO task can be started under the project's archive state and project/org concurrency limits. */
 export function boardStartAvailability(
   tasks: readonly BoardTask[],
   candidate: BoardTask,
   limit: number = DEFAULT_MAX_CONCURRENT_TASKS,
   options?: BoardStartAvailabilityOptions,
-): ActionAvailability {
+): BoardStartAvailability {
   if (options?.projectArchived) {
     return { allowed: false, reason: "Project is archived. Restore it in Settings to start tasks." };
   }
-  const base = sharedStartAvailability(candidate);
+  const base: ActionAvailability = sharedStartAvailability(candidate);
   if (!base.allowed) return base;
   const blockers = findBlockingTasks(tasks, candidate.id, limit);
   if (blockers.length > 0) {
     return {
       allowed: false,
       reason: `Max task limit reached (${blockers.length} of ${limit} active). Increase the limit in Settings to start more tasks.`,
+      limitScope: "project",
     };
   }
   if (
@@ -63,6 +68,7 @@ export function boardStartAvailability(
     return {
       allowed: false,
       reason: `Organization task limit reached (${options.orgActiveTaskCount} of ${options.maxOrgConcurrentTasks} active across projects). Wait for an active task to finish or increase the org limit in Settings.`,
+      limitScope: "org",
     };
   }
   return { allowed: true };
