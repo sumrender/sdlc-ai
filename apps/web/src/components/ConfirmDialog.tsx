@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { Button } from "~/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "~/components/ui/dialog";
+import { ErrorBanner } from "~/components/ui/error-banner";
 
 /** One pending confirmation: what is about to happen and how to do it. */
 export interface ConfirmRequest {
@@ -73,9 +74,7 @@ export function ConfirmDialog({ request, onClose, testId = "confirm-dialog" }: C
         </DialogHeader>
 
         {error && (
-          <p role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
-            {error}
-          </p>
+          <ErrorBanner className="rounded-lg">{error}</ErrorBanner>
         )}
 
         <DialogFooter>

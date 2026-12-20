@@ -4,6 +4,7 @@ import { AlertTriangle, Check, ChevronDown, Cpu, RefreshCw, Search } from "lucid
 import type { AvailableModel, ModelTier, ProjectSummary } from "@sdlc-ai/shared";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
+import { ErrorBanner } from "~/components/ui/error-banner";
 import { Input } from "~/components/ui/input";
 import { useApi } from "~/lib/api-context";
 import {
@@ -423,9 +424,9 @@ export function ModelSelector({ activeProject }: { activeProject?: ProjectSummar
           )}
 
           {(updateSettings.isError || refreshError) && (
-            <p role="alert" className="mt-2 rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 text-[11px] text-red-700">
+            <ErrorBanner className="mt-2 rounded-lg px-2.5 py-1.5 text-[11px]">
               {refreshError ?? updateSettings.error?.message}
-            </p>
+            </ErrorBanner>
           )}
 
           <div className="mt-2.5 max-h-64 overflow-y-auto pr-0.5">

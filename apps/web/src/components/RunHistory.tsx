@@ -1,20 +1,10 @@
-import { useEffect, useState } from "react";
 import { FileText, Loader2, PauseCircle } from "lucide-react";
-import type { RunStatus, TaskDetail } from "@sdlc-ai/shared";
-import { Badge, type BadgeProps } from "~/components/ui/badge";
+import type { TaskDetail } from "@sdlc-ai/shared";
+import { RunStatusBadge } from "~/components/RunStatusBadge";
 import { allRuns, formatDateTime, formatDuration, formatTime, logArtifactFor, runDuration, type Run } from "~/lib/task-detail";
 import { formatRunUsageSummary, hasTokenUsage } from "~/lib/usage-format";
+import { useNowTick } from "~/lib/use-now-tick";
 import { runLabel } from "./AgentActivity";
-
-const VARIANT: Record<RunStatus, NonNullable<BadgeProps["variant"]>> = {
-  QUEUED: "secondary",
-  RUNNING: "info",
-  PAUSED: "warning",
-  COMPLETED: "success",
-  FAILED: "destructive",
-  TIMED_OUT: "destructive",
-  CANCELLED: "outline",
-};
 
 export interface RunHistoryProps {
   task: TaskDetail;
@@ -39,14 +29,7 @@ function formatRunStart(iso: string, nowMs: number): string {
 export function RunHistory({ task, onOpenLog }: RunHistoryProps) {
   const runs = allRuns(task);
   const hasActiveRun = runs.some(({ run }) => run.status === "RUNNING" || run.status === "QUEUED");
-  const [nowMs, setNowMs] = useState(() => Date.now());
-
-  useEffect(() => {
-    if (!hasActiveRun) return;
-    setNowMs(Date.now());
-    const id = setInterval(() => setNowMs(Date.now()), 1_000);
-    return () => clearInterval(id);
-  }, [hasActiveRun]);
+  const nowMs = useNowTick(hasActiveRun, 1_000);
 
   if (runs.length === 0) return <p className="text-sm text-muted-foreground">No runs yet.</p>;
   return (
@@ -95,7 +78,7 @@ export function RunHistory({ task, onOpenLog }: RunHistoryProps) {
                 </p>
               )}
             </div>
-            <Badge variant={VARIANT[run.status]}>{run.status.replace("_", " ")}</Badge>
+            <RunStatusBadge status={run.status} />
             {log ? (
               <button
                 type="button"

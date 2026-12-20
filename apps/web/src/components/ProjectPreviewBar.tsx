@@ -1,7 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { Link } from "@tanstack/react-router";
 import {
-  ArrowDown,
   Check,
   Clock,
   Copy,
@@ -15,17 +14,23 @@ import {
   Square,
   Terminal,
 } from "lucide-react";
+import type { ProjectDetail, ProjectMainPreview } from "@sdlc-ai/shared";
+import { PreviewLogDrawer, usePreviewServiceFilter } from "~/components/preview/PreviewLogDrawer";
 import {
-  type PreviewLogLine,
-  type PreviewStatus,
-  type ProjectDetail,
-  type ProjectMainPreview,
-} from "@sdlc-ai/shared";
-import { Badge, type BadgeProps } from "~/components/ui/badge";
+  MAX_UI_PREVIEW_LOG_LINES,
+  PREVIEW_STATUS_LABEL,
+  PREVIEW_STATUS_VARIANT,
+  formatPreviewHost,
+  formatRemaining,
+  openPreviewSessionWindow,
+} from "~/components/preview/preview-format";
+import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
+import { ErrorBanner } from "~/components/ui/error-banner";
 import { Input } from "~/components/ui/input";
 import { useApi } from "~/lib/api-context";
-import { previewLogStreamLabel, usePreviewLogStream } from "~/lib/preview-log-stream";
+import { useCopyToClipboard } from "~/lib/clipboard";
+import { usePreviewLogStream } from "~/lib/preview-log-stream";
 import {
   useDemoteProjectMainPreviewMutation,
   useExtendProjectPreviewMutation,
@@ -36,51 +41,8 @@ import {
   useStartProjectPreviewMutation,
   useStopProjectPreviewMutation,
 } from "~/lib/settings-query";
+import { useNowTick } from "~/lib/use-now-tick";
 import { cn } from "~/lib/utils";
-
-const VARIANT: Record<PreviewStatus, NonNullable<BadgeProps["variant"]>> = {
-  STARTING: "info",
-  RUNNING: "success",
-  STOPPING: "secondary",
-  STOPPED: "secondary",
-  FAILED: "destructive",
-};
-
-const LABEL: Record<PreviewStatus, string> = {
-  STARTING: "Starting…",
-  RUNNING: "Live",
-  STOPPING: "Stopping…",
-  STOPPED: "Stopped",
-  FAILED: "Failed",
-};
-
-const MAX_UI_PREVIEW_LOG_LINES = 1_000;
-
-function formatHost(url: string): string {
-  try {
-    const parsed = new URL(url);
-    return parsed.pathname && parsed.pathname !== "/" ? `${parsed.host}${parsed.pathname}` : parsed.host;
-  } catch {
-    return url;
-  }
-}
-
-function formatRemaining(expiresAtIso: string, nowMs: number): string {
-  const diffMs = Date.parse(expiresAtIso) - nowMs;
-  if (!Number.isFinite(diffMs) || diffMs <= 0) return "Expired";
-  const totalSec = Math.ceil(diffMs / 1000);
-  if (totalSec < 60) return `${totalSec}s left`;
-  const mins = Math.ceil(totalSec / 60);
-  if (mins < 60) return `${mins}m left`;
-  const hours = Math.floor(mins / 60);
-  const remMins = mins % 60;
-  return remMins > 0 ? `${hours}h ${remMins}m left` : `${hours}h left`;
-}
-
-function formatLogTime(iso: string): string {
-  const date = new Date(iso);
-  return Number.isNaN(date.getTime()) ? iso : date.toLocaleTimeString(undefined, { hour12: false });
-}
 
 function CopyOriginButton({
   copied,
@@ -125,14 +87,9 @@ export function ProjectPreviewBar({ project, mainPreview }: ProjectPreviewBarPro
 
   const [branchInput, setBranchInput] = useState(project.defaultBranch);
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
-  const [copyError, setCopyError] = useState<string | null>(null);
-  const copyTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const clipboard = useCopyToClipboard();
   const [showStandaloneLauncher, setShowStandaloneLauncher] = useState(false);
-  const [nowMs, setNowMs] = useState(() => Date.now());
   const [logsOpen, setLogsOpen] = useState(false);
-  const [serviceFilter, setServiceFilter] = useState<string>("all");
-  const [pinnedToBottom, setPinnedToBottom] = useState(true);
-  const paneRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     setBranchInput(project.defaultBranch);
@@ -141,12 +98,10 @@ export function ProjectPreviewBar({ project, mainPreview }: ProjectPreviewBarPro
 
   const preview = previewQuery.data ?? null;
   const isActive = preview?.status === "STARTING" || preview?.status === "RUNNING";
-
-  useEffect(() => {
-    setServiceFilter("all");
-  }, [preview?.id]);
+  const nowMs = useNowTick(isActive, 15_000, preview?.expiresAt);
 
   const previewId = preview?.id;
+  const serviceFilter = usePreviewServiceFilter(previewId);
   const {
     logLines,
     streamState,
@@ -161,52 +116,6 @@ export function ProjectPreviewBar({ project, mainPreview }: ProjectPreviewBarPro
     },
     maxLines: MAX_UI_PREVIEW_LOG_LINES,
   });
-
-  useEffect(() => {
-    if (logsOpen) setPinnedToBottom(true);
-  }, [logsOpen, previewId]);
-
-  const serviceCounts = new Map<string, number>();
-  for (const entry of logLines) {
-    serviceCounts.set(entry.service, (serviceCounts.get(entry.service) ?? 0) + 1);
-  }
-  const distinctServices = Array.from(serviceCounts.keys());
-  const activeServiceFilter = serviceFilter === "all" || serviceCounts.has(serviceFilter) ? serviceFilter : "all";
-  const visibleLines =
-    activeServiceFilter === "all" ? logLines : logLines.filter((entry) => entry.service === activeServiceFilter);
-
-  useEffect(() => {
-    if (!logsOpen || !pinnedToBottom) return;
-    const el = paneRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [visibleLines, pinnedToBottom, logsOpen]);
-
-  const handleScroll = useCallback(() => {
-    const el = paneRef.current;
-    if (!el) return;
-    setPinnedToBottom(el.scrollHeight - el.scrollTop - el.clientHeight < 24);
-  }, []);
-
-  const jumpToLatest = useCallback(() => {
-    const el = paneRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-    setPinnedToBottom(true);
-  }, []);
-
-  useEffect(() => {
-    return () => {
-      if (copyTimeoutRef.current !== null) {
-        clearTimeout(copyTimeoutRef.current);
-      }
-    };
-  }, []);
-
-  useEffect(() => {
-    if (!isActive) return;
-    setNowMs(Date.now());
-    const id = setInterval(() => setNowMs(Date.now()), 15_000);
-    return () => clearInterval(id);
-  }, [isActive, preview?.expiresAt]);
 
   if (!previewEnabled) {
     return null;
@@ -237,51 +146,22 @@ export function ProjectPreviewBar({ project, mainPreview }: ProjectPreviewBarPro
     openMainMutation.error ??
     demoteMainMutation.error;
 
-  const handleOpen = async (target: "task" | "main" = "task") => {
-    const win = window.open("about:blank", "_blank");
-    try {
-      const session =
-        target === "main"
-          ? await openMainMutation.mutateAsync()
-          : await openMutation.mutateAsync({ target: "task" });
-      if (win) {
-        win.opener = null;
-        win.location.href = session.url;
-      } else {
-        window.open(session.url, "_blank", "noopener,noreferrer");
-      }
-    } catch {
-      win?.close();
-    }
-  };
+  const handleOpen = (target: "task" | "main" = "task") =>
+    openPreviewSessionWindow(() =>
+      target === "main"
+        ? openMainMutation.mutateAsync()
+        : openMutation.mutateAsync({ target: "task" }),
+    );
 
   const handleCopyOrigin = async (targetUrl: string) => {
-    if (copyTimeoutRef.current !== null) {
-      clearTimeout(copyTimeoutRef.current);
-      copyTimeoutRef.current = null;
-    }
-    setCopyError(null);
+    let textToCopy = targetUrl;
     try {
-      let textToCopy = targetUrl;
-      try {
-        textToCopy = new URL(targetUrl).origin;
-      } catch {
-        textToCopy = targetUrl;
-      }
-      await navigator.clipboard.writeText(textToCopy);
-      setCopiedUrl(targetUrl);
-      copyTimeoutRef.current = setTimeout(() => {
-        setCopiedUrl(null);
-        copyTimeoutRef.current = null;
-      }, 2000);
+      textToCopy = new URL(targetUrl).origin;
     } catch {
-      setCopiedUrl(null);
-      setCopyError("Could not copy preview origin to clipboard.");
-      copyTimeoutRef.current = setTimeout(() => {
-        setCopyError(null);
-        copyTimeoutRef.current = null;
-      }, 4000);
+      textToCopy = targetUrl;
     }
+    const ok = await clipboard.copy(textToCopy);
+    setCopiedUrl(ok ? targetUrl : null);
   };
 
   const handleStart = () => {
@@ -322,10 +202,10 @@ export function ProjectPreviewBar({ project, mainPreview }: ProjectPreviewBarPro
               Main Preview
             </Badge>
             <span className="min-w-0 break-all font-mono text-xs text-foreground" title={mainUrl}>
-              {formatHost(mainUrl)}
+              {formatPreviewHost(mainUrl)}
             </span>
             <CopyOriginButton
-              copied={copiedUrl === mainUrl}
+              copied={clipboard.state === "copied" && copiedUrl === mainUrl}
               onClick={() => void handleCopyOrigin(mainUrl)}
               label="Copy Main Preview origin"
             />
@@ -393,11 +273,11 @@ export function ProjectPreviewBar({ project, mainPreview }: ProjectPreviewBarPro
           <div className="flex flex-wrap items-center gap-2">
             {preview ? (
               <>
-                <Badge variant={VARIANT[preview.status]} className="gap-1">
+                <Badge variant={PREVIEW_STATUS_VARIANT[preview.status]} className="gap-1">
                   {(preview.status === "STARTING" || preview.status === "STOPPING") && (
                     <Loader2 className="h-3 w-3 animate-spin" aria-hidden />
                   )}
-                  {LABEL[preview.status]}
+                  {PREVIEW_STATUS_LABEL[preview.status]}
                 </Badge>
                 {isStandaloneMain && (
                   <Badge variant="info" className="gap-1">
@@ -408,10 +288,10 @@ export function ProjectPreviewBar({ project, mainPreview }: ProjectPreviewBarPro
                 {isStandaloneMain && mainUrl ? (
                   <>
                     <span className="font-mono text-xs text-foreground" title={mainUrl}>
-                      {formatHost(mainUrl)}
+                      {formatPreviewHost(mainUrl)}
                     </span>
                     <CopyOriginButton
-                      copied={copiedUrl === mainUrl}
+                      copied={clipboard.state === "copied" && copiedUrl === mainUrl}
                       onClick={() => void handleCopyOrigin(mainUrl)}
                       label="Copy Main Preview origin"
                     />
@@ -419,10 +299,10 @@ export function ProjectPreviewBar({ project, mainPreview }: ProjectPreviewBarPro
                 ) : preview.status === "RUNNING" || preview.status === "STARTING" ? (
                   <>
                     <span className="min-w-0 break-all font-mono text-xs text-foreground" title={preview.url}>
-                      {formatHost(preview.url)}
+                      {formatPreviewHost(preview.url)}
                     </span>
                     <CopyOriginButton
-                      copied={copiedUrl === preview.url}
+                      copied={clipboard.state === "copied" && copiedUrl === preview.url}
                       onClick={() => void handleCopyOrigin(preview.url)}
                       label="Copy preview origin"
                     />
@@ -430,10 +310,10 @@ export function ProjectPreviewBar({ project, mainPreview }: ProjectPreviewBarPro
                 ) : mainUrl ? (
                   <>
                     <span className="font-mono text-xs text-foreground" title={mainUrl}>
-                      {formatHost(mainUrl)}
+                      {formatPreviewHost(mainUrl)}
                     </span>
                     <CopyOriginButton
-                      copied={copiedUrl === mainUrl}
+                      copied={clipboard.state === "copied" && copiedUrl === mainUrl}
                       onClick={() => void handleCopyOrigin(mainUrl)}
                       label="Copy Main Preview origin"
                     />
@@ -456,10 +336,10 @@ export function ProjectPreviewBar({ project, mainPreview }: ProjectPreviewBarPro
                 {!hasTaskMainPreview && mainUrl && (
                   <>
                     <span className="font-mono text-xs text-foreground" title={mainUrl}>
-                      {formatHost(mainUrl)}
+                      {formatPreviewHost(mainUrl)}
                     </span>
                     <CopyOriginButton
-                      copied={copiedUrl === mainUrl}
+                      copied={clipboard.state === "copied" && copiedUrl === mainUrl}
                       onClick={() => void handleCopyOrigin(mainUrl)}
                       label="Copy Main Preview origin"
                     />
@@ -504,7 +384,7 @@ export function ProjectPreviewBar({ project, mainPreview }: ProjectPreviewBarPro
                       size="sm"
                       onClick={() => promoteMutation.mutate()}
                       disabled={busy}
-                      title={`Pin to ${formatHost(mainUrl)}`}
+                      title={`Pin to ${formatPreviewHost(mainUrl)}`}
                     >
                       {promoteMutation.isPending ? (
                         <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
@@ -555,7 +435,7 @@ export function ProjectPreviewBar({ project, mainPreview }: ProjectPreviewBarPro
                       size="sm"
                       onClick={() => promoteMutation.mutate()}
                       disabled={busy}
-                      title={`Pin to ${formatHost(mainUrl)}`}
+                      title={`Pin to ${formatPreviewHost(mainUrl)}`}
                     >
                       <Pin className="h-3.5 w-3.5" aria-hidden />
                       Pin to Main
@@ -609,122 +489,30 @@ export function ProjectPreviewBar({ project, mainPreview }: ProjectPreviewBarPro
       )}
 
       {preview?.status === "FAILED" && preview.error && (
-        <p role="alert" className="border-t border-red-200 bg-red-50 px-4 py-2 text-xs text-red-700">
-          {preview.error}
-        </p>
+        <ErrorBanner variant="bar">{preview.error}</ErrorBanner>
       )}
       {preview?.status === "STOPPED" && preview.error && (
         <p className="border-t border-border bg-secondary/30 px-4 py-2 text-xs text-muted-foreground">
           {preview.error}
         </p>
       )}
-      {activeError && (
-        <p role="alert" className="border-t border-red-200 bg-red-50 px-4 py-2 text-xs text-red-700">
-          {activeError.message}
-        </p>
-      )}
-      {copyError && (
-        <p role="alert" className="border-t border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-800">
-          {copyError}
-        </p>
+      {activeError && <ErrorBanner variant="bar">{activeError.message}</ErrorBanner>}
+      {clipboard.state === "failed" && (
+        <ErrorBanner variant="bar" tone="warning">
+          Could not copy preview origin to clipboard.
+        </ErrorBanner>
       )}
 
       {preview && logsOpen && (
-        <div className="relative border-t border-border bg-[#121214] text-zinc-100">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 px-3.5 py-2">
-            {logLines.length > 0 ? (
-              <div role="group" aria-label="Filter preview logs by service" className="flex flex-wrap items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => setServiceFilter("all")}
-                  aria-pressed={activeServiceFilter === "all"}
-                  className={cn(
-                    "rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors",
-                    activeServiceFilter === "all"
-                      ? "bg-zinc-100 text-zinc-950"
-                      : "bg-zinc-900 text-zinc-400 hover:text-zinc-100",
-                  )}
-                >
-                  All ({logLines.length})
-                </button>
-                {distinctServices.map((svc) => (
-                  <button
-                    key={svc}
-                    type="button"
-                    onClick={() => setServiceFilter(svc)}
-                    aria-pressed={activeServiceFilter === svc}
-                    className={cn(
-                      "rounded-md px-2 py-0.5 font-mono text-[11px] font-medium transition-colors",
-                      activeServiceFilter === svc
-                        ? "bg-brand text-brand-foreground"
-                        : "bg-zinc-900 text-zinc-400 hover:text-zinc-100",
-                    )}
-                  >
-                    {svc} ({serviceCounts.get(svc) ?? 0})
-                  </button>
-                ))}
-              </div>
-            ) : (
-              <span className="font-mono text-[11px] text-zinc-400">Preview service logs</span>
-            )}
-            <span className="font-mono text-[11px] text-zinc-400">
-              {previewLogStreamLabel(streamState)}
-            </span>
-          </div>
-
-          <div
-            ref={paneRef}
-            onScroll={handleScroll}
-            role="log"
-            aria-live="polite"
-            aria-label="Project preview service logs"
-            className="h-64 overflow-auto px-3.5 py-2.5 font-mono text-[12px] leading-5"
-          >
-            {streamState === "stopped" && (
-              <p role="status" className="mb-1 flex flex-wrap items-center gap-2 text-amber-300">
-                <span>Log stream stopped: your session expired or this preview is no longer available.</span>
-                <button type="button" onClick={reconnectLogs} className="underline underline-offset-2 text-zinc-100">
-                  Retry
-                </button>
-              </p>
-            )}
-            {visibleLines.length === 0 ? (
-              <p className="text-zinc-400">
-                {streamState === "ended"
-                  ? "No service log lines recorded for this preview."
-                  : streamState === "stopped"
-                    ? "No service log lines received."
-                    : "Waiting for service logs…"}
-              </p>
-            ) : (
-              visibleLines.map((entry, idx) => (
-                <div
-                  key={`${entry.at}-${entry.service}-${idx}`}
-                  className={cn(
-                    "flex gap-2 whitespace-pre-wrap break-words",
-                    entry.stream === "stderr" ? "text-red-400" : "text-zinc-100",
-                  )}
-                >
-                  <span className="shrink-0 select-none text-zinc-500">{formatLogTime(entry.at)}</span>
-                  <span className="shrink-0 font-medium text-orange-400">[{entry.service}]</span>
-                  <span className="min-w-0 flex-1">{entry.line}</span>
-                </div>
-              ))
-            )}
-          </div>
-
-          {!pinnedToBottom && visibleLines.length > 0 && (
-            <Button
-              type="button"
-              size="sm"
-              variant="secondary"
-              onClick={jumpToLatest}
-              className="absolute bottom-3 right-4 h-7 gap-1 border border-zinc-700 bg-zinc-900 px-2 text-xs text-zinc-100 shadow-sm hover:bg-zinc-800"
-            >
-              <ArrowDown className="h-3 w-3" aria-hidden /> Jump to latest
-            </Button>
-          )}
-        </div>
+        <PreviewLogDrawer
+          previewId={previewId}
+          serviceFilter={serviceFilter}
+          logLines={logLines}
+          streamState={streamState}
+          onReconnect={reconnectLogs}
+          ariaLabel="Project preview service logs"
+          showHeaderStatus
+        />
       )}
     </div>
   );
