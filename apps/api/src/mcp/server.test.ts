@@ -39,6 +39,49 @@ import { WorkflowService } from "../pipeline/workflow.js";
 import { createApp } from "../routes/app.js";
 import { DbMcpTokenStore } from "./tokens.js";
 
+/** Every tool registered by the original monolithic `createConfiguredMcpServer` (39 tools, plus 1 prompt and 1 resource). */
+const EXPECTED_MCP_TOOL_NAMES: readonly string[] = [
+  "list_projects",
+  "get_project",
+  "get_project_config_schema",
+  "register_project",
+  "update_project",
+  "update_project_settings",
+  "archive_project",
+  "restore_project",
+  "delete_project",
+  "list_tasks",
+  "create_task",
+  "start_task",
+  "get_task_status",
+  "steer_task",
+  "retry_task",
+  "stop_task",
+  "pause_task",
+  "resume_task",
+  "send_back_task",
+  "retry_task_new_branch",
+  "answer_task_question",
+  "delete_task",
+  "decide_review",
+  "update_review",
+  "send_review_back",
+  "demote_preview",
+  "list_models",
+  "list_task_artifacts",
+  "get_action_links",
+  "start_preview",
+  "get_preview",
+  "stop_preview",
+  "extend_preview",
+  "promote_preview",
+  "tail_preview_logs",
+  "run_ephemeral_e2e",
+  "get_ephemeral_e2e_status",
+  "tail_ephemeral_e2e_logs",
+  "cancel_ephemeral_e2e",
+];
+
 interface JsonRpcResponse<T = unknown> {
   jsonrpc: "2.0";
   id: string | number | null;
@@ -449,9 +492,16 @@ describe("Hosted Inbound MCP Server (/mcp) and Token Management", () => {
     ]) {
       assert.ok(toolNames.has(expected), `Missing tool ${expected}`);
     }
+    // Exact registered tool set: guards the per-domain split of mcp/tools/* against
+    // dropped or accidentally added tools.
+    assert.deepEqual([...toolNames].sort(), [...EXPECTED_MCP_TOOL_NAMES].sort());
 
     const resourcesRes = await mcpRpc<{ resources: Array<{ uri: string }> }>(created.rawToken, "resources/list", {});
     assert.ok(resourcesRes.body.result?.resources.some((r) => r.uri === "sdlc://schemas/project-config-v3"));
+    assert.deepEqual(
+      (resourcesRes.body.result?.resources ?? []).map((r) => r.uri),
+      ["sdlc://schemas/project-config-v3"],
+    );
 
     const readSchema = await mcpRpc<{ contents: Array<{ text: string }> }>(created.rawToken, "resources/read", {
       uri: "sdlc://schemas/project-config-v3",
@@ -479,6 +529,10 @@ describe("Hosted Inbound MCP Server (/mcp) and Token Management", () => {
     const promptsRes = await mcpRpc<{ prompts: Array<{ name: string }> }>(created.rawToken, "prompts/list", {});
     assert.equal(promptsRes.status, 200);
     assert.ok(promptsRes.body.result?.prompts.some((p) => p.name === "onboard_project"));
+    assert.deepEqual(
+      (promptsRes.body.result?.prompts ?? []).map((p) => p.name),
+      ["onboard_project"],
+    );
 
     const promptGetRes = await mcpRpc<{
       messages: Array<{ role: string; content: { type: string; text: string } }>;
