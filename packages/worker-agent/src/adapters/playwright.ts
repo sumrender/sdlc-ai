@@ -280,8 +280,6 @@ export async function withPlaywrightCaptureOverlay<T>(
   }
 }
 
-export { collectAndUploadArtifactsFromDirs, type CollectArtifactsOptions } from "./artifacts.js";
-
 export async function collectAndUploadPlaywrightArtifacts(
   repoDir: string,
   component: Component,

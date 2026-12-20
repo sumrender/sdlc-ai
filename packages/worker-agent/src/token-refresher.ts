@@ -29,6 +29,7 @@ export class TokenRefresher {
   private readonly retryMs: number;
   private readonly fetchImpl: typeof globalThis.fetch;
   private sandboxTimer: ReturnType<typeof setTimeout> | null = null;
+  private inFlightSandboxRefresh: Promise<SandboxTokenRefreshOutcome> | null = null;
   private stopped = false;
 
   constructor(options: TokenRefresherOptions) {
@@ -44,7 +45,19 @@ export class TokenRefresher {
     return this.sandboxToken;
   }
 
-  async refreshSandboxTokenOnce(): Promise<SandboxTokenRefreshOutcome> {
+  /**
+   * Refreshes the sandbox token. Concurrent callers (the scheduled loop, a 401 on the READY POST or
+   * the control stream, a run-token refresh) share one in-flight request, so the same old token is
+   * never presented twice.
+   */
+  refreshSandboxTokenOnce(): Promise<SandboxTokenRefreshOutcome> {
+    this.inFlightSandboxRefresh ??= this.performSandboxRefresh().finally(() => {
+      this.inFlightSandboxRefresh = null;
+    });
+    return this.inFlightSandboxRefresh;
+  }
+
+  private async performSandboxRefresh(): Promise<SandboxTokenRefreshOutcome> {
     try {
       const res = await this.fetchImpl(this.tokenRefreshUrl, {
         method: "POST",
@@ -114,15 +127,8 @@ export class TokenRefresher {
     }
   }
 
-  /**
-   * Starts a self-rescheduling refresh loop for a single active run.
-   * Returns a stop callback and exposes the active timer via `onTimer` if needed.
-   */
-  startRunRefresh(
-    runId: string,
-    onRefreshed: (token: string) => void,
-    onTimerChange?: (timer: ReturnType<typeof setTimeout> | null) => void,
-  ): () => void {
+  /** Starts a self-rescheduling refresh loop for a single active run. Returns a stop callback. */
+  startRunRefresh(runId: string, onRefreshed: (token: string) => void): () => void {
     let runStopped = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
 
@@ -130,7 +136,6 @@ export class TokenRefresher {
       if (runStopped || this.stopped) return;
       timer = setTimeout(() => {
         timer = null;
-        onTimerChange?.(null);
         void this.requestRunToken(runId).then((result) => {
           if (runStopped || this.stopped) return;
           if (result.kind === "refreshed") {
@@ -140,7 +145,6 @@ export class TokenRefresher {
         });
       }, delayMs);
       timer.unref?.();
-      onTimerChange?.(timer);
     };
 
     schedule(this.intervalMs);
@@ -150,7 +154,6 @@ export class TokenRefresher {
       if (timer) {
         clearTimeout(timer);
         timer = null;
-        onTimerChange?.(null);
       }
     };
   }

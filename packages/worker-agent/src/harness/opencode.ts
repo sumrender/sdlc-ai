@@ -26,13 +26,6 @@ import type {
   HarnessRunOptions,
 } from "./types.js";
 
-// Re-exported for backwards compatibility: these helpers now live in `./shared.ts`.
-export {
-  buildFallbackContextPrompt,
-  formatSteerContinuationPrompt,
-  formatSteerLogSummary,
-  type CommandRunner,
-} from "./shared.js";
 
 const READ_ONLY_PERMISSION = `permission:
   edit: deny

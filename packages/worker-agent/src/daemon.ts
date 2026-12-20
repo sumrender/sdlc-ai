@@ -157,7 +157,6 @@ interface ActiveRunEntry {
   controller: AbortController;
   control: RunControlMonitor;
   batcher: LogBatcher | null;
-  refreshTimer: ReturnType<typeof setTimeout> | null;
   watchdogTimer: ReturnType<typeof setTimeout> | null;
   /** Set when the watchdog aborted the run for exceeding its time budget. */
   watchdogReason: string | null;
@@ -484,7 +483,6 @@ export async function runSandboxDaemon(
       controller,
       control,
       batcher: null,
-      refreshTimer: null,
       watchdogTimer: null,
       watchdogReason: null,
       evicted: false,
@@ -589,9 +587,6 @@ export async function runSandboxDaemon(
           batcher.updateRunToken(currentRunToken);
           chatBatcher?.updateRunToken(currentRunToken);
           runControl.updateRunToken(currentRunToken);
-        },
-        (timer) => {
-          entry.refreshTimer = timer;
         },
       );
 
@@ -1011,6 +1006,8 @@ export async function runSandboxDaemon(
         readyLastErr = null;
         break;
       }
+      // Release the connection before retrying.
+      await res.body?.cancel().catch(() => undefined);
       if (res.status === 401) {
         await tokenRefresher.refreshSandboxTokenOnce();
       }
