@@ -3,7 +3,8 @@ import { buildChildEnv } from "./child-env.js";
 
 export type OutputStream = "stdout" | "stderr";
 
-const DEFAULT_MAX_OUTPUT_CHARS = 2 * 1024 * 1024;
+/** Default retention cap for `runShell` (arbitrary project commands with unbounded output). */
+const DEFAULT_SHELL_MAX_OUTPUT_CHARS = 2 * 1024 * 1024;
 const OUTPUT_TRUNCATED_MARKER = "\n...[output truncated]";
 
 /** Appends `chunk` to `current`, truncating (with a marker) once `max` characters are retained. */
@@ -20,7 +21,11 @@ export interface RunCommandOptions {
   timeoutMs?: number;
   signal?: AbortSignal;
   onLine?: (line: string, stream: OutputStream) => void;
-  /** Maximum characters retained in memory per stream (`stdout` / `stderr`). Defaults to 2MB. */
+  /**
+   * Maximum characters retained in memory per stream (`stdout` / `stderr`). `runCommand` retains
+   * everything by default because callers parse or secret-scan its output (`git diff --cached`,
+   * `git status -z`); `runShell` defaults to 2MB.
+   */
   maxOutputChars?: number;
 }
 
@@ -69,7 +74,7 @@ export function runCommand(
       windowsHide: true,
     });
 
-    const maxOutputChars = options.maxOutputChars ?? DEFAULT_MAX_OUTPUT_CHARS;
+    const maxOutputChars = options.maxOutputChars ?? Number.POSITIVE_INFINITY;
     let stdout = "";
     let stderr = "";
     let stdoutTruncated = false;
@@ -174,7 +179,10 @@ export function runCommand(
 
 /** Runs a shell command via `bash -lc`. */
 export function runShell(command: string, options: RunCommandOptions = {}): Promise<RunCommandResult> {
-  return runCommand("bash", ["-lc", command], options);
+  return runCommand("bash", ["-lc", command], {
+    ...options,
+    maxOutputChars: options.maxOutputChars ?? DEFAULT_SHELL_MAX_OUTPUT_CHARS,
+  });
 }
 
 export function shellQuote(value: string): string {
