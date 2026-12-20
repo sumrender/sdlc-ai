@@ -30,15 +30,13 @@ import {
   getApiAuth,
   getAuth,
   hasOrgRole,
-  isProjectScopedToken,
   tokenProjectScope,
   type AuthContext,
 } from "../auth/middleware.js";
 import type { ProjectRepoRecord } from "../db/repos.js";
-import { organizations } from "../db/schema.js";
+import { organizations, type ProjectRow } from "../db/schema.js";
 import { env } from "../env.js";
 import { errorMessage, HttpError } from "../errors.js";
-import { probeMcpServer, resolveConfiguredMcpServer } from "./mcp-proxy.js";
 import type { ProjectRuntime } from "../integrations/project-registry.js";
 import type { Deps } from "../pipeline/deps.js";
 import {
@@ -59,25 +57,44 @@ import {
 } from "../pipeline/tasks.js";
 import type { WorkflowService } from "../pipeline/workflow.js";
 import { parseBody } from "./body.js";
+import { liveMcpServerProbe, type McpServerProbe } from "./mcp-probe.js";
 import { streamPreviewLogsResponse } from "./preview-logs.js";
 
-export function projectsRoutes(deps: Deps, workflow: WorkflowService) {
+export interface ProjectsRoutesOptions {
+  /** "Test connection" port for remote MCP servers. Defaults to a live network probe. */
+  probeMcpServer?: McpServerProbe;
+}
+
+interface AuthorizedProject {
+  auth: AuthContext;
+  project: ProjectRow;
+}
+
+export function projectsRoutes(deps: Deps, workflow: WorkflowService, options: ProjectsRoutesOptions = {}) {
   const r = new Hono();
+  const probeMcpServer = options.probeMcpServer ?? liveMcpServerProbe;
 
   /**
-   * Auth for `/:projectId/...` routes. Browser sessions pass through; API tokens must hold
-   * `tokenRole`, and project-scoped tokens must cover the addressed project.
+   * Auth for `/:projectId/...` routes: API tokens must hold `tokenRole`, the addressed project
+   * (id or slug) must exist in the caller's org, and project-scoped tokens must cover it.
+   * Browser sessions are org-scoped by the auth middleware and pass the token checks.
    */
-  async function authorizeProject(c: Context, tokenRole: McpTokenRole): Promise<AuthContext> {
+  async function authorizeProject(c: Context, tokenRole: McpTokenRole): Promise<AuthorizedProject> {
     const auth = getApiAuth(c, tokenRole);
-    if (isProjectScopedToken(auth)) {
-      const project = await deps.dbScope
-        .forOrg(auth.orgId)
-        .query((tx) => requireProject(auth.orgId, c.req.param("projectId") ?? "", tx));
-      assertApiAccess(auth, tokenRole, project.id);
-    }
-    return auth;
+    const project = await deps.dbScope
+      .forOrg(auth.orgId)
+      .query((tx) => requireProject(auth.orgId, c.req.param("projectId") ?? "", tx));
+    assertApiAccess(auth, tokenRole, project.id);
+    return { auth, project };
   }
+
+  const updateProject = async (c: Context) => {
+    const { auth, project } = await authorizeProject(c, "admin");
+    const input = await parseBody(c.req.raw, UpdateProjectSchema);
+    assertSecretWriteAllowed(auth, input.secrets, true);
+    const updated = await updateProjectRecord(deps, auth.orgId, project.id, input);
+    return c.json(await readSettings(deps, workflow, auth.orgId, updated.id));
+  };
 
   r.get("/", async (c) => {
     const auth = getApiAuth(c, "read");
@@ -129,52 +146,37 @@ export function projectsRoutes(deps: Deps, workflow: WorkflowService) {
   });
 
   r.get("/:projectId", async (c) => {
-    const auth = await authorizeProject(c, "read");
-    return c.json(await readSettings(deps, workflow, auth.orgId, c.req.param("projectId")));
+    const { auth, project } = await authorizeProject(c, "read");
+    return c.json(await readSettings(deps, workflow, auth.orgId, project.id));
   });
 
-  r.patch("/:projectId", async (c) => {
-    const auth = await authorizeProject(c, "admin");
-    const projectId = c.req.param("projectId");
-    const input = await parseBody(c.req.raw, UpdateProjectSchema);
-    assertSecretWriteAllowed(auth, input.secrets, true);
-    const updated = await updateProjectRecord(deps, auth.orgId, projectId, input);
-    return c.json(await readSettings(deps, workflow, auth.orgId, updated.id));
-  });
-
-  r.put("/:projectId", async (c) => {
-    const auth = await authorizeProject(c, "admin");
-    const projectId = c.req.param("projectId");
-    const input = await parseBody(c.req.raw, UpdateProjectSchema);
-    assertSecretWriteAllowed(auth, input.secrets, true);
-    const updated = await updateProjectRecord(deps, auth.orgId, projectId, input);
-    return c.json(await readSettings(deps, workflow, auth.orgId, updated.id));
-  });
+  // PATCH and PUT are aliases: both accept a partial UpdateProjectSchema body.
+  r.patch("/:projectId", updateProject);
+  r.put("/:projectId", updateProject);
 
   r.patch("/:projectId/settings", async (c) => {
-    const auth = await authorizeProject(c, "admin");
-    const projectId = c.req.param("projectId");
+    const { auth, project } = await authorizeProject(c, "admin");
     const input = await parseBody(c.req.raw, UpdateProjectSettingsSchema);
-    const updated = await updateProjectSettingsRecord(deps, auth.orgId, projectId, input);
+    const updated = await updateProjectSettingsRecord(deps, auth.orgId, project.id, input);
     return c.json(await readSettings(deps, workflow, auth.orgId, updated.id));
   });
 
   r.post("/:projectId/archive", async (c) => {
-    const auth = await authorizeProject(c, "admin");
-    const archived = await archiveProjectRecord(deps, auth.orgId, c.req.param("projectId"));
+    const { auth, project } = await authorizeProject(c, "admin");
+    const archived = await archiveProjectRecord(deps, auth.orgId, project.id);
     return c.json(await readSettings(deps, workflow, auth.orgId, archived.id));
   });
 
   r.post("/:projectId/restore", async (c) => {
-    const auth = await authorizeProject(c, "admin");
-    const restored = await restoreProjectRecord(deps, auth.orgId, c.req.param("projectId"));
+    const { auth, project } = await authorizeProject(c, "admin");
+    const restored = await restoreProjectRecord(deps, auth.orgId, project.id);
     return c.json(await readSettings(deps, workflow, auth.orgId, restored.id));
   });
 
   r.delete("/:projectId", async (c) => {
-    const auth = await authorizeProject(c, "admin");
+    const { auth, project } = await authorizeProject(c, "admin");
     requireOrgAdmin(auth, "Deleting a project");
-    return c.json(await deleteProjectRecord(deps, workflow, auth.orgId, c.req.param("projectId")));
+    return c.json(await deleteProjectRecord(deps, workflow, auth.orgId, project.id));
   });
 
   // Secret mutations are browser-only (getAuth rejects API tokens) and require org admin (ADR 0008).
@@ -200,9 +202,7 @@ export function projectsRoutes(deps: Deps, workflow: WorkflowService) {
   });
 
   r.get("/:projectId/config", async (c) => {
-    const auth = await authorizeProject(c, "read");
-    const projectId = c.req.param("projectId");
-    const project = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireProject(auth.orgId, projectId, tx));
+    const { project } = await authorizeProject(c, "read");
     return c.json({
       config: ProjectConfigV3Schema.parse(project.config),
       configHash: project.configHash,
@@ -211,47 +211,32 @@ export function projectsRoutes(deps: Deps, workflow: WorkflowService) {
   });
 
   r.get("/:projectId/preview", async (c) => {
-    const auth = getApiAuth(c, "read");
-    const projectId = c.req.param("projectId");
-    const project = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireProject(auth.orgId, projectId, tx));
-    assertApiAccess(auth, "read", project.id);
+    const { auth, project } = await authorizeProject(c, "read");
     const branchName = c.req.query("branchName")?.trim() || undefined;
     return c.json(await workflow.preview.getLatestStandaloneForProject(auth.orgId, project.id, branchName));
   });
 
   r.get("/:projectId/previews", async (c) => {
-    const auth = getApiAuth(c, "read");
-    const projectId = c.req.param("projectId");
-    const project = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireProject(auth.orgId, projectId, tx));
-    assertApiAccess(auth, "read", project.id);
+    const { auth, project } = await authorizeProject(c, "read");
     const rawLimit = Number(c.req.query("limit") ?? "20");
     const limit = Number.isFinite(rawLimit) ? rawLimit : 20;
     return c.json(await workflow.preview.listStandaloneForProject(auth.orgId, project.id, limit));
   });
 
   r.post("/:projectId/preview/start", async (c) => {
-    const auth = getApiAuth(c, "write");
-    const projectId = c.req.param("projectId");
-    const project = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireProject(auth.orgId, projectId, tx));
-    assertApiAccess(auth, "write", project.id);
+    const { auth, project } = await authorizeProject(c, "write");
     const input = await parseBody(c.req.raw, StartProjectPreviewSchema);
     return c.json(await workflow.preview.startProjectPreview(auth.orgId, project.id, input), 201);
   });
 
   r.post("/:projectId/preview/stop", async (c) => {
-    const auth = getApiAuth(c, "write");
-    const projectId = c.req.param("projectId");
-    const project = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireProject(auth.orgId, projectId, tx));
-    assertApiAccess(auth, "write", project.id);
+    const { auth, project } = await authorizeProject(c, "write");
     const input = await parseBody(c.req.raw, StopProjectPreviewSchema);
     return c.json(await workflow.preview.stopStandalonePreviewForProject(auth.orgId, project.id, input.branchName));
   });
 
   r.post("/:projectId/preview/extend", async (c) => {
-    const auth = getApiAuth(c, "write");
-    const projectId = c.req.param("projectId");
-    const project = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireProject(auth.orgId, projectId, tx));
-    assertApiAccess(auth, "write", project.id);
+    const { auth, project } = await authorizeProject(c, "write");
     const input = await parseBody(c.req.raw, ExtendPreviewSchema);
     const branchName = c.req.query("branchName")?.trim() || undefined;
     return c.json(
@@ -260,10 +245,7 @@ export function projectsRoutes(deps: Deps, workflow: WorkflowService) {
   });
 
   r.post("/:projectId/preview/session", async (c) => {
-    const auth = getApiAuth(c, "read");
-    const projectId = c.req.param("projectId");
-    const project = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireProject(auth.orgId, projectId, tx));
-    assertApiAccess(auth, "read", project.id);
+    const { auth, project } = await authorizeProject(c, "read");
     const input = await parseBody(c.req.raw, CreatePreviewSessionSchema);
     const branchName = c.req.query("branchName")?.trim() || undefined;
     return c.json(
@@ -272,19 +254,13 @@ export function projectsRoutes(deps: Deps, workflow: WorkflowService) {
   });
 
   r.post("/:projectId/preview/promote", async (c) => {
-    const auth = getApiAuth(c, "write");
-    const projectId = c.req.param("projectId");
-    const project = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireProject(auth.orgId, projectId, tx));
-    assertApiAccess(auth, "write", project.id);
+    const { auth, project } = await authorizeProject(c, "write");
     const branchName = c.req.query("branchName")?.trim() || undefined;
     return c.json(await workflow.preview.promoteStandalonePreviewForProject(auth.orgId, project.id, branchName));
   });
 
   r.get("/:projectId/preview/logs", async (c) => {
-    const auth = getApiAuth(c, "read");
-    const projectId = c.req.param("projectId");
-    const project = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireProject(auth.orgId, projectId, tx));
-    assertApiAccess(auth, "read", project.id);
+    const { auth, project } = await authorizeProject(c, "read");
     const branchName = c.req.query("branchName")?.trim() || undefined;
     const { preview, services, sidecars, secretValues } = await workflow.preview.getProjectPreviewLogsContext(
       auth.orgId,
@@ -303,29 +279,29 @@ export function projectsRoutes(deps: Deps, workflow: WorkflowService) {
   });
 
   r.get("/:projectId/preview/main", async (c) => {
-    const auth = await authorizeProject(c, "read");
-    return c.json(await workflow.preview.getProjectMainPreview(auth.orgId, c.req.param("projectId")));
+    const { auth, project } = await authorizeProject(c, "read");
+    return c.json(await workflow.preview.getProjectMainPreview(auth.orgId, project.id));
   });
 
   r.post("/:projectId/preview/main/session", async (c) => {
-    const auth = await authorizeProject(c, "read");
-    return c.json(await workflow.preview.createProjectMainOpenSession(auth.orgId, c.req.param("projectId")));
+    const { auth, project } = await authorizeProject(c, "read");
+    return c.json(await workflow.preview.createProjectMainOpenSession(auth.orgId, project.id));
   });
 
   r.post("/:projectId/preview/main/demote", async (c) => {
-    const auth = await authorizeProject(c, "write");
-    return c.json(await workflow.preview.demoteProjectMainPreview(auth.orgId, c.req.param("projectId")));
+    const { auth, project } = await authorizeProject(c, "write");
+    return c.json(await workflow.preview.demoteProjectMainPreview(auth.orgId, project.id));
   });
 
   r.get("/:projectId/image-status", async (c) => {
-    const auth = await authorizeProject(c, "read");
-    await deps.registry.forProject(auth.orgId, c.req.param("projectId"));
+    const { auth, project } = await authorizeProject(c, "read");
+    await deps.registry.forProject(auth.orgId, project.id);
     return c.json(await readSandboxImageStatus(deps));
   });
 
   r.get("/:projectId/github-workflows", async (c) => {
-    const auth = await authorizeProject(c, "read");
-    const runtime = await deps.registry.forProject(auth.orgId, c.req.param("projectId"));
+    const { auth, project } = await authorizeProject(c, "read");
+    const runtime = await deps.registry.forProject(auth.orgId, project.id);
     const token = await runtime.resolveVcsToken();
     if (!token) {
       return c.json(
@@ -356,10 +332,9 @@ export function projectsRoutes(deps: Deps, workflow: WorkflowService) {
   });
 
   r.post("/:projectId/mcp-servers/:serverId/test", async (c) => {
-    const auth = await authorizeProject(c, "admin");
-    const projectId = c.req.param("projectId");
+    const { auth, project } = await authorizeProject(c, "admin");
     const serverId = c.req.param("serverId");
-    const runtime = await deps.registry.forProject(auth.orgId, projectId);
+    const runtime = await deps.registry.forProject(auth.orgId, project.id);
     const cfgServer = runtime.config.agent.mcpServers.find((s) => s.id === serverId);
     if (!cfgServer) {
       throw new HttpError(404, `MCP server "${serverId}" not found in project configuration`);
@@ -375,31 +350,8 @@ export function projectsRoutes(deps: Deps, workflow: WorkflowService) {
       );
     }
 
-    if (env.SDLC_FAKES) {
-      return c.json(
-        McpServerTestResultSchema.parse({
-          ok: true,
-          serverName: cfgServer.name ?? cfgServer.id,
-          protocolVersion: "2025-03-26",
-          toolCount: 2,
-          toolNames: ["fake_get_issue", "fake_get_design"],
-          latencyMs: 5,
-          error: null,
-        }),
-      );
-    }
-
     try {
-      const resolved = resolveConfiguredMcpServer(serverId, runtime.config, runtime.secrets);
-      if (!resolved) {
-        return c.json(
-          McpServerTestResultSchema.parse({
-            ok: false,
-            error: `MCP server "${serverId}" could not be resolved`,
-          }),
-        );
-      }
-      return c.json(McpServerTestResultSchema.parse(await probeMcpServer(resolved)));
+      return c.json(McpServerTestResultSchema.parse(await probeMcpServer({ serverId, server: cfgServer, runtime })));
     } catch (err) {
       return c.json(
         McpServerTestResultSchema.parse({
@@ -411,20 +363,14 @@ export function projectsRoutes(deps: Deps, workflow: WorkflowService) {
   });
 
   r.get("/:projectId/e2e-runs", async (c) => {
-    const auth = getApiAuth(c, "read");
-    const projectId = c.req.param("projectId");
-    const project = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireProject(auth.orgId, projectId, tx));
-    assertApiAccess(auth, "read", project.id);
+    const { auth, project } = await authorizeProject(c, "read");
     const rawLimit = Number(c.req.query("limit") ?? "30");
     const limit = Number.isFinite(rawLimit) ? rawLimit : 30;
     return c.json(await workflow.e2e.listRuns(auth.orgId, project.id, limit));
   });
 
   r.post("/:projectId/e2e-runs", async (c) => {
-    const auth = getApiAuth(c, "write");
-    const projectId = c.req.param("projectId");
-    const project = await deps.dbScope.forOrg(auth.orgId).query((tx) => requireProject(auth.orgId, projectId, tx));
-    assertApiAccess(auth, "write", project.id);
+    const { auth, project } = await authorizeProject(c, "write");
     const input = await parseBody(c.req.raw, StartE2eRunSchema);
     const rawTrigger = c.req.header("x-sdlc-trigger-source")?.trim().toLowerCase();
     const triggerSource: E2eTriggerSource =

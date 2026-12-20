@@ -25,11 +25,13 @@ import {
   taskPreviews,
   tasks,
   type TaskPreviewRow,
+  type TaskRow,
 } from "../db/schema.js";
+import { isPgUniqueViolation } from "../db/errors.js";
 import type { DbTx } from "../db/tenant.js";
 import { env } from "../env.js";
 import { HttpError } from "../errors.js";
-import { FakeVcsProvider } from "../fakes/index.js";
+import type { ProjectRuntime } from "../integrations/project-registry.js";
 import { mintRunTokenForStage } from "../execution/run-tokens.js";
 import type { TaskSandboxManager } from "../execution/sandbox-manager.js";
 import type { Deps } from "../pipeline/deps.js";
@@ -72,17 +74,6 @@ function generatePreviewSlug(): string {
   return out;
 }
 
-function isPgUniqueViolation(err: unknown): boolean {
-  let current: unknown = err;
-  for (let i = 0; i < 5 && current && typeof current === "object"; i += 1) {
-    if ("code" in current && (current as { code?: unknown }).code === "23505") {
-      return true;
-    }
-    current = "cause" in current ? (current as { cause?: unknown }).cause : undefined;
-  }
-  return false;
-}
-
 export interface PreviewServiceOptions {
   maxConcurrentPreviews?: number;
   /**
@@ -98,6 +89,20 @@ export interface PreviewServiceOptions {
   controlPlanePublicUrl?: string;
   reconcileGraceMs?: number;
   sandboxManager?: TaskSandboxManager;
+  /**
+   * Whether a project's VCS is a fake (no real GitHub behind it). Fake VCS projects may start
+   * standalone previews without a connected installation and without the branch existing.
+   * Defaults to `defaultIsFakeVcs`.
+   */
+  isFakeVcs?: (runtime: ProjectRuntime, vcsToken: string) => boolean;
+}
+
+/** Token the project registry mints for every project when it runs in fakes mode. */
+const FAKE_VCS_TOKEN = "fake-token";
+
+/** Fake VCS when the process runs with `SDLC_FAKES`, or the registry handed out its fakes-mode token. */
+export function defaultIsFakeVcs(_runtime: ProjectRuntime, vcsToken: string): boolean {
+  return env.SDLC_FAKES || vcsToken === FAKE_VCS_TOKEN;
 }
 
 export function toTaskPreviewDto(
@@ -146,6 +151,7 @@ export class PreviewService {
   private readonly hostCacheMaxEntries: number;
   private readonly reconcileGraceMs: number;
   private readonly sandboxManager?: TaskSandboxManager;
+  private readonly isFakeVcs: (runtime: ProjectRuntime, vcsToken: string) => boolean;
   private readonly signingKey: Buffer;
   private readonly activeRunSpecs = new Map<string, RunSpec>();
   private readonly metaCache = new Map<
@@ -172,6 +178,7 @@ export class PreviewService {
     this.reconcileGraceMs =
       options.reconcileGraceMs ?? deps.executionPlane.capabilities.reconcileGraceMs ?? 15_000;
     this.sandboxManager = options.sandboxManager;
+    this.isFakeVcs = options.isFakeVcs ?? defaultIsFakeVcs;
     this.signingKey = derivePreviewSigningKey(deps.runTokenSecret);
   }
 
@@ -456,48 +463,19 @@ export class PreviewService {
     return Boolean(row);
   }
 
-  async startPreview(orgId: string, taskId: string, opts: { ttlMinutes?: number } = {}): Promise<TaskPreviewDto> {
-    const task = await this.deps.dbScope.forOrg(orgId).query((tx) => requireTask(orgId, taskId, tx, this.deps.bus));
-    if (!task.branchName) {
-      throw new HttpError(409, "Task does not have a feature branch yet. Complete Development first.");
-    }
-
-    const runtime = await this.deps.registry.forProject(orgId, task.projectId);
-    const baseConfig = parseSnapshotConfig(task.configSnapshot) ?? runtime.config;
-    const previewCfg = baseConfig.preview ?? runtime.config.preview;
-    if (!previewCfg || !previewCfg.enabled) {
-      throw new HttpError(400, "Project config does not have an enabled preview configuration.");
-    }
-    const config = baseConfig.preview ? baseConfig : { ...baseConfig, preview: previewCfg };
-
-    const ttlMinutes = opts.ttlMinutes ?? previewCfg.ttlMinutes;
-
-    const [latestDev] = await this.deps.dbScope.forOrg(orgId).query((tx) =>
-      tx
-        .select({ id: agentRuns.id })
-        .from(agentRuns)
-        .where(
-          and(
-            eq(agentRuns.orgId, orgId),
-            eq(agentRuns.taskId, taskId),
-            eq(agentRuns.agent, "DEVELOPER"),
-            eq(agentRuns.status, "COMPLETED"),
-          ),
-        )
-        .orderBy(desc(agentRuns.createdAt))
-        .limit(1),
-    );
-
-    let headSha: string | undefined;
-    if (latestDev) {
-      const token = await runtime.resolveVcsToken();
-      if (token) {
-        const fetched = await runtime.vcs
-          .getBranchHeadSha({ owner: runtime.primaryRepo.owner, repo: runtime.primaryRepo.repo, branch: task.branchName }, token)
-          .catch(() => null);
-        if (fetched) headSha = fetched;
-      }
-    }
+  private async allocateAndLaunchPreview(params: {
+    orgId: string;
+    runtime: ProjectRuntime;
+    config: ProjectConfigV3;
+    previewCfg: NonNullable<ProjectConfigV3["preview"]>;
+    branchName: string;
+    headSha?: string;
+    ttlMinutes: number;
+    target:
+      | { kind: "task"; task: TaskRow }
+      | { kind: "standalone"; commitShaInput?: string; promoteToMain?: boolean };
+  }): Promise<TaskPreviewDto> {
+    const { orgId, runtime, config, previewCfg, branchName, headSha, ttlMinutes, target } = params;
 
     type StartTxResult =
       | { kind: "existing"; row: TaskPreviewRow; efsAccessPointId?: string }
@@ -508,18 +486,33 @@ export class PreviewService {
       try {
         txResult = await this.deps.dbScope.system().transaction(async (tx) => {
           await tx.execute(sql`SELECT pg_advisory_xact_lock(${PREVIEW_START_LOCK_KEY})`);
-          await acquireTaskLock(tx, taskId);
+          if (target.kind === "task") {
+            await acquireTaskLock(tx, target.task.id);
+          } else {
+            await tx.execute(
+              sql`SELECT pg_advisory_xact_lock(hashtext(${`project-preview:${runtime.project.id}:${branchName}`}))`,
+            );
+          }
+
+          const existingWhere =
+            target.kind === "task"
+              ? and(
+                  eq(taskPreviews.orgId, orgId),
+                  eq(taskPreviews.taskId, target.task.id),
+                  inArray(taskPreviews.status, ["STARTING", "RUNNING"]),
+                )
+              : and(
+                  eq(taskPreviews.orgId, orgId),
+                  eq(taskPreviews.projectId, runtime.project.id),
+                  isNull(taskPreviews.taskId),
+                  eq(taskPreviews.branchName, branchName),
+                  inArray(taskPreviews.status, ["STARTING", "RUNNING"]),
+                );
 
           const [existing] = await tx
             .select()
             .from(taskPreviews)
-            .where(
-              and(
-                eq(taskPreviews.orgId, orgId),
-                eq(taskPreviews.taskId, taskId),
-                inArray(taskPreviews.status, ["STARTING", "RUNNING"]),
-              ),
-            )
+            .where(existingWhere)
             .orderBy(desc(taskPreviews.createdAt))
             .limit(1);
 
@@ -565,327 +558,7 @@ export class PreviewService {
             .insert(taskPreviews)
             .values({
               orgId,
-              taskId,
-              projectId: task.projectId,
-              slug,
-              status: "STARTING",
-              branchName: task.branchName!,
-              commitSha: headSha ?? null,
-              targetPort: previewCfg.expose.port,
-              exposePath: previewCfg.expose.path,
-              rewriteHost: previewCfg.expose.rewriteHost,
-              ttlMinutes,
-              expiresAt,
-              startedAt: now,
-            })
-            .returning();
-
-          return {
-            kind: "created" as const,
-            row: inserted!,
-            efsAccessPointId: orgRow?.efsAccessPointId ?? undefined,
-          };
-        });
-        break;
-      } catch (err) {
-        if (isPgUniqueViolation(err) && attempt < 2) {
-          continue;
-        }
-        throw err;
-      }
-    }
-
-    if (!txResult) {
-      throw new HttpError(500, "Failed to start preview");
-    }
-
-    if (txResult.kind === "existing") {
-      return this.toDto(txResult.row, runtime.project.previewSlug);
-    }
-
-    const created = txResult.row;
-    const eventScope = { orgId, projectId: task.projectId };
-    await this.invalidatePreviewAndProject(orgId, created, runtime.project.previewSlug);
-    this.metaCache.set(created.id, {
-      orgId,
-      taskId: created.taskId,
-      projectId: created.projectId,
-      previewSlug: runtime.project.previewSlug,
-    });
-
-    const base = this.deps.workerControlPlaneUrl;
-    const owner = runtime.primaryRepo.owner;
-    const repo = runtime.primaryRepo.repo;
-    const resolvedSecrets = buildPreviewResolvedSecrets(config, runtime.secrets);
-
-    const spec = RunSpecSchema.parse({
-      runId: created.id,
-      runKind: "PREVIEW",
-      taskId: task.id,
-      projectId: task.projectId,
-      stageId: "preview",
-      stageKind: "HUMAN_REVIEW",
-      stageVisit: task.stageVisit,
-      attempt: 1,
-      repo: {
-        owner,
-        repo,
-        defaultBranch: runtime.primaryRepo.defaultBranch,
-        branchName: created.branchName,
-        ...(created.commitSha ? { headSha: created.commitSha } : {}),
-      },
-      task: {
-        title: task.title,
-        description: task.description,
-        plan: task.plan,
-        pendingFeedback: task.pendingFeedback,
-        pullRequestNumber: task.pullRequestNumber,
-        pullRequestUrl: task.pullRequestUrl,
-      },
-      config,
-      gitProxyUrl: `${base}/internal/proxy/git/${task.projectId}/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}.git`,
-      llmProxyUrl: `${base}/internal/proxy/llm`,
-      artifactUploadUrl: `${base}/internal/runs/${created.id}/artifacts`,
-      logUrl: `${base}/internal/runs/${created.id}/logs`,
-      completeUrl: `${base}/internal/runs/${created.id}/complete`,
-      controlUrl: `${base}/internal/runs/${created.id}/control`,
-      stateUrl: `${base}/internal/runs/${created.id}/state`,
-      previewReadyUrl: `${base}/internal/runs/${created.id}/preview-ready`,
-      agentPrompt: null,
-      resolvedSecrets,
-      componentIds: config.components.map((c) => c.id),
-      commandGateCommands: [],
-      verifyComponentId: null,
-      reviewerId: null,
-      model: null,
-      timeoutSec: ttlMinutes * 60,
-    });
-
-    this.activeRunSpecs.set(created.id, spec);
-
-    const runToken = mintRunTokenForStage(
-      {
-        orgId,
-        runId: created.id,
-        taskId: task.id,
-        projectId: task.projectId,
-        stageId: "preview",
-        stageKind: "HUMAN_REVIEW",
-        runKind: "PREVIEW",
-        allowedBranch: created.branchName,
-        ttlSec: ttlMinutes * 60 + 300,
-      },
-      this.deps.runTokenSecret,
-    );
-
-    try {
-      const runSpecUrl = `${base}/internal/runs/${created.id}/spec`;
-      let finalRow: TaskPreviewRow;
-      if (this.sandboxManager?.isEnabled()) {
-        const sandbox = await this.sandboxManager.ensureSandbox(task, runtime, config, created.commitSha ?? null);
-        const [updated] = await this.deps.dbScope.forOrg(orgId).query((tx) =>
-          tx
-            .update(taskPreviews)
-            .set({ executionRef: sandbox.executionRef, sandboxId: sandbox.id })
-            .where(and(eq(taskPreviews.orgId, orgId), eq(taskPreviews.id, created.id)))
-            .returning(),
-        );
-        await this.sandboxManager.dispatchRun(sandbox, {
-          runId: created.id,
-          runSpecUrl,
-          runToken,
-        });
-        finalRow = updated ?? { ...created, executionRef: sandbox.executionRef, sandboxId: sandbox.id };
-      } else {
-        const handle = await this.deps.executionPlane.launch({
-          orgId,
-          ...(txResult.efsAccessPointId ? { efsAccessPointId: txResult.efsAccessPointId } : {}),
-          runId: created.id,
-          taskId: task.id,
-          projectId: task.projectId,
-          projectSlug: runtime.project.slug,
-          stageId: "preview",
-          stageKind: "HUMAN_REVIEW",
-          image: config.runtime.image,
-          resources: config.runtime.resources,
-          sidecars: config.runtime.sidecars,
-          env: config.runtime.env,
-          resolvedSecrets,
-          runSpecUrl,
-          runToken,
-          publishPort: PREVIEW_BRIDGE_PORT,
-        });
-
-        const [updated] = await this.deps.dbScope.forOrg(orgId).query((tx) =>
-          tx
-            .update(taskPreviews)
-            .set({ executionRef: handle.executionRef })
-            .where(and(eq(taskPreviews.orgId, orgId), eq(taskPreviews.id, created.id)))
-            .returning(),
-        );
-
-        finalRow = updated ?? created;
-      }
-      await this.invalidatePreviewAndProject(orgId, finalRow, runtime.project.previewSlug);
-
-      await this.deps.bus.emit(
-        task.id,
-        "PREVIEW_STARTED",
-        {
-          previewId: finalRow.id,
-          slug: finalRow.slug,
-          branchName: finalRow.branchName,
-          ttlMinutes: finalRow.ttlMinutes,
-        },
-        eventScope,
-      );
-
-      return this.toDto(finalRow, runtime.project.previewSlug);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.activeRunSpecs.delete(created.id);
-      await this.invalidatePreviewAndProject(orgId, created, runtime.project.previewSlug).catch(() => undefined);
-      await this.deps.dbScope
-        .forOrg(orgId)
-        .query((tx) =>
-          tx
-            .update(taskPreviews)
-            .set({
-              status: "FAILED",
-              isMain: false,
-              stoppedAt: new Date(),
-              error: `Failed to launch preview: ${msg}`,
-            })
-            .where(and(eq(taskPreviews.orgId, orgId), eq(taskPreviews.id, created.id))),
-        )
-        .catch(() => undefined);
-
-      await this.deps.bus
-        .emit(
-          task.id,
-          "PREVIEW_FAILED",
-          { previewId: created.id, slug: created.slug, error: msg },
-          eventScope,
-        )
-        .catch(() => undefined);
-
-      throw err;
-    }
-  }
-
-  async startProjectPreview(
-    orgId: string,
-    projectIdOrSlug: string,
-    opts: StartProjectPreviewInput = {},
-  ): Promise<TaskPreviewDto> {
-    const runtime = await this.deps.registry.forProject(orgId, projectIdOrSlug);
-    if (runtime.project.archivedAt !== null) {
-      throw new HttpError(409, "Archived projects cannot start previews.");
-    }
-
-    const config = runtime.config;
-    const previewCfg = config.preview;
-    if (!previewCfg || !previewCfg.enabled) {
-      throw new HttpError(400, "Project config does not have an enabled preview configuration.");
-    }
-
-    const branchName = opts.branchName?.trim() || runtime.primaryRepo.defaultBranch;
-    const ttlMinutes = opts.ttlMinutes ?? previewCfg.ttlMinutes;
-    const owner = runtime.primaryRepo.owner;
-    const repo = runtime.primaryRepo.repo;
-
-    const isFakes = env.SDLC_FAKES || runtime.vcs instanceof FakeVcsProvider;
-    const token = await runtime.resolveVcsToken().catch(() => "");
-    if (!isFakes && !token) {
-      throw new HttpError(
-        400,
-        "GitHub App installation is not connected for this project. Connect GitHub App in Project Settings before starting a preview.",
-      );
-    }
-
-    let headSha: string | undefined = opts.commitSha?.trim() || undefined;
-    if (!headSha && token) {
-      const fetched = await runtime.vcs
-        .getBranchHeadSha({ owner, repo, branch: branchName }, token)
-        .catch(() => null);
-      if (fetched) {
-        headSha = fetched;
-      } else if (!isFakes && opts.branchName) {
-        throw new HttpError(404, `Branch "${branchName}" was not found in ${owner}/${repo}.`);
-      }
-    }
-
-    type StartTxResult =
-      | { kind: "existing"; row: TaskPreviewRow; efsAccessPointId?: string }
-      | { kind: "created"; row: TaskPreviewRow; efsAccessPointId?: string };
-
-    let txResult: StartTxResult | null = null;
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      try {
-        txResult = await this.deps.dbScope.system().transaction(async (tx) => {
-          await tx.execute(sql`SELECT pg_advisory_xact_lock(${PREVIEW_START_LOCK_KEY})`);
-          await tx.execute(
-            sql`SELECT pg_advisory_xact_lock(hashtext(${`project-preview:${runtime.project.id}:${branchName}`}))`,
-          );
-
-          const [existing] = await tx
-            .select()
-            .from(taskPreviews)
-            .where(
-              and(
-                eq(taskPreviews.orgId, orgId),
-                eq(taskPreviews.projectId, runtime.project.id),
-                isNull(taskPreviews.taskId),
-                eq(taskPreviews.branchName, branchName),
-                inArray(taskPreviews.status, ["STARTING", "RUNNING"]),
-              ),
-            )
-            .orderBy(desc(taskPreviews.createdAt))
-            .limit(1);
-
-          if (existing) {
-            return { kind: "existing" as const, row: existing };
-          }
-
-          await this.assertPreviewCapacity(tx, orgId);
-
-          const now = new Date();
-          const expiresAt = new Date(now.getTime() + ttlMinutes * 60_000);
-
-          let slug = "";
-          for (let slugAttempt = 0; slugAttempt < 5; slugAttempt += 1) {
-            const candidate = generatePreviewSlug();
-            const [projClash] = await tx
-              .select({ id: projects.id })
-              .from(projects)
-              .where(eq(projects.previewSlug, candidate))
-              .limit(1);
-            if (projClash) continue;
-            const [prevClash] = await tx
-              .select({ id: taskPreviews.id })
-              .from(taskPreviews)
-              .where(eq(taskPreviews.slug, candidate))
-              .limit(1);
-            if (!prevClash) {
-              slug = candidate;
-              break;
-            }
-          }
-          if (!slug) {
-            throw new HttpError(500, "Failed to allocate a unique preview slug.");
-          }
-
-          const [orgRow] = await tx
-            .select({ efsAccessPointId: organizations.efsAccessPointId })
-            .from(organizations)
-            .where(eq(organizations.id, orgId))
-            .limit(1);
-
-          const [inserted] = await tx
-            .insert(taskPreviews)
-            .values({
-              orgId,
-              taskId: null,
+              taskId: target.kind === "task" ? target.task.id : null,
               projectId: runtime.project.id,
               slug,
               status: "STARTING",
@@ -920,49 +593,63 @@ export class PreviewService {
     }
 
     if (txResult.kind === "existing") {
-      if (opts.promoteToMain && !txResult.row.isMain) {
+      if (target.kind === "standalone" && target.promoteToMain && !txResult.row.isMain) {
         return this.promotePreviewById(orgId, txResult.row.id);
       }
       return this.toDto(txResult.row, runtime.project.previewSlug);
     }
 
     const created = txResult.row;
+    const eventScope = { orgId, projectId: runtime.project.id };
     await this.invalidatePreviewAndProject(orgId, created, runtime.project.previewSlug);
     this.metaCache.set(created.id, {
       orgId,
-      taskId: null,
+      taskId: created.taskId,
       projectId: created.projectId,
       previewSlug: runtime.project.previewSlug,
     });
 
     const base = this.deps.workerControlPlaneUrl;
+    const owner = runtime.primaryRepo.owner;
+    const repo = runtime.primaryRepo.repo;
     const resolvedSecrets = buildPreviewResolvedSecrets(config, runtime.secrets);
+    const runTaskId = target.kind === "task" ? target.task.id : created.id;
 
     const spec = RunSpecSchema.parse({
       runId: created.id,
       runKind: "PREVIEW",
-      taskId: created.id,
+      taskId: runTaskId,
       projectId: runtime.project.id,
       stageId: "preview",
       stageKind: "HUMAN_REVIEW",
-      stageVisit: 1,
+      stageVisit: target.kind === "task" ? target.task.stageVisit : 1,
       attempt: 1,
       repo: {
         owner,
         repo,
         defaultBranch: runtime.primaryRepo.defaultBranch,
         branchName: created.branchName,
-        ...(opts.commitSha ? { ref: created.branchName } : {}),
+        ...(target.kind === "standalone" && target.commitShaInput ? { ref: created.branchName } : {}),
         ...(created.commitSha ? { headSha: created.commitSha } : {}),
       },
-      task: {
-        title: `Project Preview (${created.branchName})`,
-        description: `Standalone preview for ${owner}/${repo} on branch ${created.branchName}`,
-        plan: null,
-        pendingFeedback: null,
-        pullRequestNumber: null,
-        pullRequestUrl: null,
-      },
+      task:
+        target.kind === "task"
+          ? {
+              title: target.task.title,
+              description: target.task.description,
+              plan: target.task.plan,
+              pendingFeedback: target.task.pendingFeedback,
+              pullRequestNumber: target.task.pullRequestNumber,
+              pullRequestUrl: target.task.pullRequestUrl,
+            }
+          : {
+              title: `Project Preview (${created.branchName})`,
+              description: `Standalone preview for ${owner}/${repo} on branch ${created.branchName}`,
+              plan: null,
+              pendingFeedback: null,
+              pullRequestNumber: null,
+              pullRequestUrl: null,
+            },
       config,
       gitProxyUrl: `${base}/internal/proxy/git/${runtime.project.id}/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}.git`,
       llmProxyUrl: `${base}/internal/proxy/llm`,
@@ -988,7 +675,7 @@ export class PreviewService {
       {
         orgId,
         runId: created.id,
-        taskId: created.id,
+        taskId: runTaskId,
         projectId: runtime.project.id,
         stageId: "preview",
         stageKind: "HUMAN_REVIEW",
@@ -1001,37 +688,75 @@ export class PreviewService {
 
     try {
       const runSpecUrl = `${base}/internal/runs/${created.id}/spec`;
-      const handle = await this.deps.executionPlane.launch({
-        orgId,
-        ...(txResult.efsAccessPointId ? { efsAccessPointId: txResult.efsAccessPointId } : {}),
-        runId: created.id,
-        taskId: created.id,
-        projectId: runtime.project.id,
-        projectSlug: runtime.project.slug,
-        stageId: "preview",
-        stageKind: "HUMAN_REVIEW",
-        image: config.runtime.image,
-        resources: config.runtime.resources,
-        sidecars: config.runtime.sidecars,
-        env: config.runtime.env,
-        resolvedSecrets,
-        runSpecUrl,
-        runToken,
-        publishPort: PREVIEW_BRIDGE_PORT,
-      });
+      let finalRow: TaskPreviewRow;
+      if (target.kind === "task" && this.sandboxManager?.isEnabled()) {
+        const sandbox = await this.sandboxManager.ensureSandbox(
+          target.task,
+          runtime,
+          config,
+          created.commitSha ?? null,
+        );
+        const [updated] = await this.deps.dbScope.forOrg(orgId).query((tx) =>
+          tx
+            .update(taskPreviews)
+            .set({ executionRef: sandbox.executionRef, sandboxId: sandbox.id })
+            .where(and(eq(taskPreviews.orgId, orgId), eq(taskPreviews.id, created.id)))
+            .returning(),
+        );
+        await this.sandboxManager.dispatchRun(sandbox, {
+          runId: created.id,
+          runSpecUrl,
+          runToken,
+        });
+        finalRow = updated ?? { ...created, executionRef: sandbox.executionRef, sandboxId: sandbox.id };
+      } else {
+        const handle = await this.deps.executionPlane.launch({
+          orgId,
+          ...(txResult.efsAccessPointId ? { efsAccessPointId: txResult.efsAccessPointId } : {}),
+          runId: created.id,
+          taskId: runTaskId,
+          projectId: runtime.project.id,
+          projectSlug: runtime.project.slug,
+          stageId: "preview",
+          stageKind: "HUMAN_REVIEW",
+          image: config.runtime.image,
+          resources: config.runtime.resources,
+          sidecars: config.runtime.sidecars,
+          env: config.runtime.env,
+          resolvedSecrets,
+          runSpecUrl,
+          runToken,
+          publishPort: PREVIEW_BRIDGE_PORT,
+        });
 
-      const [updated] = await this.deps.dbScope.forOrg(orgId).query((tx) =>
-        tx
-          .update(taskPreviews)
-          .set({ executionRef: handle.executionRef })
-          .where(and(eq(taskPreviews.orgId, orgId), eq(taskPreviews.id, created.id)))
-          .returning(),
-      );
+        const [updated] = await this.deps.dbScope.forOrg(orgId).query((tx) =>
+          tx
+            .update(taskPreviews)
+            .set({ executionRef: handle.executionRef })
+            .where(and(eq(taskPreviews.orgId, orgId), eq(taskPreviews.id, created.id)))
+            .returning(),
+        );
 
-      const finalRow = updated ?? created;
+        finalRow = updated ?? created;
+      }
       await this.invalidatePreviewAndProject(orgId, finalRow, runtime.project.previewSlug);
 
-      if (opts.promoteToMain) {
+      if (target.kind === "task") {
+        await this.deps.bus.emit(
+          target.task.id,
+          "PREVIEW_STARTED",
+          {
+            previewId: finalRow.id,
+            slug: finalRow.slug,
+            branchName: finalRow.branchName,
+            ttlMinutes: finalRow.ttlMinutes,
+          },
+          eventScope,
+        );
+        return this.toDto(finalRow, runtime.project.previewSlug);
+      }
+
+      if (target.promoteToMain) {
         return await this.promotePreviewById(orgId, finalRow.id);
       }
 
@@ -1056,8 +781,134 @@ export class PreviewService {
         )
         .catch(() => undefined);
 
+      if (target.kind === "task") {
+        await this.deps.bus
+          .emit(
+            target.task.id,
+            "PREVIEW_FAILED",
+            { previewId: created.id, slug: created.slug, error: msg },
+            eventScope,
+          )
+          .catch(() => undefined);
+      }
+
       throw err;
     }
+  }
+
+  async startPreview(orgId: string, taskId: string, opts: { ttlMinutes?: number } = {}): Promise<TaskPreviewDto> {
+    const task = await this.deps.dbScope.forOrg(orgId).query((tx) => requireTask(orgId, taskId, tx, this.deps.bus));
+    if (!task.branchName) {
+      throw new HttpError(409, "Task does not have a feature branch yet. Complete Development first.");
+    }
+
+    const runtime = await this.deps.registry.forProject(orgId, task.projectId);
+    const baseConfig = parseSnapshotConfig(task.configSnapshot) ?? runtime.config;
+    const previewCfg = baseConfig.preview ?? runtime.config.preview;
+    if (!previewCfg || !previewCfg.enabled) {
+      throw new HttpError(400, "Project config does not have an enabled preview configuration.");
+    }
+    const config = baseConfig.preview ? baseConfig : { ...baseConfig, preview: previewCfg };
+    const ttlMinutes = opts.ttlMinutes ?? previewCfg.ttlMinutes;
+
+    const [latestDev] = await this.deps.dbScope.forOrg(orgId).query((tx) =>
+      tx
+        .select({ id: agentRuns.id })
+        .from(agentRuns)
+        .where(
+          and(
+            eq(agentRuns.orgId, orgId),
+            eq(agentRuns.taskId, taskId),
+            eq(agentRuns.agent, "DEVELOPER"),
+            eq(agentRuns.status, "COMPLETED"),
+          ),
+        )
+        .orderBy(desc(agentRuns.createdAt))
+        .limit(1),
+    );
+
+    let headSha: string | undefined;
+    if (latestDev) {
+      const token = await runtime.resolveVcsToken();
+      if (token) {
+        const fetched = await runtime.vcs
+          .getBranchHeadSha(
+            { owner: runtime.primaryRepo.owner, repo: runtime.primaryRepo.repo, branch: task.branchName },
+            token,
+          )
+          .catch(() => null);
+        if (fetched) headSha = fetched;
+      }
+    }
+
+    return this.allocateAndLaunchPreview({
+      orgId,
+      runtime,
+      config,
+      previewCfg,
+      branchName: task.branchName,
+      headSha,
+      ttlMinutes,
+      target: { kind: "task", task },
+    });
+  }
+
+  async startProjectPreview(
+    orgId: string,
+    projectIdOrSlug: string,
+    opts: StartProjectPreviewInput = {},
+  ): Promise<TaskPreviewDto> {
+    const runtime = await this.deps.registry.forProject(orgId, projectIdOrSlug);
+    if (runtime.project.archivedAt !== null) {
+      throw new HttpError(409, "Archived projects cannot start previews.");
+    }
+
+    const config = runtime.config;
+    const previewCfg = config.preview;
+    if (!previewCfg || !previewCfg.enabled) {
+      throw new HttpError(400, "Project config does not have an enabled preview configuration.");
+    }
+
+    const branchName = opts.branchName?.trim() || runtime.primaryRepo.defaultBranch;
+    const ttlMinutes = opts.ttlMinutes ?? previewCfg.ttlMinutes;
+    const owner = runtime.primaryRepo.owner;
+    const repo = runtime.primaryRepo.repo;
+
+    const token = await runtime.resolveVcsToken().catch(() => "");
+    const isFakes = this.isFakeVcs(runtime, token);
+    if (!isFakes && !token) {
+      throw new HttpError(
+        400,
+        "GitHub App installation is not connected for this project. Connect GitHub App in Project Settings before starting a preview.",
+      );
+    }
+
+    let headSha: string | undefined = opts.commitSha?.trim() || undefined;
+    if (!headSha && token) {
+      const fetched = await runtime.vcs
+        .getBranchHeadSha({ owner, repo, branch: branchName }, token)
+        .catch(() => null);
+      if (fetched) {
+        headSha = fetched;
+      } else if (!isFakes && opts.branchName) {
+        throw new HttpError(404, `Branch "${branchName}" was not found in ${owner}/${repo}.`);
+      }
+    }
+
+    return this.allocateAndLaunchPreview({
+      orgId,
+      runtime,
+      config,
+      previewCfg,
+      branchName,
+      headSha,
+      ttlMinutes,
+      target: {
+        kind: "standalone",
+        commitShaInput: opts.commitSha,
+        promoteToMain: opts.promoteToMain,
+      },
+    });
   }
 
   async getRunSpecForPreview(previewId: string): Promise<RunSpec | null> {

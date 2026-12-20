@@ -1,59 +1,9 @@
-import path from "node:path";
-import { Readable } from "node:stream";
 import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
-import { CONTENT_TYPES, TenantArtifactStore } from "../artifacts/store.js";
 import { assertApiAccess, getApiAuth } from "../auth/middleware.js";
-import { HttpError } from "../errors.js";
 import type { Deps } from "../pipeline/deps.js";
 import type { WorkflowService } from "../pipeline/workflow.js";
-
-const SCRIPTABLE_MIME_TYPES = new Set([
-  "text/html",
-  "image/svg+xml",
-  "application/xhtml+xml",
-  "text/javascript",
-  "application/javascript",
-  "application/xml",
-  "text/xml",
-]);
-
-function sanitizeContentType(raw: string | null | undefined, fallback: string): string {
-  const cleaned = (raw ?? "").replace(/[\x00-\x1f\x7f]/g, "").trim();
-  return cleaned || fallback;
-}
-
-function sanitizeDownloadFilename(rawName: string): string {
-  const base = rawName.split(/[\\/]/).pop() ?? "";
-  const cleaned = base.replace(/[\x00-\x1f\x7f"'`;\\]/g, "").trim();
-  return cleaned || "artifact";
-}
-
-function sanitizeRelativeReportPath(raw: string): string {
-  if (!raw || raw.includes("\0") || raw.includes("\\") || raw.startsWith("/")) {
-    throw new HttpError(403, "Invalid report file path");
-  }
-  const segments = raw.split("/").filter((s) => s !== "" && s !== ".");
-  if (segments.length === 0 || segments.some((s) => s === "..")) {
-    throw new HttpError(403, "Path traversal is forbidden");
-  }
-  return segments.join("/");
-}
-
-function toWebReadable(stream: NodeJS.ReadableStream): ReadableStream {
-  if (stream instanceof Readable) {
-    return Readable.toWeb(stream) as ReadableStream;
-  }
-  return new ReadableStream({
-    start(controller) {
-      stream.on("data", (chunk: Uint8Array | string) => {
-        controller.enqueue(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
-      });
-      stream.on("end", () => controller.close());
-      stream.on("error", (err) => controller.error(err));
-    },
-  });
-}
+import { streamArtifactResponse, streamReportFileResponse } from "./artifact-response.js";
 
 export function e2eRoutes(deps: Deps, workflow: WorkflowService) {
   const r = new Hono();
@@ -168,25 +118,7 @@ export function e2eRoutes(deps: Deps, workflow: WorkflowService) {
     assertApiAccess(auth, "read", run.projectId);
 
     const row = await workflow.e2e.getArtifactRow(auth.orgId, run.id, artifactId);
-    const tenantStore = TenantArtifactStore.forOrg(deps.artifacts, auth.orgId);
-    const result = await tenantStore.getStream(row.storageKey);
-    const ext = path.extname(row.name).toLowerCase();
-    const contentType = sanitizeContentType(
-      result.contentType ?? row.contentType,
-      CONTENT_TYPES[ext] ?? "application/octet-stream",
-    );
-    const normalizedMime = (contentType.split(";")[0] ?? "").trim().toLowerCase();
-
-    c.header("Content-Type", contentType);
-    c.header("Content-Security-Policy", "default-src 'none'; sandbox");
-    c.header("X-Content-Type-Options", "nosniff");
-    const size = result.sizeBytes ?? row.sizeBytes;
-    if (size != null) c.header("Content-Length", String(size));
-    if (c.req.query("download") === "1" || SCRIPTABLE_MIME_TYPES.has(normalizedMime)) {
-      const safeName = sanitizeDownloadFilename(row.name);
-      c.header("Content-Disposition", `attachment; filename="${safeName}"`);
-    }
-    return c.body(toWebReadable(result.stream));
+    return streamArtifactResponse(c, deps.artifacts, auth.orgId, row);
   });
 
   r.get("/:id/report/:filePath{.+}", async (c) => {
@@ -195,31 +127,13 @@ export function e2eRoutes(deps: Deps, workflow: WorkflowService) {
     const run = await workflow.e2e.getRun(auth.orgId, runId);
     assertApiAccess(auth, "read", run.projectId);
 
-    const tenantStore = TenantArtifactStore.forOrg(deps.artifacts, auth.orgId);
-    const relPath = sanitizeRelativeReportPath(c.req.param("filePath"));
-    const candidates = [
-      `e2e-runs/${run.id}/playwright-report/${relPath}`,
-      `e2e-runs/${run.id}/${relPath}`,
-    ];
-
-    for (const key of candidates) {
-      try {
-        const result = await tenantStore.getStream(key);
-        const ext = path.extname(relPath).toLowerCase();
-        c.header(
-          "Content-Type",
-          sanitizeContentType(result.contentType, CONTENT_TYPES[ext] ?? "application/octet-stream"),
-        );
-        c.header("Content-Security-Policy", "sandbox allow-scripts");
-        c.header("X-Content-Type-Options", "nosniff");
-        if (result.sizeBytes != null) c.header("Content-Length", String(result.sizeBytes));
-        return c.body(toWebReadable(result.stream));
-      } catch (err) {
-        if (err instanceof HttpError && err.status === 404) continue;
-        throw err;
-      }
-    }
-    throw new HttpError(404, "Report file not found");
+    return streamReportFileResponse(
+      c,
+      deps.artifacts,
+      auth.orgId,
+      `e2e-runs/${run.id}`,
+      c.req.param("filePath"),
+    );
   });
 
   return r;

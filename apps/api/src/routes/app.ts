@@ -34,6 +34,7 @@ import { eventRoutes } from "./events.js";
 import { GITHUB_WEBHOOK_MAX_BODY_BYTES, githubAppProtectedRoutes, githubAppPublicRoutes } from "./github-app.js";
 import { createInternalRouter, resolveConfiguredLlmProvider } from "./internal.js";
 import { resolveConfiguredMcpServer } from "./mcp-proxy.js";
+import { fakeMcpServerProbe } from "./mcp-probe.js";
 import { mcpTokensRoutes } from "./mcp-tokens.js";
 import { orgRoutes } from "./orgs.js";
 import { projectsRoutes } from "./projects.js";
@@ -511,7 +512,11 @@ export function createApp(workflow: WorkflowService, options: CreateAppOptions =
     }),
   );
   protectedApi.route(API_PATHS.tasks, taskRoutes(deps, workflow));
-  protectedApi.route(API_PATHS.projects, projectsRoutes(deps, workflow));
+  protectedApi.route(
+    API_PATHS.projects,
+    // Composition root picks the MCP "test connection" adapter; fakes mode never probes the network.
+    projectsRoutes(deps, workflow, env.SDLC_FAKES ? { probeMcpServer: fakeMcpServerProbe } : {}),
+  );
   protectedApi.route(API_PATHS.e2eRuns, e2eRoutes(deps, workflow));
   protectedApi.route(API_PATHS.mcpTokens, mcpTokensRoutes(tokenStore));
   protectedApi.route("/oauth", createOAuthProtectedRouter({ oauthStore, controlPlaneUrl }));
