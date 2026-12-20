@@ -1,11 +1,11 @@
 import { useMemo, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
 import { Download } from "lucide-react";
 import type { ArtifactDto } from "@sdlc-ai/shared";
 import { Button } from "~/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "~/components/ui/dialog";
-import { useApi } from "~/lib/api-context";
 import { classifyLogLine, matchesLogFilter, type LogFilter, type LogLineKind } from "~/lib/log-format";
+import { useApi } from "~/lib/api-context";
+import { useArtifactText } from "~/lib/task-actions-query";
 import { formatBytes, formatDateTime, safeAppUrl } from "~/lib/task-detail";
 import { cn } from "~/lib/utils";
 
@@ -44,12 +44,7 @@ export interface LogViewerProps {
 export function LogViewer({ taskId, artifact, subtitle, onClose }: LogViewerProps) {
   const { client } = useApi();
   const [filter, setFilter] = useState<LogFilter>("all");
-  const content = useQuery({
-    queryKey: ["artifact-text", taskId, artifact?.id],
-    queryFn: () => client.fetchArtifactText(taskId, artifact!.id),
-    enabled: artifact !== null,
-    staleTime: Infinity,
-  });
+  const content = useArtifactText(taskId, artifact?.id);
 
   const classifiedLines = useMemo(() => {
     if (!content.data) return [];

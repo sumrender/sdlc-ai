@@ -1,14 +1,10 @@
 import { useState } from "react";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { Trash2 } from "lucide-react";
-import { closableIssue, closablePullRequest, type DeleteTaskInput, type ProjectSummary, type TaskDetail } from "@sdlc-ai/shared";
+import { closableIssue, closablePullRequest, type TaskDetail } from "@sdlc-ai/shared";
 import { Button } from "~/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "~/components/ui/dialog";
-import { useApi } from "~/lib/api-context";
-import { tasksQueryKey } from "~/lib/board-query";
-import { projectsQueryKey } from "~/lib/settings-query";
-import { taskQueryKey } from "~/lib/task-query";
+import { useDeleteTaskMutation } from "~/lib/task-actions-query";
 import { cn } from "~/lib/utils";
 
 export interface DeleteTaskDialogProps {
@@ -23,8 +19,6 @@ export interface DeleteTaskDialogProps {
  * PR is already closed, so it never offers one). Deleting also stops live runs.
  */
 export function DeleteTaskDialog({ task, open, onOpenChange }: DeleteTaskDialogProps) {
-  const { client } = useApi();
-  const queryClient = useQueryClient();
   const navigate = useNavigate();
   const [closeIssue, setCloseIssue] = useState(false);
   const [closePullRequest, setClosePullRequest] = useState(false);
@@ -32,17 +26,11 @@ export function DeleteTaskDialog({ task, open, onOpenChange }: DeleteTaskDialogP
   const canCloseIssue = closableIssue(task);
   const canClosePullRequest = closablePullRequest(task);
 
-  const submit = useMutation({
-    mutationFn: (input: DeleteTaskInput) => client.deleteTask(task.id, input),
-    onSuccess: () => {
-      // The Task is gone server-side: drop its caches and return to its project's board.
-      queryClient.removeQueries({ queryKey: taskQueryKey(task.id) });
-      void queryClient.invalidateQueries({ queryKey: tasksQueryKey(task.projectId) });
-      void queryClient.invalidateQueries({ queryKey: projectsQueryKey });
+  // The Task is gone server-side: the hook drops its caches; return to its project's board.
+  const submit = useDeleteTaskMutation(task, {
+    onSuccess: (ownerSlug) => {
       onOpenChange(false);
-      const projects = queryClient.getQueryData<ProjectSummary[]>(projectsQueryKey);
-      const owner = projects?.find((p) => p.id === task.projectId);
-      if (owner) void navigate({ to: "/projects/$slug", params: { slug: owner.slug } });
+      if (ownerSlug) void navigate({ to: "/projects/$slug", params: { slug: ownerSlug } });
       else void navigate({ to: "/" });
     },
   });

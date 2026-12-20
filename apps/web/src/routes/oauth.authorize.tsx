@@ -1,18 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { AlertTriangle, CheckCircle2, Loader2, Plug, ShieldCheck, XCircle } from "lucide-react";
-import { MCP_TOKEN_ROLES, type McpTokenRole } from "@sdlc-ai/shared";
+import type { McpTokenRole } from "@sdlc-ai/shared";
 import { BrandMark } from "~/components/BrandMark";
+import { ProjectCheckboxList, toggleProjectId } from "~/components/mcp-settings/ProjectCheckboxList";
+import { RoleOptions } from "~/components/mcp-settings/RoleOptions";
 import { Section } from "~/components/Section";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
+import { ErrorBanner } from "~/components/ui/error-banner";
 import { Label } from "~/components/ui/label";
-import { useApi } from "~/lib/api-context";
-import { resetClientSessionCache, useAuthMe } from "~/lib/auth-query";
-import { authMeQueryKey } from "~/lib/query-keys";
+import { useAuthMe } from "~/lib/auth-query";
+import { useOAuthApprove, useOAuthAuthorizeContext, useOAuthSwitchOrg } from "~/lib/oauth-query";
 import { useProjectsQuery } from "~/lib/settings-query";
-import { cn } from "~/lib/utils";
 
 interface OAuthAuthorizeSearch {
   client_id?: string;
@@ -29,8 +29,6 @@ function asOptionalString(v: unknown): string | undefined {
   return typeof v === "string" && v.trim().length > 0 ? v : undefined;
 }
 
-const OAUTH_CONTEXT_QUERY_KEY = "oauth-authorize-context";
-
 export const Route = createFileRoute("/oauth/authorize")({
   validateSearch: (search: Record<string, unknown>): OAuthAuthorizeSearch => ({
     client_id: asOptionalString(search.client_id),
@@ -45,25 +43,8 @@ export const Route = createFileRoute("/oauth/authorize")({
   component: OAuthAuthorizePage,
 });
 
-const ROLE_LABELS: Record<McpTokenRole, { label: string; summary: string }> = {
-  read: {
-    label: "Read",
-    summary: "Inspect projects, config schema, tasks, status, previews, logs, artifacts, and E2E runs.",
-  },
-  write: {
-    label: "Write",
-    summary: "Read access + create/start/pause/resume/steer/retry/delete tasks, manage previews & E2E runs.",
-  },
-  admin: {
-    label: "Admin",
-    summary: "Write access + register/update/archive/restore/delete projects (requires All projects scope for register_project).",
-  },
-};
-
 function OAuthAuthorizePage() {
   const search = Route.useSearch();
-  const { client } = useApi();
-  const queryClient = useQueryClient();
   const authMe = useAuthMe();
   const projectsQuery = useProjectsQuery({ enabled: Boolean(authMe.data) });
 
@@ -80,12 +61,7 @@ function OAuthAuthorizePage() {
     return p;
   }, [search]);
 
-  const contextQuery = useQuery({
-    queryKey: [OAUTH_CONTEXT_QUERY_KEY, searchParams.toString()],
-    queryFn: () => client.getOAuthAuthorizeContext(searchParams),
-    enabled: Boolean(authMe.data),
-    retry: false,
-  });
+  const contextQuery = useOAuthAuthorizeContext(searchParams, Boolean(authMe.data));
 
   const [selectedOrgId, setSelectedOrgId] = useState<string>("");
   const [role, setRole] = useState<McpTokenRole>("write");
@@ -137,53 +113,24 @@ function OAuthAuthorizePage() {
     }
   }, [isMemberOnly, role]);
 
-  const switchOrgMutation = useMutation({
-    mutationFn: (orgId: string) => client.switchOrg({ orgId }),
-    onSuccess: async (updatedMe) => {
-      // Choosing an organization here switches the session's active
-      // organization for every tab. Drop everything cached for the previous
-      // one (keeping this page's own authorization request) and tell the other
-      // tabs, exactly like the sidebar organization switcher does.
-      setActionError(null);
-      await resetClientSessionCache(queryClient, { keep: [OAUTH_CONTEXT_QUERY_KEY] });
-      queryClient.setQueryData(authMeQueryKey, updatedMe);
+  // Choosing an organization here switches the session's active organization
+  // for every tab (cache reset + cross-tab announcement live in the hook).
+  const switchOrgMutation = useOAuthSwitchOrg({
+    onSwitched: () => setActionError(null),
+    onSuccess: (updatedMe) => {
       setSelectedOrgId(updatedMe.activeOrg.id);
       setScopeChoice(null);
       setProjectChoice(null);
     },
-    onError: (err) => {
+    onError: (message) => {
       // The session is still on the previous organization: show that one again
       // so the consent cannot be approved against an organization that is not active.
       setSelectedOrgId(authMe.data?.activeOrg.id ?? "");
-      setActionError(err instanceof Error ? err.message : String(err));
+      setActionError(message);
     },
   });
 
-  const approveMutation = useMutation({
-    mutationFn: () => {
-      if (!contextQuery.data || !selectedOrg) {
-        throw new Error("Authorization request is incomplete.");
-      }
-      if (!search.code_challenge || search.code_challenge_method !== "S256") {
-        throw new Error("PKCE code_challenge (S256) is required.");
-      }
-      return client.approveOAuthAuthorize({
-        clientId: contextQuery.data.clientId,
-        redirectUri: contextQuery.data.redirectUri,
-        codeChallenge: search.code_challenge,
-        codeChallengeMethod: "S256",
-        state: contextQuery.data.state ?? undefined,
-        resource: contextQuery.data.resource ?? undefined,
-        orgId: selectedOrg.id,
-        role,
-        projectIds: scopeAll ? null : selectedProjectIds,
-      });
-    },
-    onSuccess: (res) => {
-      window.location.assign(res.redirectUrl);
-    },
-    onError: (err) => setActionError(err instanceof Error ? err.message : String(err)),
-  });
+  const approveMutation = useOAuthApprove({ onError: setActionError });
 
   const handleDeny = () => {
     if (!contextQuery.data?.redirectUri) return;
@@ -200,11 +147,7 @@ function OAuthAuthorizePage() {
   };
 
   const toggleProject = (projectId: string) => {
-    setProjectChoice(
-      selectedProjectIds.includes(projectId)
-        ? selectedProjectIds.filter((id) => id !== projectId)
-        : [...selectedProjectIds, projectId],
-    );
+    setProjectChoice(toggleProjectId(selectedProjectIds, projectId));
   };
 
   return (
@@ -242,7 +185,7 @@ function OAuthAuthorizePage() {
 
           {contextQuery.isError && (
             <div className="flex flex-col gap-3">
-              <div role="alert" className="flex items-start gap-2 rounded-md border border-red-200 bg-red-50 p-3 text-xs text-red-700">
+              <ErrorBanner className="flex items-start gap-2 p-3">
                 <XCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden />
                 <div>
                   <p className="font-semibold">Invalid authorization request</p>
@@ -250,7 +193,7 @@ function OAuthAuthorizePage() {
                     {contextQuery.error instanceof Error ? contextQuery.error.message : String(contextQuery.error)}
                   </p>
                 </div>
-              </div>
+              </ErrorBanner>
               <div className="flex justify-end">
                 <Button asChild variant="outline" size="sm">
                   <Link to="/">Back to dashboard</Link>
@@ -301,40 +244,7 @@ function OAuthAuthorizePage() {
 
               <div className="flex flex-col gap-1.5">
                 <Label id="oauth-role-label">Permission Role</Label>
-                <div role="group" aria-labelledby="oauth-role-label" className="grid grid-cols-1 gap-2">
-                  {MCP_TOKEN_ROLES.map((r) => {
-                    const info = ROLE_LABELS[r];
-                    const active = role === r;
-                    const disabled = r === "admin" && isMemberOnly;
-                    return (
-                      <button
-                        key={r}
-                        type="button"
-                        aria-pressed={active}
-                        disabled={disabled}
-                        onClick={() => setRole(r)}
-                        className={cn(
-                          "flex flex-col items-start rounded-md border px-3 py-2 text-left transition-colors",
-                          disabled
-                            ? "cursor-not-allowed border-border bg-secondary/20 opacity-50"
-                            : active
-                              ? "border-primary bg-primary/5"
-                              : "border-border hover:bg-secondary/40",
-                        )}
-                      >
-                        <span className="flex items-center gap-2 text-xs font-semibold text-foreground">
-                          {info.label}
-                          {disabled && (
-                            <span className="text-[10px] font-normal text-muted-foreground">
-                              (Requires org admin or owner)
-                            </span>
-                          )}
-                        </span>
-                        <span className="mt-0.5 text-[11px] text-muted-foreground">{info.summary}</span>
-                      </button>
-                    );
-                  })}
-                </div>
+                <RoleOptions labelId="oauth-role-label" role={role} onChange={setRole} adminDisabled={isMemberOnly} />
               </div>
 
               <div className="flex flex-col gap-1.5">
@@ -382,10 +292,7 @@ function OAuthAuthorizePage() {
                       <span>Loading projects…</span>
                     </div>
                   ) : projectsQuery.isError ? (
-                    <div
-                      role="alert"
-                      className="mt-1 flex flex-wrap items-center justify-between gap-2 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700"
-                    >
+                    <ErrorBanner className="mt-1 flex flex-wrap items-center justify-between gap-2">
                       <span>
                         Could not load projects:{" "}
                         {projectsQuery.error instanceof Error ? projectsQuery.error.message : String(projectsQuery.error)}
@@ -399,28 +306,13 @@ function OAuthAuthorizePage() {
                       >
                         Retry
                       </Button>
-                    </div>
+                    </ErrorBanner>
                   ) : selectableProjects.length > 0 ? (
-                    <div className="mt-1 max-h-36 overflow-y-auto rounded-md border border-border p-2">
-                      {selectableProjects.map((p) => {
-                        const checked = selectedProjectIds.includes(p.id);
-                        return (
-                          <label
-                            key={p.id}
-                            className="flex cursor-pointer items-center gap-2 rounded px-1.5 py-1 text-xs hover:bg-secondary/50"
-                          >
-                            <input
-                              type="checkbox"
-                              checked={checked}
-                              onChange={() => toggleProject(p.id)}
-                              className="h-3.5 w-3.5 accent-primary"
-                            />
-                            <span className="truncate font-medium">{p.name}</span>
-                            <span className="ml-auto font-mono text-[10px] text-muted-foreground">{p.slug}</span>
-                          </label>
-                        );
-                      })}
-                    </div>
+                    <ProjectCheckboxList
+                      projects={selectableProjects}
+                      selectedIds={selectedProjectIds}
+                      onToggle={toggleProject}
+                    />
                   ) : null
                 )}
                 {!scopeAll &&
@@ -443,10 +335,10 @@ function OAuthAuthorizePage() {
               </div>
 
               {actionError && (
-                <div role="alert" className="flex items-start gap-2 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+                <ErrorBanner className="flex items-start gap-2">
                   <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden />
                   <span>{actionError}</span>
-                </div>
+                </ErrorBanner>
               )}
 
               <div className="flex items-center justify-end gap-2 pt-1">
@@ -462,7 +354,14 @@ function OAuthAuthorizePage() {
                   }
                   onClick={() => {
                     setActionError(null);
-                    approveMutation.mutate();
+                    approveMutation.mutate({
+                      context: contextQuery.data,
+                      orgId: selectedOrg.id,
+                      codeChallenge: search.code_challenge,
+                      codeChallengeMethod: search.code_challenge_method,
+                      role,
+                      projectIds: scopeAll ? null : selectedProjectIds,
+                    });
                   }}
                 >
                   {approveMutation.isPending ? (

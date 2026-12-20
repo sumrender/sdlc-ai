@@ -1,5 +1,4 @@
 import { useState } from "react";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Check, ShieldCheck, Undo2, X } from "lucide-react";
 import {
   HumanReviewSchema,
@@ -23,11 +22,8 @@ import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import { Label } from "~/components/ui/label";
 import { Textarea } from "~/components/ui/textarea";
-import { useApi } from "~/lib/api-context";
-import { tasksQueryKey } from "~/lib/board-query";
-import { projectsQueryKey } from "~/lib/settings-query";
+import { useDecideApprovalMutation } from "~/lib/task-actions-query";
 import { formatDateTime } from "~/lib/task-detail";
-import { setTaskDetail } from "~/lib/task-query";
 import { cn } from "~/lib/utils";
 
 export interface ApprovalPanelProps {
@@ -43,8 +39,6 @@ export interface ApprovalPanelProps {
  * approvals and HUMAN_REVIEW merge/gate approvals).
  */
 export function ApprovalPanel({ task, approval, stageConfig, defaultBranch }: ApprovalPanelProps) {
-  const { client } = useApi();
-  const queryClient = useQueryClient();
   const [rejecting, setRejecting] = useState(false);
   const [confirmApprove, setConfirmApprove] = useState(false);
   const [feedback, setFeedback] = useState("");
@@ -54,18 +48,9 @@ export function ApprovalPanel({ task, approval, stageConfig, defaultBranch }: Ap
 
   const rejectInput = HumanReviewSchema.safeParse({ decision: "REJECTED", feedback });
 
-  const decide = useMutation({
-    mutationFn: (decision: "APPROVED" | "REJECTED") => {
-      if (decision === "APPROVED") {
-        return client.decideApproval(task.id, approval.id, { decision: "APPROVED" });
-      }
-      if (!rejectInput.success) throw new Error("Feedback is required to request changes.");
-      return client.decideApproval(task.id, approval.id, rejectInput.data);
-    },
-    onSuccess: (detail) => {
-      setTaskDetail(queryClient, detail);
-      void queryClient.invalidateQueries({ queryKey: tasksQueryKey(detail.projectId) });
-      void queryClient.invalidateQueries({ queryKey: projectsQueryKey });
+  const decide = useDecideApprovalMutation(task.id, approval.id, {
+    feedback,
+    onSuccess: () => {
       setRejecting(false);
       setFeedback("");
     },

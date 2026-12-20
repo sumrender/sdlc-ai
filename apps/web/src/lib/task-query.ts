@@ -14,7 +14,7 @@ import type {
 } from "@sdlc-ai/shared";
 import { useApi } from "./api-context";
 import { connectEventStream, probeWith, type EventStreamStatus } from "./event-stream";
-import { projectsQueryKey, taskQueryKey, tasksQueryKey } from "./query-keys";
+import { projectSettingsPrefixKey, projectsQueryKey, taskQueryKey, tasksQueryKey } from "./query-keys";
 import { appendActivity, applyEventToDetail, upsertChatItem, type ActivityLine } from "./task-detail";
 
 export { taskQueryKey };
@@ -195,7 +195,7 @@ export function usePromotePreviewMutation(taskId: string) {
         prev ? { ...prev, preview } : prev,
       );
       void queryClient.invalidateQueries({ queryKey: taskQueryKey(taskId) });
-      void queryClient.invalidateQueries({ queryKey: ["project-settings"] });
+      void queryClient.invalidateQueries({ queryKey: projectSettingsPrefixKey });
     },
   });
 }
@@ -210,7 +210,7 @@ export function useDemotePreviewMutation(taskId: string) {
         prev ? { ...prev, preview } : prev,
       );
       void queryClient.invalidateQueries({ queryKey: taskQueryKey(taskId) });
-      void queryClient.invalidateQueries({ queryKey: ["project-settings"] });
+      void queryClient.invalidateQueries({ queryKey: projectSettingsPrefixKey });
     },
   });
 }
@@ -289,7 +289,7 @@ export function useTaskLive(taskId: string, options: { enabled?: boolean } = {})
         queryClient.removeQueries({ queryKey: key });
         void queryClient.invalidateQueries({ queryKey: tasksQueryKey(message.projectId) });
         void queryClient.invalidateQueries({ queryKey: projectsQueryKey });
-        void queryClient.invalidateQueries({ queryKey: ["project-settings"] });
+        void queryClient.invalidateQueries({ queryKey: projectSettingsPrefixKey });
         return;
       }
       if (
@@ -300,7 +300,7 @@ export function useTaskLive(taskId: string, options: { enabled?: boolean } = {})
       ) {
         void queryClient.invalidateQueries({ queryKey: tasksQueryKey(message.projectId) });
         void queryClient.invalidateQueries({ queryKey: projectsQueryKey });
-        void queryClient.invalidateQueries({ queryKey: ["project-settings"] });
+        void queryClient.invalidateQueries({ queryKey: projectSettingsPrefixKey });
       } else if (
         message.event.type === "PREVIEW_PROMOTED" ||
         message.event.type === "PREVIEW_DEMOTED" ||
@@ -309,7 +309,7 @@ export function useTaskLive(taskId: string, options: { enabled?: boolean } = {})
         message.event.type === "PREVIEW_FAILED" ||
         message.event.type === "PREVIEW_EXTENDED"
       ) {
-        void queryClient.invalidateQueries({ queryKey: ["project-settings"] });
+        void queryClient.invalidateQueries({ queryKey: projectSettingsPrefixKey });
       }
       const current = queryClient.getQueryData<TaskDetail>(key);
       if (!current) return reconcile();
@@ -325,7 +325,7 @@ export function useTaskLive(taskId: string, options: { enabled?: boolean } = {})
         onReconnect: () => {
           void queryClient.invalidateQueries({ queryKey: key });
           void queryClient.invalidateQueries({ queryKey: projectsQueryKey });
-          void queryClient.invalidateQueries({ queryKey: ["project-settings"] });
+          void queryClient.invalidateQueries({ queryKey: projectSettingsPrefixKey });
         },
         onStatus: setStreamStatus,
       },

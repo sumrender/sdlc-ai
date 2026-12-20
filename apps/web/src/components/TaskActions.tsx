@@ -1,15 +1,18 @@
 import { useState, type ReactNode } from "react";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { CircleStop, GitBranch, Pause, Play, RotateCcw, Trash2, Undo2 } from "lucide-react";
 import { availableActions, type ProjectConfigV3, type TaskDetail } from "@sdlc-ai/shared";
 import { ConfirmDialog, type ConfirmRequest } from "~/components/ConfirmDialog";
 import { DeleteTaskDialog } from "~/components/DeleteTaskDialog";
 import { Button } from "~/components/ui/button";
-import { useApi } from "~/lib/api-context";
-import { allTasksQueryKey, tasksQueryKey } from "~/lib/board-query";
-import { projectsQueryKey } from "~/lib/settings-query";
+import {
+  useRetryTaskMutation,
+  useRetryWithNewBranchTaskMutation,
+  useSendBackTaskMutation,
+  useStartTaskMutation,
+  useStopTaskMutation,
+} from "~/lib/task-actions-query";
 import { resolveStageName } from "~/lib/task-detail";
-import { setTaskDetail, taskQueryKey, usePauseTaskMutation, useResumeTaskMutation } from "~/lib/task-query";
+import { usePauseTaskMutation, useResumeTaskMutation } from "~/lib/task-query";
 
 export interface TaskActionsProps {
   task: TaskDetail;
@@ -21,35 +24,16 @@ export interface TaskActionsProps {
  * Send back to Development, Stop while a run is live, and Delete at any time.
  */
 export function TaskActions({ task, projectConfig }: TaskActionsProps) {
-  const { client } = useApi();
-  const queryClient = useQueryClient();
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [confirmRequest, setConfirmRequest] = useState<ConfirmRequest | null>(null);
 
-  const onSuccess = (detail: TaskDetail) => {
-    setTaskDetail(queryClient, detail);
-    void queryClient.invalidateQueries({ queryKey: tasksQueryKey(detail.projectId) });
-    void queryClient.invalidateQueries({ queryKey: projectsQueryKey });
-  };
-
-  const start = useMutation({
-    mutationFn: () => client.startTask(task.id),
-    onSuccess: (updated) => {
-      void queryClient.invalidateQueries({ queryKey: taskQueryKey(task.id) });
-      void queryClient.invalidateQueries({ queryKey: tasksQueryKey(updated.projectId) });
-      void queryClient.invalidateQueries({ queryKey: projectsQueryKey });
-    },
-  });
-  const retry = useMutation({ mutationFn: () => client.retryTask(task.id), onSuccess });
-  const retryNewBranch = useMutation({ mutationFn: () => client.retryWithNewBranchTask(task.id), onSuccess });
-  const sendBack = useMutation({ mutationFn: () => client.sendBackTask(task.id), onSuccess });
+  const start = useStartTaskMutation(task.id);
+  const retry = useRetryTaskMutation(task.id);
+  const retryNewBranch = useRetryWithNewBranchTaskMutation(task.id);
+  const sendBack = useSendBackTaskMutation(task.id);
   const pause = usePauseTaskMutation(task.id);
   const resume = useResumeTaskMutation(task.id);
-  const stop = useMutation({
-    mutationFn: () => client.stopTask(task.id),
-    onSuccess,
-    onError: () => void queryClient.invalidateQueries({ queryKey: allTasksQueryKey }),
-  });
+  const stop = useStopTaskMutation(task.id);
 
   const effectiveConfig = task.configSnapshot ?? projectConfig ?? null;
   const actions = availableActions(task, { ...task, configSnapshot: effectiveConfig });

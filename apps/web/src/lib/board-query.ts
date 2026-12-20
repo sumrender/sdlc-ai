@@ -4,7 +4,13 @@ import type { BoardTask, EventType, SseMessage } from "@sdlc-ai/shared";
 import { useApi } from "./api-context";
 import { applyEventToTasks } from "./board";
 import { connectEventStream, probeWith, type EventStreamStatus } from "./event-stream";
-import { allTasksQueryKey, projectPreviewQueryKey, projectsQueryKey, tasksQueryKey } from "./query-keys";
+import {
+  allTasksQueryKey,
+  projectPreviewQueryKey,
+  projectSettingsPrefixKey,
+  projectsQueryKey,
+  tasksQueryKey,
+} from "./query-keys";
 
 export { allTasksQueryKey, tasksQueryKey };
 
@@ -78,7 +84,7 @@ export function useBoardEvents(projectId: string): EventStreamStatus {
       if (message.projectId !== projectId) return;
       if (PROJECT_SUMMARY_INVALIDATING_EVENTS.has(message.event.type)) {
         void queryClient.invalidateQueries({ queryKey: projectsQueryKey });
-        void queryClient.invalidateQueries({ queryKey: ["project-settings"] });
+        void queryClient.invalidateQueries({ queryKey: projectSettingsPrefixKey });
       }
       if (PREVIEW_INVALIDATING_EVENTS.has(message.event.type)) {
         void queryClient.invalidateQueries({ queryKey: projectPreviewQueryKey(projectId) });
@@ -97,7 +103,7 @@ export function useBoardEvents(projectId: string): EventStreamStatus {
         onReconnect: () => {
           void queryClient.invalidateQueries({ queryKey: key });
           void queryClient.invalidateQueries({ queryKey: projectsQueryKey });
-          void queryClient.invalidateQueries({ queryKey: ["project-settings"] });
+          void queryClient.invalidateQueries({ queryKey: projectSettingsPrefixKey });
           void queryClient.invalidateQueries({ queryKey: projectPreviewQueryKey(projectId) });
         },
         onStatus: setStatus,

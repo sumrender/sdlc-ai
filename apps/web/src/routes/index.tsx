@@ -3,6 +3,7 @@ import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { Plus } from "lucide-react";
 import { Button } from "~/components/ui/button";
 import { LAST_PROJECT_STORAGE_KEY } from "~/lib/query-keys";
+import { readLastProject } from "~/lib/last-project";
 import { useProjectsQuery } from "~/lib/settings-query";
 
 export { LAST_PROJECT_STORAGE_KEY };
@@ -20,7 +21,7 @@ function IndexRedirectPage() {
   useEffect(() => {
     const active = (projectsQuery.data ?? []).filter((p) => p.archivedAt === null);
     if (!projectsQuery.isSuccess || active.length === 0) return;
-    const savedSlug = typeof window !== "undefined" ? window.localStorage.getItem(LAST_PROJECT_STORAGE_KEY) : null;
+    const savedSlug = readLastProject();
     const preferred =
       (savedSlug ? active.find((p) => p.slug === savedSlug) : undefined) ??
       active[0];

@@ -1,5 +1,4 @@
 import { useEffect, useState } from "react";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { Play } from "lucide-react";
 import { DUPLICATE_TASK_ERROR_CODE } from "@sdlc-ai/shared";
@@ -8,10 +7,9 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from "~/components/ui/input";
 import { Label } from "~/components/ui/label";
 import { Textarea } from "~/components/ui/textarea";
-import { useApi } from "~/lib/api-context";
-import { tasksQueryKey, upsertTask } from "~/lib/board-query";
 import { ApiRequestError } from "~/lib/api";
-import { projectsQueryKey, useProjectsQuery } from "~/lib/settings-query";
+import { useProjectsQuery } from "~/lib/settings-query";
+import { useCreateTaskMutation } from "~/lib/task-actions-query";
 import { draftUsesExistingRef, parseNewTaskDraft } from "~/lib/task-input";
 
 export function NewTaskDialog({
@@ -23,8 +21,6 @@ export function NewTaskDialog({
   onOpenChange: (open: boolean) => void;
   defaultProjectId?: string;
 }) {
-  const { client } = useApi();
-  const queryClient = useQueryClient();
   const navigate = useNavigate();
   const projectsQuery = useProjectsQuery();
   const activeProjects = (projectsQuery.data ?? []).filter((p) => p.archivedAt === null);
@@ -61,33 +57,9 @@ export function NewTaskDialog({
     });
   const parsed = buildInput();
 
-  const create = useMutation({
-    mutationFn: async (opts?: { force?: boolean; startImmediately?: boolean }) => {
-      setStartFailure(null);
-      const check = buildInput(opts?.force);
-      if (!check.success) throw new Error(check.error.issues[0]?.message ?? "Title is required");
-      const created = await client.createTask(check.data);
-      upsertTask(queryClient, created);
-      void queryClient.invalidateQueries({ queryKey: tasksQueryKey(created.projectId) });
-      void queryClient.invalidateQueries({ queryKey: projectsQueryKey });
-      if (!opts?.startImmediately) {
-        return { task: created };
-      }
-      try {
-        const started = await client.startTask(created.id);
-        upsertTask(queryClient, started);
-        void queryClient.invalidateQueries({ queryKey: tasksQueryKey(created.projectId) });
-        void queryClient.invalidateQueries({ queryKey: projectsQueryKey });
-        void queryClient.invalidateQueries({ queryKey: ["project-settings"] });
-        return { task: started };
-      } catch (err) {
-        void queryClient.invalidateQueries({ queryKey: tasksQueryKey(created.projectId) });
-        void queryClient.invalidateQueries({ queryKey: projectsQueryKey });
-        void queryClient.invalidateQueries({ queryKey: ["project-settings"] });
-        const message = err instanceof Error ? err.message : "Could not start task";
-        return { task: created, startError: message };
-      }
-    },
+  const create = useCreateTaskMutation({
+    buildInput,
+    onAttempt: () => setStartFailure(null),
     onSuccess: ({ task, startError }, vars) => {
       setTitle("");
       setDescription("");

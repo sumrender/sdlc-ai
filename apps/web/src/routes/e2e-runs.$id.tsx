@@ -6,7 +6,8 @@ import { ArtifactViewer } from "~/components/ArtifactViewer";
 import { ConfirmDialog, type ConfirmRequest } from "~/components/ConfirmDialog";
 import { Markdown } from "~/components/Markdown";
 import { Section } from "~/components/Section";
-import { Badge, type BadgeProps } from "~/components/ui/badge";
+import { RunStatusBadge } from "~/components/RunStatusBadge";
+import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import { COPY_FAILED_HINT, useCopyToClipboard } from "~/lib/clipboard";
 import {
@@ -19,16 +20,6 @@ import {
 } from "~/lib/e2e-query";
 import { useProjectSettings } from "~/lib/settings-query";
 import { formatBytes, formatDateTime, formatDuration, safeAppUrl } from "~/lib/task-detail";
-
-const RUN_BADGE_VARIANT: Record<RunStatus, NonNullable<BadgeProps["variant"]>> = {
-  QUEUED: "secondary",
-  RUNNING: "info",
-  PAUSED: "warning",
-  COMPLETED: "success",
-  FAILED: "destructive",
-  TIMED_OUT: "destructive",
-  CANCELLED: "secondary",
-};
 
 const TERMINAL_STATUSES = new Set<RunStatus>(["COMPLETED", "FAILED", "TIMED_OUT", "CANCELLED"]);
 
@@ -164,7 +155,7 @@ function E2eRunDetailContent({ id }: { id: string }) {
             <span className="font-mono text-xs text-foreground">{run.id}</span>
           </nav>
           <div className="mt-2 flex flex-wrap items-center gap-2.5">
-            <Badge variant={RUN_BADGE_VARIANT[run.status]}>{run.status}</Badge>
+            <RunStatusBadge status={run.status} />
             <h1 className="break-all text-2xl font-medium tracking-[-0.025em]">
               E2E: <span className="font-mono text-base">{run.ref}</span>
             </h1>

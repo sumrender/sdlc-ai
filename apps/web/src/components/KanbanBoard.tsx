@@ -1,5 +1,4 @@
 import { useEffect, useState } from "react";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { LayoutGroup } from "motion/react";
 import {
@@ -13,11 +12,11 @@ import {
 } from "lucide-react";
 import { MAX_CONCURRENT_TASKS_ERROR_CODE, type BoardTask, type ProjectSettings } from "@sdlc-ai/shared";
 import { boardStartAvailability, groupTasksIntoColumns } from "~/lib/board";
-import { upsertTask, useBoardEvents, useTasksQuery } from "~/lib/board-query";
+import { useBoardEvents, useTasksQuery } from "~/lib/board-query";
 import type { EventStreamStatus } from "~/lib/event-stream";
-import { useApi } from "~/lib/api-context";
 import { ApiRequestError } from "~/lib/api";
-import { projectsQueryKey, useProjectSettings } from "~/lib/settings-query";
+import { useProjectSettings } from "~/lib/settings-query";
+import { useStartBoardTaskMutation } from "~/lib/task-actions-query";
 import { cn } from "~/lib/utils";
 import { KanbanColumn } from "./KanbanColumn";
 import { TaskCard } from "./TaskCard";
@@ -59,8 +58,6 @@ export function KanbanBoard({
   onAddTask,
   onStreamStatusChange,
 }: KanbanBoardProps) {
-  const { client } = useApi();
-  const queryClient = useQueryClient();
   const navigate = useNavigate();
   const tasksQuery = useTasksQuery(projectId);
   const settingsQuery = useProjectSettings(projectSettings ? undefined : projectId);
@@ -91,13 +88,7 @@ export function KanbanBoard({
       limitScope,
     });
 
-  const start = useMutation({
-    mutationFn: (taskId: string) => client.startTask(taskId),
-    onSuccess: (task) => {
-      upsertTask(queryClient, task);
-      void queryClient.invalidateQueries({ queryKey: projectsQueryKey });
-      void queryClient.invalidateQueries({ queryKey: ["project-settings"] });
-    },
+  const start = useStartBoardTaskMutation({
     onError: (error) => {
       if (error instanceof ApiRequestError && error.code === MAX_CONCURRENT_TASKS_ERROR_CODE) {
         const limitScope = /organization/i.test(error.message) ? "org" : "project";

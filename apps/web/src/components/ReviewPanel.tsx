@@ -1,5 +1,4 @@
 import { useState } from "react";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   AppWindow,
   Check,
@@ -15,10 +14,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import {
-  DecideReviewSchema,
   SEVERITIES,
-  SendReviewBackSchema,
-  UpdateReviewSchema,
   type AgentRunDto,
   type Finding,
   type HumanReviewDecision,
@@ -36,11 +32,8 @@ import { Button } from "~/components/ui/button";
 import { Input } from "~/components/ui/input";
 import { Label } from "~/components/ui/label";
 import { Textarea } from "~/components/ui/textarea";
-import { useApi } from "~/lib/api-context";
-import { tasksQueryKey } from "~/lib/board-query";
-import { projectsQueryKey } from "~/lib/settings-query";
+import { useReviewMutations } from "~/lib/task-actions-query";
 import { formatTime, summarizeReviews } from "~/lib/task-detail";
-import { setTaskDetail } from "~/lib/task-query";
 import { cn } from "~/lib/utils";
 
 const PRESET_ICON: Record<ReviewerPreset, LucideIcon> = {
@@ -138,46 +131,18 @@ function ReviewCard({ reviewerId, reviewerMeta, review, run, onOpenRun, taskId, 
   const failed = !review && run !== null && (run.status === "FAILED" || run.status === "TIMED_OUT");
   const findings = review ? sortFindings(review.findings) : [];
 
-  const { client } = useApi();
-  const queryClient = useQueryClient();
   const [mode, setMode] = useState<CardMode>(null);
   const [comment, setComment] = useState("");
   const [draftVerdict, setDraftVerdict] = useState<Verdict>("PASS");
   const [draftFindings, setDraftFindings] = useState<Finding[]>([]);
   const [clientError, setClientError] = useState<string | null>(null);
 
-  const onSuccess = (detail: TaskDetail) => {
-    setTaskDetail(queryClient, detail);
-    void queryClient.invalidateQueries({ queryKey: tasksQueryKey(detail.projectId) });
-    void queryClient.invalidateQueries({ queryKey: projectsQueryKey });
-    setMode(null);
-    setComment("");
-    setClientError(null);
-  };
-
-  const decide = useMutation({
-    mutationFn: (input: { decision: HumanReviewDecision; comment: string }) => {
-      const parsed = DecideReviewSchema.safeParse(input);
-      if (!parsed.success) throw new Error(parsed.error.issues[0]?.message ?? "Invalid review decision");
-      return client.decideReview(taskId, review!.id, parsed.data);
+  const { decide, saveEdit, sendBack } = useReviewMutations(taskId, review?.id, {
+    onSuccess: () => {
+      setMode(null);
+      setComment("");
+      setClientError(null);
     },
-    onSuccess,
-  });
-  const saveEdit = useMutation({
-    mutationFn: (input: { verdict: Verdict; findings: Finding[] }) => {
-      const parsed = UpdateReviewSchema.safeParse(input);
-      if (!parsed.success) throw new Error(parsed.error.issues[0]?.message ?? "Invalid review edit");
-      return client.updateReview(taskId, review!.id, parsed.data);
-    },
-    onSuccess,
-  });
-  const sendBack = useMutation({
-    mutationFn: (input: { comment: string; verdict: Verdict; findings: Finding[] }) => {
-      const parsed = SendReviewBackSchema.safeParse(input);
-      if (!parsed.success) throw new Error(parsed.error.issues[0]?.message ?? "Invalid send-back input");
-      return client.sendReviewBack(taskId, review!.id, parsed.data);
-    },
-    onSuccess,
   });
   const busy = decide.isPending || saveEdit.isPending || sendBack.isPending;
   const errorMessage = clientError ?? (decide.error ?? saveEdit.error ?? sendBack.error)?.message ?? null;

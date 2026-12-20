@@ -7,9 +7,9 @@ import { ProjectNavTabs } from "~/components/ProjectNavTabs";
 import { ProjectPreviewBar } from "~/components/ProjectPreviewBar";
 import { Button } from "~/components/ui/button";
 import type { EventStreamStatus } from "~/lib/event-stream";
+import { rememberLastProject } from "~/lib/last-project";
 import { useProjectSettings } from "~/lib/settings-query";
 import { cn } from "~/lib/utils";
-import { LAST_PROJECT_STORAGE_KEY } from "./index";
 
 export const Route = createFileRoute("/projects/$slug/")({
   component: ProjectBoardPage,
@@ -52,9 +52,7 @@ function ProjectBoardPage() {
   const [streamStatus, setStreamStatus] = useState<EventStreamStatus>("connecting");
 
   useEffect(() => {
-    if (typeof window !== "undefined") {
-      window.localStorage.setItem(LAST_PROJECT_STORAGE_KEY, slug);
-    }
+    rememberLastProject(slug);
   }, [slug]);
 
   if (settings.isPending) {

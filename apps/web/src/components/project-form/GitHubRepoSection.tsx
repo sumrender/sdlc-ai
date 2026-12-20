@@ -1,11 +1,11 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, type ReactNode } from "react";
 import { Link } from "@tanstack/react-router";
 import { CheckCircle2, Github, Loader2, RefreshCw, XCircle } from "lucide-react";
 import type { GitHubInstallationReposResponse } from "@sdlc-ai/shared";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import { ErrorBanner } from "~/components/ui/error-banner";
-import { useApi } from "~/lib/api-context";
+import { useGitHubAppInstallRedirect } from "~/lib/github-app-install";
 import { useGitHubInstallationRepos, useGitHubInstallations } from "~/lib/org-query";
 import type { useTestProjectConnection } from "~/lib/settings-query";
 import { cn } from "~/lib/utils";
@@ -138,9 +138,9 @@ export function GitHubRepoSection({
   defaultBranch,
   testConnection,
 }: GitHubRepoSectionProps) {
-  const { client } = useApi();
-  const [connectingInstall, setConnectingInstall] = useState(false);
-  const [connectInstallError, setConnectInstallError] = useState<string | null>(null);
+  const installRedirect = useGitHubAppInstallRedirect();
+  const connectingInstall = installRedirect.connecting;
+  const connectInstallError = installRedirect.error;
 
   const installationsQuery = useGitHubInstallations(activeOrgId, Boolean(activeOrgId));
   const installations = installationsQuery.data ?? [];
@@ -172,17 +172,9 @@ export function GitHubRepoSection({
 
   const handleInstallGitHubApp = async () => {
     if (!activeOrgId) return;
-    setConnectingInstall(true);
-    setConnectInstallError(null);
     const returnTo =
       isEdit && projectSlug ? `/projects/${projectSlug}/settings` : "/projects/new?github_app=connected";
-    try {
-      const res = await client.getGitHubAppInstallUrl(activeOrgId, returnTo);
-      window.location.assign(res.url);
-    } catch (err) {
-      setConnectInstallError(err instanceof Error ? err.message : String(err));
-      setConnectingInstall(false);
-    }
+    await installRedirect.start(activeOrgId, returnTo);
   };
 
   return (

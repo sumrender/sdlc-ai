@@ -13,6 +13,8 @@ export const githubInstallationReposQueryKey = (orgId: string, instId: string) =
 export const projectsQueryKey = ["projects"] as const;
 export const scopedProjectsQueryKey = (orgId?: string) =>
   orgId ? (["projects", orgId] as const) : projectsQueryKey;
+/** Prefix matching every project-settings query (for broad invalidation). */
+export const projectSettingsPrefixKey = ["project-settings"] as const;
 export const projectSettingsQueryKey = (projectId: string) => ["project-settings", projectId] as const;
 export const projectPreviewQueryKey = (projectId: string) => ["project-preview", projectId] as const;
 export const projectGitHubWorkflowsQueryKey = (projectId: string) =>
@@ -23,7 +25,11 @@ export const scopedAllTasksQueryKey = (orgId?: string) =>
   orgId ? (["tasks", orgId] as const) : allTasksQueryKey;
 export const tasksQueryKey = (projectId: string) => ["tasks", projectId] as const;
 
+/** Prefix matching every single-task query (for broad invalidation). */
+export const taskPrefixKey = ["task"] as const;
 export const taskQueryKey = (taskId: string) => ["task", taskId] as const;
+export const artifactTextQueryKey = (taskId: string, artifactId: string | undefined) =>
+  ["artifact-text", taskId, artifactId] as const;
 
 export const modelsQueryKey = (projectId?: string) =>
   projectId ? (["models", projectId] as const) : (["models"] as const);
@@ -39,3 +45,7 @@ export const scopedMcpOAuthGrantsQueryKey = (orgId?: string) =>
 export const projectE2eRunsQueryKey = (projectId: string) => ["project-e2e-runs", projectId] as const;
 export const e2eRunQueryKey = (runId: string) => ["e2e-run", runId] as const;
 export const e2eRunLogsQueryKey = (runId: string) => ["e2e-run-logs", runId] as const;
+
+/** `queryKey[0]` of the OAuth authorize-context query; survives session cache resets. */
+export const OAUTH_CONTEXT_QUERY_KEY_ROOT = "oauth-authorize-context";
+export const oauthContextQueryKey = (search: string) => [OAUTH_CONTEXT_QUERY_KEY_ROOT, search] as const;

@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
-import type { RunStatus, VerifyCaptureMode } from "@sdlc-ai/shared";
+import type { VerifyCaptureMode } from "@sdlc-ai/shared";
 import { ExternalLink, FileVideo, Loader2, Play, RefreshCw, Terminal } from "lucide-react";
 import { ProjectNavTabs } from "~/components/ProjectNavTabs";
 import { Section } from "~/components/Section";
-import { Badge, type BadgeProps } from "~/components/ui/badge";
+import { RunStatusBadge } from "~/components/RunStatusBadge";
 import { Button } from "~/components/ui/button";
+import { ErrorBanner } from "~/components/ui/error-banner";
 import {
   Dialog,
   DialogContent,
@@ -23,9 +24,9 @@ import {
   useProjectE2eRuns,
   useStartE2eRunMutation,
 } from "~/lib/e2e-query";
+import { rememberLastProject } from "~/lib/last-project";
 import { useProjectSettings } from "~/lib/settings-query";
 import { formatDateTime, formatDuration, safeAppUrl } from "~/lib/task-detail";
-import { LAST_PROJECT_STORAGE_KEY } from "./index";
 
 const SELECT_CLASS =
   "h-9 w-full rounded-lg border border-input bg-card px-3 py-1 text-sm shadow-sm transition-colors focus-visible:border-brand focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/30 disabled:cursor-not-allowed disabled:opacity-50";
@@ -42,16 +43,6 @@ function parseStrictPrNumber(raw: string): { value: number | undefined; error: s
   }
   return { value: num, error: null };
 }
-
-const RUN_BADGE_VARIANT: Record<RunStatus, NonNullable<BadgeProps["variant"]>> = {
-  QUEUED: "secondary",
-  RUNNING: "info",
-  PAUSED: "warning",
-  COMPLETED: "success",
-  FAILED: "destructive",
-  TIMED_OUT: "destructive",
-  CANCELLED: "secondary",
-};
 
 export const Route = createFileRoute("/projects/$slug/e2e")({
   validateSearch: (search: Record<string, unknown>): { launch?: boolean } => ({
@@ -87,9 +78,7 @@ function ProjectE2ePage() {
   const [formError, setFormError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (typeof window !== "undefined") {
-      window.localStorage.setItem(LAST_PROJECT_STORAGE_KEY, slug);
-    }
+    rememberLastProject(slug);
   }, [slug]);
 
   const defaultBranch = settings.data?.project.defaultBranch;
@@ -306,7 +295,7 @@ function ProjectE2ePage() {
                         <tr key={run.id} className="border-b border-border/60 last:border-0 hover:bg-secondary/30">
                           <td className="py-2.5 pr-3">
                             <Link to="/e2e-runs/$id" params={{ id: run.id }} className="inline-flex items-center gap-1.5">
-                              <Badge variant={RUN_BADGE_VARIANT[run.status]}>{run.status}</Badge>
+                              <RunStatusBadge status={run.status} />
                             </Link>
                           </td>
                           <td className="py-2.5 pr-3 font-mono text-xs">
@@ -510,9 +499,7 @@ function ProjectE2ePage() {
                 )}
 
                 {formError && formError !== prValidation.error && (
-                  <p role="alert" className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
-                    {formError}
-                  </p>
+                  <ErrorBanner>{formError}</ErrorBanner>
                 )}
 
                 <DialogFooter>

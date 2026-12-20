@@ -1,14 +1,11 @@
 import { useRef, useState, type KeyboardEvent } from "react";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { AnswerQuestionSchema, type BoardTask, type QuestionDto } from "@sdlc-ai/shared";
 import { Markdown } from "~/components/Markdown";
 import { Button } from "~/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "~/components/ui/dialog";
 import { Label } from "~/components/ui/label";
 import { Textarea } from "~/components/ui/textarea";
-import { useApi } from "~/lib/api-context";
-import { upsertTask } from "~/lib/board-query";
-import { taskQueryKey } from "~/lib/task-query";
+import { useAnswerQuestionMutation } from "~/lib/task-actions-query";
 import { cn } from "~/lib/utils";
 
 const OTHER_OPTION = "__OTHER__";
@@ -21,8 +18,6 @@ export interface QuestionDialogProps {
 }
 
 export function QuestionDialog({ task, question, open, onOpenChange }: QuestionDialogProps) {
-  const { client } = useApi();
-  const queryClient = useQueryClient();
   const [selected, setSelected] = useState<string | null>(null);
   const [freeText, setFreeText] = useState("");
   const radioRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -31,16 +26,8 @@ export function QuestionDialog({ task, question, open, onOpenChange }: QuestionD
   const answer = isCustom ? freeText : selected;
   const parsed = AnswerQuestionSchema.safeParse({ answer: answer ?? "" });
 
-  const submit = useMutation({
-    mutationFn: () => {
-      if (!parsed.success) throw new Error("Answer is required");
-      return client.answerQuestion(task.id, question.id, parsed.data);
-    },
-    onSuccess: (updated) => {
-      upsertTask(queryClient, updated);
-      void queryClient.invalidateQueries({ queryKey: taskQueryKey(task.id) });
-      onOpenChange(false);
-    },
+  const submit = useAnswerQuestionMutation(task.id, question.id, {
+    onSuccess: () => onOpenChange(false),
   });
 
   const handleOpenChange = (nextOpen: boolean) => {
@@ -145,7 +132,7 @@ export function QuestionDialog({ task, question, open, onOpenChange }: QuestionD
           <Button variant="outline" onClick={() => handleOpenChange(false)}>
             Cancel
           </Button>
-          <Button onClick={() => submit.mutate()} disabled={!parsed.success || submit.isPending}>
+          <Button onClick={() => submit.mutate(answer ?? "")} disabled={!parsed.success || submit.isPending}>
             {submit.isPending ? "Sending…" : "Submit answer"}
           </Button>
         </DialogFooter>

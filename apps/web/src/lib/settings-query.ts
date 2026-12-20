@@ -14,14 +14,15 @@ import type {
   UpsertSecretInput,
 } from "@sdlc-ai/shared";
 import { useApi } from "./api-context";
+import { forgetLastProject } from "./last-project";
 import {
-  LAST_PROJECT_STORAGE_KEY,
   allTasksQueryKey,
   modelsQueryKey,
   projectGitHubWorkflowsQueryKey,
   projectPreviewQueryKey,
   projectSettingsQueryKey,
   projectsQueryKey,
+  taskPrefixKey,
   taskQueryKey,
   tasksQueryKey,
 } from "./query-keys";
@@ -190,11 +191,7 @@ export function useDeleteProject(projectId: string, projectSlug?: string) {
       const resolvedSlug =
         projectSlug ?? queryClient.getQueryData<ProjectSettings>(projectSettingsQueryKey(projectId))?.project.slug;
 
-      if (typeof window !== "undefined" && resolvedSlug) {
-        if (window.localStorage.getItem(LAST_PROJECT_STORAGE_KEY) === resolvedSlug) {
-          window.localStorage.removeItem(LAST_PROJECT_STORAGE_KEY);
-        }
-      }
+      if (resolvedSlug) forgetLastProject(resolvedSlug);
 
       queryClient.setQueryData<ProjectSummary[]>(projectsQueryKey, (prev) =>
         prev ? prev.filter((p) => p.id !== projectId && (!resolvedSlug || p.slug !== resolvedSlug)) : prev,
@@ -294,7 +291,7 @@ export function useDemoteProjectMainPreviewMutation(projectId: string, projectSl
     onSuccess: () => {
       invalidateProjectSettings(queryClient, projectId, projectSlug);
       void queryClient.invalidateQueries({ queryKey: projectPreviewQueryKey(projectId) });
-      void queryClient.invalidateQueries({ queryKey: ["task"] });
+      void queryClient.invalidateQueries({ queryKey: taskPrefixKey });
     },
   });
 }
@@ -376,7 +373,7 @@ export function usePromoteProjectPreviewMutation(projectId: string, projectSlug?
       queryClient.setQueryData(projectPreviewQueryKey(projectId), preview);
       void queryClient.invalidateQueries({ queryKey: projectPreviewQueryKey(projectId) });
       invalidateProjectSettings(queryClient, projectId, projectSlug);
-      void queryClient.invalidateQueries({ queryKey: ["task"] });
+      void queryClient.invalidateQueries({ queryKey: taskPrefixKey });
     },
   });
 }

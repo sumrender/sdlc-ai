@@ -3,7 +3,8 @@ import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tansta
 import { useNavigate } from "@tanstack/react-router";
 import type { AuthMeResponse, DevLoginInput, SwitchOrgInput } from "@sdlc-ai/shared";
 import { useApi } from "./api-context";
-import { LAST_PROJECT_STORAGE_KEY, authMeQueryKey } from "./query-keys";
+import { forgetLastProject } from "./last-project";
+import { authMeQueryKey } from "./query-keys";
 import { sanitizeReturnTo } from "./safe-url";
 import { announceSessionChange, getSessionSync } from "./session-sync";
 
@@ -21,9 +22,7 @@ export async function resetClientSessionCache(
     keep?: readonly string[];
   } = {},
 ): Promise<void> {
-  if (typeof window !== "undefined") {
-    window.localStorage.removeItem(LAST_PROJECT_STORAGE_KEY);
-  }
+  forgetLastProject();
   const extraKeep = new Set<unknown>(options.keep ?? []);
   const keep = new Set<unknown>([authMeQueryKey[0], ...extraKeep]);
   // An in-flight session read is cancelled as well: it may carry the previous
@@ -52,9 +51,7 @@ export async function applyRemoteSessionChange(
   queryClient: QueryClient,
 ): Promise<{ orgChanged: boolean; signedOut: boolean }> {
   const previousOrgId = queryClient.getQueryData<AuthMeResponse>(authMeQueryKey)?.activeOrg.id ?? null;
-  if (typeof window !== "undefined") {
-    window.localStorage.removeItem(LAST_PROJECT_STORAGE_KEY);
-  }
+  forgetLastProject();
   await queryClient.cancelQueries({ predicate: (query) => query.queryKey[0] !== authMeQueryKey[0] });
   await queryClient.refetchQueries({ queryKey: authMeQueryKey });
   const state = queryClient.getQueryState<AuthMeResponse>(authMeQueryKey);
