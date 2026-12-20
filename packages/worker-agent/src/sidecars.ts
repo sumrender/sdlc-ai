@@ -2,15 +2,12 @@ import net from "node:net";
 import { resolveEnvTemplate, resolveSecretRefsOrThrow, type Sidecar } from "@sdlc-ai/shared";
 import type { LogFn } from "./client.js";
 import { runShell } from "./shell.js";
+import { sleep } from "./utils.js";
 
 export interface WaitForSidecarsOptions {
   host?: string;
   pollIntervalMs?: number;
   signal?: AbortSignal;
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function probeTcpPort(host: string, port: number, timeoutMs: number): Promise<boolean> {
@@ -58,7 +55,7 @@ export async function waitForSidecars(
         }
         const ok = await probeTcpPort(host, port, Math.min(1000, remaining));
         if (ok) break;
-        await sleep(Math.min(pollIntervalMs, Math.max(10, deadline - Date.now())));
+        await sleep(Math.min(pollIntervalMs, Math.max(10, deadline - Date.now())), options.signal);
       }
     }
 
@@ -84,7 +81,7 @@ export async function waitForSidecars(
         });
         if (res.exitCode === 0) break;
         lastDetail = (res.stderr || res.stdout || `exit code ${res.exitCode}`).trim().slice(-500);
-        await sleep(Math.min(pollIntervalMs, Math.max(10, deadline - Date.now())));
+        await sleep(Math.min(pollIntervalMs, Math.max(10, deadline - Date.now())), options.signal);
       }
     }
 

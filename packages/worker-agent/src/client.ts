@@ -14,6 +14,7 @@ import {
   type WorkerUploadedArtifact,
 } from "@sdlc-ai/shared";
 import type { HarnessChatEvent } from "./harness/types.js";
+import { sleep } from "./utils.js";
 
 export interface ArtifactUploadInput {
   name: string;
@@ -45,10 +46,6 @@ const COMPLETE_RETRY_MAX_MS = 30_000;
 const COMPLETE_REQUEST_TIMEOUT_MS = 30_000;
 /** Safety margin subtracted from a non-refreshable token's expiry. */
 const TOKEN_EXPIRY_MARGIN_MS = 5_000;
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
 
 /** Exponential backoff with "equal jitter": a value in [cap/2, cap] for the given attempt. */
 export function backoffDelayMs(
@@ -98,13 +95,17 @@ const SPEC_MAX_ATTEMPTS = 6;
  * Fetches the RunSpec, retrying network failures and 5xx responses with
  * exponential backoff (500ms, 1s, 2s, 4s, 8s). Auth/validation errors fail fast.
  */
-export async function fetchRunSpec(specUrl: string, runToken: string): Promise<RunSpec> {
+export async function fetchRunSpec(
+  specUrl: string,
+  runToken: string,
+  fetchImpl: typeof globalThis.fetch = globalThis.fetch,
+): Promise<RunSpec> {
   let lastError: Error | null = null;
 
   for (let attempt = 1; attempt <= SPEC_MAX_ATTEMPTS; attempt += 1) {
     let response: Response | null = null;
     try {
-      response = await fetch(specUrl, {
+      response = await fetchImpl(specUrl, {
         method: "GET",
         headers: {
           Authorization: `Bearer ${runToken}`,
@@ -141,68 +142,58 @@ export async function fetchRunSpec(specUrl: string, runToken: string): Promise<R
   throw lastError ?? new Error("Failed to fetch RunSpec after retries");
 }
 
-export interface LogBatcherOptions {
+export interface HttpBatcherBaseOptions {
   runId: string;
-  logUrl: string;
+  url: string;
   runToken: string;
   secrets?: readonly string[];
-  flushIntervalMs?: number;
-  maxBatchSize?: number;
-  mirrorToConsole?: boolean;
+  flushIntervalMs: number;
+  maxBatchSize: number;
   fetchImpl?: typeof globalThis.fetch;
-  /** Bounded backlog size; the oldest entries are dropped (and counted) beyond it. */
   maxQueueEntries?: number;
   retryBaseMs?: number;
   retryMaxMs?: number;
 }
 
-interface BufferedLog {
-  ts: string;
-  stream: WorkerLogStream;
-  source?: string;
-  text: string;
-}
-
 /**
- * Buffers `{ ts, stream, text }` entries, redacts `runToken` + resolved secrets,
- * and flushes batches conforming to `WorkerLogBatchSchema` every 250ms or 50 lines.
- *
- * Delivery is at-least-once: a batch that fails with a network error, 5xx, 401,
- * 408 or 429 stays queued (same `seq`s) and is retried with exponential backoff.
- * The backlog is bounded; when it overflows the oldest lines are dropped and a
- * single "N log lines dropped" marker takes their place.
+ * Shared at-least-once HTTP batching engine for `LogBatcher` and `ChatBatcher`:
+ * bounded drop-oldest queue, secret redaction, backoff/retry on transient failures
+ * and 401 token refreshes, and bounded drain + background linger on `close()`.
  */
-export class LogBatcher {
-  private readonly runId: string;
-  private readonly logUrl: string;
-  private runToken: string;
-  private readonly secrets = new Set<string>();
-  private readonly flushIntervalMs: number;
-  private readonly maxBatchSize: number;
-  private readonly mirrorToConsole: boolean;
-  private readonly fetchImpl: typeof globalThis.fetch;
-  private readonly maxQueueEntries: number;
-  private readonly retryBaseMs: number;
-  private readonly retryMaxMs: number;
+export abstract class HttpBatcher<TItem, TWire> {
+  protected readonly runId: string;
+  protected readonly url: string;
+  protected runToken: string;
+  protected readonly secrets = new Set<string>();
+  protected readonly flushIntervalMs: number;
+  protected readonly maxBatchSize: number;
+  protected readonly fetchImpl: typeof globalThis.fetch;
+  protected readonly maxQueueEntries: number;
+  protected readonly retryBaseMs: number;
+  protected readonly retryMaxMs: number;
 
-  private buffer: BufferedLog[] = [];
-  /** Batch already assigned `seq`s that has not been acknowledged yet. */
-  private pending: WorkerLogEntry[] | null = null;
-  private droppedCount = 0;
+  protected buffer: TItem[] = [];
+  /** Batch already formed for wire delivery that has not been acknowledged yet. */
+  protected pending: TWire[] | null = null;
+  protected droppedCount = 0;
   private failureCount = 0;
   private nextAttemptAt = 0;
-  private nextSeq = 0;
+  protected nextSeq = 0;
   private timer: ReturnType<typeof setInterval> | null = null;
   private inFlight: Promise<void> | null = null;
-  private closed = false;
+  protected closed = false;
 
-  constructor(options: LogBatcherOptions) {
+  protected abstract readonly batchLabel: string;
+  protected abstract formatCountUnit(count: number): string;
+  protected abstract formBatch(): TWire[];
+  protected abstract serializeBatch(batch: TWire[]): string;
+
+  constructor(options: HttpBatcherBaseOptions) {
     this.runId = options.runId;
-    this.logUrl = options.logUrl;
+    this.url = options.url;
     this.runToken = options.runToken;
-    this.flushIntervalMs = options.flushIntervalMs ?? DEFAULT_FLUSH_INTERVAL_MS;
-    this.maxBatchSize = options.maxBatchSize ?? DEFAULT_MAX_BATCH_SIZE;
-    this.mirrorToConsole = options.mirrorToConsole ?? true;
+    this.flushIntervalMs = options.flushIntervalMs;
+    this.maxBatchSize = options.maxBatchSize;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
     this.maxQueueEntries = Math.max(1, options.maxQueueEntries ?? MAX_QUEUE_ENTRIES);
     this.retryBaseMs = options.retryBaseMs ?? BATCH_RETRY_BASE_MS;
@@ -239,83 +230,46 @@ export class LogBatcher {
     return this.buffer.length + (this.pending?.length ?? 0);
   }
 
-  private hasBacklog(): boolean {
+  protected hasBacklog(): boolean {
     return this.pending !== null || this.buffer.length > 0 || this.droppedCount > 0;
   }
 
-  push(text: string, stream: WorkerLogStream = "stdout", source?: string): void {
-    const clean = this.redact(text);
-    const cleanSource = source ? this.redact(source) : undefined;
-    if (this.mirrorToConsole) {
-      const target = stream === "stderr" ? process.stderr : process.stdout;
-      const formatted = cleanSource ? `[${cleanSource}] ${clean}` : clean;
-      target.write(`${formatted}\n`);
-    }
-    if (this.closed) return;
+  protected enqueue(item: TItem): void {
     if (this.buffer.length >= this.maxQueueEntries) {
       this.buffer.shift();
       this.droppedCount += 1;
     }
-    this.buffer.push({ ts: new Date().toISOString(), stream, ...(cleanSource ? { source: cleanSource } : {}), text: clean });
+    this.buffer.push(item);
     if (this.buffer.length >= this.maxBatchSize) {
       void this.flush();
     }
   }
 
-  readonly log: LogFn = (line, stream = "stdout", source?: string) => {
-    this.push(line, stream, source);
-  };
-
-  private formBatch(): WorkerLogEntry[] {
-    const chunkLimit = Math.max(this.maxBatchSize, MAX_POST_BATCH_SIZE);
-    const entries: WorkerLogEntry[] = [];
-    if (this.droppedCount > 0) {
-      const dropped = this.droppedCount;
-      this.droppedCount = 0;
-      entries.push({
-        seq: this.nextSeq++,
-        stream: "system",
-        line: `[worker-agent] ${dropped} log line${dropped === 1 ? "" : "s"} dropped (control plane unreachable; log backlog exceeded ${this.maxQueueEntries} entries)`,
-        at: new Date().toISOString(),
-      });
-    }
-    for (const item of this.buffer.splice(0, chunkLimit)) {
-      entries.push({
-        seq: this.nextSeq++,
-        stream: item.stream,
-        ...(item.source ? { source: item.source } : {}),
-        line: item.text,
-        at: item.ts,
-      });
-    }
-    return entries;
-  }
-
-  private async postBatch(entries: WorkerLogEntry[]): Promise<BatchPostOutcome> {
-    const payload = WorkerLogBatchSchema.parse({ runId: this.runId, entries });
+  private async postBatch(batch: TWire[]): Promise<BatchPostOutcome> {
+    const body = this.serializeBatch(batch);
     try {
-      const res = await this.fetchImpl(this.logUrl, {
+      const res = await this.fetchImpl(this.url, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${this.runToken}`,
           "Content-Type": "application/json",
         },
-        body: JSON.stringify(payload),
+        body,
         signal: AbortSignal.timeout(10_000),
       });
       if (res.ok) return "delivered";
       // 401 is retried: the daemon refreshes the run token out of band.
       if (isTransientStatus(res.status) || res.status === 401) {
-        process.stderr.write(`[worker-agent] log flush failed (${res.status}); will retry\n`);
+        process.stderr.write(`[worker-agent] ${this.batchLabel} flush failed (${res.status}); will retry\n`);
         return "retry";
       }
       process.stderr.write(
-        `[worker-agent] log flush rejected (${res.status}); dropping ${entries.length} entr${entries.length === 1 ? "y" : "ies"}\n`,
+        `[worker-agent] ${this.batchLabel} flush rejected (${res.status}); dropping ${batch.length} ${this.formatCountUnit(batch.length)}\n`,
       );
       return "rejected";
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      process.stderr.write(`[worker-agent] log flush error: ${this.redact(msg)}; will retry\n`);
+      process.stderr.write(`[worker-agent] ${this.batchLabel} flush error: ${this.redact(msg)}; will retry\n`);
       return "retry";
     }
   }
@@ -366,7 +320,7 @@ export class LogBatcher {
   }
 
   /**
-   * Stops accepting new lines and drains the backlog. Blocks for at most
+   * Stops accepting new items and drains the backlog. Blocks for at most
    * `drainTimeoutMs`; anything still undelivered keeps being retried in the
    * background for `lingerMs` before it is finally dropped.
    */
@@ -394,7 +348,7 @@ export class LogBatcher {
       if (Date.now() >= lingerDeadline) {
         clearInterval(linger);
         process.stderr.write(
-          `[worker-agent] giving up on ${this.backlogSize} undelivered log entr${this.backlogSize === 1 ? "y" : "ies"} for run ${this.runId}\n`,
+          `[worker-agent] giving up on ${this.backlogSize} undelivered ${this.batchLabel} ${this.formatCountUnit(this.backlogSize)} for run ${this.runId}\n`,
         );
         this.buffer = [];
         this.pending = null;
@@ -404,6 +358,113 @@ export class LogBatcher {
       void this.flush();
     }, Math.max(this.flushIntervalMs, 250));
     linger.unref?.();
+  }
+}
+
+export interface LogBatcherOptions {
+  runId: string;
+  logUrl: string;
+  runToken: string;
+  secrets?: readonly string[];
+  flushIntervalMs?: number;
+  maxBatchSize?: number;
+  mirrorToConsole?: boolean;
+  fetchImpl?: typeof globalThis.fetch;
+  /** Bounded backlog size; the oldest entries are dropped (and counted) beyond it. */
+  maxQueueEntries?: number;
+  retryBaseMs?: number;
+  retryMaxMs?: number;
+}
+
+interface BufferedLog {
+  ts: string;
+  stream: WorkerLogStream;
+  source?: string;
+  text: string;
+}
+
+/**
+ * Buffers `{ ts, stream, text }` entries, redacts `runToken` + resolved secrets,
+ * and flushes batches conforming to `WorkerLogBatchSchema` every 250ms or 50 lines.
+ *
+ * Delivery is at-least-once: a batch that fails with a network error, 5xx, 401,
+ * 408 or 429 stays queued (same `seq`s) and is retried with exponential backoff.
+ * The backlog is bounded; when it overflows the oldest lines are dropped and a
+ * single "N log lines dropped" marker takes their place.
+ */
+export class LogBatcher extends HttpBatcher<BufferedLog, WorkerLogEntry> {
+  private readonly mirrorToConsole: boolean;
+  protected readonly batchLabel = "log";
+
+  constructor(options: LogBatcherOptions) {
+    super({
+      runId: options.runId,
+      url: options.logUrl,
+      runToken: options.runToken,
+      secrets: options.secrets,
+      flushIntervalMs: options.flushIntervalMs ?? DEFAULT_FLUSH_INTERVAL_MS,
+      maxBatchSize: options.maxBatchSize ?? DEFAULT_MAX_BATCH_SIZE,
+      fetchImpl: options.fetchImpl,
+      maxQueueEntries: options.maxQueueEntries,
+      retryBaseMs: options.retryBaseMs,
+      retryMaxMs: options.retryMaxMs,
+    });
+    this.mirrorToConsole = options.mirrorToConsole ?? true;
+  }
+
+  protected formatCountUnit(count: number): string {
+    return count === 1 ? "entry" : "entries";
+  }
+
+  push(text: string, stream: WorkerLogStream = "stdout", source?: string): void {
+    const clean = this.redact(text);
+    const cleanSource = source ? this.redact(source) : undefined;
+    if (this.mirrorToConsole) {
+      const target = stream === "stderr" ? process.stderr : process.stdout;
+      const formatted = cleanSource ? `[${cleanSource}] ${clean}` : clean;
+      target.write(`${formatted}\n`);
+    }
+    if (this.closed) return;
+    this.enqueue({
+      ts: new Date().toISOString(),
+      stream,
+      ...(cleanSource ? { source: cleanSource } : {}),
+      text: clean,
+    });
+  }
+
+  readonly log: LogFn = (line, stream = "stdout", source?: string) => {
+    this.push(line, stream, source);
+  };
+
+  protected formBatch(): WorkerLogEntry[] {
+    const chunkLimit = Math.max(this.maxBatchSize, MAX_POST_BATCH_SIZE);
+    const entries: WorkerLogEntry[] = [];
+    if (this.droppedCount > 0) {
+      const dropped = this.droppedCount;
+      this.droppedCount = 0;
+      entries.push({
+        seq: this.nextSeq++,
+        stream: "system",
+        line: `[worker-agent] ${dropped} log line${dropped === 1 ? "" : "s"} dropped (control plane unreachable; log backlog exceeded ${this.maxQueueEntries} entries)`,
+        at: new Date().toISOString(),
+      });
+    }
+    for (const item of this.buffer.splice(0, chunkLimit)) {
+      entries.push({
+        seq: this.nextSeq++,
+        stream: item.stream,
+        ...(item.source ? { source: item.source } : {}),
+        line: item.text,
+        at: item.ts,
+      });
+    }
+    return entries;
+  }
+
+  protected serializeBatch(entries: WorkerLogEntry[]): string {
+    const payload = WorkerLogBatchSchema.parse({ runId: this.runId, entries });
+    return JSON.stringify(payload);
   }
 }
 
@@ -432,65 +493,30 @@ const DEFAULT_CHAT_MAX_BATCH_SIZE = 25;
  * queued and retry with backoff; the backlog is bounded with drop-oldest and a
  * single "N chat events dropped" marker.
  */
-export class ChatBatcher {
-  private readonly runId: string;
-  private readonly chatUrl: string;
-  private runToken: string;
-  private readonly secrets = new Set<string>();
-  private readonly flushIntervalMs: number;
-  private readonly maxBatchSize: number;
-  private readonly fetchImpl: typeof globalThis.fetch;
-  private readonly maxQueueEntries: number;
-  private readonly retryBaseMs: number;
-  private readonly retryMaxMs: number;
-
-  private buffer: WorkerChatEventInput[] = [];
-  /** Batch that has been posted at least once and not acknowledged yet. */
-  private pending: WorkerChatEventInput[] | null = null;
-  private droppedCount = 0;
-  private failureCount = 0;
-  private nextAttemptAt = 0;
-  private nextSeq = 0;
-  private timer: ReturnType<typeof setInterval> | null = null;
-  private inFlight: Promise<void> | null = null;
-  private closed = false;
+export class ChatBatcher extends HttpBatcher<WorkerChatEventInput, WorkerChatEventInput> {
+  protected readonly batchLabel = "chat";
 
   constructor(options: ChatBatcherOptions) {
-    this.runId = options.runId;
-    this.chatUrl = options.chatUrl;
-    this.runToken = options.runToken;
-    this.flushIntervalMs = options.flushIntervalMs ?? DEFAULT_CHAT_FLUSH_INTERVAL_MS;
-    this.maxBatchSize = options.maxBatchSize ?? DEFAULT_CHAT_MAX_BATCH_SIZE;
-    this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
-    this.maxQueueEntries = Math.max(1, options.maxQueueEntries ?? MAX_QUEUE_ENTRIES);
-    this.retryBaseMs = options.retryBaseMs ?? BATCH_RETRY_BASE_MS;
-    this.retryMaxMs = options.retryMaxMs ?? BATCH_RETRY_MAX_MS;
-
-    this.addSecrets([options.runToken, ...(options.secrets ?? [])]);
-    this.timer = setInterval(() => {
-      void this.flush();
-    }, this.flushIntervalMs);
-    this.timer.unref?.();
+    super({
+      runId: options.runId,
+      url: options.chatUrl,
+      runToken: options.runToken,
+      secrets: options.secrets,
+      flushIntervalMs: options.flushIntervalMs ?? DEFAULT_CHAT_FLUSH_INTERVAL_MS,
+      maxBatchSize: options.maxBatchSize ?? DEFAULT_CHAT_MAX_BATCH_SIZE,
+      fetchImpl: options.fetchImpl,
+      maxQueueEntries: options.maxQueueEntries,
+      retryBaseMs: options.retryBaseMs,
+      retryMaxMs: options.retryMaxMs,
+    });
   }
 
-  addSecrets(values: readonly string[]): void {
-    for (const value of values) {
-      if (value.length > 0) this.secrets.add(value);
-    }
-  }
-
-  updateRunToken(runToken: string): void {
-    this.runToken = runToken;
-    this.addSecrets([runToken]);
-  }
-
-  private redactText(text: string): string {
-    if (this.secrets.size === 0 || text.length === 0) return text;
-    return redactSecrets(text, [...this.secrets]);
+  protected formatCountUnit(count: number): string {
+    return count === 1 ? "event" : "events";
   }
 
   private redactValue(val: unknown): unknown {
-    if (typeof val === "string") return this.redactText(val);
+    if (typeof val === "string") return this.redact(val);
     if (Array.isArray(val)) return val.map((v) => this.redactValue(v));
     if (val !== null && typeof val === "object") {
       const out: Record<string, unknown> = {};
@@ -510,7 +536,7 @@ export class ChatBatcher {
       itemKey: event.itemKey ?? null,
       kind: event.kind,
       role: event.role ?? "assistant",
-      text: this.redactText(event.text ?? ""),
+      text: this.redact(event.text ?? ""),
       ...(event.toolName !== undefined ? { toolName: event.toolName } : {}),
       ...(event.toolStatus !== undefined ? { toolStatus: event.toolStatus } : {}),
       ...(event.toolInput !== undefined
@@ -522,7 +548,7 @@ export class ChatBatcher {
           }
         : {}),
       ...(event.toolOutput !== undefined
-        ? { toolOutput: event.toolOutput === null ? null : this.redactText(event.toolOutput) }
+        ? { toolOutput: event.toolOutput === null ? null : this.redact(event.toolOutput) }
         : {}),
       ...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}),
       ...(event.delivery !== undefined ? { delivery: event.delivery } : {}),
@@ -544,30 +570,14 @@ export class ChatBatcher {
       }
     }
 
-    if (this.buffer.length >= this.maxQueueEntries) {
-      this.buffer.shift();
-      this.droppedCount += 1;
-    }
-    this.buffer.push(item);
-    if (this.buffer.length >= this.maxBatchSize) {
-      void this.flush();
-    }
+    this.enqueue(item);
   }
 
   readonly onChatEvent = (event: HarnessChatEvent): void => {
     this.push(event);
   };
 
-  /** Events not yet acknowledged by the control plane (queued + in-flight batch). */
-  get backlogSize(): number {
-    return this.buffer.length + (this.pending?.length ?? 0);
-  }
-
-  private hasBacklog(): boolean {
-    return this.pending !== null || this.buffer.length > 0 || this.droppedCount > 0;
-  }
-
-  private formBatch(): WorkerChatEventInput[] {
+  protected formBatch(): WorkerChatEventInput[] {
     const events: WorkerChatEventInput[] = [];
     if (this.droppedCount > 0) {
       const dropped = this.droppedCount;
@@ -585,110 +595,9 @@ export class ChatBatcher {
     return events;
   }
 
-  private async postBatch(events: WorkerChatEventInput[]): Promise<BatchPostOutcome> {
+  protected serializeBatch(events: WorkerChatEventInput[]): string {
     const payload = WorkerChatBatchSchema.parse({ runId: this.runId, events });
-    try {
-      const res = await this.fetchImpl(this.chatUrl, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${this.runToken}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(10_000),
-      });
-      if (res.ok) return "delivered";
-      if (isTransientStatus(res.status) || res.status === 401) {
-        process.stderr.write(`[worker-agent] chat flush failed (${res.status}); will retry\n`);
-        return "retry";
-      }
-      process.stderr.write(
-        `[worker-agent] chat flush rejected (${res.status}); dropping ${events.length} event${events.length === 1 ? "" : "s"}\n`,
-      );
-      return "rejected";
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      process.stderr.write(`[worker-agent] chat flush error: ${this.redactText(msg)}; will retry\n`);
-      return "retry";
-    }
-  }
-
-  private async drain(): Promise<void> {
-    while (this.hasBacklog()) {
-      if (!this.pending) {
-        this.pending = this.formBatch();
-        if (this.pending.length === 0) {
-          this.pending = null;
-          return;
-        }
-      }
-      const outcome = await this.postBatch(this.pending);
-      if (outcome === "retry") {
-        this.failureCount += 1;
-        this.nextAttemptAt = Date.now() + backoffDelayMs(this.failureCount, this.retryBaseMs, this.retryMaxMs);
-        return;
-      }
-      this.pending = null;
-      this.failureCount = 0;
-      this.nextAttemptAt = 0;
-    }
-  }
-
-  /** See `LogBatcher.flush`. */
-  async flush(force = false): Promise<void> {
-    if (this.inFlight) {
-      await this.inFlight;
-    }
-    if (!this.hasBacklog()) return;
-    if (!force && Date.now() < this.nextAttemptAt) return;
-    if (this.inFlight) {
-      await this.inFlight;
-      return;
-    }
-
-    this.inFlight = this.drain();
-    try {
-      await this.inFlight;
-    } finally {
-      this.inFlight = null;
-    }
-  }
-
-  /** See `LogBatcher.close`. */
-  async close(options: CloseOptions = {}): Promise<void> {
-    if (this.timer) {
-      clearInterval(this.timer);
-      this.timer = null;
-    }
-    const drainDeadline = Date.now() + (options.drainTimeoutMs ?? DEFAULT_CLOSE_DRAIN_MS);
-    await this.flush(true);
-    this.closed = true;
-    while (this.hasBacklog() && Date.now() < drainDeadline) {
-      const waitMs = Math.min(Math.max(this.nextAttemptAt - Date.now(), 10), drainDeadline - Date.now());
-      if (waitMs > 0) await sleep(waitMs);
-      await this.flush();
-    }
-    if (!this.hasBacklog()) return;
-
-    const lingerDeadline = Date.now() + (options.lingerMs ?? DEFAULT_CLOSE_LINGER_MS);
-    const linger = setInterval(() => {
-      if (!this.hasBacklog()) {
-        clearInterval(linger);
-        return;
-      }
-      if (Date.now() >= lingerDeadline) {
-        clearInterval(linger);
-        process.stderr.write(
-          `[worker-agent] giving up on ${this.backlogSize} undelivered chat event${this.backlogSize === 1 ? "" : "s"} for run ${this.runId}\n`,
-        );
-        this.buffer = [];
-        this.pending = null;
-        this.droppedCount = 0;
-        return;
-      }
-      void this.flush();
-    }, Math.max(this.flushIntervalMs, 250));
-    linger.unref?.();
+    return JSON.stringify(payload);
   }
 }
 
@@ -696,6 +605,7 @@ export async function uploadArtifact(
   spec: Pick<RunSpec, "artifactUploadUrl">,
   input: ArtifactUploadInput,
   runToken: string,
+  fetchImpl: typeof globalThis.fetch = globalThis.fetch,
 ): Promise<WorkerUploadedArtifact> {
   const form = new FormData();
   form.append("type", input.type);
@@ -704,7 +614,7 @@ export async function uploadArtifact(
   const blob = new Blob([new Uint8Array(input.data)], { type: input.contentType });
   form.append("file", blob, input.name);
 
-  const response = await fetch(spec.artifactUploadUrl, {
+  const response = await fetchImpl(spec.artifactUploadUrl, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${runToken}`,
@@ -931,13 +841,15 @@ export async function postPreviewReady(
   previewReadyUrl: string,
   runToken: string,
   payload: PreviewReadyPayload,
+  fetchImpl: typeof globalThis.fetch = globalThis.fetch,
 ): Promise<void> {
   const body = JSON.stringify(payload);
   let lastError: Error | null = null;
 
   for (let attempt = 1; attempt <= PREVIEW_READY_MAX_ATTEMPTS; attempt += 1) {
+    let response: Response | null = null;
     try {
-      const response = await fetch(previewReadyUrl, {
+      response = await fetchImpl(previewReadyUrl, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${runToken}`,
@@ -946,6 +858,11 @@ export async function postPreviewReady(
         body,
         signal: AbortSignal.timeout(15_000),
       });
+    } catch (err) {
+      lastError = err instanceof Error ? err : new Error(String(err));
+    }
+
+    if (response) {
       if (response.ok) {
         return;
       }
@@ -957,14 +874,6 @@ export async function postPreviewReady(
         throw error;
       }
       lastError = error;
-    } catch (err) {
-      lastError = err instanceof Error ? err : new Error(String(err));
-      if (
-        lastError.message.startsWith("postPreviewReady failed (4") &&
-        !lastError.message.startsWith("postPreviewReady failed (429")
-      ) {
-        throw lastError;
-      }
     }
 
     if (attempt < PREVIEW_READY_MAX_ATTEMPTS) {

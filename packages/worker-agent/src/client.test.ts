@@ -9,6 +9,7 @@ import {
   LogBatcher,
   postComplete,
   type RunTokenRefreshResult,
+  postPreviewReady,
 } from "./client.js";
 
 type FetchCall = { url: string; auth: string | null; body: unknown };
@@ -435,5 +436,34 @@ describe("ChatBatcher delivery", () => {
       delivered.filter((e) => e.kind !== "system").map((e) => e.text),
       ["msg-6", "msg-7", "msg-8"],
     );
+  });
+});
+
+describe("postPreviewReady", () => {
+  const payload = { targetPort: 3000, bridgePort: 4000 };
+
+  it("fails fast on a non-429 4xx response", async () => {
+    let calls = 0;
+    const fetchImpl: typeof globalThis.fetch = async () => {
+      calls += 1;
+      return new Response("bad", { status: 400, statusText: "Bad Request" });
+    };
+    await assert.rejects(
+      () => postPreviewReady("http://cp/preview-ready", "tok", payload, fetchImpl),
+      /postPreviewReady failed \(400/,
+    );
+    assert.equal(calls, 1);
+  });
+
+  it("retries network errors and 5xx responses until success", async () => {
+    let calls = 0;
+    const fetchImpl: typeof globalThis.fetch = async () => {
+      calls += 1;
+      if (calls === 1) throw new Error("ECONNRESET");
+      if (calls === 2) return new Response("oops", { status: 503 });
+      return new Response(null, { status: 204 });
+    };
+    await postPreviewReady("http://cp/preview-ready", "tok", payload, fetchImpl);
+    assert.equal(calls, 3);
   });
 });

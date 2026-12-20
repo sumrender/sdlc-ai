@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
-import { withEnvFiles } from "./env-files.js";
+import { resolveSafeRepoPath, withEnvFiles } from "./env-files.js";
 
 function makeTempGitRepo(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sdlc-env-test-"));
@@ -82,6 +82,46 @@ describe("withEnvFiles", () => {
         /Refusing to overwrite git-tracked file/,
       );
       assert.equal(fs.readFileSync(tracked, "utf8"), "ORIGINAL=1\n");
+    } finally {
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("resolveSafeRepoPath", () => {
+  it("rejects env files that escape the repo through a symlinked directory", () => {
+    const repo = makeTempGitRepo();
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), "sdlc-env-outside-"));
+    try {
+      fs.symlinkSync(outside, path.join(repo, "linked"), "dir");
+      assert.throws(() => resolveSafeRepoPath(repo, "linked/.env"), /escapes repository root via symlink/);
+      assert.throws(() => resolveSafeRepoPath(repo, "linked/nested/.env"), /escapes repository root via symlink/);
+    } finally {
+      fs.rmSync(repo, { recursive: true, force: true });
+      fs.rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects a dangling symlink pointing outside the repo", () => {
+    const repo = makeTempGitRepo();
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), "sdlc-env-outside-"));
+    try {
+      fs.symlinkSync(path.join(outside, "missing.env"), path.join(repo, ".env"));
+      assert.throws(() => resolveSafeRepoPath(repo, ".env"), /escapes repository root via symlink/);
+    } finally {
+      fs.rmSync(repo, { recursive: true, force: true });
+      fs.rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("allows symlinks that stay inside the repo and paths that do not exist yet", () => {
+    const repo = makeTempGitRepo();
+    try {
+      fs.mkdirSync(path.join(repo, "real"));
+      fs.symlinkSync(path.join(repo, "real"), path.join(repo, "alias"), "dir");
+      assert.equal(resolveSafeRepoPath(repo, "alias/.env"), path.join(path.resolve(repo), "alias/.env"));
+      assert.equal(resolveSafeRepoPath(repo, "new/dir/.env"), path.join(path.resolve(repo), "new/dir/.env"));
+      assert.throws(() => resolveSafeRepoPath(repo, "../.env"), /escapes repository root/);
     } finally {
       fs.rmSync(repo, { recursive: true, force: true });
     }

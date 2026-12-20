@@ -5,7 +5,6 @@ import path from "node:path";
 import { z } from "zod";
 import {
   resolveSecretRefsOrThrow,
-  type ArtifactType,
   type Component,
   type VerifyCaptureConfig,
   type VerifyConfig,
@@ -13,9 +12,13 @@ import {
   type WorkerTestSummary,
   type WorkerUploadedArtifact,
 } from "@sdlc-ai/shared";
-import { uploadArtifact, type LogFn } from "../client.js";
+import type { LogFn } from "../client.js";
 import { resolveSafeRepoPath } from "../env-files.js";
-import { runShell, tailText } from "../shell.js";
+import { runShell, shellQuote, tailText } from "../shell.js";
+import {
+  collectAndUploadArtifactsFromDirs,
+  type CollectArtifactsOptions,
+} from "./artifacts.js";
 
 const PlaywrightStatsSchema = z.object({
   expected: z.number().nonnegative().default(0),
@@ -155,10 +158,6 @@ export function appendCliArg(command: string, arg: string): string {
   return NEEDS_ARG_SEPARATOR.test(command) ? `${command} -- ${arg}` : `${command} ${arg}`;
 }
 
-export function shellSingleQuote(value: string): string {
-  return `'${value.replace(/'/g, "'\\''")}'`;
-}
-
 function isPlaywrightInvocation(command: string): boolean {
   return /playwright|test:e2e/i.test(command);
 }
@@ -267,7 +266,7 @@ export async function withPlaywrightCaptureOverlay<T>(
   }
 
   fs.writeFileSync(overlayPath, overlayContent, "utf8");
-  const nextCommand = appendCliArg(command, `--config=${shellSingleQuote(overlayPath)}`);
+  const nextCommand = appendCliArg(command, `--config=${shellQuote(overlayPath)}`);
   log(`[capture] Playwright overlay config applied (video=${capture.video}, trace=${capture.trace})`, "system");
 
   try {
@@ -281,102 +280,7 @@ export async function withPlaywrightCaptureOverlay<T>(
   }
 }
 
-function classifyArtifact(filePath: string): { type: ArtifactType; contentType: string } {
-  const ext = path.extname(filePath).toLowerCase();
-  switch (ext) {
-    case ".webm":
-      return { type: "VIDEO", contentType: "video/webm" };
-    case ".mp4":
-      return { type: "VIDEO", contentType: "video/mp4" };
-    case ".png":
-      return { type: "SCREENSHOT", contentType: "image/png" };
-    case ".jpg":
-    case ".jpeg":
-      return { type: "SCREENSHOT", contentType: "image/jpeg" };
-    case ".webp":
-      return { type: "SCREENSHOT", contentType: "image/webp" };
-    case ".zip":
-      return { type: "TRACE", contentType: "application/zip" };
-    case ".html":
-      return { type: "REPORT", contentType: "text/html" };
-    case ".json":
-      return { type: "REPORT", contentType: "application/json" };
-    case ".log":
-    case ".txt":
-      return { type: "LOG", contentType: "text/plain" };
-    default:
-      return { type: "REPORT", contentType: "application/octet-stream" };
-  }
-}
-
-const MAX_ARTIFACT_FILES = 100;
-const MAX_SINGLE_ARTIFACT_BYTES = 50 * 1024 * 1024;
-
-function walkArtifactFiles(rootDir: string, currentDir: string, out: Array<{ absPath: string; relName: string }>): void {
-  if (out.length >= MAX_ARTIFACT_FILES) return;
-  let entries: fs.Dirent[];
-  try {
-    entries = fs.readdirSync(currentDir, { withFileTypes: true });
-  } catch {
-    return;
-  }
-  for (const entry of entries) {
-    if (out.length >= MAX_ARTIFACT_FILES) break;
-    if (entry.name === "node_modules" || entry.name === ".git") continue;
-    const abs = path.join(currentDir, entry.name);
-    if (entry.isDirectory()) {
-      walkArtifactFiles(rootDir, abs, out);
-    } else if (entry.isFile()) {
-      const rel = path.relative(rootDir, abs).split(path.sep).join("/");
-      out.push({ absPath: abs, relName: rel });
-    }
-  }
-}
-
-export interface CollectArtifactsOptions {
-  artifactPrefix?: string;
-}
-
-export async function collectAndUploadArtifactsFromDirs(
-  repoDir: string,
-  candidateDirs: Iterable<string>,
-  artifactUploadUrl: string,
-  runToken: string,
-  log: LogFn,
-  options: CollectArtifactsOptions = {},
-): Promise<WorkerUploadedArtifact[]> {
-  const uploaded: WorkerUploadedArtifact[] = [];
-  const uploadedAbs = new Set<string>();
-  const prefix = options.artifactPrefix?.trim().replace(/^\/+|\/+$/g, "") || "";
-
-  for (const dir of candidateDirs) {
-    if (!fs.existsSync(dir)) continue;
-    const files: Array<{ absPath: string; relName: string }> = [];
-    walkArtifactFiles(dir, dir, files);
-    const dirBase = path.relative(path.resolve(repoDir), dir).split(path.sep).join("/") || path.basename(dir);
-
-    for (const file of files) {
-      if (uploadedAbs.has(file.absPath)) continue;
-      uploadedAbs.add(file.absPath);
-      const stat = fs.statSync(file.absPath);
-      if (stat.size > MAX_SINGLE_ARTIFACT_BYTES) {
-        log(`[warn] Skipping oversized artifact ${file.relName} (${stat.size} bytes)`, "system");
-        continue;
-      }
-      const data = fs.readFileSync(file.absPath);
-      const { type, contentType } = classifyArtifact(file.absPath);
-      const artifactName = prefix ? `${prefix}/${dirBase}/${file.relName}` : `${dirBase}/${file.relName}`;
-      try {
-        const res = await uploadArtifact({ artifactUploadUrl }, { name: artifactName, type, contentType, data }, runToken);
-        uploaded.push(res);
-      } catch (err) {
-        log(`[warn] Failed to upload artifact ${artifactName}: ${err instanceof Error ? err.message : String(err)}`, "system");
-      }
-    }
-  }
-
-  return uploaded;
-}
+export { collectAndUploadArtifactsFromDirs, type CollectArtifactsOptions } from "./artifacts.js";
 
 export async function collectAndUploadPlaywrightArtifacts(
   repoDir: string,
@@ -496,7 +400,7 @@ export async function runPlaywrightVerify(options: PlaywrightVerifyOptions): Pro
       );
     }
     if (options.grep && isPlaywrightInvocation(baseCommand) && !/[;&|]/.test(baseCommand)) {
-      baseCommand = appendCliArg(baseCommand, `--grep=${shellSingleQuote(options.grep)}`);
+      baseCommand = appendCliArg(baseCommand, `--grep=${shellQuote(options.grep)}`);
     }
     if (
       options.specPaths &&
@@ -505,7 +409,7 @@ export async function runPlaywrightVerify(options: PlaywrightVerifyOptions): Pro
       !/[;&|]/.test(baseCommand)
     ) {
       for (const specPath of options.specPaths) {
-        baseCommand = appendCliArg(baseCommand, shellSingleQuote(specPath));
+        baseCommand = appendCliArg(baseCommand, shellQuote(specPath));
       }
     }
 

@@ -3,6 +3,58 @@ import path from "node:path";
 import { resolveEnvTemplate, type EnvFileSpec } from "@sdlc-ai/shared";
 import { runCommand } from "./shell.js";
 
+function isWithinDir(base: string, candidate: string): boolean {
+  const rel = path.relative(base, candidate);
+  return rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
+function realpathOrNull(p: string): string | null {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return null;
+  }
+}
+
+function isSymlink(p: string): boolean {
+  try {
+    return fs.lstatSync(p).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Rejects `target` when following symlinks in its existing ancestors (or the
+ * target itself, including a dangling link) would land outside `root`.
+ */
+function assertNoSymlinkEscape(root: string, target: string, relativePath: string): void {
+  const realRoot = realpathOrNull(root);
+  if (realRoot === null) return;
+
+  const escapeError = (): Error => new Error(`Path "${relativePath}" escapes repository root via symlink`);
+  const tail: string[] = [];
+  let probe = target;
+  for (;;) {
+    const realProbe = realpathOrNull(probe);
+    if (realProbe !== null) {
+      if (!isWithinDir(realRoot, path.join(realProbe, ...tail))) throw escapeError();
+      return;
+    }
+    if (isSymlink(probe)) {
+      // Dangling symlink: writing through it would create its target.
+      const parentReal = realpathOrNull(path.dirname(probe)) ?? path.dirname(probe);
+      const linkTarget = path.resolve(parentReal, fs.readlinkSync(probe), ...tail);
+      if (!isWithinDir(realRoot, linkTarget)) throw escapeError();
+      return;
+    }
+    const parent = path.dirname(probe);
+    if (parent === probe) return;
+    tail.unshift(path.basename(probe));
+    probe = parent;
+  }
+}
+
 export function resolveSafeRepoPath(repoDir: string, relativePath: string): string {
   const trimmed = relativePath.trim();
   if (!trimmed || trimmed.includes("\0")) {
@@ -13,10 +65,11 @@ export function resolveSafeRepoPath(repoDir: string, relativePath: string): stri
   }
   const root = path.resolve(repoDir);
   const target = path.resolve(root, trimmed);
-  const rel = path.relative(root, target);
-  if (rel === ".." || rel.startsWith(`..${path.sep}`)) {
+  if (!isWithinDir(root, target)) {
     throw new Error(`Path "${relativePath}" escapes repository root`);
   }
+
+  assertNoSymlinkEscape(root, target, relativePath);
   return target;
 }
 

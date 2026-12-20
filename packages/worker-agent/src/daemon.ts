@@ -1,5 +1,3 @@
-import { randomUUID } from "node:crypto";
-import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -7,7 +5,6 @@ import {
   SandboxCommandSchema,
   SandboxHeartbeatPayloadSchema,
   SandboxReadyPayloadSchema,
-  SandboxTokenRefreshResponseSchema,
   stageNeedsRuntimeEnv,
   type AgentSkillDto,
   type AgentSkillKind,
@@ -21,13 +18,7 @@ import {
 } from "@sdlc-ai/shared";
 import { z } from "zod";
 import { consumeCredentialEnv } from "./child-env.js";
-import {
-  ChatBatcher,
-  fetchRunSpec,
-  LogBatcher,
-  type LogFn,
-  type RunTokenRefreshResult,
-} from "./client.js";
+import { ChatBatcher, fetchRunSpec, LogBatcher, type LogFn } from "./client.js";
 import { CompletionOutbox } from "./completion-outbox.js";
 import { RunControlMonitor } from "./control.js";
 import {
@@ -44,27 +35,32 @@ import type { AgentHarness, HarnessMcpServerEntry, HarnessProviderEntry } from "
 import { LocalProxy } from "./local-proxy.js";
 import { runPreflight } from "./preflight.js";
 import { waitForSidecars } from "./sidecars.js";
+import { readSseStream } from "./sse-stream.js";
 import {
   resolveComponentsWithDeps,
   resolveStageMcpServers,
   resolveVerifyComponents,
   runSetupCommands,
-  type StageContext,
   type StageOutcome,
 } from "./stages/common.js";
 import { executeStage } from "./stages/execute.js";
 import { resolvePreviewComponents } from "./stages/preview.js";
+import { TokenRefresher } from "./token-refresher.js";
+import { sleep } from "./utils.js";
 import {
   resolveCacheDir,
   saveWorkspaceHandoff,
   tryRestoreWorkspaceHandoff,
 } from "./workspace-handoff.js";
+import { WorktreeLeaseManager } from "./worktree-leases.js";
 
 const TOKEN_REFRESH_INTERVAL_MS = 40 * 60 * 1000;
 /** Tokens live 1h: a refresh that fails (API restarting) is retried quickly, not 40 minutes later. */
 const TOKEN_REFRESH_RETRY_MS = 30 * 1000;
 const HEARTBEAT_INTERVAL_MS = 30 * 1000;
 const BOOTSTRAP_MAX_ATTEMPTS = 6;
+const READY_MAX_ATTEMPTS = 5;
+const READY_RETRY_BASE_MS = 250;
 /** How long a finished run waits inline for its completion to be acknowledged before retrying in the background. */
 const COMPLETION_INLINE_WAIT_MS = 5_000;
 /** Last-chance delivery window for pending completions during shutdown. */
@@ -161,35 +157,13 @@ interface ActiveRunEntry {
   controller: AbortController;
   control: RunControlMonitor;
   batcher: LogBatcher | null;
-  refreshTimer: ReturnType<typeof setInterval> | null;
+  refreshTimer: ReturnType<typeof setTimeout> | null;
   watchdogTimer: ReturnType<typeof setTimeout> | null;
   /** Set when the watchdog aborted the run for exceeding its time budget. */
   watchdogReason: string | null;
   /** Set when the run ignored the abort and was force-removed from `activeRuns`. */
   evicted: boolean;
   donePromise: Promise<void>;
-}
-
-interface WorktreeLeaseEntry {
-  key: string;
-  path: string;
-  refs: number;
-  creating?: Promise<string>;
-}
-
-function sleep(ms: number, signal?: AbortSignal): Promise<void> {
-  if (signal?.aborted) return Promise.resolve();
-  return new Promise((resolve) => {
-    const timer = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    const onAbort = (): void => {
-      clearTimeout(timer);
-      resolve();
-    };
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
 }
 
 async function fetchBootstrapSpec(
@@ -259,10 +233,6 @@ function buildRemoteConfigMcpServers(config: ProjectConfigV3): HarnessMcpServerE
   return servers;
 }
 
-function buildRunUrlTemplate(template: string, runId: string): string {
-  return template.replace(":runId", encodeURIComponent(runId));
-}
-
 export async function runSandboxDaemon(
   envInput: NodeJS.ProcessEnv = process.env,
   deps: DaemonDeps = {},
@@ -301,7 +271,7 @@ export async function runSandboxDaemon(
     SDLC_SANDBOX_SPEC_URL: specUrl,
     SDLC_WORKSPACE_DIR: repoDir,
   } = parsedEnv.data;
-  let sandboxToken = parsedEnv.data.SDLC_SANDBOX_TOKEN;
+  const initialSandboxToken = parsedEnv.data.SDLC_SANDBOX_TOKEN;
 
   const systemLog: LogFn = (line, stream = "stdout", source) => {
     const out = stream === "stderr" ? process.stderr : process.stdout;
@@ -312,11 +282,22 @@ export async function runSandboxDaemon(
   const bootController = new AbortController();
   let bootstrap: SandboxBootstrapSpec;
   try {
-    bootstrap = await fetchBootstrapSpec(specUrl, sandboxToken, fetchImpl);
+    bootstrap = await fetchBootstrapSpec(specUrl, initialSandboxToken, fetchImpl);
   } catch (err) {
     systemLog(`Failed to load SandboxBootstrapSpec: ${err instanceof Error ? err.message : String(err)}`, "stderr");
     return 1;
   }
+
+  const tokenRefreshIntervalMs = deps.tokenRefreshIntervalMs ?? TOKEN_REFRESH_INTERVAL_MS;
+  const tokenRefreshRetryMs = Math.min(deps.tokenRefreshRetryMs ?? TOKEN_REFRESH_RETRY_MS, tokenRefreshIntervalMs);
+  const tokenRefresher = new TokenRefresher({
+    initialSandboxToken,
+    tokenRefreshUrl: bootstrap.tokenRefreshUrl,
+    runTokenRefreshUrlTemplate: bootstrap.runTokenRefreshUrlTemplate,
+    intervalMs: tokenRefreshIntervalMs,
+    retryMs: tokenRefreshRetryMs,
+    fetchImpl,
+  });
 
   const activeRuns = new Map<string, ActiveRunEntry>();
   const earlyCommands = new Map<
@@ -332,7 +313,12 @@ export async function runSandboxDaemon(
   >();
   const completedRunIds = new Set<string>();
   const installedSetupIds = new Set<string>();
-  const worktreeLeases = new Map<string, WorktreeLeaseEntry>();
+  const worktreeManager = new WorktreeLeaseManager({
+    repoDir,
+    sandboxId,
+    ensureDetachedWorktree: doEnsureWorktree,
+    removeWorktree: doRemoveWorktree,
+  });
   let workspaceHeadSha: string | null = bootstrap.repo.headSha ?? null;
   let savedHandoffSha: string | null = null;
   let handoffDirty = false;
@@ -347,7 +333,7 @@ export async function runSandboxDaemon(
   const localProxy = new LocalProxy({
     llmProxyUrl: bootstrap.llmProxyUrl,
     mcpProxyUrl: bootstrap.mcpProxyUrl,
-    getSandboxToken: () => sandboxToken,
+    getSandboxToken: () => tokenRefresher.getSandboxToken(),
     fetchImpl,
   });
 
@@ -389,7 +375,7 @@ export async function runSandboxDaemon(
       );
       await doSetupRepo({
         gitProxyUrl: bootstrap.gitProxyUrl,
-        runToken: sandboxToken,
+        runToken: tokenRefresher.getSandboxToken(),
         defaultBranch: bootstrap.repo.defaultBranch,
         branchName: bootstrap.repo.branchName,
         checkoutMode,
@@ -425,74 +411,7 @@ export async function runSandboxDaemon(
     return 1;
   }
 
-  const tokenRefreshIntervalMs = deps.tokenRefreshIntervalMs ?? TOKEN_REFRESH_INTERVAL_MS;
-  const tokenRefreshRetryMs = Math.min(deps.tokenRefreshRetryMs ?? TOKEN_REFRESH_RETRY_MS, tokenRefreshIntervalMs);
-
-  const refreshSandboxTokenOnce = async (): Promise<"ok" | "refused" | "unavailable"> => {
-    try {
-      const res = await fetchImpl(bootstrap.tokenRefreshUrl, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${sandboxToken}` },
-        signal: AbortSignal.timeout(10_000),
-      });
-      if (!res.ok) {
-        return res.status === 401 || res.status === 403 || res.status === 404 ? "refused" : "unavailable";
-      }
-      const parsed = SandboxTokenRefreshResponseSchema.safeParse(await res.json());
-      if (parsed.success) {
-        sandboxToken = parsed.data.token;
-        return "ok";
-      }
-      return "unavailable";
-    } catch {
-      // Transient refresh failure (control plane restarting); retried shortly.
-      return "unavailable";
-    }
-  };
-
-  // Self-rescheduling refresh: a failure while the API is unreachable is retried
-  // every `tokenRefreshRetryMs` so the 1h token cannot silently expire.
-  let sandboxRefreshTimer: ReturnType<typeof setTimeout> | null = null;
-  const scheduleSandboxRefresh = (delayMs: number): void => {
-    if (shuttingDown) return;
-    sandboxRefreshTimer = setTimeout(() => {
-      sandboxRefreshTimer = null;
-      void refreshSandboxTokenOnce().then((result) => {
-        scheduleSandboxRefresh(result === "unavailable" ? tokenRefreshRetryMs : tokenRefreshIntervalMs);
-      });
-    }, delayMs);
-    sandboxRefreshTimer.unref?.();
-  };
-  scheduleSandboxRefresh(tokenRefreshIntervalMs);
-
-  /** Mints a fresh run token through the sandbox-scoped refresh route. */
-  const requestRunToken = async (runId: string): Promise<RunTokenRefreshResult> => {
-    const refreshUrl = buildRunUrlTemplate(bootstrap.runTokenRefreshUrlTemplate, runId);
-    const call = (): Promise<Response> =>
-      fetchImpl(refreshUrl, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${sandboxToken}` },
-        signal: AbortSignal.timeout(10_000),
-      });
-    try {
-      let res = await call();
-      if (res.status === 401) {
-        // The sandbox token itself may have expired during an outage.
-        if ((await refreshSandboxTokenOnce()) !== "ok") return { kind: "unavailable" };
-        res = await call();
-      }
-      if (res.ok) {
-        const parsed = SandboxTokenRefreshResponseSchema.safeParse(await res.json());
-        return parsed.success ? { kind: "refreshed", token: parsed.data.token } : { kind: "unavailable" };
-      }
-      if (res.status === 401 || res.status === 403 || res.status === 404) {
-        return { kind: "rejected" };
-      }
-      return { kind: "unavailable" };
-    } catch {
-      return { kind: "unavailable" };
-    }
-  };
+  tokenRefresher.startSandboxRefreshLoop();
 
   const completionInlineWaitMs = deps.completion?.inlineWaitMs ?? COMPLETION_INLINE_WAIT_MS;
   const completionOutbox = new CompletionOutbox({
@@ -502,7 +421,7 @@ export async function runSandboxDaemon(
       "completions",
     ),
     fetchImpl,
-    refreshRunToken: requestRunToken,
+    refreshRunToken: (runId) => tokenRefresher.requestRunToken(runId),
     maxWindowMs: deps.completion?.maxWindowMs,
     baseDelayMs: deps.completion?.baseDelayMs,
     maxDelayMs: deps.completion?.maxDelayMs,
@@ -544,71 +463,6 @@ export async function runSandboxDaemon(
     } finally {
       release();
     }
-  };
-
-  const acquireWorktree = async (input: {
-    kind: "PLANNING" | "AGENT_REVIEW";
-    targetSha?: string | null;
-    branchName?: string | null;
-    defaultBranch: string;
-    gitProxyUrl: string;
-    runToken: string;
-    signal: AbortSignal;
-  }): Promise<{ path: string; release: () => Promise<void> }> => {
-    const keyTag = input.kind === "PLANNING" ? "plan" : "review";
-    const refPart = (input.targetSha || input.branchName || input.defaultBranch).replace(/[^A-Za-z0-9_-]/g, "_");
-    const leaseKey = `${keyTag}:${refPart}`;
-    let lease = worktreeLeases.get(leaseKey);
-
-    if (!lease) {
-      const wtPath = path.join(os.tmpdir(), `sdlc-${keyTag}-${sandboxId.slice(0, 8)}-${refPart.slice(0, 16)}`);
-      lease = { key: leaseKey, path: wtPath, refs: 0 };
-      worktreeLeases.set(leaseKey, lease);
-      lease.creating = doEnsureWorktree({
-        repoDir,
-        worktreePath: wtPath,
-        targetSha: input.targetSha,
-        branchName: input.branchName,
-        defaultBranch: input.defaultBranch,
-        gitProxyUrl: input.gitProxyUrl,
-        runToken: input.runToken,
-        signal: input.signal,
-      })
-        .then(() => wtPath)
-        .finally(() => {
-          if (lease) lease.creating = undefined;
-        });
-    }
-
-    lease.refs += 1;
-    try {
-      if (lease.creating) {
-        await lease.creating;
-      }
-    } catch (err) {
-      lease.refs -= 1;
-      if (lease.refs <= 0) {
-        worktreeLeases.delete(leaseKey);
-        await doRemoveWorktree(repoDir, lease.path).catch(() => undefined);
-      }
-      throw err;
-    }
-
-    let released = false;
-    return {
-      path: lease.path,
-      release: async () => {
-        if (released) return;
-        released = true;
-        const current = worktreeLeases.get(leaseKey);
-        if (!current) return;
-        current.refs -= 1;
-        if (current.refs <= 0) {
-          worktreeLeases.delete(leaseKey);
-          await doRemoveWorktree(repoDir, current.path).catch(() => undefined);
-        }
-      },
-    };
   };
 
   const executeDispatchedRun = (cmd: Extract<SandboxCommand, { type: "START_RUN" }>): void => {
@@ -727,33 +581,19 @@ export async function runSandboxDaemon(
           }),
       };
 
-      let runRefreshStopped = false;
-      const stopRunRefresh = (): void => {
-        runRefreshStopped = true;
-        if (entry.refreshTimer) {
-          clearTimeout(entry.refreshTimer);
-          entry.refreshTimer = null;
-        }
-      };
-      const scheduleRunRefresh = (delayMs: number): void => {
-        if (runRefreshStopped) return;
-        const timer = setTimeout(() => {
-          void requestRunToken(spec.runId).then((result) => {
-            if (runRefreshStopped) return;
-            if (result.kind === "refreshed") {
-              currentRunToken = result.token;
-              localProxy.updateRunToken(spec.runId, currentRunToken);
-              batcher.updateRunToken(currentRunToken);
-              chatBatcher?.updateRunToken(currentRunToken);
-              runControl.updateRunToken(currentRunToken);
-            }
-            scheduleRunRefresh(result.kind === "unavailable" ? tokenRefreshRetryMs : tokenRefreshIntervalMs);
-          });
-        }, delayMs);
-        timer.unref?.();
-        entry.refreshTimer = timer;
-      };
-      scheduleRunRefresh(tokenRefreshIntervalMs);
+      const stopRunRefresh = tokenRefresher.startRunRefresh(
+        spec.runId,
+        (freshToken) => {
+          currentRunToken = freshToken;
+          localProxy.updateRunToken(spec.runId, currentRunToken);
+          batcher.updateRunToken(currentRunToken);
+          chatBatcher?.updateRunToken(currentRunToken);
+          runControl.updateRunToken(currentRunToken);
+        },
+        (timer) => {
+          entry.refreshTimer = timer;
+        },
+      );
 
       const buildCompletionPayload = (final: StageOutcome): WorkerCompletePayload => {
         const usageFromMonitor = runControl.getTotalUsage();
@@ -849,6 +689,9 @@ export async function runSandboxDaemon(
       };
       armWatchdog(watchdogBudgetMs - (Date.now() - startedAt), onWatchdog);
 
+      const isReadOnlyStage =
+        spec.runKind !== "PREVIEW" && (spec.stageKind === "PLANNING" || spec.stageKind === "AGENT_REVIEW");
+
       let outcome: StageOutcome = {
         status: "FAILED",
         exitCode: 1,
@@ -861,11 +704,8 @@ export async function runSandboxDaemon(
           "system",
         );
 
-        const isReadOnlyStage =
-          spec.runKind !== "PREVIEW" && (spec.stageKind === "PLANNING" || spec.stageKind === "AGENT_REVIEW");
-
         if (isReadOnlyStage) {
-          const wt = await acquireWorktree({
+          const wt = await worktreeManager.acquire({
             kind: spec.stageKind === "PLANNING" ? "PLANNING" : "AGENT_REVIEW",
             targetSha: spec.stageKind === "AGENT_REVIEW" ? (spec.repo.headSha ?? workspaceHeadSha) : null,
             branchName: spec.stageKind === "AGENT_REVIEW" ? spec.repo.branchName : null,
@@ -1000,7 +840,9 @@ export async function runSandboxDaemon(
         if (entry.evicted) {
           // The watchdog already reported this run and released its slot; a late
           // unwind must not report a second, different result.
-          await cleanupSdlcOpenCodeFiles(repoDir).catch(() => undefined);
+          if (!isReadOnlyStage) {
+            await cleanupSdlcOpenCodeFiles(repoDir).catch(() => undefined);
+          }
         } else {
           if (entry.watchdogReason && outcome.status !== "COMPLETED") {
             outcome = { ...outcome, status: "TIMED_OUT", exitCode: outcome.exitCode ?? 1, error: entry.watchdogReason };
@@ -1008,7 +850,11 @@ export async function runSandboxDaemon(
           stopRunRefresh();
           runControl.stop();
           localProxy.unregisterRun(spec.runId);
-          await cleanupSdlcOpenCodeFiles(repoDir).catch(() => undefined);
+          // Read-only stages execute in a detached worktree, not `repoDir`: cleaning
+          // `repoDir` here would race with a concurrent run owning `repoDir`.
+          if (!isReadOnlyStage) {
+            await cleanupSdlcOpenCodeFiles(repoDir).catch(() => undefined);
+          }
           // Drained concurrently and bounded, so an unreachable control plane cannot
           // delay persisting the completion by more than one drain window.
           await Promise.all([chatBatcher?.close(), batcher.close()]);
@@ -1060,7 +906,7 @@ export async function runSandboxDaemon(
     if (shutdownPromise) return shutdownPromise;
     shuttingDown = true;
     clearIdleTimer();
-    if (sandboxRefreshTimer) clearTimeout(sandboxRefreshTimer);
+    tokenRefresher.stop();
     systemLog(`Shutting down (${reason}, saveHandoff=${saveHandoff})`, "system");
 
     shutdownPromise = (async () => {
@@ -1091,10 +937,7 @@ export async function runSandboxDaemon(
         }
       }
 
-      for (const wt of [...worktreeLeases.values()]) {
-        await doRemoveWorktree(repoDir, wt.path).catch(() => undefined);
-      }
-      worktreeLeases.clear();
+      await worktreeManager.releaseAll();
 
       // Last chance for undelivered completions: retry immediately, wait a bounded
       // time, then leave whatever is still pending on disk for a restarted daemon.
@@ -1151,17 +994,40 @@ export async function runSandboxDaemon(
     setupComponentIds: [...installedSetupIds],
     availableSkills,
   });
-  await fetchImpl(bootstrap.readyUrl, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${sandboxToken}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify(readyPayload),
-    signal: AbortSignal.timeout(10_000),
-  }).catch((err) => {
-    systemLog(`POST ready failed: ${err instanceof Error ? err.message : String(err)}`, "stderr");
-  });
+  let readyLastErr: string | null = null;
+  for (let attempt = 1; attempt <= READY_MAX_ATTEMPTS; attempt += 1) {
+    if (shuttingDown || bootController.signal.aborted) break;
+    try {
+      const res = await fetchImpl(bootstrap.readyUrl, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${tokenRefresher.getSandboxToken()}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(readyPayload),
+        signal: AbortSignal.any([AbortSignal.timeout(10_000), bootController.signal]),
+      });
+      if (res.ok) {
+        readyLastErr = null;
+        break;
+      }
+      if (res.status === 401) {
+        await tokenRefresher.refreshSandboxTokenOnce();
+      }
+      readyLastErr = `HTTP ${res.status}`;
+      if (res.status < 500 && res.status !== 401 && res.status !== 429) {
+        break;
+      }
+    } catch (err) {
+      readyLastErr = err instanceof Error ? err.message : String(err);
+    }
+    if (attempt < READY_MAX_ATTEMPTS && !shuttingDown && !bootController.signal.aborted) {
+      await sleep(READY_RETRY_BASE_MS * 2 ** (attempt - 1), bootController.signal);
+    }
+  }
+  if (readyLastErr !== null) {
+    systemLog(`POST ready failed: ${readyLastErr}`, "stderr");
+  }
 
   const heartbeatTimer = setInterval(() => {
     if (shuttingDown) return;
@@ -1176,7 +1042,7 @@ export async function runSandboxDaemon(
     void fetchImpl(bootstrap.heartbeatUrl, {
       method: "POST",
       headers: {
-        Authorization: `Bearer ${sandboxToken}`,
+        Authorization: `Bearer ${tokenRefresher.getSandboxToken()}`,
         "Content-Type": "application/json",
       },
       body: JSON.stringify(hb),
@@ -1248,39 +1114,30 @@ export async function runSandboxDaemon(
         const res = await fetchImpl(bootstrap.streamUrl, {
           method: "GET",
           headers: {
-            Authorization: `Bearer ${sandboxToken}`,
+            Authorization: `Bearer ${tokenRefresher.getSandboxToken()}`,
             Accept: "text/event-stream",
           },
           signal: bootController.signal,
         });
+        if (res.status === 401) {
+          systemLog("Sandbox stream returned HTTP 401; refreshing sandbox token", "stderr");
+          await tokenRefresher.refreshSandboxTokenOnce();
+          throw new Error("Sandbox stream failed (401)");
+        }
         if (!res.ok || !res.body) {
           throw new Error(`Sandbox stream failed (${res.status})`);
         }
         attempt = 0;
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = "";
-        while (!shuttingDown && !bootController.signal.aborted) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const frames = buffer.split(/\r?\n\r?\n/);
-          buffer = frames.pop() ?? "";
-          for (const frame of frames) {
-            const dataLines: string[] = [];
-            for (const line of frame.split(/\r?\n/)) {
-              if (!line || line.startsWith(":")) continue;
-              if (line.startsWith("data:")) {
-                dataLines.push(line.slice("data:".length).trimStart());
-              }
-            }
-            if (dataLines.length > 0) {
-              handleCommand(dataLines.join("\n").trim());
-            }
-          }
-        }
-      } catch {
+        await readSseStream(res.body, handleCommand, {
+          signal: bootController.signal,
+          isStopping: () => shuttingDown,
+        });
+      } catch (err) {
         if (shuttingDown || bootController.signal.aborted) break;
+        systemLog(
+          `Sandbox stream error (attempt ${attempt + 1}): ${err instanceof Error ? err.message : String(err)}`,
+          "stderr",
+        );
       }
 
       if (shuttingDown || bootController.signal.aborted) break;

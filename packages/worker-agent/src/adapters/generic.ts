@@ -10,7 +10,7 @@ import {
 import type { LogFn } from "../client.js";
 import { resolveSafeRepoPath } from "../env-files.js";
 import { runShell, tailText } from "../shell.js";
-import { collectAndUploadArtifactsFromDirs } from "./playwright.js";
+import { collectAndUploadArtifactsFromDirs } from "./artifacts.js";
 
 export interface GenericVerifyOptions {
   repoDir: string;

@@ -10,6 +10,7 @@ import type { AgentHarness } from "./harness/types.js";
 import { runAgentReviewStage } from "./stages/agent-review.js";
 import { resolveComponentsWithDeps, resolveVerifyComponents, runCommandList } from "./stages/common.js";
 import { runDevelopmentStage } from "./stages/development.js";
+import { runPlanningStage } from "./stages/planning.js";
 
 function initGitRepo(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sdlc-stage-test-"));
@@ -411,6 +412,120 @@ describe("stages and dependency ordering", () => {
         costUsd: 0.003,
         pricingTier: null,
       });
+    } finally {
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps harness usage on the success path when the control monitor recorded none (BUG-05)", async () => {
+    const repo = initGitRepo();
+    try {
+      const cfg = ProjectConfigV3Schema.parse({
+        version: 3,
+        components: [{ id: "web", name: "Web" }],
+        reviewers: [{ id: "security", name: "Security", preset: "security", checklist: ["Check auth"], appliesTo: "all" }],
+        pipeline: [
+          { id: "planning", name: "Planning", kind: "PLANNING" },
+          { id: "development", name: "Development", kind: "DEVELOPMENT" },
+          { id: "agent-review", name: "Agent Review", kind: "AGENT_REVIEW", reviewerIds: ["security"] },
+          { id: "human-review", name: "Human Review", kind: "HUMAN_REVIEW" },
+        ],
+      });
+      const common = {
+        taskId: "task-1",
+        projectId: "proj-1",
+        stageVisit: 1,
+        attempt: 1,
+        repo: { owner: "org", repo: "app", defaultBranch: "main", branchName: "task/1-feat" },
+        task: { title: "Feat", description: "Details" },
+        config: cfg,
+        gitProxyUrl: "http://127.0.0.1:1/git",
+        llmProxyUrl: "http://127.0.0.1:1/llm",
+        artifactUploadUrl: "http://127.0.0.1:1/artifacts",
+        logUrl: "http://127.0.0.1:1/logs",
+        completeUrl: "http://127.0.0.1:1/complete",
+        agentPrompt: "Do it",
+      };
+      const usage = {
+        inputTokens: 42,
+        outputTokens: 7,
+        reasoningTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        costUsd: 0.01,
+        pricingTier: null,
+      };
+      const makeControl = (runId: string): RunControlMonitor =>
+        new RunControlMonitor({
+          runId,
+          controlUrl: "http://127.0.0.1:4000/control",
+          stateUrl: "http://127.0.0.1:4000/state",
+          runToken: "tok",
+          outerController: new AbortController(),
+          sleep: async () => undefined,
+          fetch: async () => new Response(JSON.stringify({ ok: true }), { status: 200 }),
+        });
+
+      const planSpec = RunSpecSchema.parse({
+        ...common,
+        runId: "run-plan-usage",
+        runKind: "PLANNER",
+        stageId: "planning",
+        stageKind: "PLANNING",
+      });
+      const planHarness: AgentHarness = {
+        async run() {
+          return {
+            text: '```json\n{"plan":"Step 1","question":null}\n```',
+            sessionId: "s-plan",
+            exitCode: 0,
+            timedOut: false,
+            usage,
+          };
+        },
+      };
+      const planOutcome = await runPlanningStage({
+        spec: planSpec,
+        runToken: "tok",
+        repoDir: repo,
+        harness: planHarness,
+        log: () => undefined,
+        signal: new AbortController().signal,
+        control: makeControl("run-plan-usage"),
+      });
+      assert.equal(planOutcome.status, "COMPLETED");
+      assert.deepEqual(planOutcome.usage, usage);
+
+      const reviewSpec = RunSpecSchema.parse({
+        ...common,
+        runId: "run-review-usage",
+        runKind: "REVIEWER",
+        stageId: "agent-review",
+        stageKind: "AGENT_REVIEW",
+        reviewerId: "security",
+      });
+      const reviewHarness: AgentHarness = {
+        async run() {
+          return {
+            text: '```json\n{"verdict":"PASS","findings":[]}\n```',
+            sessionId: "s-review",
+            exitCode: 0,
+            timedOut: false,
+            usage,
+          };
+        },
+      };
+      const reviewOutcome = await runAgentReviewStage({
+        spec: reviewSpec,
+        runToken: "tok",
+        repoDir: repo,
+        harness: reviewHarness,
+        log: () => undefined,
+        signal: new AbortController().signal,
+        control: makeControl("run-review-usage"),
+      });
+      assert.equal(reviewOutcome.status, "COMPLETED");
+      assert.deepEqual(reviewOutcome.usage, usage);
     } finally {
       fs.rmSync(repo, { recursive: true, force: true });
     }

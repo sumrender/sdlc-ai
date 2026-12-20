@@ -253,4 +253,85 @@ describe("LocalProxy", () => {
     assert.equal(pinned.status, 200);
     assert.equal(upstream.captured.at(-1)?.auth, "Bearer run-tok");
   });
+
+  it("returns 400 JSON for malformed percent-encoded MCP server id and runId", async () => {
+    const upstream = await startUpstream();
+    const proxy = new LocalProxy({
+      llmProxyUrl: `${upstream.url}/internal/proxy/llm`,
+      mcpProxyUrl: `${upstream.url}/internal/proxy/mcp`,
+      getSandboxToken: () => "sb-tok",
+    });
+    proxies.push(proxy);
+    await proxy.start();
+    const headers = { Authorization: `Bearer ${proxy.localApiKey}` };
+
+    const badMcp = await fetch(`${proxy.mcpBaseUrl}/%E0%A4%A/tools`, { method: "POST", headers, body: "{}" });
+    assert.equal(badMcp.status, 400);
+    const mcpBody = (await badMcp.json()) as { error?: string };
+    assert.match(mcpBody.error ?? "", /Malformed MCP server id/i);
+
+    const badRun = await fetch(`${proxy.llmBaseUrl}/run/%E0%A4%A/openai/v1/chat/completions`, {
+      method: "POST",
+      headers,
+      body: "{}",
+    });
+    assert.equal(badRun.status, 400);
+    assert.equal(upstream.captured.length, 0);
+  });
+
+  it("validates Authorization, x-api-key, and x-goog-api-key in constant time and rejects invalid keys", async () => {
+    const upstream = await startUpstream();
+    const proxy = new LocalProxy({
+      llmProxyUrl: `${upstream.url}/internal/proxy/llm`,
+      getSandboxToken: () => "sb-tok",
+    });
+    proxies.push(proxy);
+    await proxy.start();
+    proxy.registerRun({ runId: "r-auth", stageKind: "DEVELOPMENT", runToken: "run-tok", allowedMcpServers: new Set() });
+
+    const target = `${proxy.llmBaseUrl}/openai/v1/chat/completions`;
+    // Valid x-goog-api-key
+    const googOk = await fetch(target, {
+      method: "POST",
+      headers: { "x-goog-api-key": proxy.localApiKey },
+      body: "{}",
+    });
+    assert.equal(googOk.status, 200);
+
+    // Same-length wrong key
+    const wrongSameLen = `${proxy.localApiKey.slice(0, -1)}${proxy.localApiKey.endsWith("0") ? "1" : "0"}`;
+    const badHeaders: Array<Record<string, string>> = [
+      { Authorization: `Bearer ${wrongSameLen}` },
+      { "x-api-key": wrongSameLen },
+      { "x-goog-api-key": wrongSameLen },
+      { Authorization: `Bearer ${proxy.localApiKey}extra` },
+      { "x-api-key": "short" },
+      { "x-goog-api-key": "é".repeat(proxy.localApiKey.length) },
+    ];
+    for (const headers of badHeaders) {
+      const res = await fetch(target, { method: "POST", headers, body: "{}" });
+      assert.equal(res.status, 401);
+    }
+  });
+
+  it("returns 500 JSON instead of hanging if an unexpected error occurs inside request handling", async () => {
+    const upstream = await startUpstream();
+    const proxy = new LocalProxy({
+      llmProxyUrl: `${upstream.url}/internal/proxy/llm`,
+      getSandboxToken: () => {
+        throw new Error("boom in sandbox token provider");
+      },
+    });
+    proxies.push(proxy);
+    await proxy.start();
+
+    const res = await fetch(`${proxy.llmBaseUrl}/openai/v1/chat/completions`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${proxy.localApiKey}` },
+      body: "{}",
+    });
+    assert.equal(res.status, 500);
+    const body = (await res.json()) as { error?: string };
+    assert.match(body.error ?? "", /boom in sandbox token provider/);
+  });
 });

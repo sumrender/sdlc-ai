@@ -10,9 +10,9 @@ import {
   parsePlaywrightJsonReport,
   parsePlaywrightStdoutSummary,
   runPlaywrightVerify,
-  shellSingleQuote,
 } from "./adapters/playwright.js";
 import { runGenericVerify } from "./adapters/generic.js";
+import { shellQuote } from "./shell.js";
 
 describe("playwright adapter parsing", () => {
   it("parses Playwright JSON report stats totals", () => {
@@ -177,7 +177,7 @@ describe("playwright adapter parsing", () => {
       const comp = ComponentSchema.parse({ id: "web", name: "Web" });
       const verify = VerifyConfigSchema.parse({
         runner: "playwright",
-        tests: [{ name: "playwright", command: `node ${shellSingleQuote(runnerScript)}` }],
+        tests: [{ name: "playwright", command: `node ${shellQuote(runnerScript)}` }],
       });
 
       const res = await runPlaywrightVerify({

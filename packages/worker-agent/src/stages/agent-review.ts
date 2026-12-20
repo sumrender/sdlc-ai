@@ -4,12 +4,11 @@ import { getChangedFiles, getDiff } from "../git.js";
 import { extractJsonBlock } from "../harness/opencode.js";
 import {
   formatMcpToolsPromptHint,
-  mergeTokenUsage,
   resolveStageMcpServers,
-  resolveStageUsage,
   type StageContext,
   type StageOutcome,
 } from "./common.js";
+import { runStructuredJsonAgent } from "./structured-agent.js";
 
 const REASK_PROMPT =
   "Your previous message did not end with a valid fenced JSON block. Reply with ONLY the fenced JSON block of shape " +
@@ -45,7 +44,7 @@ function parseReviewOutput(text: string): ReviewOutput | null {
 }
 
 export async function runAgentReviewStage(ctx: StageContext): Promise<StageOutcome> {
-  const { spec, runToken, repoDir, harness, log, onChatEvent, signal, control } = ctx;
+  const { spec, repoDir, log } = ctx;
   const reviewer = spec.config.reviewers.find((r) => r.id === spec.reviewerId);
   if (!reviewer) {
     return {
@@ -73,110 +72,33 @@ export async function runAgentReviewStage(ctx: StageContext): Promise<StageOutco
   const rolePrompt = buildReviewerRolePrompt(reviewer.name, reviewer.checklist);
   const agentName = `sdlc-reviewer-${reviewer.id}`;
 
-  let result = await harness.run({
-    runId: spec.runId,
-    repoDir,
+  const result = await runStructuredJsonAgent({
+    ctx,
+    label: `Reviewer "${reviewer.id}"`,
     agentName,
     agentDescription: `SDLC ${reviewer.name} (read-only)`,
     agentRolePrompt: rolePrompt,
-    permissionMode: "read-only",
     model,
     prompt: fullPrompt,
-    llmProxyUrl: spec.llmProxyUrl,
-    mcpProxyUrl: spec.mcpProxyUrl,
+    reaskPrompt: REASK_PROMPT,
+    reaskLogMessage: "Reviewer output was not a valid JSON block; asking once more",
     mcpServers,
-    runToken,
-    providers: spec.config.agent.providers,
     timeoutMs,
-    secrets: Object.values(spec.resolvedSecrets),
-    signal,
-    control,
-    onLine: log,
-    onChatEvent,
+    parse: parseReviewOutput,
   });
 
-  let totalUsage = result.usage ?? null;
-
-  if (result.timedOut) {
+  if (!result.ok) {
     return {
-      status: "TIMED_OUT",
+      status: result.status,
       exitCode: result.exitCode,
-      error: `Reviewer "${reviewer.id}" timed out`,
+      error: result.error,
       opencodeSessionId: result.sessionId,
       changedFiles,
-      usage: resolveStageUsage(control, totalUsage),
-    };
-  }
-  if (result.cancelled || signal.aborted || control?.isCancelled()) {
-    return {
-      status: "CANCELLED",
-      exitCode: result.exitCode || 1,
-      error: control?.getCancelReason() ?? `Reviewer "${reviewer.id}" cancelled`,
-      opencodeSessionId: result.sessionId,
-      changedFiles,
-      usage: resolveStageUsage(control, totalUsage),
-    };
-  }
-  if (result.exitCode !== 0) {
-    return {
-      status: "FAILED",
-      exitCode: result.exitCode,
-      error: `Reviewer "${reviewer.id}" exited with code ${result.exitCode}`,
-      opencodeSessionId: result.sessionId,
-      changedFiles,
-      usage: resolveStageUsage(control, totalUsage),
+      usage: result.usage,
     };
   }
 
-  let review = parseReviewOutput(result.text);
-  if (!review) {
-    log("Reviewer output was not a valid JSON block; asking once more", "system");
-    result = await harness.run({
-      runId: spec.runId,
-      repoDir,
-      agentName,
-      agentDescription: `SDLC ${reviewer.name} (read-only)`,
-      agentRolePrompt: rolePrompt,
-      permissionMode: "read-only",
-      model,
-      prompt: REASK_PROMPT,
-      llmProxyUrl: spec.llmProxyUrl,
-      mcpProxyUrl: spec.mcpProxyUrl,
-      mcpServers,
-      runToken,
-      providers: spec.config.agent.providers,
-      sessionId: result.sessionId,
-      timeoutMs,
-      secrets: Object.values(spec.resolvedSecrets),
-      signal,
-      control,
-      onLine: log,
-      onChatEvent,
-    });
-    totalUsage = mergeTokenUsage(totalUsage, result.usage);
-    if (result.timedOut) {
-      return {
-        status: "TIMED_OUT",
-        exitCode: result.exitCode,
-        error: `Reviewer "${reviewer.id}" timed out`,
-        opencodeSessionId: result.sessionId,
-        changedFiles,
-        usage: resolveStageUsage(control, totalUsage),
-      };
-    }
-    if (result.cancelled || signal.aborted || control?.isCancelled()) {
-      return {
-        status: "CANCELLED",
-        exitCode: result.exitCode || 1,
-        error: control?.getCancelReason() ?? `Reviewer "${reviewer.id}" cancelled`,
-        opencodeSessionId: result.sessionId,
-        changedFiles,
-        usage: resolveStageUsage(control, totalUsage),
-      };
-    }
-    review = parseReviewOutput(result.text);
-  }
-
+  let review = result.data;
   if (!review) {
     log("Recording REJECT with CRITICAL finding: reviewer output invalid", "system");
     review = {
@@ -192,6 +114,6 @@ export async function runAgentReviewStage(ctx: StageContext): Promise<StageOutco
     opencodeSessionId: result.sessionId,
     review,
     changedFiles,
-    usage: control?.getTotalUsage() ?? totalUsage,
+    usage: result.usage,
   };
 }

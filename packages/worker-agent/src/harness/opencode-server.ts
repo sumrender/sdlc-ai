@@ -9,25 +9,31 @@ import {
   type AgentSkillDto,
   type AgentSkillKind,
   type TokenUsage,
-  type WorkerLogStream,
 } from "@sdlc-ai/shared";
 import { buildChildEnv } from "../child-env.js";
 import { emptyTokenUsage, type QueuedSteer } from "../control.js";
 import { runCommand } from "../shell.js";
-import { relativizeRepoPath, type StepUsage } from "./event-formatter.js";
+import { readSseStream } from "../sse-stream.js";
+import { sleep } from "../utils.js";
+import { AgentFileLeaseManager } from "./agent-file-leases.js";
+import { OpenCodeEventTranslator } from "./event-translator.js";
+import { buildOpenCodeConfig, normalizeModel, splitProviderAndModel } from "./opencode.js";
+import { OutputTail } from "./output-tail.js";
 import { discoverRepoSkills, mergeDiscoveredSkills } from "./skills.js";
 import {
-  buildAgentMarkdown,
+  asNonNegInt,
+  asObject,
+  asString,
   buildFallbackContextPrompt,
-  buildOpenCodeConfig,
-  cleanupSdlcOpenCodeFiles,
-  formatSteerContinuationPrompt,
+  cancelledHarnessResult,
+  collectHarnessSecrets,
+  createSecretScrubber,
   formatSteerLogSummary,
-  getTrackedOpencodeAgentFiles,
-  normalizeModel,
-  splitProviderAndModel,
+  handleControlInterruption,
+  recordStepUsage,
   type CommandRunner,
-} from "./opencode.js";
+  type JsonObject,
+} from "./shared.js";
 import type {
   AgentHarness,
   HarnessMcpServerEntry,
@@ -35,8 +41,6 @@ import type {
   HarnessResult,
   HarnessRunOptions,
 } from "./types.js";
-
-type JsonObject = Record<string, unknown>;
 
 export interface OpenCodeServerManagerOptions {
   /** Pre-started server URL (primarily for unit tests). */
@@ -65,16 +69,6 @@ export interface SessionEventSubscriber {
   onServerCrash?(err: Error): void;
 }
 
-interface AgentFileLease {
-  key: string;
-  repoDir: string;
-  agentFile: string;
-  content: string;
-  isTracked: boolean;
-  priorTrackedContent: string | null;
-  refs: number;
-}
-
 async function findFreeLoopbackPort(): Promise<number> {
   return new Promise<number>((resolve, reject) => {
     const srv = net.createServer();
@@ -89,67 +83,6 @@ async function findFreeLoopbackPort(): Promise<number> {
       });
     });
   });
-}
-
-function asObject(val: unknown): JsonObject | null {
-  return val !== null && typeof val === "object" && !Array.isArray(val) ? (val as JsonObject) : null;
-}
-
-function asString(val: unknown): string | null {
-  return typeof val === "string" ? val : null;
-}
-
-function asNonNegInt(val: unknown): number {
-  return typeof val === "number" && Number.isFinite(val) && val >= 0 ? Math.trunc(val) : 0;
-}
-
-function asNumber(val: unknown): number | null {
-  return typeof val === "number" && Number.isFinite(val) ? val : null;
-}
-
-function parseStepUsageFromData(data: JsonObject): StepUsage | null {
-  const tokens = asObject(data.tokens);
-  const cost = asNumber(data.cost);
-  if (!tokens && cost === null) return null;
-  const cache = asObject(tokens?.cache);
-  return {
-    inputTokens: asNonNegInt(tokens?.input),
-    outputTokens: asNonNegInt(tokens?.output),
-    reasoningTokens: asNonNegInt(tokens?.reasoning),
-    cacheReadTokens: asNonNegInt(cache?.read),
-    cacheWriteTokens: asNonNegInt(cache?.write),
-    costUsd: cost !== null && cost >= 0 ? cost : null,
-  };
-}
-
-function formatToolSummaryLine(
-  toolName: string,
-  input: JsonObject | undefined,
-  repoDir: string,
-  durationMs: number | null,
-  errorMsg: string | null,
-): { text: string; stream: WorkerLogStream } {
-  const name = toolName || "tool";
-  const dur = durationMs !== null ? ` (${durationMs < 1000 ? `${Math.round(durationMs)}ms` : `${(durationMs / 1000).toFixed(1)}s`})` : "";
-  const rawTarget =
-    asString(input?.command) ??
-    asString(input?.filePath) ??
-    asString(input?.path) ??
-    asString(input?.pattern) ??
-    asString(input?.url) ??
-    "";
-  const target =
-    name === "bash" || name === "shell"
-      ? rawTarget.replace(/\s+/g, " ").trim().slice(0, 120)
-      : rawTarget
-        ? relativizeRepoPath(rawTarget, repoDir)
-        : "";
-  const subject = target ? ` ${target}` : "";
-  if (errorMsg) {
-    const cleanErr = errorMsg.replace(/\s+/g, " ").trim().slice(0, 200);
-    return { text: `[tool] ${name}${subject} failed${dur}: ${cleanErr}`, stream: "stderr" };
-  }
-  return { text: `[tool] ${name}${subject}${dur}`, stream: "stdout" };
 }
 
 /**
@@ -174,8 +107,9 @@ export class OpenCodeServerManager {
   private sseTask: Promise<void> | null = null;
 
   private readonly subscribers = new Map<string, SessionEventSubscriber>();
-  private readonly agentLeases = new Map<string, AgentFileLease>();
-  private readonly repoMutexes = new Map<string, Promise<void>>();
+  private readonly agentFiles = new AgentFileLeaseManager({
+    onFileMutated: (repoDir) => this.evictLocationCache(repoDir),
+  });
 
   constructor(options: OpenCodeServerManagerOptions = {}) {
     this.opencodeBin = options.opencodeBin ?? "opencode";
@@ -254,26 +188,45 @@ export class OpenCodeServerManager {
       stdio: ["ignore", "pipe", "pipe"],
     });
     this.child = child;
+    // Always drain both pipes: an unread pipe fills (~64KB) and blocks `opencode serve`.
+    const stdoutTail = new OutputTail().attach(child.stdout);
+    const stderrTail = new OutputTail().attach(child.stderr);
+    const outputSecrets = [this.password, ...(this.configSpec ? [this.configSpec.localApiKey] : [])].filter(
+      (v) => v.length > 0,
+    );
+    const describeExit = (code: number | null, sig: NodeJS.Signals | null): Error => {
+      const tail = (stderrTail.text().trim() || stdoutTail.text().trim()).slice(-2000);
+      const suffix = tail ? `: ${redactSecrets(tail, outputSecrets)}` : "";
+      return new Error(
+        `opencode serve exited unexpectedly (code=${code ?? "null"}, signal=${sig ?? "null"})${suffix}`,
+      );
+    };
 
-    let earlyExitErr: Error | null = null;
+    let exitInfo: { code: number | null; sig: NodeJS.Signals | null } | null = null;
+    let spawnErr: Error | null = null;
     child.once("exit", (code, sig) => {
       if (this.child === child) {
         this.child = null;
       }
-      const err = new Error(`opencode serve exited unexpectedly (code=${code ?? "null"}, signal=${sig ?? "null"})`);
-      earlyExitErr = err;
+      exitInfo = { code, sig };
       if (!this.stopping) {
         this.baseUrl = null;
+        const err = describeExit(code, sig);
         for (const sub of this.subscribers.values()) {
           sub.onServerCrash?.(err);
         }
       }
     });
     child.once("error", (err) => {
-      earlyExitErr = err;
+      spawnErr = err;
     });
 
-    await this.waitForReady(url, () => earlyExitErr);
+    // Built lazily so the error carries whatever stderr arrived after the exit event.
+    await this.waitForReady(url, (): Error | null => {
+      if (spawnErr) return spawnErr;
+      const info: { code: number | null; sig: NodeJS.Signals | null } | null = exitInfo;
+      return info ? describeExit(info.code, info.sig) : null;
+    });
     this.baseUrl = url;
     this.startSseLoop();
   }
@@ -294,7 +247,7 @@ export class OpenCodeServerManager {
       } catch (err) {
         lastErr = err instanceof Error ? err.message : String(err);
       }
-      await new Promise((r) => setTimeout(r, 150));
+      await sleep(150);
     }
     throw new Error(`Timed out waiting for opencode serve readiness (${lastErr ?? "unknown"})`);
   }
@@ -329,19 +282,10 @@ export class OpenCodeServerManager {
           }
           hasConnectedOnce = true;
 
-          const reader = res.body.getReader();
-          const decoder = new TextDecoder();
-          let buffer = "";
-          while (!this.stopping && !ac.signal.aborted) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            buffer += decoder.decode(value, { stream: true });
-            const chunks = buffer.split(/\r?\n\r?\n/);
-            buffer = chunks.pop() ?? "";
-            for (const chunk of chunks) {
-              this.dispatchSseChunk(chunk);
-            }
-          }
+          await readSseStream(res.body, (data) => this.dispatchSseData(data), {
+            signal: ac.signal,
+            isStopping: () => this.stopping,
+          });
         } catch {
           if (this.stopping || ac.signal.aborted) break;
         }
@@ -349,25 +293,15 @@ export class OpenCodeServerManager {
         if (this.stopping || ac.signal.aborted) break;
         attempt += 1;
         const delayMs = Math.min(5000, 200 * 2 ** Math.min(attempt, 4));
-        await new Promise((r) => setTimeout(r, delayMs));
+        // Abort-aware so `stop()` does not wait out a pending reconnect backoff.
+        await sleep(delayMs, ac.signal);
       }
     })().finally(() => {
       this.sseTask = null;
     });
   }
 
-  private dispatchSseChunk(rawChunk: string): void {
-    const dataLines: string[] = [];
-    for (const line of rawChunk.split(/\r?\n/)) {
-      if (!line || line.startsWith(":")) continue;
-      if (line.startsWith("data:")) {
-        dataLines.push(line.slice("data:".length).trimStart());
-      }
-    }
-    if (dataLines.length === 0) return;
-    const rawJson = dataLines.join("\n").trim();
-    if (!rawJson) return;
-
+  private dispatchSseData(rawJson: string): void {
     let parsed: unknown;
     try {
       parsed = JSON.parse(rawJson);
@@ -424,24 +358,6 @@ export class OpenCodeServerManager {
     return JSON.parse(text) as T;
   }
 
-  private async withRepoLock<T>(repoDir: string, fn: () => Promise<T>): Promise<T> {
-    const resolved = path.resolve(repoDir);
-    const prev = this.repoMutexes.get(resolved) ?? Promise.resolve();
-    const next = prev.catch(() => undefined).then(fn);
-    const tail = next.then(
-      () => undefined,
-      () => undefined,
-    );
-    this.repoMutexes.set(resolved, tail);
-    try {
-      return await next;
-    } finally {
-      if (this.repoMutexes.get(resolved) === tail) {
-        this.repoMutexes.delete(resolved);
-      }
-    }
-  }
-
   /**
    * Acquires a ref-counted `.opencode/agent/<name>.md` lease so parallel sessions
    * sharing a detached review worktree never clobber or delete each other's files.
@@ -453,77 +369,7 @@ export class OpenCodeServerManager {
     permissionMode: HarnessRunOptions["permissionMode"],
     rolePrompt: string,
   ): Promise<() => Promise<void>> {
-    const resolvedRepo = path.resolve(repoDir);
-    const agentFile = path.join(resolvedRepo, ".opencode", "agent", `${agentName}.md`);
-    const leaseKey = `${resolvedRepo}::${agentName}`;
-    const content = buildAgentMarkdown(description, permissionMode, rolePrompt);
-
-    await this.withRepoLock(resolvedRepo, async () => {
-      const existing = this.agentLeases.get(leaseKey);
-      if (existing) {
-        existing.refs += 1;
-        if (existing.content !== content) {
-          fs.writeFileSync(existing.agentFile, content, "utf8");
-          existing.content = content;
-          await this.evictLocationCache(resolvedRepo);
-        }
-        return;
-      }
-
-      const tracked = await getTrackedOpencodeAgentFiles(resolvedRepo);
-      const isTracked = tracked.has(path.resolve(agentFile));
-      const priorTrackedContent =
-        isTracked && fs.existsSync(agentFile) ? fs.readFileSync(agentFile, "utf8") : null;
-
-      fs.mkdirSync(path.dirname(agentFile), { recursive: true });
-      fs.writeFileSync(agentFile, content, "utf8");
-      this.agentLeases.set(leaseKey, {
-        key: leaseKey,
-        repoDir: resolvedRepo,
-        agentFile,
-        content,
-        isTracked,
-        priorTrackedContent,
-        refs: 1,
-      });
-      await this.evictLocationCache(resolvedRepo);
-    });
-
-    let released = false;
-    return async () => {
-      if (released) return;
-      released = true;
-      await this.withRepoLock(resolvedRepo, async () => {
-        const lease = this.agentLeases.get(leaseKey);
-        if (!lease) return;
-        lease.refs -= 1;
-        if (lease.refs > 0) return;
-
-        this.agentLeases.delete(leaseKey);
-        if (lease.priorTrackedContent !== null) {
-          try {
-            fs.writeFileSync(lease.agentFile, lease.priorTrackedContent, "utf8");
-          } catch {
-            // Ignore restore failure.
-          }
-          return;
-        }
-
-        // Only prune `.opencode/agent` and `.opencode` when no other active leases remain in this repoDir.
-        const anySiblingInRepo = [...this.agentLeases.values()].some((l) => l.repoDir === resolvedRepo);
-        if (anySiblingInRepo) {
-          if (!lease.isTracked) {
-            try {
-              fs.unlinkSync(lease.agentFile);
-            } catch {
-              // Ignore already deleted file.
-            }
-          }
-        } else {
-          await cleanupSdlcOpenCodeFiles(resolvedRepo, [lease.agentFile]);
-        }
-      });
-    };
+    return this.agentFiles.acquire(repoDir, agentName, description, permissionMode, rolePrompt);
   }
 
   private async evictLocationCache(repoDir: string): Promise<void> {
@@ -672,46 +518,10 @@ export class OpenCodeServerHarness implements AgentHarness {
       options.agentRolePrompt,
     );
 
-    const mcpSecrets = (options.mcpServers ?? []).flatMap((srv) =>
-      srv.type === "local" && srv.environment ? Object.values(srv.environment).filter((v) => v.length >= 4) : [],
-    );
-    const secrets = [
-      options.runToken,
-      ...(options.secrets ?? []),
-      ...Object.values(options.env ?? {}).filter((v) => v.length >= 4),
-      ...mcpSecrets,
-    ].filter((s) => s.length > 0);
-    const scrub = (s: string): string => (secrets.length > 0 ? redactSecrets(s, secrets) : s);
-    const scrubValue = (val: unknown): unknown => {
-      if (typeof val === "string") return scrub(val);
-      if (Array.isArray(val)) return val.map(scrubValue);
-      if (val !== null && typeof val === "object") {
-        const out: Record<string, unknown> = {};
-        for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
-          out[k] = scrubValue(v);
-        }
-        return out;
-      }
-      return val;
-    };
-    const capOutput = (raw: string | null): string | null => {
-      if (!raw) return null;
-      const clean = scrub(raw);
-      return clean.length <= 32_768 ? clean : `${clean.slice(0, 32_768)}\n… [truncated]`;
-    };
+    const scrubber = createSecretScrubber(collectHarnessSecrets(options));
+    const { scrub } = scrubber;
 
     const totalUsage: TokenUsage = emptyTokenUsage();
-    const recordStepUsage = (step: StepUsage): void => {
-      totalUsage.inputTokens += step.inputTokens;
-      totalUsage.outputTokens += step.outputTokens;
-      totalUsage.reasoningTokens += step.reasoningTokens;
-      totalUsage.cacheReadTokens += step.cacheReadTokens;
-      totalUsage.cacheWriteTokens += step.cacheWriteTokens;
-      if (step.costUsd !== null) {
-        totalUsage.costUsd = (totalUsage.costUsd ?? 0) + step.costUsd;
-      }
-      options.control?.addStepUsage(step);
-    };
 
     const createSession = async (): Promise<string> => {
       const created = await this.server.requestJson<SessionInfoResponse>("POST", "/api/session", {
@@ -761,35 +571,6 @@ export class OpenCodeServerHarness implements AgentHarness {
       cancelled: boolean;
       serverFailed: boolean;
     }> => {
-      const textBuffers = new Map<string, string>();
-      const completedTextParts = new Map<string, string>();
-      const reasoningBuffers = new Map<string, string>();
-      const toolCalls = new Map<string, { name: string; input?: JsonObject; startedAt?: number }>();
-      const seenStepIds = new Set<string>();
-      const resolvedRepo = path.resolve(options.repoDir);
-
-      const emitCompletedLines = (key: string, chunk: string): void => {
-        const prev = textBuffers.get(key) ?? "";
-        const combined = prev + chunk;
-        const lines = combined.split(/\r?\n/);
-        const remainder = lines.pop() ?? "";
-        textBuffers.set(key, remainder);
-        for (const l of lines) {
-          const trimmedEnd = l.trimEnd();
-          if (trimmedEnd.trim().length > 0) {
-            options.onLine(scrub(trimmedEnd), "stdout");
-          }
-        }
-      };
-
-      const flushTextKey = (key: string): void => {
-        const rem = textBuffers.get(key);
-        textBuffers.delete(key);
-        if (rem && rem.trim().length > 0) {
-          options.onLine(scrub(rem.trimEnd()), "stdout");
-        }
-      };
-
       return new Promise((resolve) => {
         let settled = false;
         let timedOut = false;
@@ -821,10 +602,8 @@ export class OpenCodeServerHarness implements AgentHarness {
           if (settled) return;
           settled = true;
           cleanup();
-          for (const key of [...textBuffers.keys()]) {
-            flushTextKey(key);
-          }
-          const streamedText = [...completedTextParts.values()].join("\n").trim();
+          translator.flush();
+          const streamedText = translator.getStreamedText();
           resolve({
             text: scrub(streamedText || fallbackText),
             exitCode,
@@ -863,7 +642,7 @@ export class OpenCodeServerHarness implements AgentHarness {
             if (!outcome) return;
 
             let assistantText = "";
-            if (completedTextParts.size === 0) {
+            if (!translator.hasCompletedText()) {
               const msgs = await this.server
                 .requestJson<SessionMessagesResponse>(
                   "GET",
@@ -889,14 +668,14 @@ export class OpenCodeServerHarness implements AgentHarness {
 
             if (totalUsage.inputTokens === 0 && totalUsage.outputTokens === 0 && info.data?.tokens) {
               const t = info.data.tokens;
-              recordStepUsage({
+              recordStepUsage(totalUsage, {
                 inputTokens: asNonNegInt(t.input),
                 outputTokens: asNonNegInt(t.output),
                 reasoningTokens: asNonNegInt(t.reasoning),
                 cacheReadTokens: asNonNegInt(t.cache?.read),
                 cacheWriteTokens: asNonNegInt(t.cache?.write),
                 costUsd: typeof info.data.cost === "number" ? info.data.cost : null,
-              });
+              }, options.control);
             }
 
             if (outcome === "succeeded") {
@@ -913,213 +692,44 @@ export class OpenCodeServerHarness implements AgentHarness {
           }
         };
 
+        const translator = new OpenCodeEventTranslator({
+          repoDir: options.repoDir,
+          scrubber,
+          onLine: options.onLine,
+          onChatEvent: options.onChatEvent,
+          onStepUsage: (usage) => recordStepUsage(totalUsage, usage, options.control),
+          onPermissionAsked: (reqId) => {
+            void this.server
+              .requestJson(
+                "POST",
+                `/api/session/${encodeURIComponent(sessionId)}/permission/${encodeURIComponent(reqId)}/reply`,
+                { decision: "reject", message: "Permission denied in headless SDLC worker" },
+                5000,
+              )
+              .catch((err) => {
+                options.onLine(
+                  scrub(
+                    `[stderr] Failed to reject permission ${reqId}: ${err instanceof Error ? err.message : String(err)}`,
+                  ),
+                  "stderr",
+                );
+              });
+          },
+          onExecutionSucceeded: () => finish(0),
+          onExecutionInterrupted: () => {
+            cancelled = true;
+            finish(1);
+          },
+          onExecutionFailed: () => {
+            serverFailed = true;
+            finish(1);
+          },
+        });
+
         unsubscribe = this.server.subscribeSession(sessionId, {
           onEvent: (event) => {
             if (settled) return;
-            const type = asString(event.type) ?? "";
-            const data = asObject(event.data) ?? {};
-            const msgId = asString(data.assistantMessageID) ?? "msg";
-            const ordinal = typeof data.ordinal === "number" ? String(data.ordinal) : "0";
-            const partKey = `${msgId}:${ordinal}`;
-
-            if (type === "session.text.delta") {
-              const delta = asString(data.delta);
-              if (delta) {
-                emitCompletedLines(partKey, delta);
-                const nextFull = `${completedTextParts.get(partKey) ?? ""}${delta}`;
-                completedTextParts.set(partKey, nextFull);
-                options.onChatEvent?.({
-                  itemKey: `text:${partKey}`,
-                  kind: "assistant",
-                  role: "assistant",
-                  text: scrub(nextFull),
-                });
-              }
-              return;
-            }
-
-            if (type === "session.text.ended") {
-              const full = asString(data.text);
-              if (full !== null && !completedTextParts.has(partKey)) {
-                emitCompletedLines(partKey, full);
-              }
-              if (full !== null) {
-                completedTextParts.set(partKey, full);
-                if (full.trim().length > 0) {
-                  options.onChatEvent?.({
-                    itemKey: `text:${partKey}`,
-                    kind: "assistant",
-                    role: "assistant",
-                    text: scrub(full),
-                  });
-                }
-              }
-              flushTextKey(partKey);
-              return;
-            }
-
-            if (type === "session.reasoning.delta") {
-              const delta = asString(data.delta);
-              if (delta) {
-                const nextReasoning = `${reasoningBuffers.get(partKey) ?? ""}${delta}`;
-                reasoningBuffers.set(partKey, nextReasoning);
-                if (nextReasoning.trim().length > 0) {
-                  options.onChatEvent?.({
-                    itemKey: `thinking:${partKey}`,
-                    kind: "thinking",
-                    role: "assistant",
-                    text: scrub(nextReasoning.trim()),
-                  });
-                }
-              }
-              return;
-            }
-
-            if (type === "session.reasoning.ended") {
-              const full = asString(data.text) ?? reasoningBuffers.get(partKey) ?? "";
-              reasoningBuffers.delete(partKey);
-              const cleaned = full.trim();
-              if (cleaned.length > 0) {
-                options.onLine(scrub(`Thinking: ${cleaned}`), "stdout");
-                options.onChatEvent?.({
-                  itemKey: `thinking:${partKey}`,
-                  kind: "thinking",
-                  role: "assistant",
-                  text: scrub(cleaned),
-                });
-              }
-              return;
-            }
-
-            if (type === "session.tool.input.started") {
-              const id = asString(data.id);
-              const name = asString(data.name) ?? "tool";
-              if (id) {
-                toolCalls.set(id, { name, startedAt: Date.now() });
-                options.onChatEvent?.({
-                  itemKey: `tool:${id}`,
-                  kind: "tool",
-                  role: "assistant",
-                  text: `Tool ${name}`,
-                  toolName: name,
-                  toolStatus: "running",
-                });
-              }
-              return;
-            }
-
-            if (type === "session.tool.called") {
-              const id = asString(data.id);
-              const input = asObject(data.input) ?? undefined;
-              if (id) {
-                const prev = toolCalls.get(id) ?? { name: asString(data.name) ?? "tool", startedAt: Date.now() };
-                toolCalls.set(id, { ...prev, input });
-                const runningSummary = formatToolSummaryLine(prev.name, input, resolvedRepo, null, null);
-                options.onChatEvent?.({
-                  itemKey: `tool:${id}`,
-                  kind: "tool",
-                  role: "assistant",
-                  text: scrub(runningSummary.text),
-                  toolName: prev.name,
-                  toolStatus: "running",
-                  toolInput: input ? (scrubValue(input) as Record<string, unknown>) : null,
-                });
-              }
-              return;
-            }
-
-            if (type === "session.tool.success" || type === "session.tool.failed") {
-              const id = asString(data.id);
-              const info = id ? toolCalls.get(id) : undefined;
-              if (id) toolCalls.delete(id);
-              const dur = info?.startedAt ? Date.now() - info.startedAt : null;
-              const errObj = asObject(data.error);
-              const errMsg =
-                type === "session.tool.failed"
-                  ? (asString(errObj?.message) ?? asString(data.error) ?? "tool failed")
-                  : null;
-              const toolName = info?.name ?? asString(data.name) ?? "tool";
-              const toolInput = info?.input ?? asObject(data.input) ?? undefined;
-              const formatted = formatToolSummaryLine(
-                toolName,
-                toolInput,
-                resolvedRepo,
-                dur,
-                errMsg,
-              );
-              options.onLine(scrub(formatted.text), formatted.stream);
-              const rawOut =
-                asString(data.output) ??
-                asString(asObject(data.metadata)?.diff) ??
-                errMsg;
-              options.onChatEvent?.({
-                itemKey: id ? `tool:${id}` : null,
-                kind: "tool",
-                role: "assistant",
-                text: scrub(formatted.text),
-                toolName,
-                toolStatus: type === "session.tool.failed" ? "failed" : "completed",
-                toolInput: toolInput ? (scrubValue(toolInput) as Record<string, unknown>) : null,
-                toolOutput: capOutput(rawOut),
-                durationMs: dur !== null ? Math.max(0, Math.round(dur)) : null,
-              });
-              return;
-            }
-
-            if (type === "session.step.ended") {
-              if (!seenStepIds.has(msgId)) {
-                seenStepIds.add(msgId);
-                const usage = parseStepUsageFromData(data);
-                if (usage) recordStepUsage(usage);
-              }
-              return;
-            }
-
-            if (type === "permission.asked") {
-              const reqId = asString(data.id) ?? asString(data.requestID);
-              if (reqId) {
-                void this.server
-                  .requestJson(
-                    "POST",
-                    `/api/session/${encodeURIComponent(sessionId)}/permission/${encodeURIComponent(reqId)}/reply`,
-                    { decision: "reject", message: "Permission denied in headless SDLC worker" },
-                    5000,
-                  )
-                  .catch((err) => {
-                    options.onLine(
-                      scrub(
-                        `[stderr] Failed to reject permission ${reqId}: ${err instanceof Error ? err.message : String(err)}`,
-                      ),
-                      "stderr",
-                    );
-                  });
-              }
-              return;
-            }
-
-            if (type === "session.execution.succeeded") {
-              finish(0);
-              return;
-            }
-
-            if (type === "session.execution.interrupted") {
-              cancelled = true;
-              finish(1);
-              return;
-            }
-
-            if (type === "session.execution.failed") {
-              const errObj = asObject(data.error);
-              const errMsg = asString(errObj?.message) ?? asString(data.message) ?? "OpenCode execution failed";
-              options.onLine(scrub(`[stderr] ${errMsg}`), "stderr");
-              options.onChatEvent?.({
-                kind: "error",
-                role: "system",
-                text: scrub(errMsg),
-              });
-              serverFailed = true;
-              finish(1);
-            }
+            translator.handleEvent(event);
           },
           onSseReconnect: () => {
             void reconcileSessionState();
@@ -1230,14 +840,8 @@ export class OpenCodeServerHarness implements AgentHarness {
       let accumulatedProse = "";
       const accumulatedSteers: string[] = [];
 
-      const cancelledResult = (sessionId: string | null, exitCode = 1): HarnessResult => ({
-        text: scrub(accumulatedProse.trim()),
-        sessionId,
-        exitCode,
-        timedOut: false,
-        cancelled: true,
-        usage: totalUsage,
-      });
+      const cancelledResult = (sessionId: string | null, exitCode = 1): HarnessResult =>
+        cancelledHarnessResult(scrub(accumulatedProse.trim()), sessionId, totalUsage, exitCode);
       const isCancelRequested = (): boolean =>
         Boolean(options.signal?.aborted) || Boolean(options.control?.isCancelled());
 
@@ -1260,93 +864,26 @@ export class OpenCodeServerHarness implements AgentHarness {
       options.control?.setSessionId(currentSessionId);
       options.onSessionId?.(currentSessionId);
 
-      const buildResumePrompt = async (
-        sessionId: string | null,
-        steers: readonly string[],
-      ): Promise<string> => {
-        if (steers.length > 0) {
-          return sessionId
-            ? formatSteerContinuationPrompt(steers)
-            : buildFallbackContextPrompt(
-                this.execCommand,
-                options.prompt,
-                options.repoDir,
-                accumulatedProse,
-                accumulatedSteers,
-              );
-        }
-        return sessionId
-          ? "Continue from where you left off and finish the task."
-          : buildFallbackContextPrompt(
-              this.execCommand,
-              options.prompt,
-              options.repoDir,
-              accumulatedProse,
-              accumulatedSteers,
-            );
-      };
-
-      const handleControlInterruption = async (
+      const interrupt = async (
         sessionId: string | null,
       ): Promise<{
         cancelled: boolean;
         nextPrompt: string;
         nextSkill: { skillName: string; skillKind: AgentSkillKind | null } | null;
-      }> => {
-        const control = options.control;
-        if (!control) return { cancelled: false, nextPrompt: currentPrompt, nextSkill: null };
-
-        if (control.isPauseRequested()) {
-          options.onLine("[control] Run paused; waiting for resume…", "system");
-          options.onChatEvent?.({
-            kind: "system",
-            role: "system",
-            text: "Run paused; waiting for resume…",
-          });
-          const waitRes = await control.waitWhilePaused();
-          if (waitRes.action === "cancel") {
-            return { cancelled: true, nextPrompt: currentPrompt, nextSkill: null };
-          }
-          const steersAfterPause = control.getLastConsumedSteers();
-          const lastSteer = steersAfterPause[steersAfterPause.length - 1];
-          if (waitRes.steerMessages.length > 0) {
-            accumulatedSteers.push(...waitRes.steerMessages);
-            options.onLine(scrub(formatSteerLogSummary(waitRes.steerMessages)), "system");
-          } else {
-            options.onLine("[control] Resuming run", "system");
-            options.onChatEvent?.({
-              kind: "system",
-              role: "system",
-              text: "Resumed run",
-            });
-          }
-          return {
-            cancelled: false,
-            nextPrompt: await buildResumePrompt(sessionId, waitRes.steerMessages),
-            nextSkill: lastSteer?.skillName
-              ? { skillName: lastSteer.skillName, skillKind: lastSteer.skillKind ?? "skill" }
-              : null,
-          };
-        }
-
-        const steerItems = control.consumeSteers();
-        const steers = steerItems.map((s) => s.message);
-        if (steers.length > 0) {
-          accumulatedSteers.push(...steers);
-          options.onLine(scrub(formatSteerLogSummary(steers)), "system");
-          await control.reportState("RUNNING");
-          const lastSteer = steerItems[steerItems.length - 1];
-          return {
-            cancelled: false,
-            nextPrompt: await buildResumePrompt(sessionId, steers),
-            nextSkill: lastSteer?.skillName
-              ? { skillName: lastSteer.skillName, skillKind: lastSteer.skillKind ?? "skill" }
-              : null,
-          };
-        }
-
-        return { cancelled: false, nextPrompt: await buildResumePrompt(sessionId, []), nextSkill: null };
-      };
+      }> =>
+        handleControlInterruption({
+          control: options.control,
+          currentPrompt,
+          sessionId,
+          execCommand: this.execCommand,
+          basePrompt: options.prompt,
+          repoDir: options.repoDir,
+          accumulatedProse,
+          accumulatedSteers,
+          scrub,
+          onLine: options.onLine,
+          onChatEvent: options.onChatEvent,
+        });
 
       while (true) {
         if (isCancelRequested()) {
@@ -1358,19 +895,11 @@ export class OpenCodeServerHarness implements AgentHarness {
         }
 
         if (options.control?.isPauseRequested() || options.control?.hasPendingSteer()) {
-          const ctrlOutcome = await handleControlInterruption(currentSessionId);
+          const ctrlOutcome = await interrupt(currentSessionId);
           if (ctrlOutcome.cancelled) {
-            return {
-              text: scrub(accumulatedProse.trim()),
-              sessionId: currentSessionId,
-              exitCode: 1,
-              timedOut: false,
-              cancelled: true,
-              usage: totalUsage,
-            };
+            return cancelledResult(currentSessionId);
           }
           currentPrompt = ctrlOutcome.nextPrompt;
-          currentSkill = ctrlOutcome.nextSkill;
           currentSkill = ctrlOutcome.nextSkill;
         }
 
@@ -1400,14 +929,7 @@ export class OpenCodeServerHarness implements AgentHarness {
         }
 
         if (options.signal?.aborted || options.control?.isCancelled()) {
-          return {
-            text: scrub(accumulatedProse.trim()),
-            sessionId: currentSessionId,
-            exitCode: turnResult.exitCode || 1,
-            timedOut: false,
-            cancelled: true,
-            usage: totalUsage,
-          };
+          return cancelledResult(currentSessionId, turnResult.exitCode || 1);
         }
 
         if (
@@ -1415,16 +937,9 @@ export class OpenCodeServerHarness implements AgentHarness {
           options.control?.isPauseRequested() ||
           options.control?.hasPendingSteer()
         ) {
-          const ctrlOutcome = await handleControlInterruption(currentSessionId);
+          const ctrlOutcome = await interrupt(currentSessionId);
           if (ctrlOutcome.cancelled) {
-            return {
-              text: scrub(accumulatedProse.trim()),
-              sessionId: currentSessionId,
-              exitCode: 1,
-              timedOut: false,
-              cancelled: true,
-              usage: totalUsage,
-            };
+            return cancelledResult(currentSessionId);
           }
           currentPrompt = ctrlOutcome.nextPrompt;
           currentSkill = ctrlOutcome.nextSkill;

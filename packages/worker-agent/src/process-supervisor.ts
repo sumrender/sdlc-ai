@@ -16,10 +16,7 @@ import { buildChildEnv } from "./child-env.js";
 import type { LogFn } from "./client.js";
 import { resolveSafeRepoPath } from "./env-files.js";
 import { runShell, tailText } from "./shell.js";
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
+import { sleep } from "./utils.js";
 
 function sanitizeName(name: string): string {
   return name.replace(/[^A-Za-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "") || "proc";

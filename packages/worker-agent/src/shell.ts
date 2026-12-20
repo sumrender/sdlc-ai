@@ -3,6 +3,16 @@ import { buildChildEnv } from "./child-env.js";
 
 export type OutputStream = "stdout" | "stderr";
 
+const DEFAULT_MAX_OUTPUT_CHARS = 2 * 1024 * 1024;
+const OUTPUT_TRUNCATED_MARKER = "\n...[output truncated]";
+
+/** Appends `chunk` to `current`, truncating (with a marker) once `max` characters are retained. */
+function appendCapped(current: string, chunk: string, max: number): { text: string; truncated: boolean } {
+  const remaining = max - current.length;
+  if (chunk.length <= remaining) return { text: current + chunk, truncated: false };
+  return { text: current + chunk.slice(0, Math.max(0, remaining)) + OUTPUT_TRUNCATED_MARKER, truncated: true };
+}
+
 export interface RunCommandOptions {
   cwd?: string;
   env?: Record<string, string | undefined>;
@@ -10,6 +20,8 @@ export interface RunCommandOptions {
   timeoutMs?: number;
   signal?: AbortSignal;
   onLine?: (line: string, stream: OutputStream) => void;
+  /** Maximum characters retained in memory per stream (`stdout` / `stderr`). Defaults to 2MB. */
+  maxOutputChars?: number;
 }
 
 export interface RunCommandResult {
@@ -57,8 +69,11 @@ export function runCommand(
       windowsHide: true,
     });
 
+    const maxOutputChars = options.maxOutputChars ?? DEFAULT_MAX_OUTPUT_CHARS;
     let stdout = "";
     let stderr = "";
+    let stdoutTruncated = false;
+    let stderrTruncated = false;
     let timedOut = false;
     let cancelled = false;
     let settled = false;
@@ -99,8 +114,17 @@ export function runCommand(
 
     const onData = (stream: OutputStream) => (chunk: Buffer): void => {
       const text = chunk.toString("utf8");
-      if (stream === "stdout") stdout += text;
-      else stderr += text;
+      if (stream === "stdout") {
+        if (!stdoutTruncated) {
+          const next = appendCapped(stdout, text, maxOutputChars);
+          stdout = next.text;
+          stdoutTruncated = next.truncated;
+        }
+      } else if (!stderrTruncated) {
+        const next = appendCapped(stderr, text, maxOutputChars);
+        stderr = next.text;
+        stderrTruncated = next.truncated;
+      }
       if (!options.onLine) return;
       pending[stream] += text;
       let idx: number;

@@ -3,12 +3,11 @@ import { loadContextText } from "../context.js";
 import { extractJsonBlock } from "../harness/opencode.js";
 import {
   formatMcpToolsPromptHint,
-  mergeTokenUsage,
   resolveStageMcpServers,
-  resolveStageUsage,
   type StageContext,
   type StageOutcome,
 } from "./common.js";
+import { runStructuredJsonAgent } from "./structured-agent.js";
 
 const PLANNER_ROLE_PROMPT = `
 You are the Planner in an automated software delivery pipeline. You receive a Task for this repository and produce an implementation Plan that a separate Developer agent will execute.
@@ -39,7 +38,7 @@ function parsePlannerOutput(text: string): PlannerOutput | null {
 }
 
 export async function runPlanningStage(ctx: StageContext): Promise<StageOutcome> {
-  const { spec, runToken, repoDir, harness, log, onChatEvent, signal, control } = ctx;
+  const { spec, repoDir } = ctx;
   const contextText = await loadContextText(repoDir, spec.config.contextFiles, spec.config.components);
   const mcpServers = resolveStageMcpServers(spec, "PLANNING");
   const mcpHint = formatMcpToolsPromptHint(mcpServers);
@@ -49,112 +48,39 @@ export async function runPlanningStage(ctx: StageContext): Promise<StageOutcome>
   const model = spec.model ?? spec.config.agent.models.fast;
   const timeoutMs = (spec.timeoutSec ?? spec.config.agent.timeoutMin.planning * 60) * 1000;
 
-  let result = await harness.run({
-    runId: spec.runId,
-    repoDir,
+  const result = await runStructuredJsonAgent({
+    ctx,
+    label: "Planner",
     agentName: "sdlc-planner",
     agentDescription: "SDLC planner (read-only)",
     agentRolePrompt: PLANNER_ROLE_PROMPT,
-    permissionMode: "read-only",
     model,
     prompt: fullPrompt,
-    llmProxyUrl: spec.llmProxyUrl,
-    mcpProxyUrl: spec.mcpProxyUrl,
+    reaskPrompt: REASK_PROMPT,
+    reaskLogMessage: "Planner output was not a valid JSON block; asking once more",
     mcpServers,
-    runToken,
-    providers: spec.config.agent.providers,
     timeoutMs,
-    secrets: Object.values(spec.resolvedSecrets),
-    signal,
-    control,
-    onLine: log,
-    onChatEvent,
+    parse: parsePlannerOutput,
   });
 
-  let totalUsage = result.usage ?? null;
-
-  if (result.timedOut) {
+  if (!result.ok) {
     return {
-      status: "TIMED_OUT",
+      status: result.status,
       exitCode: result.exitCode,
-      error: "Planner timed out",
+      error: result.error,
       opencodeSessionId: result.sessionId,
-      usage: resolveStageUsage(control, totalUsage),
-    };
-  }
-  if (result.cancelled || signal.aborted || control?.isCancelled()) {
-    return {
-      status: "CANCELLED",
-      exitCode: result.exitCode || 1,
-      error: control?.getCancelReason() ?? "Planner cancelled",
-      opencodeSessionId: result.sessionId,
-      usage: resolveStageUsage(control, totalUsage),
-    };
-  }
-  if (result.exitCode !== 0) {
-    return {
-      status: "FAILED",
-      exitCode: result.exitCode,
-      error: `Planner exited with code ${result.exitCode}`,
-      opencodeSessionId: result.sessionId,
-      usage: resolveStageUsage(control, totalUsage),
+      usage: result.usage,
     };
   }
 
-  let output = parsePlannerOutput(result.text);
-  if (!output) {
-    log("Planner output was not a valid JSON block; asking once more", "system");
-    result = await harness.run({
-      runId: spec.runId,
-      repoDir,
-      agentName: "sdlc-planner",
-      agentDescription: "SDLC planner (read-only)",
-      agentRolePrompt: PLANNER_ROLE_PROMPT,
-      permissionMode: "read-only",
-      model,
-      prompt: REASK_PROMPT,
-      llmProxyUrl: spec.llmProxyUrl,
-      mcpProxyUrl: spec.mcpProxyUrl,
-      mcpServers,
-      runToken,
-      providers: spec.config.agent.providers,
-      sessionId: result.sessionId,
-      timeoutMs,
-      secrets: Object.values(spec.resolvedSecrets),
-      signal,
-      control,
-      onLine: log,
-      onChatEvent,
-    });
-    totalUsage = mergeTokenUsage(totalUsage, result.usage);
-    if (result.timedOut) {
-      return {
-        status: "TIMED_OUT",
-        exitCode: result.exitCode,
-        error: "Planner timed out",
-        opencodeSessionId: result.sessionId,
-        usage: resolveStageUsage(control, totalUsage),
-      };
-    }
-    if (result.cancelled || signal.aborted || control?.isCancelled()) {
-      return {
-        status: "CANCELLED",
-        exitCode: result.exitCode || 1,
-        error: control?.getCancelReason() ?? "Planner cancelled",
-        opencodeSessionId: result.sessionId,
-        usage: resolveStageUsage(control, totalUsage),
-      };
-    }
-    output = parsePlannerOutput(result.text);
-  }
-
+  const output = result.data;
   if (!output) {
     return {
       status: "FAILED",
       exitCode: result.exitCode || 1,
       error: "Planner did not return a valid JSON block",
       opencodeSessionId: result.sessionId,
-      usage: resolveStageUsage(control, totalUsage),
+      usage: result.usage,
     };
   }
 
@@ -166,7 +92,7 @@ export async function runPlanningStage(ctx: StageContext): Promise<StageOutcome>
       exitCode: 1,
       error: "Planner returned neither a plan nor a question",
       opencodeSessionId: result.sessionId,
-      usage: resolveStageUsage(control, totalUsage),
+      usage: result.usage,
     };
   }
 
@@ -176,6 +102,6 @@ export async function runPlanningStage(ctx: StageContext): Promise<StageOutcome>
     error: null,
     opencodeSessionId: result.sessionId,
     planner: output,
-    usage: control?.getTotalUsage() ?? totalUsage,
+    usage: result.usage,
   };
 }

@@ -26,6 +26,13 @@ Rules:
 - When done, summarize what you changed and why in plain prose.
 `;
 
+interface DevTurnFailure {
+  ok: false;
+  status: "TIMED_OUT" | "CANCELLED" | "FAILED";
+  exitCode: number;
+  error: string;
+}
+
 export async function runDevelopmentStage(ctx: StageContext): Promise<StageOutcome> {
   const { spec, runToken, repoDir, harness, log, onChatEvent, signal, control } = ctx;
   const branchName = spec.repo.branchName;
@@ -52,11 +59,72 @@ export async function runDevelopmentStage(ctx: StageContext): Promise<StageOutco
   let createdEnvPaths: readonly string[] = [];
   let totalUsage: TokenUsage | null = null;
 
+  /**
+   * Runs one Developer agent turn, records its session + usage, and maps a
+   * timeout/cancel/non-zero exit to a failure. Returns `null` when the turn succeeded.
+   */
+  const runDevTurn = async (
+    prompt: string,
+    options: { resume: boolean; errorContext?: string },
+  ): Promise<DevTurnFailure | null> => {
+    const devResult = await harness.run({
+      runId: spec.runId,
+      repoDir,
+      agentName: "sdlc-developer",
+      agentDescription: "SDLC developer (full access, no git commit/push)",
+      agentRolePrompt: DEVELOPER_ROLE_PROMPT,
+      permissionMode: "full",
+      model,
+      prompt,
+      llmProxyUrl: spec.llmProxyUrl,
+      mcpProxyUrl: spec.mcpProxyUrl,
+      mcpServers,
+      runToken,
+      providers: spec.config.agent.providers,
+      ...(options.resume ? { sessionId } : {}),
+      timeoutMs,
+      secrets: Object.values(spec.resolvedSecrets),
+      signal,
+      control,
+      onLine: log,
+      onChatEvent,
+    });
+    sessionId = devResult.sessionId ?? sessionId;
+    totalUsage = mergeTokenUsage(totalUsage, devResult.usage);
+
+    const suffix = options.errorContext ? ` ${options.errorContext}` : "";
+    if (devResult.timedOut) {
+      return {
+        ok: false,
+        status: "TIMED_OUT",
+        exitCode: devResult.exitCode,
+        error: `Developer agent timed out${suffix}`,
+      };
+    }
+    if (devResult.cancelled || signal.aborted || control?.isCancelled()) {
+      return {
+        ok: false,
+        status: "CANCELLED",
+        exitCode: devResult.exitCode || 1,
+        error: control?.getCancelReason() ?? `Developer agent cancelled${suffix}`,
+      };
+    }
+    if (devResult.exitCode !== 0) {
+      return {
+        ok: false,
+        status: "FAILED",
+        exitCode: devResult.exitCode,
+        error: `Developer agent exited with code ${devResult.exitCode}${suffix}`,
+      };
+    }
+    return null;
+  };
+
   const checkAndFixOutcome = await withEnvFiles(
     repoDir,
     envFiles,
     spec.resolvedSecrets,
-    async (envPaths) => {
+    async (envPaths): Promise<DevTurnFailure | { ok: true }> => {
       createdEnvPaths = envPaths;
       const contextText = await loadContextText(repoDir, spec.config.contextFiles, targetComponents);
       const basePrompt = spec.agentPrompt ?? "";
@@ -64,100 +132,23 @@ export async function runDevelopmentStage(ctx: StageContext): Promise<StageOutco
         .filter((s) => Boolean(s && s.trim().length > 0))
         .join("\n\n");
 
-      let devResult = await harness.run({
-        runId: spec.runId,
-        repoDir,
-        agentName: "sdlc-developer",
-        agentDescription: "SDLC developer (full access, no git commit/push)",
-        agentRolePrompt: DEVELOPER_ROLE_PROMPT,
-        permissionMode: "full",
-        model,
-        prompt: fullPrompt,
-        llmProxyUrl: spec.llmProxyUrl,
-        mcpProxyUrl: spec.mcpProxyUrl,
-        mcpServers,
-        runToken,
-        providers: spec.config.agent.providers,
-        timeoutMs,
-        secrets: Object.values(spec.resolvedSecrets),
-        signal,
-        control,
-        onLine: log,
-        onChatEvent,
-      });
-      sessionId = devResult.sessionId;
-      totalUsage = mergeTokenUsage(totalUsage, devResult.usage);
-
-      if (devResult.timedOut) {
-        return {
-          ok: false as const,
-          status: "TIMED_OUT" as const,
-          exitCode: devResult.exitCode,
-          error: "Developer agent timed out",
-        };
-      }
-      if (devResult.cancelled || signal.aborted || control?.isCancelled()) {
-        return {
-          ok: false as const,
-          status: "CANCELLED" as const,
-          exitCode: devResult.exitCode || 1,
-          error: control?.getCancelReason() ?? "Developer agent cancelled",
-        };
-      }
-      if (devResult.exitCode !== 0) {
-        return {
-          ok: false as const,
-          status: "FAILED" as const,
-          exitCode: devResult.exitCode,
-          error: `Developer agent exited with code ${devResult.exitCode}`,
-        };
-      }
+      const initialFailure = await runDevTurn(fullPrompt, { resume: false });
+      if (initialFailure) return initialFailure;
 
       for (let loop = 0; loop <= maxCheckFixLoops; loop += 1) {
         const pauseGate = await waitIfPausedBetweenSteps(control, log);
         if (pauseGate.cancelled) {
           return {
-            ok: false as const,
-            status: "CANCELLED" as const,
+            ok: false,
+            status: "CANCELLED",
             exitCode: 1,
             error: control?.getCancelReason() ?? "Developer run cancelled while paused",
           };
         }
         if (pauseGate.steerMessages.length > 0) {
           const steerPrompt = `Operator steering instruction(s):\n${pauseGate.steerMessages.join("\n")}\n\nApply these instructions before running checks.`;
-          devResult = await harness.run({
-            runId: spec.runId,
-            repoDir,
-            agentName: "sdlc-developer",
-            agentDescription: "SDLC developer (full access, no git commit/push)",
-            agentRolePrompt: DEVELOPER_ROLE_PROMPT,
-            permissionMode: "full",
-            model,
-            prompt: steerPrompt,
-            llmProxyUrl: spec.llmProxyUrl,
-            mcpProxyUrl: spec.mcpProxyUrl,
-            mcpServers,
-            runToken,
-            providers: spec.config.agent.providers,
-            sessionId,
-            timeoutMs,
-            secrets: Object.values(spec.resolvedSecrets),
-            signal,
-            control,
-            onLine: log,
-            onChatEvent,
-          });
-          sessionId = devResult.sessionId ?? sessionId;
-          totalUsage = mergeTokenUsage(totalUsage, devResult.usage);
-          if (devResult.timedOut) {
-            return { ok: false as const, status: "TIMED_OUT" as const, exitCode: devResult.exitCode, error: "Developer agent timed out" };
-          }
-          if (devResult.cancelled || signal.aborted || control?.isCancelled()) {
-            return { ok: false as const, status: "CANCELLED" as const, exitCode: devResult.exitCode || 1, error: control?.getCancelReason() ?? "Developer agent cancelled" };
-          }
-          if (devResult.exitCode !== 0) {
-            return { ok: false as const, status: "FAILED" as const, exitCode: devResult.exitCode, error: `Developer agent exited with code ${devResult.exitCode}` };
-          }
+          const steerFailure = await runDevTurn(steerPrompt, { resume: true });
+          if (steerFailure) return steerFailure;
         }
 
         const changed = await getChangedFiles(spec.repo.defaultBranch, repoDir);
@@ -211,8 +202,8 @@ export async function runDevelopmentStage(ctx: StageContext): Promise<StageOutco
 
         if (checkCancelled || signal.aborted || control?.isCancelled()) {
           return {
-            ok: false as const,
-            status: "CANCELLED" as const,
+            ok: false,
+            status: "CANCELLED",
             exitCode: 1,
             error: control?.getCancelReason() ?? "Developer run cancelled during checks",
           };
@@ -220,39 +211,11 @@ export async function runDevelopmentStage(ctx: StageContext): Promise<StageOutco
 
         if (midCheckSteers.length > 0) {
           log("Applying operator steering instruction received during checks", "system");
-          devResult = await harness.run({
-            runId: spec.runId,
-            repoDir,
-            agentName: "sdlc-developer",
-            agentDescription: "SDLC developer (full access, no git commit/push)",
-            agentRolePrompt: DEVELOPER_ROLE_PROMPT,
-            permissionMode: "full",
-            model,
-            prompt: `Operator steering instruction(s):\n${midCheckSteers.join("\n")}\n\nApply these instructions and ensure checks pass.`,
-            llmProxyUrl: spec.llmProxyUrl,
-            mcpProxyUrl: spec.mcpProxyUrl,
-            mcpServers,
-            runToken,
-            providers: spec.config.agent.providers,
-            sessionId,
-            timeoutMs,
-            secrets: Object.values(spec.resolvedSecrets),
-            signal,
-            control,
-            onLine: log,
-            onChatEvent,
-          });
-          sessionId = devResult.sessionId ?? sessionId;
-          totalUsage = mergeTokenUsage(totalUsage, devResult.usage);
-          if (devResult.timedOut) {
-            return { ok: false as const, status: "TIMED_OUT" as const, exitCode: devResult.exitCode, error: "Developer agent timed out" };
-          }
-          if (devResult.cancelled || signal.aborted || control?.isCancelled()) {
-            return { ok: false as const, status: "CANCELLED" as const, exitCode: devResult.exitCode || 1, error: control?.getCancelReason() ?? "Developer agent cancelled" };
-          }
-          if (devResult.exitCode !== 0) {
-            return { ok: false as const, status: "FAILED" as const, exitCode: devResult.exitCode, error: `Developer agent exited with code ${devResult.exitCode}` };
-          }
+          const midCheckFailure = await runDevTurn(
+            `Operator steering instruction(s):\n${midCheckSteers.join("\n")}\n\nApply these instructions and ensure checks pass.`,
+            { resume: true },
+          );
+          if (midCheckFailure) return midCheckFailure;
           loop -= 1;
           continue;
         }
@@ -260,59 +223,31 @@ export async function runDevelopmentStage(ctx: StageContext): Promise<StageOutco
         const postCheckGate = await waitIfPausedBetweenSteps(control, log);
         if (postCheckGate.cancelled) {
           return {
-            ok: false as const,
-            status: "CANCELLED" as const,
+            ok: false,
+            status: "CANCELLED",
             exitCode: 1,
             error: control?.getCancelReason() ?? "Developer run cancelled while paused",
           };
         }
 
         if (!failureCommand && postCheckGate.steerMessages.length === 0) {
-          return { ok: true as const };
+          return { ok: true };
         }
 
         if (!failureCommand && postCheckGate.steerMessages.length > 0) {
           log("Applying operator steering instruction before commit; re-running checks", "system");
-          devResult = await harness.run({
-            runId: spec.runId,
-            repoDir,
-            agentName: "sdlc-developer",
-            agentDescription: "SDLC developer (full access, no git commit/push)",
-            agentRolePrompt: DEVELOPER_ROLE_PROMPT,
-            permissionMode: "full",
-            model,
-            prompt: `Operator steering instruction(s):\n${postCheckGate.steerMessages.join("\n")}\n\nApply these instructions now.`,
-            llmProxyUrl: spec.llmProxyUrl,
-            mcpProxyUrl: spec.mcpProxyUrl,
-            mcpServers,
-            runToken,
-            providers: spec.config.agent.providers,
-            sessionId,
-            timeoutMs,
-            secrets: Object.values(spec.resolvedSecrets),
-            signal,
-            control,
-            onLine: log,
-            onChatEvent,
-          });
-          sessionId = devResult.sessionId ?? sessionId;
-          totalUsage = mergeTokenUsage(totalUsage, devResult.usage);
-          if (devResult.timedOut) {
-            return { ok: false as const, status: "TIMED_OUT" as const, exitCode: devResult.exitCode, error: "Developer agent timed out" };
-          }
-          if (devResult.cancelled || signal.aborted || control?.isCancelled()) {
-            return { ok: false as const, status: "CANCELLED" as const, exitCode: devResult.exitCode || 1, error: control?.getCancelReason() ?? "Developer agent cancelled" };
-          }
-          if (devResult.exitCode !== 0) {
-            return { ok: false as const, status: "FAILED" as const, exitCode: devResult.exitCode, error: `Developer agent exited with code ${devResult.exitCode}` };
-          }
+          const postCheckFailure = await runDevTurn(
+            `Operator steering instruction(s):\n${postCheckGate.steerMessages.join("\n")}\n\nApply these instructions now.`,
+            { resume: true },
+          );
+          if (postCheckFailure) return postCheckFailure;
           continue;
         }
 
         if (loop >= maxCheckFixLoops) {
           return {
-            ok: false as const,
-            status: "FAILED" as const,
+            ok: false,
+            status: "FAILED",
             exitCode: 1,
             error: `Checks still failing after ${maxCheckFixLoops} fix loop(s): ${failureCommand}`,
           };
@@ -324,57 +259,14 @@ export async function runDevelopmentStage(ctx: StageContext): Promise<StageOutco
             : "";
 
         log(`Check failed (${failureCommand}); handing back to Developer (fix loop ${loop + 1}/${maxCheckFixLoops})`, "system");
-        devResult = await harness.run({
-          runId: spec.runId,
-          repoDir,
-          agentName: "sdlc-developer",
-          agentDescription: "SDLC developer (full access, no git commit/push)",
-          agentRolePrompt: DEVELOPER_ROLE_PROMPT,
-          permissionMode: "full",
-          model,
-          prompt: `The following check failed after your changes. Fix the root cause without disabling the check.\n\nCommand: ${failureCommand}\n\nOutput:\n${failureOutput ?? ""}${extraSteer}`,
-          llmProxyUrl: spec.llmProxyUrl,
-          mcpProxyUrl: spec.mcpProxyUrl,
-          mcpServers,
-          runToken,
-          providers: spec.config.agent.providers,
-          sessionId,
-          timeoutMs,
-          secrets: Object.values(spec.resolvedSecrets),
-          signal,
-          control,
-          onLine: log,
-          onChatEvent,
-        });
-        sessionId = devResult.sessionId ?? sessionId;
-        totalUsage = mergeTokenUsage(totalUsage, devResult.usage);
-        if (devResult.timedOut) {
-          return {
-            ok: false as const,
-            status: "TIMED_OUT" as const,
-            exitCode: devResult.exitCode,
-            error: "Developer agent timed out during check-fix iteration",
-          };
-        }
-        if (devResult.cancelled || signal.aborted || control?.isCancelled()) {
-          return {
-            ok: false as const,
-            status: "CANCELLED" as const,
-            exitCode: devResult.exitCode || 1,
-            error: control?.getCancelReason() ?? "Developer agent cancelled during check-fix iteration",
-          };
-        }
-        if (devResult.exitCode !== 0) {
-          return {
-            ok: false as const,
-            status: "FAILED" as const,
-            exitCode: devResult.exitCode,
-            error: `Developer agent exited with code ${devResult.exitCode} during check-fix iteration`,
-          };
-        }
+        const fixFailure = await runDevTurn(
+          `The following check failed after your changes. Fix the root cause without disabling the check.\n\nCommand: ${failureCommand}\n\nOutput:\n${failureOutput ?? ""}${extraSteer}`,
+          { resume: true, errorContext: "during check-fix iteration" },
+        );
+        if (fixFailure) return fixFailure;
       }
 
-      return { ok: true as const };
+      return { ok: true };
     },
   );
 

@@ -408,6 +408,13 @@ interface FakeControlPlane {
   heartbeats: Array<{ activeRunIds: string[] }>;
   runTokenRefreshes: string[];
   specs: Map<string, RunSpec>;
+  /** Number of upcoming `POST ready` calls to fail with 503. */
+  readyFailures: number;
+  readyAttempts: number;
+  /** Number of upcoming stream subscriptions to reject with 401. */
+  stream401s: number;
+  streamAuths: Array<string | undefined>;
+  sandboxTokenRefreshes: number;
   send(cmd: Record<string, unknown>): void;
   ready: Promise<void>;
   close(): Promise<void>;
@@ -432,6 +439,11 @@ async function startFakeControlPlane(cfg: ProjectConfigV3, idleTimeoutSec: numbe
     heartbeats: [],
     runTokenRefreshes: [],
     specs: new Map(),
+    readyFailures: 0,
+    readyAttempts: 0,
+    stream401s: 0,
+    streamAuths: [],
+    sandboxTokenRefreshes: 0,
     send(cmd) {
       assert.ok(sseRes, "daemon has not opened the command stream yet");
       sseRes.write(`data: ${JSON.stringify(cmd)}\n\n`);
@@ -447,6 +459,11 @@ async function startFakeControlPlane(cfg: ProjectConfigV3, idleTimeoutSec: numbe
   const server = http.createServer((req, res) => {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
     if (req.method === "GET" && url.pathname === "/internal/sandboxes/sb-1/stream") {
+      plane.streamAuths.push(req.headers.authorization);
+      if (plane.stream401s > 0) {
+        plane.stream401s -= 1;
+        return json(res, 401, { error: "Unauthorized" });
+      }
       res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
       res.write(": connected\n\n");
       sseRes = res;
@@ -476,8 +493,20 @@ async function startFakeControlPlane(cfg: ProjectConfigV3, idleTimeoutSec: numbe
         return json(res, 200, bootstrap);
       }
       if (req.method === "POST" && url.pathname === "/internal/sandboxes/sb-1/ready") {
+        plane.readyAttempts += 1;
+        if (plane.readyFailures > 0) {
+          plane.readyFailures -= 1;
+          return json(res, 503, { error: "Service Unavailable" });
+        }
         resolveReady();
         return json(res, 200, { ok: true });
+      }
+      if (req.method === "POST" && url.pathname === "/internal/sandboxes/sb-1/token/refresh") {
+        plane.sandboxTokenRefreshes += 1;
+        return json(res, 200, {
+          token: `sb-tok-${plane.sandboxTokenRefreshes}`,
+          expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+        });
       }
       if (req.method === "POST" && url.pathname === "/internal/sandboxes/sb-1/heartbeat") {
         plane.heartbeats.push(JSON.parse(body) as { activeRunIds: string[] });
@@ -604,6 +633,38 @@ describe("runSandboxDaemon durability, idle and watchdog", () => {
     assert.equal(computeRunWatchdogMs({ runKind: "VERIFY", stageKind: "VERIFY_COMPONENT", config: cfg }), 6 * 60 * min);
     assert.equal(computeRunWatchdogMs({ runKind: "PREVIEW", stageKind: "HUMAN_REVIEW", timeoutSec: 1800, config: cfg }), 1_800_000 + 10 * min);
     assert.equal(computeRunWatchdogMs({ runKind: "PREVIEW", stageKind: "HUMAN_REVIEW", config: cfg }), 24 * 60 * min);
+  });
+
+  it("retries POST ready on 5xx and refreshes the sandbox token when the command stream returns 401", async () => {
+    const base = makeTempDir();
+    const workspace = path.join(base, "workspace");
+    fs.mkdirSync(workspace, { recursive: true });
+    const cfg = makeConfig();
+    const plane = await startFakeControlPlane(cfg, 60);
+    planes.push(plane);
+    plane.readyFailures = 2;
+    plane.stream401s = 1;
+
+    const hadToken = process.env.SDLC_SANDBOX_TOKEN;
+    const daemonAbort = new AbortController();
+    const env: NodeJS.ProcessEnv = {
+      SDLC_SANDBOX_ID: "sb-1",
+      SDLC_SANDBOX_SPEC_URL: `${plane.origin}/internal/sandboxes/sb-1/spec`,
+      SDLC_SANDBOX_TOKEN: "sb-tok",
+      SDLC_WORKSPACE_DIR: workspace,
+    };
+    const daemonPromise = runSandboxDaemon(env, baseDeps(base, daemonAbort.signal, {}));
+    try {
+      await Promise.race([plane.ready, daemonPromise.then(() => Promise.reject(new Error("daemon exited early")))]);
+      assert.equal(plane.readyAttempts, 3);
+      assert.equal(plane.sandboxTokenRefreshes, 1);
+      assert.deepEqual(plane.streamAuths.slice(0, 2), ["Bearer sb-tok", "Bearer sb-tok-1"]);
+    } finally {
+      daemonAbort.abort();
+      await Promise.race([daemonPromise, new Promise((r) => setTimeout(r, 1000))]);
+      if (hadToken === undefined) delete process.env.SDLC_SANDBOX_TOKEN;
+      else process.env.SDLC_SANDBOX_TOKEN = hadToken;
+    }
   });
 
   it("keeps a completion that finished during an API outage, stays alive past the idle timeout, and delivers it when the API returns", async () => {
@@ -836,6 +897,68 @@ describe("runSandboxDaemon durability, idle and watchdog", () => {
         new Promise<string>((r) => setTimeout(() => r("hung"), 3000)),
       ]);
       assert.equal(exitCode, 0);
+    } finally {
+      daemonAbort.abort();
+      await Promise.race([daemonPromise, new Promise((r) => setTimeout(r, 1000))]);
+    }
+  });
+
+  it("does not clean up .opencode files in repoDir when a read-only stage finishes in a detached worktree", async () => {
+    const base = makeTempDir();
+    const workspace = path.join(base, "workspace");
+    const agentDir = path.join(workspace, ".opencode", "agent");
+    fs.mkdirSync(agentDir, { recursive: true });
+    const devAgentFile = path.join(agentDir, "sdlc-developer.md");
+    fs.writeFileSync(devAgentFile, "---\ndescription: dev\n---\nPrompt\n", "utf8");
+
+    const cfg = makeConfig();
+    const plane = await startFakeControlPlane(cfg, 1200);
+    planes.push(plane);
+
+    const daemonAbort = new AbortController();
+    const daemonPromise = runSandboxDaemon(
+      {
+        SDLC_SANDBOX_ID: "sb-1",
+        SDLC_SANDBOX_SPEC_URL: `${plane.origin}/internal/sandboxes/sb-1/spec`,
+        SDLC_SANDBOX_TOKEN: "sb-tok",
+        SDLC_WORKSPACE_DIR: workspace,
+      },
+      baseDeps(base, daemonAbort.signal, {
+        ensureDetachedWorktree: async ({ worktreePath }) => {
+          fs.mkdirSync(worktreePath, { recursive: true });
+          return "0000000000000000000000000000000000000000";
+        },
+        removeWorktree: async (_repo, worktreePath) => {
+          fs.rmSync(worktreePath, { recursive: true, force: true });
+        },
+        executeStage: async (ctx) => {
+          assert.notEqual(path.resolve(ctx.repoDir), path.resolve(workspace));
+          return { status: "COMPLETED", exitCode: 0, error: null };
+        },
+      }),
+    );
+
+    try {
+      await Promise.race([plane.ready, daemonPromise.then(() => Promise.reject(new Error("daemon exited early")))]);
+
+      const reviewSpec: RunSpec = {
+        ...makeVerifySpec(plane, cfg, "r-rev-ro"),
+        stageId: "agent-review",
+        stageKind: "AGENT_REVIEW",
+        runKind: "REVIEWER",
+        reviewerId: "frontend",
+        agentPrompt: "Review the change",
+      };
+      plane.specs.set("r-rev-ro", reviewSpec);
+      plane.send({
+        type: "START_RUN",
+        runId: "r-rev-ro",
+        runSpecUrl: `${plane.origin}/internal/runs/r-rev-ro/spec`,
+        runToken: "t-rev-ro",
+      });
+      await waitUntil(() => plane.completions.has("r-rev-ro"), "read-only review completion");
+      assert.equal(plane.completions.get("r-rev-ro")?.status, "COMPLETED");
+      assert.equal(fs.existsSync(devAgentFile), true, "read-only run must not delete .opencode files in repoDir");
     } finally {
       daemonAbort.abort();
       await Promise.race([daemonPromise, new Promise((r) => setTimeout(r, 1000))]);

@@ -186,7 +186,10 @@ export function collectEnvFiles(components: readonly Component[]): EnvFileSpec[]
   return out;
 }
 
-const SETUP_HASH_FILE = path.join(os.tmpdir(), ".sdlc-setup-hash");
+function getSetupHashFile(repoDir: string): string {
+  const repoKey = createHash("sha256").update(path.resolve(repoDir)).digest("hex").slice(0, 16);
+  return path.join(os.tmpdir(), `.sdlc-setup-hash-${repoKey}`);
+}
 
 export async function runSetupCommands(
   spec: RunSpec,
@@ -202,13 +205,14 @@ export async function runSetupCommands(
   ];
   if (commands.length === 0) return;
 
+  const setupHashFile = getSetupHashFile(repoDir);
   const setupHash = createHash("sha256")
     .update(JSON.stringify({ repoDir: path.resolve(repoDir), commands }))
     .digest("hex");
 
   try {
-    if (fs.existsSync(SETUP_HASH_FILE)) {
-      const existing = fs.readFileSync(SETUP_HASH_FILE, "utf8").trim();
+    if (fs.existsSync(setupHashFile)) {
+      const existing = fs.readFileSync(setupHashFile, "utf8").trim();
       if (existing === setupHash) {
         log(`Setup skipped (cached · ${setupHash.slice(0, 12)})`, "system");
         return;
@@ -258,7 +262,7 @@ export async function runSetupCommands(
   }
 
   try {
-    fs.writeFileSync(SETUP_HASH_FILE, setupHash, "utf8");
+    fs.writeFileSync(setupHashFile, setupHash, "utf8");
   } catch {
     // Ignore non-fatal cache write error.
   }

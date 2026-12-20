@@ -1,17 +1,7 @@
-import fs from "node:fs";
 import type { WorkerCommandResult, WorkerTestSummary, WorkerUploadedArtifact } from "@sdlc-ai/shared";
-import { runGenericVerify } from "../adapters/generic.js";
-import { runPlaywrightVerify } from "../adapters/playwright.js";
-import { withEnvFiles } from "../env-files.js";
 import { getHeadSha } from "../git.js";
-import { withSupervisedProcesses } from "../process-supervisor.js";
-import {
-  collectEnvFiles,
-  resolveVerifyComponents,
-  uploadProcessLogs,
-  type StageContext,
-  type StageOutcome,
-} from "./common.js";
+import type { StageContext, StageOutcome } from "./common.js";
+import { runComponentVerification } from "./verify-common.js";
 
 export async function runStandaloneE2eStage(ctx: StageContext): Promise<StageOutcome> {
   const { spec, runToken, repoDir, log, signal } = ctx;
@@ -60,117 +50,35 @@ export async function runStandaloneE2eStage(ctx: StageContext): Promise<StageOut
     }
 
     const verify = comp.verify;
-    const targetComponents = resolveVerifyComponents(spec.config, comp.id);
-    const envFiles = collectEnvFiles(targetComponents);
     const remainingMs = deadline !== null ? Math.max(1000, deadline - Date.now()) : undefined;
     const artifactPrefix = multiComponent ? comp.id : undefined;
-
-    let compCommandResults: WorkerCommandResult[] = [];
-    let compSummary: WorkerTestSummary | null = null;
-    let compPassed = false;
-    let capturedProcessLogs: readonly string[] = [];
 
     log(
       `[e2e] Running ${verify.runner} suite for component "${comp.id}" (video=${e2eOptions.capture.video}, trace=${e2eOptions.capture.trace}, htmlReport=${e2eOptions.capture.htmlReport})`,
       "system",
     );
 
-    try {
-      compPassed = await withEnvFiles(repoDir, envFiles, spec.resolvedSecrets, async () => {
-        return withSupervisedProcesses(
-          repoDir,
-          comp,
-          verify,
-          spec.resolvedSecrets,
-          spec.config.runtime.env,
-          log,
-          async (processLogPaths) => {
-            capturedProcessLogs = processLogPaths;
-            if (verify.runner === "playwright") {
-              const pw = await runPlaywrightVerify({
-                runId: spec.runId,
-                repoDir,
-                component: comp,
-                verify,
-                resolvedSecrets: spec.resolvedSecrets,
-                globalEnv: spec.config.runtime.env,
-                artifactUploadUrl: spec.artifactUploadUrl,
-                runToken,
-                capture: e2eOptions.capture,
-                grep: e2eOptions.grep,
-                specPaths: e2eOptions.specPaths,
-                artifactPrefix,
-                timeoutMs: remainingMs,
-                signal,
-                log,
-              });
-              compCommandResults = pw.commandResults;
-              compSummary = pw.testSummary;
-              allArtifacts.push(...pw.artifacts);
-              return pw.passed;
-            }
-
-            const generic = await runGenericVerify({
-              repoDir,
-              component: comp,
-              tests: verify.tests,
-              resolvedSecrets: spec.resolvedSecrets,
-              globalEnv: spec.config.runtime.env,
-              artifactsDir: verify.artifactsDir,
-              artifactUploadUrl: spec.artifactUploadUrl,
-              runToken,
-              artifactPrefix,
-              timeoutMs: remainingMs,
-              signal,
-              log,
-            });
-            compCommandResults = generic.commandResults;
-            compSummary = generic.testSummary;
-            allArtifacts.push(...generic.artifacts);
-            return generic.passed;
-          },
-          {
-            signal,
-            onProcessLogs: (paths) => {
-              capturedProcessLogs = paths;
-            },
-          },
-        );
-      });
-
-      if (!compPassed && capturedProcessLogs.length > 0) {
-        const uploadedLogs = await uploadProcessLogs(
-          spec.artifactUploadUrl,
-          capturedProcessLogs,
-          runToken,
-          log,
-          artifactPrefix,
-        );
-        allArtifacts.push(...uploadedLogs);
-      }
-    } catch (err) {
-      compPassed = false;
-      const errMsg = err instanceof Error ? err.message : String(err);
-      firstError ??= errMsg;
-      if (capturedProcessLogs.length > 0) {
-        const uploadedLogs = await uploadProcessLogs(
-          spec.artifactUploadUrl,
-          capturedProcessLogs,
-          runToken,
-          log,
-          artifactPrefix,
-        );
-        allArtifacts.push(...uploadedLogs);
-      }
-      summarySections.push(`### ${comp.name}\n\nFAILED: ${errMsg}`);
-    } finally {
-      for (const lp of capturedProcessLogs) {
-        try {
-          fs.unlinkSync(lp);
-        } catch {
-          // Ignore already-deleted temp process log.
-        }
-      }
+    const result = await runComponentVerification({
+      spec,
+      runToken,
+      repoDir,
+      component: comp,
+      verify,
+      log,
+      signal,
+      timeoutMs: remainingMs,
+      capture: e2eOptions.capture,
+      grep: e2eOptions.grep,
+      specPaths: e2eOptions.specPaths,
+      artifactPrefix,
+    });
+    const compCommandResults = result.commandResults;
+    const compSummary = result.testSummary;
+    const compPassed = result.passed;
+    allArtifacts.push(...result.artifacts);
+    if (result.thrownError !== null) {
+      firstError ??= result.thrownError;
+      summarySections.push(`### ${comp.name}\n\nFAILED: ${result.thrownError}`);
     }
 
     allCommandResults.push(...compCommandResults);

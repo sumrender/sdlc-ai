@@ -3,11 +3,11 @@ import {
   WorkerStateReportSchema,
   type AgentSkillKind,
   type ChatDeliveryMode,
-  type RunControlState,
   type TokenUsage,
 } from "@sdlc-ai/shared";
 import type { LogFn } from "./client.js";
 import type { StepUsage } from "./harness/event-formatter.js";
+import { sleep } from "./utils.js";
 
 const DEFAULT_ACTIVE_POLL_MS = 1500;
 const DEFAULT_PAUSED_POLL_MS = 1000;
@@ -45,20 +45,14 @@ export interface QueuedSteer {
 
 export type LiveSteerHandler = (steer: QueuedSteer) => Promise<boolean>;
 
-function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
-  if (signal?.aborted) return Promise.resolve();
-  return new Promise((resolve) => {
-    const timer = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    timer.unref?.();
-    const onAbort = (): void => {
-      clearTimeout(timer);
-      resolve();
-    };
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
+interface NormalizedControlCommand {
+  id: string;
+  dbId?: string;
+  kind: "PAUSE" | "RESUME" | "STEER" | "PAUSE_AND_STEER";
+  message?: string | null;
+  delivery?: ChatDeliveryMode | null;
+  skillName?: string | null;
+  skillKind?: AgentSkillKind | null;
 }
 
 export function emptyTokenUsage(): TokenUsage {
@@ -88,7 +82,6 @@ export class RunControlMonitor {
   private readonly now: () => number;
   private readonly sleepImpl: (ms: number, signal?: AbortSignal) => Promise<void>;
 
-  private controlState: RunControlState = "RUNNING";
   private paused = false;
   private pauseRequested = false;
   private cancelled = false;
@@ -128,7 +121,7 @@ export class RunControlMonitor {
     this.maxIdlePauseMs = options.maxIdlePauseMs ?? DEFAULT_MAX_IDLE_PAUSE_MS;
     this.fetchImpl = options.fetch ?? globalThis.fetch;
     this.now = options.now ?? Date.now;
-    this.sleepImpl = options.sleep ?? defaultSleep;
+    this.sleepImpl = options.sleep ?? ((ms, signal) => sleep(ms, signal, { unref: true }));
   }
 
   start(): void {
@@ -185,6 +178,65 @@ export class RunControlMonitor {
     if (!this.paused) this.interruptSegment();
   }
 
+  private applyControlCommand(cmd: NormalizedControlCommand): void {
+    switch (cmd.kind) {
+      case "PAUSE":
+        this.pauseRequested = true;
+        if (cmd.dbId) this.pendingAckCommandIds.add(cmd.dbId);
+        this.interruptSegment();
+        break;
+
+      case "PAUSE_AND_STEER":
+        // 1-click Pause & Steer interrupts the active segment and queues steering without waiting for a separate Resume.
+        this.pauseRequested = false;
+        if (cmd.dbId) this.pendingAckCommandIds.add(cmd.dbId);
+        if (cmd.message && cmd.message.trim().length > 0) {
+          this.queuedSteerMessages.push({
+            id: cmd.id,
+            ...(cmd.dbId ? { dbId: cmd.dbId } : {}),
+            message: cmd.message.trim(),
+            delivery: cmd.delivery ?? "interrupt",
+            skillName: cmd.skillName ?? null,
+            skillKind: cmd.skillKind ?? null,
+          });
+        }
+        this.interruptSegment();
+        break;
+
+      case "STEER": {
+        if (cmd.dbId) this.pendingAckCommandIds.add(cmd.dbId);
+        const trimmedMsg = cmd.message?.trim() ?? "";
+        const delivery: ChatDeliveryMode = cmd.delivery ?? "steer";
+        if (trimmedMsg.length > 0) {
+          const steerItem: QueuedSteer = {
+            id: cmd.id,
+            ...(cmd.dbId ? { dbId: cmd.dbId } : {}),
+            message: trimmedMsg,
+            delivery,
+            skillName: cmd.skillName ?? null,
+            skillKind: cmd.skillKind ?? null,
+          };
+          if (!this.paused && (delivery === "steer" || delivery === "queue") && this.liveSteerHandler) {
+            void this.dispatchLiveSteer(steerItem);
+            break;
+          }
+          this.queuedSteerMessages.push(steerItem);
+        }
+        if (this.paused) {
+          this.pauseRequested = false;
+        } else {
+          this.interruptSegment();
+        }
+        break;
+      }
+
+      case "RESUME":
+        this.pauseRequested = false;
+        if (cmd.dbId) this.pendingApplyCommandIds.add(cmd.dbId);
+        break;
+    }
+  }
+
   /**
    * Accepts a `RUN_CONTROL` command pushed over the persistent sandbox SSE
    * stream without waiting for the next 1.5s control poll tick.
@@ -212,58 +264,15 @@ export class RunControlMonitor {
     if (this.seenCommandIds.has(cmdId)) return;
     this.seenCommandIds.add(cmdId);
 
-    switch (cmd.kind) {
-      case "PAUSE":
-        this.pauseRequested = true;
-        if (cmd.id) this.pendingAckCommandIds.add(cmd.id);
-        this.interruptSegment();
-        break;
-      case "PAUSE_AND_STEER":
-        this.pauseRequested = false;
-        if (cmd.id) this.pendingAckCommandIds.add(cmd.id);
-        if (cmd.message && cmd.message.trim().length > 0) {
-          this.queuedSteerMessages.push({
-            id: cmdId,
-            ...(cmd.id ? { dbId: cmd.id } : {}),
-            message: cmd.message.trim(),
-            delivery: cmd.delivery ?? "interrupt",
-            skillName: cmd.skillName ?? null,
-            skillKind: cmd.skillKind ?? null,
-          });
-        }
-        this.interruptSegment();
-        break;
-      case "STEER": {
-        if (cmd.id) this.pendingAckCommandIds.add(cmd.id);
-        const trimmedMsg = cmd.message?.trim() ?? "";
-        const delivery: ChatDeliveryMode = cmd.delivery ?? "steer";
-        if (trimmedMsg.length > 0) {
-          const steerItem: QueuedSteer = {
-            id: cmdId,
-            ...(cmd.id ? { dbId: cmd.id } : {}),
-            message: trimmedMsg,
-            delivery,
-            skillName: cmd.skillName ?? null,
-            skillKind: cmd.skillKind ?? null,
-          };
-          if (!this.paused && (delivery === "steer" || delivery === "queue") && this.liveSteerHandler) {
-            void this.dispatchLiveSteer(steerItem);
-            break;
-          }
-          this.queuedSteerMessages.push(steerItem);
-        }
-        if (this.paused) {
-          this.pauseRequested = false;
-        } else {
-          this.interruptSegment();
-        }
-        break;
-      }
-      case "RESUME":
-        this.pauseRequested = false;
-        if (cmd.id) this.pendingApplyCommandIds.add(cmd.id);
-        break;
-    }
+    this.applyControlCommand({
+      id: cmdId,
+      ...(cmd.id ? { dbId: cmd.id } : {}),
+      kind: cmd.kind,
+      message: cmd.message,
+      delivery: cmd.delivery,
+      skillName: cmd.skillName,
+      skillKind: cmd.skillKind,
+    });
   }
 
   beginSegment(outerSignal?: AbortSignal): AbortSignal {
@@ -427,7 +436,6 @@ export class RunControlMonitor {
         if (!parsed.success) return;
 
         const data = parsed.data;
-        this.controlState = data.controlState;
         if (data.maxIdlePauseMs !== undefined) {
           this.maxIdlePauseMs = data.maxIdlePauseMs;
         }
@@ -449,62 +457,15 @@ export class RunControlMonitor {
           }
           this.seenCommandIds.add(cmd.id);
 
-          switch (cmd.kind) {
-            case "PAUSE":
-              this.pauseRequested = true;
-              this.pendingAckCommandIds.add(cmd.id);
-              this.interruptSegment();
-              break;
-
-            case "PAUSE_AND_STEER":
-              // 1-click Pause & Steer interrupts the active segment and queues steering without waiting for a separate Resume.
-              this.pauseRequested = false;
-              this.pendingAckCommandIds.add(cmd.id);
-              if (cmd.message && cmd.message.trim().length > 0) {
-                this.queuedSteerMessages.push({
-                  id: cmd.id,
-                  dbId: cmd.id,
-                  message: cmd.message.trim(),
-                  delivery: cmd.delivery ?? "interrupt",
-                  skillName: cmd.skillName ?? null,
-                  skillKind: cmd.skillKind ?? null,
-                });
-              }
-              this.interruptSegment();
-              break;
-
-            case "STEER": {
-              this.pendingAckCommandIds.add(cmd.id);
-              const trimmedMsg = cmd.message?.trim() ?? "";
-              const delivery: ChatDeliveryMode = cmd.delivery ?? "steer";
-              if (trimmedMsg.length > 0) {
-                const steerItem: QueuedSteer = {
-                  id: cmd.id,
-                  dbId: cmd.id,
-                  message: trimmedMsg,
-                  delivery,
-                  skillName: cmd.skillName ?? null,
-                  skillKind: cmd.skillKind ?? null,
-                };
-                if (!this.paused && (delivery === "steer" || delivery === "queue") && this.liveSteerHandler) {
-                  void this.dispatchLiveSteer(steerItem);
-                  break;
-                }
-                this.queuedSteerMessages.push(steerItem);
-              }
-              if (this.paused) {
-                this.pauseRequested = false;
-              } else {
-                this.interruptSegment();
-              }
-              break;
-            }
-
-            case "RESUME":
-              this.pauseRequested = false;
-              this.pendingApplyCommandIds.add(cmd.id);
-              break;
-          }
+          this.applyControlCommand({
+            id: cmd.id,
+            dbId: cmd.id,
+            kind: cmd.kind,
+            message: cmd.message,
+            delivery: cmd.delivery,
+            skillName: cmd.skillName,
+            skillKind: cmd.skillKind,
+          });
         }
 
         if (

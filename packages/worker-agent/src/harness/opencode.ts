@@ -2,10 +2,21 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { redactSecrets, type TokenUsage } from "@sdlc-ai/shared";
+import type { TokenUsage } from "@sdlc-ai/shared";
 import { emptyTokenUsage } from "../control.js";
-import { runCommand, tailText, type RunCommandOptions, type RunCommandResult } from "../shell.js";
-import { formatOpenCodeEvent, type StepUsage } from "./event-formatter.js";
+import { runCommand } from "../shell.js";
+import { formatOpenCodeEvent } from "./event-formatter.js";
+import {
+  buildFallbackContextPrompt,
+  cancelledHarnessResult,
+  collectHarnessSecrets,
+  createSecretScrubber,
+  handleControlInterruption,
+  pick,
+  recordStepUsage,
+  type CommandRunner,
+  type JsonObject,
+} from "./shared.js";
 import type {
   AgentHarness,
   AgentPermissionMode,
@@ -14,6 +25,14 @@ import type {
   HarnessResult,
   HarnessRunOptions,
 } from "./types.js";
+
+// Re-exported for backwards compatibility: these helpers now live in `./shared.ts`.
+export {
+  buildFallbackContextPrompt,
+  formatSteerContinuationPrompt,
+  formatSteerLogSummary,
+  type CommandRunner,
+} from "./shared.js";
 
 const READ_ONLY_PERMISSION = `permission:
   edit: deny
@@ -346,8 +365,6 @@ export async function cleanupSdlcOpenCodeFiles(
   }
 }
 
-type JsonObject = Record<string, unknown>;
-
 function tryParseJson(line: string): JsonObject | null {
   const trimmed = line.trim();
   if (!trimmed.startsWith("{")) return null;
@@ -357,21 +374,6 @@ function tryParseJson(line: string): JsonObject | null {
   } catch {
     return null;
   }
-}
-
-function pick(obj: unknown, ...paths: string[]): unknown {
-  for (const p of paths) {
-    let cur: unknown = obj;
-    for (const key of p.split(".")) {
-      if (cur === null || cur === undefined || typeof cur !== "object") {
-        cur = undefined;
-        break;
-      }
-      cur = (cur as JsonObject)[key];
-    }
-    if (cur !== undefined && cur !== null) return cur;
-  }
-  return undefined;
 }
 
 function extractSessionId(event: JsonObject): string | null {
@@ -404,11 +406,6 @@ function extractText(event: JsonObject): string | null {
   return null;
 }
 
-export function formatSteerContinuationPrompt(steers: readonly string[]): string {
-  const lines = steers.map((msg, i) => (steers.length > 1 ? `${i + 1}. ${msg}` : msg)).join("\n");
-  return `Operator steering instruction(s) received while running:\n${lines}\n\nAcknowledge and follow these instructions as you continue and complete the task.`;
-}
-
 function extractEventType(event: JsonObject): string | null {
   const rawPart = pick(event, "part", "properties.part");
   const part =
@@ -429,64 +426,6 @@ function extractReasoningText(event: JsonObject): string | null {
   if (part.type === "reasoning" && typeof part.text === "string") return part.text;
   if (event.type === "reasoning" && typeof event.text === "string") return event.text;
   return null;
-}
-
-export function formatSteerLogSummary(steers: readonly string[]): string {
-  const joined = steers.map((s) => s.replace(/\s+/g, " ").trim()).filter(Boolean).join(" | ");
-  const truncated = joined.length <= 160 ? joined : `${joined.slice(0, 159)}…`;
-  return `[control] ⚡ Steer: ${truncated}`;
-}
-
-async function readGitWorkspaceSummary(
-  execCommand: CommandRunner,
-  repoDir: string,
-): Promise<{ status: string; diffStat: string }> {
-  if (!fs.existsSync(path.join(repoDir, ".git"))) {
-    return { status: "", diffStat: "" };
-  }
-  let status = "";
-  let diffStat = "";
-  try {
-    const statusRes = await execCommand("git", ["status", "--short"], { cwd: repoDir, timeoutMs: 5000 });
-    if (statusRes.exitCode === 0) status = statusRes.stdout.trim();
-  } catch {
-    // Ignore git probe errors.
-  }
-  try {
-    const diffRes = await execCommand("git", ["diff", "--stat"], { cwd: repoDir, timeoutMs: 5000 });
-    if (diffRes.exitCode === 0) diffStat = diffRes.stdout.trim();
-  } catch {
-    // Ignore git probe errors.
-  }
-  return { status, diffStat };
-}
-
-export async function buildFallbackContextPrompt(
-  execCommand: CommandRunner,
-  basePrompt: string,
-  repoDir: string,
-  priorProse: string,
-  steers: readonly string[],
-): Promise<string> {
-  const sections: string[] = [basePrompt.trim()];
-  const gitSummary = await readGitWorkspaceSummary(execCommand, repoDir);
-  if (gitSummary.status || gitSummary.diffStat) {
-    const parts: string[] = [];
-    if (gitSummary.status) parts.push(`git status --short:\n${gitSummary.status}`);
-    if (gitSummary.diffStat) parts.push(`git diff --stat:\n${gitSummary.diffStat}`);
-    sections.push(`## Current Workspace State\n\n\`\`\`\n${parts.join("\n\n")}\n\`\`\``);
-  }
-  const proseTail = tailText(priorProse.trim(), 3000).trim();
-  if (proseTail) {
-    sections.push(`## Prior Agent Output (tail)\n\n${proseTail}`);
-  }
-  if (steers.length > 0) {
-    sections.push(
-      `## Operator Steering Instructions\n\n${steers.map((s, idx) => `${idx + 1}. ${s}`).join("\n")}`,
-    );
-  }
-  sections.push("Continue from the current workspace state and complete the task.");
-  return sections.filter((s) => s.length > 0).join("\n\n");
 }
 
 export function extractJsonBlock(text: string): unknown | null {
@@ -512,12 +451,6 @@ export function extractJsonBlock(text: string): unknown | null {
   }
   return null;
 }
-
-export type CommandRunner = (
-  bin: string,
-  args: readonly string[],
-  options?: RunCommandOptions,
-) => Promise<RunCommandResult>;
 
 /**
  * OpenCode CLI harness with isolated `OPENCODE_CONFIG`, dynamic `.opencode/agent/*.md`,
@@ -553,29 +486,9 @@ export class OpenCodeHarness implements AgentHarness {
     );
     fs.writeFileSync(configPath, JSON.stringify(configJson, null, 2), { encoding: "utf8", mode: 0o600 });
 
-    const mcpSecrets = (options.mcpServers ?? []).flatMap((srv) =>
-      srv.type === "local" && srv.environment ? Object.values(srv.environment).filter((v) => v.length >= 4) : [],
-    );
-    const secrets = [
-      options.runToken,
-      ...(options.secrets ?? []),
-      ...Object.values(options.env ?? {}).filter((v) => v.length >= 4),
-      ...mcpSecrets,
-    ].filter((s) => s.length > 0);
-    const scrub = (s: string): string => (secrets.length > 0 ? redactSecrets(s, secrets) : s);
+    const { scrub } = createSecretScrubber(collectHarnessSecrets(options));
 
     const totalUsage: TokenUsage = emptyTokenUsage();
-    const recordStepUsage = (step: StepUsage): void => {
-      totalUsage.inputTokens += step.inputTokens;
-      totalUsage.outputTokens += step.outputTokens;
-      totalUsage.reasoningTokens += step.reasoningTokens;
-      totalUsage.cacheReadTokens += step.cacheReadTokens;
-      totalUsage.cacheWriteTokens += step.cacheWriteTokens;
-      if (step.costUsd !== null) {
-        totalUsage.costUsd = (totalUsage.costUsd ?? 0) + step.costUsd;
-      }
-      options.control?.addStepUsage(step);
-    };
 
     const invokeOnce = async (
       sessionId: string | null | undefined,
@@ -707,7 +620,7 @@ export class OpenCodeHarness implements AgentHarness {
 
           const formatted = formatOpenCodeEvent(event, options.repoDir);
           if (formatted.stepUsage) {
-            recordStepUsage(formatted.stepUsage);
+            recordStepUsage(totalUsage, formatted.stepUsage, options.control);
           }
           if (
             (eventType === "tool" || eventType === "tool_use" || eventType === "tool-invocation") &&
@@ -739,94 +652,32 @@ export class OpenCodeHarness implements AgentHarness {
       let accumulatedProse = "";
       const accumulatedSteers: string[] = [];
 
-      const buildResumePrompt = async (
-        sessionId: string | null,
-        steers: readonly string[],
-        accumulatedProse: string,
-        allSteers: readonly string[],
-      ): Promise<string> => {
-        if (steers.length > 0) {
-          return sessionId
-            ? formatSteerContinuationPrompt(steers)
-            : buildFallbackContextPrompt(
-                this.execCommand,
-                options.prompt,
-                options.repoDir,
-                accumulatedProse,
-                allSteers,
-              );
-        }
-        return sessionId
-          ? "Continue from where you left off and finish the task."
-          : buildFallbackContextPrompt(
-              this.execCommand,
-              options.prompt,
-              options.repoDir,
-              accumulatedProse,
-              allSteers,
-            );
-      };
+      const cancelledResult = (exitCode = 1): HarnessResult =>
+        cancelledHarnessResult(scrub(accumulatedProse.trim()), currentSessionId, totalUsage, exitCode);
 
-      const handleControlInterruption = async (
-        sessionId: string | null,
-        accumulatedProse: string,
-        allSteers: string[],
-      ): Promise<{ cancelled: boolean; nextPrompt: string }> => {
-        const control = options.control;
-        if (!control) return { cancelled: false, nextPrompt: currentPrompt };
-
-        if (control.isPauseRequested()) {
-          options.onLine("[control] Run paused; waiting for resume…", "system");
-          const waitRes = await control.waitWhilePaused();
-          if (waitRes.action === "cancel") {
-            return { cancelled: true, nextPrompt: currentPrompt };
-          }
-          if (waitRes.steerMessages.length > 0) {
-            allSteers.push(...waitRes.steerMessages);
-            options.onLine(scrub(formatSteerLogSummary(waitRes.steerMessages)), "system");
-          } else {
-            options.onLine("[control] Resuming run", "system");
-          }
-          const nextPrompt = await buildResumePrompt(sessionId, waitRes.steerMessages, accumulatedProse, allSteers);
-          return { cancelled: false, nextPrompt };
-        }
-
-        const steers = control.consumeSteerMessages();
-        if (steers.length > 0) {
-          allSteers.push(...steers);
-          options.onLine(scrub(formatSteerLogSummary(steers)), "system");
-          await control.reportState("RUNNING");
-          const nextPrompt = await buildResumePrompt(sessionId, steers, accumulatedProse, allSteers);
-          return { cancelled: false, nextPrompt };
-        }
-
-        const nextPrompt = await buildResumePrompt(sessionId, [], accumulatedProse, allSteers);
-        return { cancelled: false, nextPrompt };
-      };
+      const interrupt = async (): Promise<{ cancelled: boolean; nextPrompt: string }> =>
+        handleControlInterruption({
+          control: options.control,
+          currentPrompt,
+          sessionId: currentSessionId,
+          execCommand: this.execCommand,
+          basePrompt: options.prompt,
+          repoDir: options.repoDir,
+          accumulatedProse,
+          accumulatedSteers,
+          scrub,
+          onLine: options.onLine,
+        });
 
       while (true) {
         if (options.signal?.aborted || options.control?.isCancelled()) {
-          return {
-            text: scrub(accumulatedProse.trim()),
-            sessionId: currentSessionId,
-            exitCode: 1,
-            timedOut: false,
-            cancelled: true,
-            usage: totalUsage,
-          };
+          return cancelledResult();
         }
 
         if (options.control?.isPauseRequested() || options.control?.hasPendingSteer()) {
-          const ctrlOutcome = await handleControlInterruption(currentSessionId, accumulatedProse, accumulatedSteers);
+          const ctrlOutcome = await interrupt();
           if (ctrlOutcome.cancelled) {
-            return {
-              text: scrub(accumulatedProse.trim()),
-              sessionId: currentSessionId,
-              exitCode: 1,
-              timedOut: false,
-              cancelled: true,
-              usage: totalUsage,
-            };
+            return cancelledResult();
           }
           currentPrompt = ctrlOutcome.nextPrompt;
         }
@@ -854,14 +705,7 @@ export class OpenCodeHarness implements AgentHarness {
         }
 
         if (options.signal?.aborted || options.control?.isCancelled()) {
-          return {
-            text: scrub(accumulatedProse.trim()),
-            sessionId: currentSessionId,
-            exitCode: result.exitCode || 1,
-            timedOut: false,
-            cancelled: true,
-            usage: totalUsage,
-          };
+          return cancelledResult(result.exitCode || 1);
         }
 
         if (
@@ -869,16 +713,9 @@ export class OpenCodeHarness implements AgentHarness {
           options.control?.isPauseRequested() ||
           options.control?.hasPendingSteer()
         ) {
-          const ctrlOutcome = await handleControlInterruption(currentSessionId, accumulatedProse, accumulatedSteers);
+          const ctrlOutcome = await interrupt();
           if (ctrlOutcome.cancelled) {
-            return {
-              text: scrub(accumulatedProse.trim()),
-              sessionId: currentSessionId,
-              exitCode: 1,
-              timedOut: false,
-              cancelled: true,
-              usage: totalUsage,
-            };
+            return cancelledResult();
           }
           currentPrompt = ctrlOutcome.nextPrompt;
 

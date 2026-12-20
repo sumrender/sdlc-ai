@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import http from "node:http";
 import type { StageKind } from "@sdlc-ai/shared";
 
@@ -41,11 +41,18 @@ function readRequestBody(req: http.IncomingMessage): Promise<Buffer> {
   });
 }
 
+function timingSafeEqualStrings(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
 function constantTimeTokenMatch(headerVal: string | undefined, expectedKey: string): boolean {
   if (!headerVal) return false;
   const prefix = "Bearer ";
   const token = headerVal.startsWith(prefix) ? headerVal.slice(prefix.length).trim() : headerVal.trim();
-  return token === expectedKey;
+  return timingSafeEqualStrings(token, expectedKey);
 }
 
 const HOP_BY_HOP_HEADERS = new Set([
@@ -137,7 +144,14 @@ export class LocalProxy {
   async start(): Promise<number> {
     if (this.server) return this.listenPort;
     const server = http.createServer((req, res) => {
-      void this.handleRequest(req, res);
+      void this.handleRequest(req, res).catch((err) => {
+        if (!res.headersSent) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }));
+        } else if (!res.writableEnded) {
+          res.end();
+        }
+      });
     });
     this.server = server;
 
@@ -173,8 +187,8 @@ export class LocalProxy {
     const xGoogKey = typeof req.headers["x-goog-api-key"] === "string" ? req.headers["x-goog-api-key"] : undefined;
     return (
       constantTimeTokenMatch(auth, this.localApiKey) ||
-      xApiKey === this.localApiKey ||
-      xGoogKey === this.localApiKey
+      (xApiKey !== undefined && timingSafeEqualStrings(xApiKey, this.localApiKey)) ||
+      (xGoogKey !== undefined && timingSafeEqualStrings(xGoogKey, this.localApiKey))
     );
   }
 
@@ -299,7 +313,14 @@ export class LocalProxy {
       const pathOnly = qIdx >= 0 ? rest.slice(0, qIdx) : rest;
       const slashIdx = pathOnly.indexOf("/");
       const rawServerId = slashIdx >= 0 ? pathOnly.slice(0, slashIdx) : pathOnly;
-      const serverId = decodeURIComponent(rawServerId);
+      let serverId: string;
+      try {
+        serverId = decodeURIComponent(rawServerId);
+      } catch {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Malformed MCP server id in local proxy path" }));
+        return;
+      }
       const mcpAuth = this.resolveAuthForMcp(serverId, sessionId);
       if (!mcpAuth.allowed || !mcpAuth.auth) {
         res.writeHead(403, { "Content-Type": "application/json" });
