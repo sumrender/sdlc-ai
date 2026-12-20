@@ -332,6 +332,7 @@ describe("LocalProxy", () => {
     });
     assert.equal(res.status, 500);
     const body = (await res.json()) as { error?: string };
-    assert.match(body.error ?? "", /boom in sandbox token provider/);
+    assert.equal(body.error, "Local proxy internal error");
+    assert.doesNotMatch(JSON.stringify(body), /boom in sandbox token provider/);
   });
 });

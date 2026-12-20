@@ -144,10 +144,13 @@ export class LocalProxy {
   async start(): Promise<number> {
     if (this.server) return this.listenPort;
     const server = http.createServer((req, res) => {
-      void this.handleRequest(req, res).catch((err) => {
+      void this.handleRequest(req, res).catch((err: unknown) => {
+        // The caller is the sandboxed agent: keep internals (token providers, upstream URLs) out of
+        // the response and leave the detail in the worker log instead.
+        console.error("[local-proxy] request handling failed:", err instanceof Error ? err.message : String(err));
         if (!res.headersSent) {
           res.writeHead(500, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }));
+          res.end(JSON.stringify({ error: "Local proxy internal error" }));
         } else if (!res.writableEnded) {
           res.end();
         }
