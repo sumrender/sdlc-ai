@@ -1,6 +1,7 @@
 import { and, desc, eq } from "drizzle-orm";
 import { Hono } from "hono";
 import {
+  isUuid,
   GitHubInstallationDtoSchema,
   GitHubInstallationReposResponseSchema,
   InstallUrlResponseSchema,
@@ -18,8 +19,6 @@ import { readBodyWithLimit } from "./body.js";
 
 /** Installation events are small; GitHub itself caps deliveries at 25 MB. */
 export const GITHUB_WEBHOOK_MAX_BODY_BYTES = 5 * 1024 * 1024;
-
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export interface GitHubAppRoutesDeps {
   dbScope: DbScope;
@@ -139,7 +138,7 @@ export function githubAppProtectedRoutes(deps: GitHubAppRoutesDeps): Hono {
   r.get("/orgs/:orgId/github-installations/:id/repos", requireAuth, async (c) => {
     const { org } = await requireOrgParamAccess(c, deps.dbScope, "member");
     const id = c.req.param("id")?.trim() ?? "";
-    if (!UUID_RE.test(id)) {
+    if (!isUuid(id)) {
       throw new HttpError(400, "Invalid installation ID");
     }
 
@@ -166,7 +165,7 @@ export function githubAppProtectedRoutes(deps: GitHubAppRoutesDeps): Hono {
   r.delete("/orgs/:orgId/github-installations/:id", requireAuth, async (c) => {
     const { org } = await requireOrgParamAccess(c, deps.dbScope, "admin");
     const id = c.req.param("id")?.trim() ?? "";
-    if (!UUID_RE.test(id)) {
+    if (!isUuid(id)) {
       throw new HttpError(400, "Invalid installation ID");
     }
 

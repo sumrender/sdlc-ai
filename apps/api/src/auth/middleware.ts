@@ -1,14 +1,12 @@
 import { and, asc, eq } from "drizzle-orm";
 import type { Context, MiddlewareHandler } from "hono";
-import type { AuthMode, McpTokenRole, OrgMemberRole } from "@sdlc-ai/shared";
+import { isUuid, type AuthMode, type McpTokenRole, type OrgMemberRole } from "@sdlc-ai/shared";
 import type { TenantVault } from "../crypto/vault.js";
 import { orgMembers, organizations, users, type OrganizationRow, type UserRow } from "../db/schema.js";
 import type { DbScope } from "../db/tenant.js";
 import { HttpError } from "../errors.js";
 import { hasMcpRole, type McpTokenStore } from "../mcp/tokens.js";
 import { parseCookies, resolveSession, sessionCookieName } from "./session.js";
-
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export const ROLE_RANK: Record<OrgMemberRole, number> = {
   owner: 3,
@@ -46,7 +44,6 @@ export interface AuthMiddlewareDeps {
 
 const AUTH_CONTEXT_KEY = "auth";
 const USER_AUTH_CONTEXT_KEY = "userAuth";
-const USER_ONLY_POST_PATH = /^(?:\/api)?\/(?:orgs\/?|invitations\/[^/]+\/accept\/?)$/;
 
 async function findMembership(
   dbScope: DbScope,
@@ -185,7 +182,7 @@ function requestedOrgIdFromContext(c: Context): string | undefined {
   const header = c.req.header("x-org-id")?.trim();
   const query = c.req.query("orgId")?.trim();
   const raw = header || query || undefined;
-  if (raw !== undefined && !UUID_RE.test(raw)) {
+  if (raw !== undefined && !isUuid(raw)) {
     throw new HttpError(400, "Invalid organization ID");
   }
   return raw;
@@ -376,10 +373,6 @@ export async function resolveUserOnlyAuth(
   throw new HttpError(401, "Authentication required");
 }
 
-function isUserOnlyBootstrapRequest(c: Context): boolean {
-  return c.req.method.toUpperCase() === "POST" && USER_ONLY_POST_PATH.test(c.req.path);
-}
-
 export function createUserOnlyAuthMiddleware(deps: AuthMiddlewareDeps): MiddlewareHandler {
   return async (c, next) => {
     if (c.get(USER_AUTH_CONTEXT_KEY)) {
@@ -413,11 +406,11 @@ export function createAuthMiddleware(deps: AuthMiddlewareDeps): MiddlewareHandle
       await next();
       return;
     }
-    if (isUserOnlyBootstrapRequest(c)) {
-      if (!c.get(USER_AUTH_CONTEXT_KEY)) {
-        const userAuth = await resolveUserOnlyAuth(c, deps);
-        c.set(USER_AUTH_CONTEXT_KEY, userAuth);
-      }
+    // A user-only route (`createUserOnlyAuthMiddleware`, mounted ahead of this middleware) already
+    // resolved a browser user and rejected API tokens. Skip org resolution so users with zero
+    // organizations can reach it. No org auth context is set, so `getAuth` / `getApiAuth` still fail
+    // closed with 401; only `getUserAuth` works.
+    if (c.get(USER_AUTH_CONTEXT_KEY)) {
       await next();
       return;
     }
@@ -556,7 +549,7 @@ export async function requireOrgParamAccess(
 ): Promise<{ auth: AuthContext; org: OrganizationRow; role: OrgMemberRole }> {
   const auth = getAuth(c);
   const orgId = c.req.param("orgId")?.trim() ?? "";
-  if (!UUID_RE.test(orgId)) {
+  if (!isUuid(orgId)) {
     throw new HttpError(400, "Invalid organization ID");
   }
 

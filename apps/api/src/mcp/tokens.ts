@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import { and, desc, eq, inArray, isNull } from "drizzle-orm";
-import type { CreateMcpTokenInput, McpTokenDto, McpTokenRole, OrgMemberRole } from "@sdlc-ai/shared";
+import { isUuid, type CreateMcpTokenInput, type McpTokenDto, type McpTokenRole, type OrgMemberRole } from "@sdlc-ai/shared";
 import { mcpOAuthCodes, mcpOAuthGrants, mcpTokens, orgMembers, projects, type McpTokenRow } from "../db/schema.js";
 import type { DbScope, DbTx } from "../db/tenant.js";
 import { HttpError } from "../errors.js";
@@ -12,12 +12,6 @@ const LAST_USED_TOUCH_INTERVAL_MS = 60_000;
 export interface OAuthAccessTokenAuthenticator {
   authenticateAccessToken(rawToken: string): Promise<AuthenticatedMcpToken | null>;
 }
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-function isUuid(value: string): boolean {
-  return UUID_RE.test(value);
-}
-
 const ROLE_RANK: Record<McpTokenRole, number> = {
   read: 1,
   write: 2,

@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { and, eq, inArray, isNotNull, ne, or } from "drizzle-orm";
 import {
+  isUuid,
   ProjectConfigV3Schema,
   SecretNameSchema,
   hashProjectConfig,
@@ -33,9 +34,10 @@ import { env } from "../env.js";
 import { HttpError } from "../errors.js";
 import { MAX_DNS_LABEL_LENGTH } from "../preview/tokens.js";
 import type { Deps } from "./deps.js";
-import { isUuid, requireProject } from "./tasks.js";
+import { requireProject } from "./tasks.js";
 import type { WorkflowService } from "./workflow.js";
 
+// Not `isPgUniqueViolation` (db/errors.ts): this also reads the violated constraint name off the same nested error.
 function extractPgUniqueInfo(err: unknown): { isUnique: boolean; constraint?: string } {
   let current: unknown = err;
   for (let i = 0; i < 5 && current && typeof current === "object"; i += 1) {

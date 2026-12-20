@@ -1,5 +1,6 @@
 import { and, asc, desc, eq, ne, notInArray, sql } from "drizzle-orm";
 import {
+  isUuid,
   ProjectConfigV3Schema,
   RepoSnapshotSchema,
   RunKindSchema,
@@ -70,11 +71,8 @@ export async function acquireTaskLock(tx: Pick<Db, "execute">, taskId: string): 
   await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${taskId}))`);
 }
 
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-export function isUuid(value: string): boolean {
-  return UUID_RE.test(value);
-}
+// Re-exported so existing `../pipeline/tasks.js` importers keep compiling; canonical home is `@sdlc-ai/shared`.
+export { isUuid };
 
 export async function findProject(
   orgId: string,

@@ -3,6 +3,7 @@ import { and, desc, eq, gt, inArray, isNull } from "drizzle-orm";
 import { Hono } from "hono";
 import { z } from "zod";
 import {
+  isUuid,
   MCP_TOKEN_ROLES,
   McpOAuthApproveInputSchema,
   type McpOAuthAuthorizeContextResponse,
@@ -36,8 +37,6 @@ export const MCP_OAUTH_CODE_TTL_SEC = 300;
 export const MCP_OAUTH_ACCESS_TTL_SEC = 3600;
 export const MCP_OAUTH_REFRESH_TTL_SEC = 30 * 24 * 60 * 60;
 const LAST_USED_TOUCH_INTERVAL_MS = 60_000;
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
 const DESKTOP_CUSTOM_SCHEMES = new Set([
   "cursor:",
   "vscode:",
@@ -123,10 +122,6 @@ export interface McpOAuthStore {
 
 function normalizeOriginUrl(url: string): string {
   return url.replace(/\/+$/, "");
-}
-
-function isUuid(value: string): boolean {
-  return UUID_RE.test(value);
 }
 
 export function validateOAuthRedirectUri(raw: string): string {

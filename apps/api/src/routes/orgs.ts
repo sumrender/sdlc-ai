@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import {
+  isUuid,
   CreateOrgInvitationSchema,
   CreateOrganizationSchema,
   SecretNameSchema,
@@ -9,6 +10,7 @@ import {
   type AuthMode,
 } from "@sdlc-ai/shared";
 import {
+  type AuthMiddlewareDeps,
   createAuthMiddleware,
   createUserOnlyAuthMiddleware,
   getAuth,
@@ -22,8 +24,6 @@ import type { ProjectRegistry } from "../integrations/project-registry.js";
 import { OrgService, toOrgDetail } from "../pipeline/orgs-service.js";
 import { parseBody } from "./body.js";
 
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
 export interface OrgRoutesDeps {
   dbScope: DbScope;
   vault: TenantVault;
@@ -33,6 +33,38 @@ export interface OrgRoutesDeps {
   registry?: Pick<ProjectRegistry, "invalidateOrg">;
   onDeleteOrg?: (orgId: string) => Promise<void>;
   orgService?: OrgService;
+}
+
+/** `POST` creates an organization; reachable by a signed-in user with zero organizations. */
+export const ORG_CREATE_PATH = "/orgs";
+/** `POST` accepts an invitation; reachable by a signed-in user with zero organizations. */
+export const INVITATION_ACCEPT_PATH = "/invitations/:token/accept";
+
+/**
+ * Browser-session-only bootstrap endpoints (all `POST`). Trailing-slash variants are listed so that
+ * they, too, resolve user-only auth (and reject API tokens outright) instead of falling through to
+ * org-scoped auth; they have no handler and end in 404.
+ */
+export const USER_ONLY_BOOTSTRAP_POST_PATHS: readonly string[] = [
+  ORG_CREATE_PATH,
+  `${ORG_CREATE_PATH}/`,
+  INVITATION_ACCEPT_PATH,
+  `${INVITATION_ACCEPT_PATH}/`,
+];
+
+/**
+ * Resolves browser-only user auth for `USER_ONLY_BOOTSTRAP_POST_PATHS`. Mount it ahead of any
+ * router-wide `createAuthMiddleware`: that middleware then sees the user-only context, skips org
+ * resolution, and lets the request continue to the `orgRoutes` handler (or 404). Any
+ * `Authorization: Bearer` header is rejected with 403 here.
+ */
+export function userOnlyBootstrapAuthRoutes(deps: AuthMiddlewareDeps): Hono {
+  const r = new Hono();
+  const requireUserAuth = createUserOnlyAuthMiddleware(deps);
+  for (const path of USER_ONLY_BOOTSTRAP_POST_PATHS) {
+    r.post(path, requireUserAuth);
+  }
+  return r;
 }
 
 /**
@@ -65,7 +97,7 @@ export function orgRoutes(deps: OrgRoutesDeps): Hono {
     return c.json(await orgService.listUserOrgs(auth.user.id));
   });
 
-  r.post("/orgs", requireUserAuth, async (c) => {
+  r.post(ORG_CREATE_PATH, requireUserAuth, async (c) => {
     const auth = getUserAuth(c);
     const input = await parseBody(c.req.raw, CreateOrganizationSchema);
     return c.json(await orgService.createOrg(auth.user.id, input), 201);
@@ -95,7 +127,7 @@ export function orgRoutes(deps: OrgRoutesDeps): Hono {
   r.patch("/orgs/:orgId/members/:userId", requireAuth, async (c) => {
     const { org } = await requireOrgParamAccess(c, deps.dbScope, "owner");
     const targetUserId = c.req.param("userId")?.trim() ?? "";
-    if (!UUID_RE.test(targetUserId)) {
+    if (!isUuid(targetUserId)) {
       throw new HttpError(400, "Invalid user ID");
     }
     const input = await parseBody(c.req.raw, UpdateOrgMemberRoleSchema);
@@ -105,7 +137,7 @@ export function orgRoutes(deps: OrgRoutesDeps): Hono {
   r.delete("/orgs/:orgId/members/:userId", requireAuth, async (c) => {
     const { org, role: actorRole } = await requireOrgParamAccess(c, deps.dbScope, "admin");
     const targetUserId = c.req.param("userId")?.trim() ?? "";
-    if (!UUID_RE.test(targetUserId)) {
+    if (!isUuid(targetUserId)) {
       throw new HttpError(400, "Invalid user ID");
     }
     await orgService.removeMember(org.id, actorRole, targetUserId);
@@ -126,14 +158,14 @@ export function orgRoutes(deps: OrgRoutesDeps): Hono {
   r.delete("/orgs/:orgId/invitations/:invitationId", requireAuth, async (c) => {
     const { org } = await requireOrgParamAccess(c, deps.dbScope, "admin");
     const invitationId = c.req.param("invitationId")?.trim() ?? "";
-    if (!UUID_RE.test(invitationId)) {
+    if (!isUuid(invitationId)) {
       throw new HttpError(400, "Invalid invitation ID");
     }
     await orgService.deleteInvitation(org.id, invitationId);
     return c.json({ ok: true });
   });
 
-  r.post("/invitations/:token/accept", requireUserAuth, async (c) => {
+  r.post(INVITATION_ACCEPT_PATH, requireUserAuth, async (c) => {
     const auth = getUserAuth(c);
     const rawToken = c.req.param("token")?.trim() ?? "";
     if (!rawToken) {

@@ -1,9 +1,9 @@
 import { Hono } from "hono";
-import { streamSSE } from "hono/streaming";
 import { assertApiAccess, getApiAuth } from "../auth/middleware.js";
 import type { Deps } from "../pipeline/deps.js";
 import type { WorkflowService } from "../pipeline/workflow.js";
 import { streamArtifactResponse, streamReportFileResponse } from "./artifact-response.js";
+import { createSseCloseLatch, keepSseAlive, streamSseResponse } from "./sse.js";
 
 export function e2eRoutes(deps: Deps, workflow: WorkflowService) {
   const r = new Hono();
@@ -39,13 +39,9 @@ export function e2eRoutes(deps: Deps, workflow: WorkflowService) {
       return c.json(await workflow.e2e.getLogsSnapshot(auth.orgId, run.id, maxLines));
     }
 
-    c.header("X-Accel-Buffering", "no");
-    return streamSSE(c, async (stream) => {
+    return streamSseResponse(c, async (stream) => {
       let open = true;
-      let resolveClosed: (() => void) | null = null;
-      const closedPromise = new Promise<void>((resolve) => {
-        resolveClosed = resolve;
-      });
+      const latch = createSseCloseLatch();
 
       const snapshot = await workflow.e2e.getLogsSnapshot(auth.orgId, run.id, 1000);
       let lastSeq = -1;
@@ -55,7 +51,7 @@ export function e2eRoutes(deps: Deps, workflow: WorkflowService) {
         open = false;
         unsubscribe();
         await stream.writeSSE({ event: "end", data: JSON.stringify({ runId: run.id, status }) }).catch(() => undefined);
-        resolveClosed?.();
+        latch.close();
       };
 
       const unsubscribe = workflow.e2e.subscribeLogs(run.id, (ev) => {
@@ -72,7 +68,7 @@ export function e2eRoutes(deps: Deps, workflow: WorkflowService) {
       stream.onAbort(() => {
         open = false;
         unsubscribe();
-        resolveClosed?.();
+        latch.close();
       });
 
       for (const line of snapshot.lines) {
@@ -92,21 +88,7 @@ export function e2eRoutes(deps: Deps, workflow: WorkflowService) {
         return;
       }
 
-      const KEEPALIVE_MS = 15_000;
-      while (open) {
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        await Promise.race([
-          closedPromise,
-          new Promise<void>((resolve) => {
-            timer = setTimeout(resolve, KEEPALIVE_MS);
-            timer.unref?.();
-          }),
-        ]);
-        if (timer) clearTimeout(timer);
-        if (open) {
-          await stream.writeSSE({ event: "ping", data: "" }).catch(() => undefined);
-        }
-      }
+      await keepSseAlive(stream, () => open, { latch });
     });
   });
 

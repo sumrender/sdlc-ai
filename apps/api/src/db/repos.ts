@@ -399,6 +399,7 @@ export async function reconcileRepoRows(database: Db): Promise<RepoReconcileResu
 const RECONCILE_MAX_ATTEMPTS = 5;
 const RETRYABLE_PG_CODES = new Set(["23503", "23505", "40001", "40P01"]);
 
+// Not `isPgUniqueViolation` (db/errors.ts): this matches a set of retryable codes, not only 23505.
 function isRetryableReconcileError(err: unknown): boolean {
   let current: unknown = err;
   for (let depth = 0; depth < 5 && current && typeof current === "object"; depth += 1) {

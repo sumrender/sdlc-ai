@@ -36,7 +36,7 @@ import { createInternalRouter, resolveConfiguredLlmProvider } from "./internal.j
 import { resolveConfiguredMcpServer } from "./mcp-proxy.js";
 import { fakeMcpServerProbe } from "./mcp-probe.js";
 import { mcpTokensRoutes } from "./mcp-tokens.js";
-import { orgRoutes } from "./orgs.js";
+import { orgRoutes, userOnlyBootstrapAuthRoutes } from "./orgs.js";
 import { projectsRoutes } from "./projects.js";
 import { taskRoutes } from "./tasks.js";
 
@@ -396,14 +396,15 @@ export function createApp(workflow: WorkflowService, options: CreateAppOptions =
     sessionCookieName: sessionCookieName(controlPlaneUrl),
   });
 
-  const authMiddleware = createAuthMiddleware({
+  const authMiddlewareDeps = {
     dbScope: deps.dbScope,
     vault: deps.vault,
     authMode,
     controlPlaneUrl,
     sessionTtlDays: env.SESSION_TTL_DAYS,
     tokenStore,
-  });
+  };
+  const authMiddleware = createAuthMiddleware(authMiddlewareDeps);
 
   const apiRouter = new Hono();
   apiRouter.use("*", csrfMiddleware);
@@ -463,6 +464,10 @@ export function createApp(workflow: WorkflowService, options: CreateAppOptions =
       registry: deps.registry,
     }),
   );
+
+  // Browser-session-only bootstrap endpoints (POST /orgs, POST /invitations/:token/accept): resolve
+  // user-only auth before `protectedApi`'s org auth runs. Must be mounted before `protectedApi`.
+  apiRouter.route("/", userOnlyBootstrapAuthRoutes(authMiddlewareDeps));
 
   // Protected routes on apiRouter.
   const protectedApi = new Hono();

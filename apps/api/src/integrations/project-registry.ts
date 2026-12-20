@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { and, asc, eq } from "drizzle-orm";
 import {
+  isUuid,
   DEFAULT_RUNTIME_IMAGE,
   ProjectConfigV3Schema,
   type DeployProviderKind,
@@ -27,8 +28,6 @@ import { GitHubActionsDeployProvider } from "./github-actions.js";
 import { GitHubVcsProvider } from "./github.js";
 import { HttpHealthDeployProvider } from "./http-health.js";
 import { RenderDeployProvider } from "./render.js";
-
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export interface EncryptedSecretRow {
   name: string;
@@ -351,7 +350,7 @@ export class ProjectRegistry {
       .select()
       .from(projects)
       .where(
-        and(eq(projects.orgId, orgId), UUID_RE.test(idOrSlug) ? eq(projects.id, idOrSlug) : eq(projects.slug, idOrSlug)),
+        and(eq(projects.orgId, orgId), isUuid(idOrSlug) ? eq(projects.id, idOrSlug) : eq(projects.slug, idOrSlug)),
       )
       .limit(1);
     if (!row) {

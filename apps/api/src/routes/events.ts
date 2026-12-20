@@ -1,12 +1,10 @@
 import { Hono } from "hono";
-import { streamSSE } from "hono/streaming";
 import { assertApiAccess, getApiAuth, tokenProjectScope } from "../auth/middleware.js";
 import type { DbScope } from "../db/tenant.js";
 import { HttpError } from "../errors.js";
 import { messageProjectId, messageTaskId, type EventBus } from "../events/bus.js";
 import { findProject, getTask } from "../pipeline/tasks.js";
-
-const KEEPALIVE_MS = 15_000;
+import { keepSseAlive, streamSseResponse } from "./sse.js";
 
 export function eventRoutes(eventBus: EventBus, dbScope: DbScope) {
   const r = new Hono();
@@ -46,9 +44,7 @@ export function eventRoutes(eventBus: EventBus, dbScope: DbScope) {
       });
     }
 
-    // Disable nginx/ALB response buffering so SSE events flush immediately.
-    c.header("X-Accel-Buffering", "no");
-    return streamSSE(c, async (stream) => {
+    return streamSseResponse(c, async (stream) => {
       let open = true;
       const unsubscribe = eventBus.subscribe((message) => {
         if (!open) return;
@@ -66,10 +62,7 @@ export function eventRoutes(eventBus: EventBus, dbScope: DbScope) {
         event: "ready",
         data: JSON.stringify({ taskId: taskId ?? null, projectId: projectId ?? null, at: new Date().toISOString() }),
       });
-      while (open) {
-        await stream.sleep(KEEPALIVE_MS);
-        if (open) await stream.writeSSE({ event: "ping", data: "" }).catch(() => undefined);
-      }
+      await keepSseAlive(stream, () => open);
     });
   });
 

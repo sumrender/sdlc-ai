@@ -13,6 +13,7 @@ import {
 } from "@aws-sdk/client-s3";
 import { HttpError } from "../errors.js";
 import type { ArtifactStore, GetArtifactStreamResult, PutArtifactResult } from "../ports.js";
+import { isUuid } from "@sdlc-ai/shared";
 
 export type { ArtifactStore, GetArtifactStreamResult, PutArtifactResult };
 
@@ -389,8 +390,6 @@ export type ArtifactStoreFactoryConfig =
   | { kind: "fs"; dir: string }
   | { kind: "s3"; bucket: string; region?: string; prefix?: string };
 
-const ORG_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
 /**
  * Organization-scoped wrapper around an `ArtifactStore` that enforces tenant key
  * isolation under `orgs/<orgId>/` and blocks cross-tenant or traversal keys.
@@ -401,7 +400,7 @@ export class TenantArtifactStore implements ArtifactStore {
   private readonly orgPrefix: string;
 
   constructor(inner: ArtifactStore, orgId: string) {
-    if (!ORG_UUID_RE.test(orgId)) {
+    if (!isUuid(orgId)) {
       throw new HttpError(400, "Invalid organization ID");
     }
     this.inner = inner;

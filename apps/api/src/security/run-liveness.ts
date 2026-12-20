@@ -1,6 +1,7 @@
 import { eq } from "drizzle-orm";
 import { agentRuns, e2eRuns, taskPreviews, testRuns } from "../db/schema.js";
 import type { DbScope } from "../db/tenant.js";
+import { isUuid } from "@sdlc-ai/shared";
 
 /**
  * Whether the run a run token was minted for may still use the control plane.
@@ -15,7 +16,6 @@ export type RunLiveness =
 
 export type RunLivenessProbe = (runId: string) => Promise<RunLiveness>;
 
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ACTIVE_RUN_STATUSES: ReadonlySet<string> = new Set(["QUEUED", "RUNNING", "PAUSED"]);
 const ACTIVE_PREVIEW_STATUSES: ReadonlySet<string> = new Set(["STARTING", "RUNNING"]);
 
@@ -53,7 +53,7 @@ export function createRunLivenessProbe(dbScope: DbScope, options: RunLivenessPro
   const cache = new Map<string, { at: number; value: RunLiveness }>();
 
   const lookup = async (runId: string): Promise<RunLiveness> => {
-    if (!UUID_RE.test(runId)) return { state: "unknown" };
+    if (!isUuid(runId)) return { state: "unknown" };
     return dbScope.system().query(async (tx) => {
       const [agentRun] = await tx
         .select({ status: agentRuns.status, completedAt: agentRuns.completedAt })

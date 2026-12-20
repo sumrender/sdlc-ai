@@ -1,8 +1,7 @@
 import { sql } from "drizzle-orm";
 import { HttpError } from "../errors.js";
 import type { Db } from "./index.js";
-
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+import { isUuid } from "@sdlc-ai/shared";
 
 /** Transaction handle passed to callbacks inside `TenantDb` and `SystemDb`. */
 export type DbTx = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -67,7 +66,7 @@ export function createDbScope(database: Db): DbScope {
 
   return {
     forOrg(orgId: string): TenantDb {
-      if (!UUID_RE.test(orgId)) {
+      if (!isUuid(orgId)) {
         throw new HttpError(400, "Invalid organization ID");
       }
 

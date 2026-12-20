@@ -7,8 +7,7 @@ import { eq } from "drizzle-orm";
 import { organizations } from "../db/schema.js";
 import type { DbScope } from "../db/tenant.js";
 import { SandboxError } from "../errors.js";
-
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+import { isUuid } from "@sdlc-ai/shared";
 
 /** Minimal injectable EFS client surface so unit tests need no AWS mocking library. */
 export interface EfsClientLike {
@@ -58,7 +57,7 @@ export class EfsAccessPointManager {
   }
 
   async ensureOrgAccessPoint(orgId: string): Promise<string> {
-    if (!UUID_RE.test(orgId)) {
+    if (!isUuid(orgId)) {
       throw new SandboxError(`Invalid organization ID "${orgId}" for EFS access point`);
     }
 

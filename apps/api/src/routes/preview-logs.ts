@@ -1,9 +1,9 @@
 import type { Context } from "hono";
-import { streamSSE } from "hono/streaming";
 import { type PreviewLogLine, redactSecrets } from "@sdlc-ai/shared";
 import type { TaskPreviewRow } from "../db/schema.js";
 import type { Deps } from "../pipeline/deps.js";
 import type { WorkflowService } from "../pipeline/workflow.js";
+import { createSseCloseLatch, keepSseAlive, streamSseResponse } from "./sse.js";
 
 export interface PreviewLogsContext {
   preview: TaskPreviewRow;
@@ -19,17 +19,13 @@ export function streamPreviewLogsResponse(
   ctx: PreviewLogsContext,
 ) {
   const { preview, services, sidecars, secretValues } = ctx;
-  c.header("X-Accel-Buffering", "no");
-  return streamSSE(c, async (stream) => {
+  return streamSseResponse(c, async (stream) => {
     let open = true;
     let flushingBuffered = true;
     let endRequested = false;
     const abortController = new AbortController();
     const pendingLive: PreviewLogLine[] = [];
-    let resolveClosed: (() => void) | null = null;
-    const closedPromise = new Promise<void>((resolve) => {
-      resolveClosed = resolve;
-    });
+    const latch = createSseCloseLatch();
 
     const writeLog = async (line: PreviewLogLine) => {
       if (!open) return;
@@ -47,7 +43,7 @@ export function streamPreviewLogsResponse(
           data: JSON.stringify({ previewId: preview.id, status: preview.status }),
         })
         .catch(() => undefined);
-      resolveClosed?.();
+      latch.close();
     };
 
     const isTerminal = preview.status === "STOPPED" || preview.status === "FAILED";
@@ -75,7 +71,7 @@ export function streamPreviewLogsResponse(
       open = false;
       abortController.abort();
       unsubscribe();
-      resolveClosed?.();
+      latch.close();
     });
 
     for (const line of buffered) {
@@ -145,20 +141,6 @@ export function streamPreviewLogsResponse(
       return;
     }
 
-    const KEEPALIVE_MS = 15_000;
-    while (open) {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      await Promise.race([
-        closedPromise,
-        new Promise<void>((resolve) => {
-          timer = setTimeout(resolve, KEEPALIVE_MS);
-          timer.unref?.();
-        }),
-      ]);
-      if (timer) clearTimeout(timer);
-      if (open) {
-        await stream.writeSSE({ event: "ping", data: "" }).catch(() => undefined);
-      }
-    }
+    await keepSseAlive(stream, () => open, { latch });
   });
 }
