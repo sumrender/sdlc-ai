@@ -1,5 +1,5 @@
 import type { StageConfig } from "./config";
-import type { TaskDetail, TaskSummary } from "./domain";
+import type { RunStatus, TaskDetail, TaskStageKind, TaskSummary } from "./domain";
 
 export type ActionAvailability = { allowed: true } | { allowed: false; reason: string };
 
@@ -27,8 +27,8 @@ export type ActionDetailInput = Partial<
   Pick<TaskDetail, "questions" | "approvals" | "reviews" | "configSnapshot" | "agentRuns">
 >;
 
-const SEND_BACK_STAGE_KINDS = new Set<string>(["VERIFY_COMPONENT", "COMMAND_GATE", "GITHUB_CHECKS", "AGENT_REVIEW"]);
-const DIRECT_LLM_STAGE_KINDS = new Set<string>(["PLANNING", "DEVELOPMENT", "AGENT_REVIEW"]);
+const SEND_BACK_STAGE_KINDS = new Set<TaskStageKind>(["VERIFY_COMPONENT", "COMMAND_GATE", "GITHUB_CHECKS", "AGENT_REVIEW"]);
+const DIRECT_LLM_STAGE_KINDS = new Set<TaskStageKind>(["PLANNING", "DEVELOPMENT", "AGENT_REVIEW"]);
 
 export function startAvailability(task: ActionTaskInput): ActionAvailability {
   if (task.stageKind !== "TODO") {
@@ -83,13 +83,11 @@ export function stopAvailability(task: Pick<TaskSummary, "status">): ActionAvail
 function supportsControlInStage(
   task: Pick<ActionTaskInput, "stageKind">,
   detail?: ActionDetailInput,
-  allowedAgentStatuses: readonly ("QUEUED" | "RUNNING" | "PAUSED")[] = ["QUEUED", "RUNNING", "PAUSED"],
+  allowedAgentStatuses: readonly RunStatus[] = ["QUEUED", "RUNNING", "PAUSED"],
 ): ActionAvailability {
   if (DIRECT_LLM_STAGE_KINDS.has(task.stageKind)) {
     if (detail?.agentRuns !== undefined) {
-      const hasMatchingRun = detail.agentRuns.some((r) =>
-        allowedAgentStatuses.includes(r.status as "QUEUED" | "RUNNING" | "PAUSED"),
-      );
+      const hasMatchingRun = detail.agentRuns.some((r) => allowedAgentStatuses.includes(r.status));
       if (!hasMatchingRun) {
         return { allowed: false, reason: "No controllable Agent Run is active right now." };
       }
@@ -98,9 +96,7 @@ function supportsControlInStage(
   }
   if (task.stageKind === "VERIFY_COMPONENT") {
     const hasTestWriterRun = detail?.agentRuns?.some(
-      (r) =>
-        r.agent === "TEST_WRITER" &&
-        allowedAgentStatuses.includes(r.status as "QUEUED" | "RUNNING" | "PAUSED"),
+      (r) => r.agent === "TEST_WRITER" && allowedAgentStatuses.includes(r.status),
     );
     if (!hasTestWriterRun) {
       return { allowed: false, reason: "Control is only available during TEST_WRITER in VERIFY_COMPONENT." };

@@ -18,20 +18,24 @@ import {
 import {
   AgentSkillKindSchema,
   ChatDeliveryModeSchema,
+  CommitShaSchema,
   E2eLogLineSchema,
   FindingSchema,
   GitHubInstallationDtoSchema,
   GitHubRepoOptionSchema,
   GitHubWorkflowSummarySchema,
+  GitRefSchema,
   HumanReviewDecisionSchema,
   OrgMemberRoleSchema,
   OrganizationSummarySchema,
+  PricingTierSchema,
   ProjectDetailSchema,
   ProjectMainPreviewSchema,
   ProjectRepoSummarySchema,
   TaskStageKindSchema,
   UserSummarySchema,
   VerdictSchema,
+  type PricingTier,
 } from "./domain";
 
 export const AuthModeSchema = z.enum(["required", "dev"]);
@@ -245,8 +249,8 @@ export const ApiErrorSchema = z.object({
 });
 export type ApiError = z.infer<typeof ApiErrorSchema>;
 
-export const ModelTierSchema = z.enum(["go", "free", "paid"]);
-export type ModelTier = z.infer<typeof ModelTierSchema>;
+export const ModelTierSchema = PricingTierSchema;
+export type ModelTier = PricingTier;
 
 export const ModelCostRatesSchema = z.object({
   input: z.number().nonnegative().optional(),
@@ -271,7 +275,7 @@ export const AvailableModelSchema = z.object({
   provider: z.string(),
   label: z.string(),
   free: z.boolean(),
-  tier: ModelTierSchema.optional(),
+  tier: PricingTierSchema.optional(),
   cost: ModelCostSchema.optional(),
 });
 export type AvailableModel = z.infer<typeof AvailableModelSchema>;
@@ -318,21 +322,8 @@ export const MAX_CONCURRENT_E2E_RUNS_ERROR_CODE = "MAX_CONCURRENT_E2E_RUNS" as c
 export const DUPLICATE_TASK_ERROR_CODE = "DUPLICATE_TASK" as const;
 
 export const StartE2eRunSchema = z.object({
-  ref: z
-    .string()
-    .trim()
-    .min(1)
-    .max(255)
-    .refine(
-      (v) => !/[\s\0~^:?*[\]\\]/.test(v) && !v.includes("..") && !v.startsWith("-"),
-      "Invalid git ref",
-    )
-    .optional(),
-  commitSha: z
-    .string()
-    .trim()
-    .regex(/^[0-9a-f]{40}$/i, "commitSha must be a 40-char hex SHA")
-    .optional(),
+  ref: GitRefSchema.optional(),
+  commitSha: CommitShaSchema.optional(),
   pullRequestNumber: z.number().int().positive().optional(),
   componentId: SlugSchema.optional(),
   componentIds: z.array(SlugSchema).min(1).max(20).optional(),
@@ -388,21 +379,8 @@ export type StartPreviewInput = z.infer<typeof StartPreviewSchema>;
 
 export const StartProjectPreviewSchema = z
   .object({
-    branchName: z
-      .string()
-      .trim()
-      .min(1)
-      .max(255)
-      .refine(
-        (v) => !/[\s\0~^:?*[\]\\]/.test(v) && !v.includes("..") && !v.startsWith("-"),
-        "Invalid git branch name",
-      )
-      .optional(),
-    commitSha: z
-      .string()
-      .trim()
-      .regex(/^[0-9a-f]{40}$/i, "commitSha must be a 40-char hex SHA")
-      .optional(),
+    branchName: GitRefSchema.optional(),
+    commitSha: CommitShaSchema.optional(),
     ttlMinutes: z.number().int().min(MIN_PREVIEW_TTL_MINUTES).max(MAX_PREVIEW_TTL_MINUTES).optional(),
     promoteToMain: z.boolean().optional(),
   })

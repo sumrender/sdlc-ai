@@ -1,5 +1,11 @@
 import { z } from "zod";
-import { CommandSpecSchema, ProjectConfigV3Schema, SlugSchema, VerifyCaptureConfigSchema } from "./config";
+import {
+  CommandSpecSchema,
+  HttpUrlSchema,
+  ProjectConfigV3Schema,
+  SlugSchema,
+  VerifyCaptureConfigSchema,
+} from "./config";
 import {
   AgentChatItemKindSchema,
   AgentChatRoleSchema,
@@ -9,6 +15,7 @@ import {
   AgentSkillKindSchema,
   ArtifactTypeSchema,
   ChatDeliveryModeSchema,
+  CommitShaSchema,
   FindingSchema,
   PlannerOutputSchema,
   ReviewOutputSchema,
@@ -46,7 +53,7 @@ export const RunSpecRepoSchema = z.object({
   branchName: z.string().min(1).nullable().default(null),
   ref: z.string().min(1).nullable().optional(),
   baseSha: z.string().optional(),
-  headSha: z.string().regex(/^[0-9a-f]{40}$/i).optional(),
+  headSha: CommitShaSchema.optional(),
 });
 export type RunSpecRepo = z.infer<typeof RunSpecRepoSchema>;
 
@@ -68,18 +75,6 @@ export const RunSpecTaskSchema = z.object({
 });
 export type RunSpecTask = z.infer<typeof RunSpecTaskSchema>;
 
-const workerHttpUrlSchema = z
-  .string()
-  .url()
-  .refine((val) => {
-    try {
-      const protocol = new URL(val).protocol;
-      return protocol === "http:" || protocol === "https:";
-    } catch {
-      return false;
-    }
-  }, "URL must use http or https protocol");
-
 export const RunSpecSchema = z
   .object({
     runId: z.string().min(1),
@@ -93,16 +88,16 @@ export const RunSpecSchema = z
     repo: RunSpecRepoSchema,
     task: RunSpecTaskSchema,
     config: ProjectConfigV3Schema,
-    gitProxyUrl: workerHttpUrlSchema,
-    llmProxyUrl: workerHttpUrlSchema,
-    mcpProxyUrl: workerHttpUrlSchema.optional(),
-    artifactUploadUrl: workerHttpUrlSchema,
-    logUrl: workerHttpUrlSchema,
-    chatUrl: workerHttpUrlSchema.optional(),
-    completeUrl: workerHttpUrlSchema,
-    controlUrl: workerHttpUrlSchema.optional(),
-    stateUrl: workerHttpUrlSchema.optional(),
-    previewReadyUrl: workerHttpUrlSchema.optional(),
+    gitProxyUrl: HttpUrlSchema,
+    llmProxyUrl: HttpUrlSchema,
+    mcpProxyUrl: HttpUrlSchema.optional(),
+    artifactUploadUrl: HttpUrlSchema,
+    logUrl: HttpUrlSchema,
+    chatUrl: HttpUrlSchema.optional(),
+    completeUrl: HttpUrlSchema,
+    controlUrl: HttpUrlSchema.optional(),
+    stateUrl: HttpUrlSchema.optional(),
+    previewReadyUrl: HttpUrlSchema.optional(),
     agentPrompt: z.string().nullable().default(null),
     /**
      * MUST only contain non-GitHub, non-LLM runtime/app secrets referenced by
@@ -455,13 +450,13 @@ export const SandboxBootstrapSpecSchema = z.object({
   repo: RunSpecRepoSchema,
   config: ProjectConfigV3Schema,
   sidecarSecrets: z.record(z.string()).default({}),
-  gitProxyUrl: workerHttpUrlSchema,
-  llmProxyUrl: workerHttpUrlSchema,
-  mcpProxyUrl: workerHttpUrlSchema.optional(),
-  streamUrl: workerHttpUrlSchema,
-  readyUrl: workerHttpUrlSchema,
-  heartbeatUrl: workerHttpUrlSchema,
-  tokenRefreshUrl: workerHttpUrlSchema,
+  gitProxyUrl: HttpUrlSchema,
+  llmProxyUrl: HttpUrlSchema,
+  mcpProxyUrl: HttpUrlSchema.optional(),
+  streamUrl: HttpUrlSchema,
+  readyUrl: HttpUrlSchema,
+  heartbeatUrl: HttpUrlSchema,
+  tokenRefreshUrl: HttpUrlSchema,
   runTokenRefreshUrlTemplate: z.string().min(1),
   idleTimeoutSec: z.number().int().positive(),
 });
@@ -496,7 +491,7 @@ export const SandboxCommandSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("START_RUN"),
     runId: z.string().min(1),
-    runSpecUrl: workerHttpUrlSchema,
+    runSpecUrl: HttpUrlSchema,
     runToken: z.string().min(1),
   }),
   z.object({

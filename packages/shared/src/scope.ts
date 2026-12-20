@@ -1,5 +1,6 @@
 import type { Component, ProjectConfigV3, ReviewerConfig } from "./config";
 
+const MAX_GLOB_CACHE_ENTRIES = 500;
 const globCache = new Map<string, RegExp>();
 
 const MAX_BRACE_EXPANSIONS = 128;
@@ -111,6 +112,12 @@ function compileGlob(pattern: string): RegExp {
   regex += "$";
 
   const compiled = new RegExp(regex);
+  if (globCache.size >= MAX_GLOB_CACHE_ENTRIES) {
+    const oldestKey = globCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      globCache.delete(oldestKey);
+    }
+  }
   globCache.set(pattern, compiled);
   return compiled;
 }

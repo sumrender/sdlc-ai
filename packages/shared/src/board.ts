@@ -1,30 +1,58 @@
-import { z } from "zod";
 import type { ProjectConfigV3 } from "./config";
 import {
-  QuestionDtoSchema,
-  RunKindSchema,
-  TaskStageKindSchema,
-  TaskStatusSchema,
-  TaskSummarySchema,
+  AgentRunStartedPayloadSchema,
+  ApprovalDecidedPayloadSchema,
+  ApprovalRequestedPayloadSchema,
+  BoardTaskListSchema,
+  BoardTaskSchema,
+  PRCommentPostedPayloadSchema,
+  QuestionCreatedPayloadSchema,
+  TaskCreatedPayloadSchema,
+  TaskDeletedPayloadSchema,
+  TaskStageChangedPayloadSchema,
+  TaskStatusChangedPayloadSchema,
+  VerifyCoverageDecidedPayloadSchema,
+  type AgentRunStartedPayload,
+  type ApprovalDecidedPayload,
+  type ApprovalRequestedPayload,
+  type BoardTask,
+  type PRCommentPostedPayload,
+  type QuestionCreatedPayload,
+  type TaskCreatedPayload,
+  type TaskDeletedPayload,
+  type TaskStageChangedPayload,
   type TaskStageKind,
   type TaskStatus,
+  type TaskStatusChangedPayload,
   type TaskSummary,
+  type VerifyCoverageDecidedPayload,
 } from "./domain";
 
-/**
- * The shape the Kanban renders one card from: TaskSummary plus the live
- * execution facts needed by board cards without fetching full TaskDetail.
- */
-export const BoardTaskSchema = TaskSummarySchema.extend({
-  activeRunKind: RunKindSchema.nullable(),
-  activeReviewerId: z.string().nullable(),
-  activeComponentId: z.string().nullable(),
-  pendingQuestion: QuestionDtoSchema.nullable(),
-  pendingApprovalId: z.string().nullable(),
-});
-export type BoardTask = z.infer<typeof BoardTaskSchema>;
-
-export const BoardTaskListSchema = z.array(BoardTaskSchema);
+export {
+  AgentRunStartedPayloadSchema,
+  ApprovalDecidedPayloadSchema,
+  ApprovalRequestedPayloadSchema,
+  BoardTaskListSchema,
+  BoardTaskSchema,
+  PRCommentPostedPayloadSchema,
+  QuestionCreatedPayloadSchema,
+  TaskCreatedPayloadSchema,
+  TaskDeletedPayloadSchema,
+  TaskStageChangedPayloadSchema,
+  TaskStatusChangedPayloadSchema,
+  VerifyCoverageDecidedPayloadSchema,
+  type AgentRunStartedPayload,
+  type ApprovalDecidedPayload,
+  type ApprovalRequestedPayload,
+  type BoardTask,
+  type PRCommentPostedPayload,
+  type QuestionCreatedPayload,
+  type TaskCreatedPayload,
+  type TaskDeletedPayload,
+  type TaskStageChangedPayload,
+  type TaskStatusChangedPayload,
+  type VerifyCoverageDecidedPayload,
+};
 
 export interface BoardColumn<T = BoardTask> {
   id: string;
@@ -145,76 +173,3 @@ export function findBlockingTask<T extends Pick<BoardTask, "id" | "stageKind"> &
 ): T | null {
   return findBlockingTasks(tasks, candidateId, 1)[0] ?? null;
 }
-
-// ---- SSE Event Payloads -----------------------------------------------------
-
-export const TaskStageChangedPayloadSchema = z.object({
-  fromStageId: z.string(),
-  fromStageKind: TaskStageKindSchema,
-  toStageId: z.string(),
-  toStageKind: TaskStageKindSchema,
-  stageVisit: z.number().int().positive(),
-  status: TaskStatusSchema,
-});
-export type TaskStageChangedPayload = z.infer<typeof TaskStageChangedPayloadSchema>;
-
-export const TaskStatusChangedPayloadSchema = z.object({
-  status: TaskStatusSchema,
-});
-export type TaskStatusChangedPayload = z.infer<typeof TaskStatusChangedPayloadSchema>;
-
-export const AgentRunStartedPayloadSchema = z.object({
-  agentRunId: z.string(),
-  stageId: z.string(),
-  stageVisit: z.number().int().positive(),
-  agent: RunKindSchema,
-  reviewerId: z.string().nullable().optional(),
-  componentId: z.string().nullable().optional(),
-  attempt: z.number().int().optional(),
-  model: z.string().optional(),
-});
-export type AgentRunStartedPayload = z.infer<typeof AgentRunStartedPayloadSchema>;
-
-export const QuestionCreatedPayloadSchema = z.object({
-  question: QuestionDtoSchema,
-});
-export type QuestionCreatedPayload = z.infer<typeof QuestionCreatedPayloadSchema>;
-
-export const ApprovalRequestedPayloadSchema = z.object({
-  approvalId: z.string(),
-  stageId: z.string(),
-  stageVisit: z.number().int().positive(),
-});
-export type ApprovalRequestedPayload = z.infer<typeof ApprovalRequestedPayloadSchema>;
-
-export const TaskCreatedPayloadSchema = z.object({
-  task: BoardTaskSchema,
-});
-export type TaskCreatedPayload = z.infer<typeof TaskCreatedPayloadSchema>;
-
-export const ApprovalDecidedPayloadSchema = z.object({
-  approvalId: z.string(),
-  decision: z.enum(["APPROVED", "REJECTED"]),
-  feedback: z.string().nullable().optional(),
-});
-export type ApprovalDecidedPayload = z.infer<typeof ApprovalDecidedPayloadSchema>;
-
-export const VerifyCoverageDecidedPayloadSchema = z.object({
-  componentId: z.string(),
-  covered: z.boolean(),
-  generatedSpecPath: z.string().nullable().optional(),
-  rationale: z.string().nullable().optional(),
-});
-export type VerifyCoverageDecidedPayload = z.infer<typeof VerifyCoverageDecidedPayloadSchema>;
-
-export const PRCommentPostedPayloadSchema = z.object({
-  url: z.string(),
-  videoUrl: z.string().nullable().optional(),
-  testRunId: z.string().nullable().optional(),
-});
-export type PRCommentPostedPayload = z.infer<typeof PRCommentPostedPayloadSchema>;
-
-export const TaskDeletedPayloadSchema = z.object({
-  title: z.string().optional(),
-});
-export type TaskDeletedPayload = z.infer<typeof TaskDeletedPayloadSchema>;

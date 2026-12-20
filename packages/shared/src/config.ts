@@ -1,4 +1,41 @@
 import { z } from "zod";
+import { matchesCheckFilter, matchesCheckPattern } from "./check-filter";
+import { sha256Hex, stableStringify } from "./hash";
+import {
+  SecretMetaSchema,
+  SecretNameSchema,
+  SecretsWriteMapSchema,
+  extractSecretRefs,
+  redactSecrets,
+  resolveEnvTemplate,
+  resolveSecretRefs,
+  resolveSecretRefsOrThrow,
+  type ResolveSecretsResult,
+  type SecretLookup,
+  type SecretMeta,
+  type SecretName,
+  type SecretsWriteMap,
+} from "./secrets";
+
+export {
+  SecretMetaSchema,
+  SecretNameSchema,
+  SecretsWriteMapSchema,
+  extractSecretRefs,
+  matchesCheckFilter,
+  matchesCheckPattern,
+  redactSecrets,
+  resolveEnvTemplate,
+  resolveSecretRefs,
+  resolveSecretRefsOrThrow,
+  sha256Hex,
+  stableStringify,
+  type ResolveSecretsResult,
+  type SecretLookup,
+  type SecretMeta,
+  type SecretName,
+  type SecretsWriteMap,
+};
 
 export const SlugSchema = z
   .string()
@@ -71,23 +108,6 @@ export const DEFAULT_PREVIEW_TTL_MINUTES = 30;
 export const MIN_PREVIEW_TTL_MINUTES = 5;
 export const MAX_PREVIEW_TTL_MINUTES = 240;
 
-export const SecretNameSchema = z
-  .string()
-  .regex(/^[A-Za-z_][A-Za-z0-9_]{0,63}$/, "Secret name must start with a letter or _ and contain only letters, digits, or _");
-export type SecretName = z.infer<typeof SecretNameSchema>;
-
-const iso = z.string();
-
-export const SecretMetaSchema = z.object({
-  name: z.string(),
-  hint: z.string(),
-  updatedAt: iso,
-});
-export type SecretMeta = z.infer<typeof SecretMetaSchema>;
-
-export const SecretsWriteMapSchema = z.record(SecretNameSchema, z.string());
-export type SecretsWriteMap = z.infer<typeof SecretsWriteMapSchema>;
-
 // ---- ProjectConfigV3 --------------------------------------------------------
 
 export const CommandSpecSchema = z.object({
@@ -118,7 +138,7 @@ export const SidecarSchema = z.object({
 });
 export type Sidecar = z.infer<typeof SidecarSchema>;
 
-const httpUrlSchema = z
+export const HttpUrlSchema = z
   .string()
   .url()
   .refine((val) => {
@@ -162,7 +182,7 @@ export const ProcessSpecSchema = z
     command: z.string().min(1),
     cwd: z.string().optional(),
     env: z.record(z.string()).optional(),
-    readyUrl: httpUrlSchema.optional(),
+    readyUrl: HttpUrlSchema.optional(),
     readyCmd: z.string().optional(),
     readyTimeoutSec: z.number().int().positive().default(60),
   })
@@ -346,14 +366,23 @@ export const StageConfigSchema = z.discriminatedUnion("kind", [
 ]);
 export type StageConfig = z.infer<typeof StageConfigSchema>;
 
-export const DeployProviderKindSchema = z.enum(["cloudflare-worker", "render", "github-actions", "http-health"]);
-export type DeployProviderKind = z.infer<typeof DeployProviderKindSchema>;
+export const DEPLOY_PROVIDERS = [
+  "cloudflare-worker",
+  "render",
+  "github-actions",
+  "http-health",
+] as const;
+export const DeployProviderSchema = z.enum(DEPLOY_PROVIDERS);
+export type DeployProvider = z.infer<typeof DeployProviderSchema>;
+
+export const DeployProviderKindSchema = DeployProviderSchema;
+export type DeployProviderKind = DeployProvider;
 
 export const DeployTargetConfigSchema = z.object({
   id: SlugSchema,
   name: z.string().min(1),
   componentId: SlugSchema,
-  provider: DeployProviderKindSchema,
+  provider: DeployProviderSchema,
   config: z.record(z.string()).default({}),
 });
 export type DeployTargetConfig = z.infer<typeof DeployTargetConfigSchema>;
@@ -466,7 +495,7 @@ const McpServerBaseFields = {
 export const RemoteMcpServerConfigSchema = z.object({
   ...McpServerBaseFields,
   type: z.literal("remote"),
-  url: httpUrlSchema,
+  url: HttpUrlSchema,
   apiKeySecret: ProviderSecretRefSchema.optional(),
   headers: z
     .record(z.string().min(1), z.string())
@@ -586,7 +615,7 @@ export const ProjectConfigV3Schema = z
         providers: z
           .record(
             z.object({
-              baseUrl: httpUrlSchema.optional(),
+              baseUrl: HttpUrlSchema.optional(),
               apiKeySecret: ProviderSecretRefSchema.optional(),
             }),
           )
@@ -885,332 +914,7 @@ export const ProjectConfigV3Schema = z
 export type ProjectConfigV3 = z.infer<typeof ProjectConfigV3Schema>;
 export type ProjectConfigV3Input = z.input<typeof ProjectConfigV3Schema>;
 
-// ---- Secret utilities -------------------------------------------------------
-
-const SECRET_TEMPLATE_GLOBAL_RE = /\$\{\{\s*secrets\.([A-Za-z_][A-Za-z0-9_]{0,63})\s*\}\}/g;
-const SECRET_TEMPLATE_TEST_RE = /\$\{\{\s*secrets\.([A-Za-z_][A-Za-z0-9_]{0,63})\s*\}\}/;
-
-export type SecretLookup = Record<string, string | undefined> | ((name: string) => string | undefined);
-
-function toLookupFn(lookup: SecretLookup): (name: string) => string | undefined {
-  return typeof lookup === "function" ? lookup : (name) => lookup[name];
-}
-
-function collectTemplateRefs(value: unknown, out: Set<string>, seen: WeakSet<object>): void {
-  if (typeof value === "string") {
-    for (const match of value.matchAll(SECRET_TEMPLATE_GLOBAL_RE)) {
-      if (match[1]) out.add(match[1]);
-    }
-    return;
-  }
-  if (value === null || typeof value !== "object") return;
-  if (seen.has(value)) return;
-  seen.add(value);
-  if (Array.isArray(value)) {
-    for (const item of value) collectTemplateRefs(item, out, seen);
-    return;
-  }
-  for (const entry of Object.values(value as Record<string, unknown>)) {
-    collectTemplateRefs(entry, out, seen);
-  }
-}
-
-/**
- * Walks an entire ProjectConfigV3 (or arbitrary nested config value) and returns
- * all unique secret names referenced via `${{ secrets.NAME }}` templates or
- * `agent.providers[*].apiKeySecret`.
- */
-export function extractSecretRefs(value: unknown): string[] {
-  const out = new Set<string>();
-  collectTemplateRefs(value, out, new WeakSet<object>());
-  if (value !== null && typeof value === "object") {
-    const maybeConfig = value as { agent?: { providers?: Record<string, { apiKeySecret?: unknown }> } };
-    const providers = maybeConfig.agent?.providers;
-    if (providers && typeof providers === "object") {
-      for (const provider of Object.values(providers)) {
-        if (provider && typeof provider === "object" && typeof provider.apiKeySecret === "string") {
-          const raw = provider.apiKeySecret.trim();
-          if (raw.length > 0 && !SECRET_TEMPLATE_TEST_RE.test(raw)) {
-            out.add(raw);
-          }
-        }
-      }
-    }
-  }
-  return [...out];
-}
-
-export interface ResolveSecretsResult {
-  resolved: Record<string, string>;
-  missing: string[];
-  secrets: string[];
-}
-
-/**
- * Resolves `${{ secrets.NAME }}` placeholders inside a single template string.
- * Throws listing any missing secret names unless `throwOnMissing` is false.
- */
-export function resolveEnvTemplate(
-  template: string,
-  lookup: SecretLookup,
-  options?: { throwOnMissing?: boolean },
-): string {
-  const get = toLookupFn(lookup);
-  const missing: string[] = [];
-  const replaced = template.replace(SECRET_TEMPLATE_GLOBAL_RE, (_full, name: string) => {
-    const found = get(name);
-    if (found === undefined || found === "") {
-      missing.push(name);
-      return _full;
-    }
-    return found;
-  });
-  if (missing.length > 0 && options?.throwOnMissing !== false) {
-    throw new Error(`Missing required secrets: ${[...new Set(missing)].join(", ")}`);
-  }
-  return replaced;
-}
-
-/**
- * Resolves `${{ secrets.NAME }}` templates across an env record without throwing,
- * returning resolved values, missing secret names, and resolved secret values for redaction.
- */
-export function resolveSecretRefs(
-  env: Record<string, string> | undefined | null,
-  lookup: SecretLookup,
-): ResolveSecretsResult {
-  const get = toLookupFn(lookup);
-  const resolved: Record<string, string> = {};
-  const missing = new Set<string>();
-  const secrets = new Set<string>();
-
-  for (const [key, rawValue] of Object.entries(env ?? {})) {
-    let entryMissing = false;
-    const value = rawValue.replace(SECRET_TEMPLATE_GLOBAL_RE, (_full, name: string) => {
-      const found = get(name);
-      if (found === undefined || found === "") {
-        missing.add(name);
-        entryMissing = true;
-        return _full;
-      }
-      secrets.add(found);
-      return found;
-    });
-    if (!entryMissing) {
-      resolved[key] = value;
-    }
-  }
-
-  return {
-    resolved,
-    missing: [...missing],
-    secrets: [...secrets],
-  };
-}
-
-/** resolveSecretRefs that throws if any referenced secret is missing. */
-export function resolveSecretRefsOrThrow(
-  env: Record<string, string> | undefined | null,
-  lookup: SecretLookup,
-): { resolved: Record<string, string>; secrets: string[] } {
-  const { resolved, missing, secrets } = resolveSecretRefs(env, lookup);
-  if (missing.length > 0) {
-    throw new Error(`Missing required secrets: ${missing.join(", ")}`);
-  }
-  return { resolved, secrets };
-}
-
-const BASE64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-function encodeUtf8Base64(input: string): string {
-  const bytes = new TextEncoder().encode(input);
-  let out = "";
-  for (let i = 0; i < bytes.length; i += 3) {
-    const b0 = bytes[i] ?? 0;
-    const b1 = bytes[i + 1];
-    const b2 = bytes[i + 2];
-    const triplet = (b0 << 16) | ((b1 ?? 0) << 8) | (b2 ?? 0);
-    out += BASE64_CHARS[(triplet >>> 18) & 0x3f] ?? "";
-    out += BASE64_CHARS[(triplet >>> 12) & 0x3f] ?? "";
-    out += b1 !== undefined ? (BASE64_CHARS[(triplet >>> 6) & 0x3f] ?? "") : "=";
-    out += b2 !== undefined ? (BASE64_CHARS[triplet & 0x3f] ?? "") : "=";
-  }
-  return out;
-}
-
-function escapeRegexLiteral(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-/**
- * Replace every secret value (plus URL-encoded and Basic-Auth / base64
- * encodings) with `<REDACTED>` in a single longest-first pass.
- */
-export function redactSecrets(text: string, secrets: readonly string[]): string {
-  if (text.length === 0 || secrets.length === 0) return text;
-  const candidates = new Set<string>();
-  for (const secret of secrets) {
-    if (secret.length === 0) continue;
-    candidates.add(secret);
-    const urlEncoded = encodeURIComponent(secret);
-    if (urlEncoded !== secret) {
-      candidates.add(urlEncoded);
-    }
-    if (secret.length >= 4) {
-      candidates.add(encodeUtf8Base64(secret));
-    }
-    candidates.add(encodeUtf8Base64(`x-access-token:${secret}`));
-    candidates.add(encodeUtf8Base64(`:${secret}`));
-  }
-  const ordered = [...candidates].filter((s) => s.length > 0).sort((a, b) => b.length - a.length);
-  if (ordered.length === 0) return text;
-  const pattern = new RegExp(ordered.map(escapeRegexLiteral).join("|"), "g");
-  return text.replace(pattern, () => "<REDACTED>");
-}
-
-// ---- Content hash -----------------------------------------------------------
-
-function stableStringify(value: unknown, ancestors = new WeakSet<object>()): string {
-  if (value !== null && typeof value === "object") {
-    if (ancestors.has(value)) {
-      throw new Error("Cannot hash cyclic config object");
-    }
-    ancestors.add(value);
-    try {
-      if (Array.isArray(value)) {
-        return `[${value.map((item) => stableStringify(item, ancestors)).join(",")}]`;
-      }
-      const entries = Object.entries(value as Record<string, unknown>)
-        .filter(([, v]) => v !== undefined)
-        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-        .map(([k, v]) => `${JSON.stringify(k)}:${stableStringify(v, ancestors)}`);
-      return `{${entries.join(",")}}`;
-    } finally {
-      ancestors.delete(value);
-    }
-  }
-  return JSON.stringify(value) ?? "null";
-}
-
-// Pure-TS sha256 so the API and the web UI share one rev hash without a
-// node:crypto import (shared/config.ts ships to the browser).
-const SHA256_K = [
-  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98,
-  0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
-  0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8,
-  0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
-  0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819,
-  0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
-  0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-  0xc67178f2,
-];
-
-function sha256Hex(input: string): string {
-  const rotr = (x: number, n: number) => (x >>> n) | (x << (32 - n));
-  const data = new TextEncoder().encode(input);
-  const bitLen = data.length * 8;
-  const paddedLen = (((data.length + 8) >> 6) + 1) << 6;
-  const padded = new Uint8Array(paddedLen);
-  padded.set(data);
-  padded[data.length] = 0x80;
-  const view = new DataView(padded.buffer);
-  view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000));
-  view.setUint32(paddedLen - 4, bitLen >>> 0);
-  let h0 = 0x6a09e667;
-  let h1 = 0xbb67ae85;
-  let h2 = 0x3c6ef372;
-  let h3 = 0xa54ff53a;
-  let h4 = 0x510e527f;
-  let h5 = 0x9b05688c;
-  let h6 = 0x1f83d9ab;
-  let h7 = 0x5be0cd19;
-  const w = new Uint32Array(64);
-  const W = (i: number): number => w[i] ?? 0;
-  for (let off = 0; off < paddedLen; off += 64) {
-    for (let i = 0; i < 16; i += 1) w[i] = view.getUint32(off + i * 4);
-    for (let i = 16; i < 64; i += 1) {
-      const s0 = rotr(W(i - 15), 7) ^ rotr(W(i - 15), 18) ^ (W(i - 15) >>> 3);
-      const s1 = rotr(W(i - 2), 17) ^ rotr(W(i - 2), 19) ^ (W(i - 2) >>> 10);
-      w[i] = (W(i - 16) + s0 + W(i - 7) + s1) | 0;
-    }
-    let a = h0;
-    let b = h1;
-    let c = h2;
-    let d = h3;
-    let e = h4;
-    let f = h5;
-    let g = h6;
-    let h = h7;
-    for (let i = 0; i < 64; i += 1) {
-      const s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
-      const ch = (e & f) ^ (~e & g);
-      const t1 = (h + s1 + ch + (SHA256_K[i] ?? 0) + W(i)) | 0;
-      const s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
-      const maj = (a & b) ^ (a & c) ^ (b & c);
-      const t2 = (s0 + maj) | 0;
-      h = g;
-      g = f;
-      f = e;
-      e = (d + t1) | 0;
-      d = c;
-      c = b;
-      b = a;
-      a = (t1 + t2) | 0;
-    }
-    h0 = (h0 + a) | 0;
-    h1 = (h1 + b) | 0;
-    h2 = (h2 + c) | 0;
-    h3 = (h3 + d) | 0;
-    h4 = (h4 + e) | 0;
-    h5 = (h5 + f) | 0;
-    h6 = (h6 + g) | 0;
-    h7 = (h7 + h) | 0;
-  }
-  return [h0, h1, h2, h3, h4, h5, h6, h7].map((x) => (x >>> 0).toString(16).padStart(8, "0")).join("");
-}
-
 /** Deterministic SHA-256 of the canonical ProjectConfigV3 JSON. */
 export function hashProjectConfig(config: ProjectConfigV3): string {
   return sha256Hex(stableStringify(config));
-}
-
-// ---- GitHub check filter helpers --------------------------------------------
-
-/**
- * Matches a GitHub check/workflow name against a pattern:
- * - Wildcard patterns containing `*` or `?` match case-insensitively across the full name.
- * - Plain patterns match case-insensitively as a substring.
- */
-export function matchesCheckPattern(name: string, pattern: string): boolean {
-  const trimmed = pattern.trim();
-  if (!trimmed) return false;
-  if (trimmed.includes("*") || trimmed.includes("?")) {
-    let regexStr = "^";
-    for (const ch of trimmed) {
-      if (ch === "*") regexStr += ".*";
-      else if (ch === "?") regexStr += ".";
-      else regexStr += escapeRegexLiteral(ch);
-    }
-    regexStr += "$";
-    return new RegExp(regexStr, "i").test(name);
-  }
-  return name.toLowerCase().includes(trimmed.toLowerCase());
-}
-
-/**
- * Evaluates whether a GitHub check name is included by a `GITHUB_CHECKS` stage's
- * `include` and `exclude` filters.
- */
-export function matchesCheckFilter(
-  name: string,
-  include: readonly string[],
-  exclude: readonly string[],
-): boolean {
-  if (include.length > 0 && !include.some((pat) => matchesCheckPattern(name, pat))) {
-    return false;
-  }
-  if (exclude.some((pat) => matchesCheckPattern(name, pat))) {
-    return false;
-  }
-  return true;
 }

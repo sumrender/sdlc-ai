@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  extractSecretRefs,
   redactSecrets,
   resolveEnvTemplate,
   resolveSecretRefs,
   resolveSecretRefsOrThrow,
-} from "./config.js";
+} from "./secrets.js";
 
 const lookup = (values: Record<string, string | undefined>) => (name: string) => values[name];
 
@@ -77,5 +78,52 @@ describe("v3 secret template resolution and redaction", () => {
       "url=https://user:<REDACTED>@host auth=Basic <REDACTED> raw64=<REDACTED>",
     );
     assert.equal(redactSecrets("nothing to hide", []), "nothing to hide");
+  });
+
+  it("extracts bare and templated apiKeySecret values from agent.mcpServers", () => {
+    const refs = extractSecretRefs({
+      agent: {
+        providers: {
+          openai: { apiKeySecret: "OPENAI_API_KEY" },
+          anthropic: { apiKeySecret: "${{ secrets.ANTHROPIC_API_KEY }}" },
+        },
+        mcpServers: [
+          {
+            id: "linear",
+            type: "remote",
+            url: "https://mcp.linear.app/sse",
+            apiKeySecret: "LINEAR_MCP_TOKEN",
+          },
+          {
+            id: "github",
+            type: "remote",
+            url: "https://mcp.github.example/sse",
+            apiKeySecret: "${{ secrets.GITHUB_MCP_TOKEN }}",
+            headers: {
+              "X-Custom": "Bearer ${{ secrets.MCP_HEADER_SECRET }}",
+            },
+          },
+          {
+            id: "local-tool",
+            type: "local",
+            command: ["npx", "tool"],
+            env: {
+              LOCAL_KEY: "${{ secrets.LOCAL_MCP_KEY }}",
+            },
+          },
+        ],
+      },
+    });
+    assert.deepEqual(
+      [...refs].sort(),
+      [
+        "ANTHROPIC_API_KEY",
+        "GITHUB_MCP_TOKEN",
+        "LINEAR_MCP_TOKEN",
+        "LOCAL_MCP_KEY",
+        "MCP_HEADER_SECRET",
+        "OPENAI_API_KEY",
+      ],
+    );
   });
 });

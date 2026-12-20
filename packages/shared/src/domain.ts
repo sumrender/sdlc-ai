@@ -1,5 +1,32 @@
 import { z } from "zod";
-import { MaxConcurrentTasksSchema, ProjectConfigV3Schema, SlugSchema, VerifyCaptureConfigSchema } from "./config";
+import {
+  DEPLOY_PROVIDERS,
+  DeployProviderSchema,
+  MaxConcurrentTasksSchema,
+  ProjectConfigV3Schema,
+  SlugSchema,
+  VerifyCaptureConfigSchema,
+  type DeployProvider,
+} from "./config";
+
+export { DEPLOY_PROVIDERS, DeployProviderSchema, type DeployProvider };
+
+export const GitRefSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(255)
+  .refine(
+    (v) => !/[\s\0~^:?*[\]\\]/.test(v) && !v.includes("..") && !v.startsWith("-"),
+    "Invalid git ref",
+  );
+export type GitRef = z.infer<typeof GitRefSchema>;
+
+export const CommitShaSchema = z
+  .string()
+  .trim()
+  .regex(/^[0-9a-f]{40}$/i, "commitSha must be a 40-char hex SHA");
+export type CommitSha = z.infer<typeof CommitShaSchema>;
 
 export const SYSTEM_STAGES = ["TODO", "DONE"] as const;
 export const SystemStageSchema = z.enum(SYSTEM_STAGES);
@@ -43,15 +70,6 @@ export type E2eTriggerSource = z.infer<typeof E2eTriggerSourceSchema>;
 export const PREVIEW_STATUSES = ["STARTING", "RUNNING", "STOPPING", "STOPPED", "FAILED"] as const;
 export const PreviewStatusSchema = z.enum(PREVIEW_STATUSES);
 export type PreviewStatus = z.infer<typeof PreviewStatusSchema>;
-
-export const DEPLOY_PROVIDERS = [
-  "cloudflare-worker",
-  "render",
-  "github-actions",
-  "http-health",
-] as const;
-export const DeployProviderSchema = z.enum(DEPLOY_PROVIDERS);
-export type DeployProvider = z.infer<typeof DeployProviderSchema>;
 
 export const TASK_STATUSES = ["READY", "RUNNING", "PAUSED", "WAITING", "FAILED", "COMPLETED"] as const;
 export const TaskStatusSchema = z.enum(TASK_STATUSES);
@@ -335,7 +353,7 @@ export const ProjectRepoSummarySchema = z.object({
 });
 export type ProjectRepoSummary = z.infer<typeof ProjectRepoSummarySchema>;
 
-export const ProjectSummarySchema = z.object({
+const ProjectBaseSchema = z.object({
   id: z.string(),
   orgId: z.string(),
   slug: z.string(),
@@ -345,27 +363,19 @@ export const ProjectSummarySchema = z.object({
   repo: z.string(),
   defaultBranch: z.string(),
   githubInstallationId: z.string().nullable().default(null),
-  archivedAt: iso.nullable(),
-  activeTaskCount: z.number().int(),
   maxConcurrentTasks: MaxConcurrentTasksSchema,
   configHash: z.string(),
+});
+
+export const ProjectSummarySchema = ProjectBaseSchema.extend({
+  archivedAt: iso.nullable(),
+  activeTaskCount: z.number().int(),
 });
 export type ProjectSummary = z.infer<typeof ProjectSummarySchema>;
 export const ProjectSummaryListSchema = z.array(ProjectSummarySchema);
 
-export const ProjectDetailSchema = z.object({
-  id: z.string(),
-  orgId: z.string(),
-  slug: z.string(),
-  previewSlug: z.string(),
-  name: z.string(),
-  owner: z.string(),
-  repo: z.string(),
-  defaultBranch: z.string(),
-  githubInstallationId: z.string().nullable().default(null),
+export const ProjectDetailSchema = ProjectBaseSchema.extend({
   config: ProjectConfigV3Schema,
-  configHash: z.string(),
-  maxConcurrentTasks: MaxConcurrentTasksSchema,
   archivedAt: iso.nullable().default(null),
   createdAt: iso,
   updatedAt: iso,
@@ -745,3 +755,91 @@ export const SseMessageSchema = z.discriminatedUnion("kind", [
   }),
 ]);
 export type SseMessage = z.infer<typeof SseMessageSchema>;
+
+/**
+ * The shape the Kanban renders one card from: TaskSummary plus the live
+ * execution facts needed by board cards without fetching full TaskDetail.
+ */
+export const BoardTaskSchema = TaskSummarySchema.extend({
+  activeRunKind: RunKindSchema.nullable(),
+  activeReviewerId: z.string().nullable(),
+  activeComponentId: z.string().nullable(),
+  pendingQuestion: QuestionDtoSchema.nullable(),
+  pendingApprovalId: z.string().nullable(),
+});
+export type BoardTask = z.infer<typeof BoardTaskSchema>;
+
+export const BoardTaskListSchema = z.array(BoardTaskSchema);
+
+// ---- SSE Event Payloads -----------------------------------------------------
+
+export const TaskStageChangedPayloadSchema = z.object({
+  fromStageId: z.string(),
+  fromStageKind: TaskStageKindSchema,
+  toStageId: z.string(),
+  toStageKind: TaskStageKindSchema,
+  stageVisit: z.number().int().positive(),
+  status: TaskStatusSchema,
+});
+export type TaskStageChangedPayload = z.infer<typeof TaskStageChangedPayloadSchema>;
+
+export const TaskStatusChangedPayloadSchema = z.object({
+  status: TaskStatusSchema,
+});
+export type TaskStatusChangedPayload = z.infer<typeof TaskStatusChangedPayloadSchema>;
+
+export const AgentRunStartedPayloadSchema = z.object({
+  agentRunId: z.string(),
+  stageId: z.string(),
+  stageVisit: z.number().int().positive(),
+  agent: RunKindSchema,
+  reviewerId: z.string().nullable().optional(),
+  componentId: z.string().nullable().optional(),
+  attempt: z.number().int().optional(),
+  model: z.string().optional(),
+});
+export type AgentRunStartedPayload = z.infer<typeof AgentRunStartedPayloadSchema>;
+
+export const QuestionCreatedPayloadSchema = z.object({
+  question: QuestionDtoSchema,
+});
+export type QuestionCreatedPayload = z.infer<typeof QuestionCreatedPayloadSchema>;
+
+export const ApprovalRequestedPayloadSchema = z.object({
+  approvalId: z.string(),
+  stageId: z.string(),
+  stageVisit: z.number().int().positive(),
+});
+export type ApprovalRequestedPayload = z.infer<typeof ApprovalRequestedPayloadSchema>;
+
+export const TaskCreatedPayloadSchema = z.object({
+  task: BoardTaskSchema,
+});
+export type TaskCreatedPayload = z.infer<typeof TaskCreatedPayloadSchema>;
+
+export const ApprovalDecidedPayloadSchema = z.object({
+  approvalId: z.string(),
+  decision: z.enum(["APPROVED", "REJECTED"]),
+  feedback: z.string().nullable().optional(),
+});
+export type ApprovalDecidedPayload = z.infer<typeof ApprovalDecidedPayloadSchema>;
+
+export const VerifyCoverageDecidedPayloadSchema = z.object({
+  componentId: z.string(),
+  covered: z.boolean(),
+  generatedSpecPath: z.string().nullable().optional(),
+  rationale: z.string().nullable().optional(),
+});
+export type VerifyCoverageDecidedPayload = z.infer<typeof VerifyCoverageDecidedPayloadSchema>;
+
+export const PRCommentPostedPayloadSchema = z.object({
+  url: z.string(),
+  videoUrl: z.string().nullable().optional(),
+  testRunId: z.string().nullable().optional(),
+});
+export type PRCommentPostedPayload = z.infer<typeof PRCommentPostedPayloadSchema>;
+
+export const TaskDeletedPayloadSchema = z.object({
+  title: z.string().optional(),
+});
+export type TaskDeletedPayload = z.infer<typeof TaskDeletedPayloadSchema>;
