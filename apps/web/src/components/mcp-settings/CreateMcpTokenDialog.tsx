@@ -185,7 +185,6 @@ export function CreateMcpTokenDialog({
 
           <div className="flex flex-col gap-1.5">
             <Label htmlFor="mcp-token-expiry">Expiration</Label>
-            {/* Hand-rolled: classes differ from ~/components/ui/select (ring-2, no w-full). */}
             <select
               id="mcp-token-expiry"
               value={expiryChoice}

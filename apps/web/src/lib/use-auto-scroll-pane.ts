@@ -43,7 +43,6 @@ export function useAutoScrollPane(
     if (!enabled || !pinnedToBottom) return;
     const el = paneRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [enabled, pinnedToBottom, ...deps]);
 
   useEffect(() => {
