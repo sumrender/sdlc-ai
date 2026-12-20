@@ -13,7 +13,7 @@ const badgeVariants = cva(
         outline: "border-border bg-card text-foreground",
         success: "border-emerald-200 bg-emerald-50 text-emerald-800",
         warning: "border-amber-200 bg-amber-50 text-amber-800",
-        info: "border-orange-200 bg-orange-50 text-orange-800",
+        info: "border-sky-200 bg-sky-50 text-sky-800",
       },
     },
     defaultVariants: { variant: "default" },

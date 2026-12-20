@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { createFileRoute } from "@tanstack/react-router";
+import { createFileRoute, Link } from "@tanstack/react-router";
 import { AlertTriangle, CheckCircle2, Loader2, Plug, ShieldCheck, XCircle } from "lucide-react";
 import { MCP_TOKEN_ROLES, type McpTokenRole } from "@sdlc-ai/shared";
 import { BrandMark } from "~/components/BrandMark";
@@ -90,8 +90,10 @@ function OAuthAuthorizePage() {
   const [selectedOrgId, setSelectedOrgId] = useState<string>("");
   const [role, setRole] = useState<McpTokenRole>("write");
   const [roleInitialized, setRoleInitialized] = useState(false);
-  const [scopeAll, setScopeAll] = useState(true);
-  const [selectedProjectIds, setSelectedProjectIds] = useState<string[]>([]);
+  // `null` means "not chosen yet": derived from org role & loaded projects so
+  // members default to project-scoped access instead of hitting a 403 on submit.
+  const [scopeChoice, setScopeChoice] = useState<"all" | "specific" | null>(null);
+  const [projectChoice, setProjectChoice] = useState<string[] | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
   // The grant is issued for the session's active organization, so the
@@ -103,8 +105,8 @@ function OAuthAuthorizePage() {
     setSelectedOrgId(activeOrgId);
     if (previousActiveOrgId.current && previousActiveOrgId.current !== activeOrgId) {
       // Project choices belong to the previous organization.
-      setScopeAll(true);
-      setSelectedProjectIds([]);
+      setScopeChoice(null);
+      setProjectChoice(null);
     }
     previousActiveOrgId.current = activeOrgId;
   }, [activeOrgId]);
@@ -122,6 +124,13 @@ function OAuthAuthorizePage() {
   }, [authMe.data, selectedOrgId]);
 
   const isMemberOnly = selectedOrg?.role === "member";
+  const projects = projectsQuery.data ?? [];
+  const selectableProjects = useMemo(() => projects.filter((p) => p.archivedAt === null), [projects]);
+  const scopeAll = isMemberOnly ? false : (scopeChoice ?? "all") === "all";
+  const defaultProjectId = selectableProjects[0]?.id;
+  const selectedProjectIds = projectChoice ?? (isMemberOnly && defaultProjectId ? [defaultProjectId] : []);
+  const setScopeAll = (all: boolean) => setScopeChoice(all ? "all" : "specific");
+
   useEffect(() => {
     if (isMemberOnly && role === "admin") {
       setRole("write");
@@ -135,11 +144,12 @@ function OAuthAuthorizePage() {
       // organization for every tab. Drop everything cached for the previous
       // one (keeping this page's own authorization request) and tell the other
       // tabs, exactly like the sidebar organization switcher does.
+      setActionError(null);
       await resetClientSessionCache(queryClient, { keep: [OAUTH_CONTEXT_QUERY_KEY] });
       queryClient.setQueryData(authMeQueryKey, updatedMe);
       setSelectedOrgId(updatedMe.activeOrg.id);
-      setScopeAll(true);
-      setSelectedProjectIds([]);
+      setScopeChoice(null);
+      setProjectChoice(null);
     },
     onError: (err) => {
       // The session is still on the previous organization: show that one again
@@ -190,12 +200,12 @@ function OAuthAuthorizePage() {
   };
 
   const toggleProject = (projectId: string) => {
-    setSelectedProjectIds((prev) =>
-      prev.includes(projectId) ? prev.filter((id) => id !== projectId) : [...prev, projectId],
+    setProjectChoice(
+      selectedProjectIds.includes(projectId)
+        ? selectedProjectIds.filter((id) => id !== projectId)
+        : [...selectedProjectIds, projectId],
     );
   };
-
-  const projects = projectsQuery.data ?? [];
 
   return (
     <div className="flex min-h-screen items-center justify-center bg-background p-4">
@@ -231,13 +241,20 @@ function OAuthAuthorizePage() {
           )}
 
           {contextQuery.isError && (
-            <div role="alert" className="flex items-start gap-2 rounded-md border border-red-200 bg-red-50 p-3 text-xs text-red-700">
-              <XCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden />
-              <div>
-                <p className="font-semibold">Invalid authorization request</p>
-                <p className="mt-0.5">
-                  {contextQuery.error instanceof Error ? contextQuery.error.message : String(contextQuery.error)}
-                </p>
+            <div className="flex flex-col gap-3">
+              <div role="alert" className="flex items-start gap-2 rounded-md border border-red-200 bg-red-50 p-3 text-xs text-red-700">
+                <XCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden />
+                <div>
+                  <p className="font-semibold">Invalid authorization request</p>
+                  <p className="mt-0.5">
+                    {contextQuery.error instanceof Error ? contextQuery.error.message : String(contextQuery.error)}
+                  </p>
+                </div>
+              </div>
+              <div className="flex justify-end">
+                <Button asChild variant="outline" size="sm">
+                  <Link to="/">Back to dashboard</Link>
+                </Button>
               </div>
             </div>
           )}
@@ -275,11 +292,16 @@ function OAuthAuthorizePage() {
                     </option>
                   ))}
                 </select>
+                {(authMe.data?.orgs.length ?? 0) > 1 && (
+                  <p className="text-[11px] text-muted-foreground">
+                    Changing organization also switches your active session organization across open tabs.
+                  </p>
+                )}
               </div>
 
               <div className="flex flex-col gap-1.5">
-                <Label>Permission Role</Label>
-                <div className="grid grid-cols-1 gap-2">
+                <Label id="oauth-role-label">Permission Role</Label>
+                <div role="group" aria-labelledby="oauth-role-label" className="grid grid-cols-1 gap-2">
                   {MCP_TOKEN_ROLES.map((r) => {
                     const info = ROLE_LABELS[r];
                     const active = role === r;
@@ -288,6 +310,7 @@ function OAuthAuthorizePage() {
                       <button
                         key={r}
                         type="button"
+                        aria-pressed={active}
                         disabled={disabled}
                         onClick={() => setRole(r)}
                         className={cn(
@@ -315,12 +338,15 @@ function OAuthAuthorizePage() {
               </div>
 
               <div className="flex flex-col gap-1.5">
-                <Label>Project Scope</Label>
-                <div className="flex gap-2">
+                <Label id="oauth-scope-label">Project Scope</Label>
+                <div role="group" aria-labelledby="oauth-scope-label" className="flex gap-2">
                   <Button
                     type="button"
                     size="sm"
                     variant={scopeAll ? "default" : "outline"}
+                    aria-pressed={scopeAll}
+                    disabled={isMemberOnly}
+                    title={isMemberOnly ? "Requires org admin or owner" : undefined}
                     onClick={() => setScopeAll(true)}
                   >
                     All projects
@@ -329,40 +355,83 @@ function OAuthAuthorizePage() {
                     type="button"
                     size="sm"
                     variant={!scopeAll ? "default" : "outline"}
-                    disabled={projects.length === 0}
+                    aria-pressed={!scopeAll}
+                    disabled={selectableProjects.length === 0 && !isMemberOnly}
                     onClick={() => setScopeAll(false)}
                   >
                     Specific projects
                   </Button>
                 </div>
+                {isMemberOnly && (
+                  <p className="text-[11px] text-muted-foreground">
+                    {selectableProjects.length === 0 && !projectsQuery.isPending
+                      ? "Members can only authorize project-scoped access, and this organization has no active projects yet."
+                      : "Members can only authorize project-scoped access. All projects requires org admin or owner."}
+                  </p>
+                )}
                 {role === "admin" && !scopeAll && (
                   <p className="text-[11px] text-amber-700">
                     Note: <code className="font-mono">register_project</code> requires an unrestricted{" "}
                     <strong>All projects</strong> admin grant.
                   </p>
                 )}
-                {!scopeAll && projects.length > 0 && (
-                  <div className="mt-1 max-h-36 overflow-y-auto rounded-md border border-border p-2">
-                    {projects.map((p) => {
-                      const checked = selectedProjectIds.includes(p.id);
-                      return (
-                        <label
-                          key={p.id}
-                          className="flex cursor-pointer items-center gap-2 rounded px-1.5 py-1 text-xs hover:bg-secondary/50"
-                        >
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={() => toggleProject(p.id)}
-                            className="h-3.5 w-3.5 accent-primary"
-                          />
-                          <span className="truncate font-medium">{p.name}</span>
-                          <span className="ml-auto font-mono text-[10px] text-muted-foreground">{p.slug}</span>
-                        </label>
-                      );
-                    })}
-                  </div>
+                {!scopeAll && (
+                  projectsQuery.isPending ? (
+                    <div className="mt-1 flex items-center gap-2 rounded-md border border-border px-3 py-2 text-xs text-muted-foreground">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
+                      <span>Loading projects…</span>
+                    </div>
+                  ) : projectsQuery.isError ? (
+                    <div
+                      role="alert"
+                      className="mt-1 flex flex-wrap items-center justify-between gap-2 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700"
+                    >
+                      <span>
+                        Could not load projects:{" "}
+                        {projectsQuery.error instanceof Error ? projectsQuery.error.message : String(projectsQuery.error)}
+                      </span>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={() => void projectsQuery.refetch()}
+                        disabled={projectsQuery.isFetching}
+                      >
+                        Retry
+                      </Button>
+                    </div>
+                  ) : selectableProjects.length > 0 ? (
+                    <div className="mt-1 max-h-36 overflow-y-auto rounded-md border border-border p-2">
+                      {selectableProjects.map((p) => {
+                        const checked = selectedProjectIds.includes(p.id);
+                        return (
+                          <label
+                            key={p.id}
+                            className="flex cursor-pointer items-center gap-2 rounded px-1.5 py-1 text-xs hover:bg-secondary/50"
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => toggleProject(p.id)}
+                              className="h-3.5 w-3.5 accent-primary"
+                            />
+                            <span className="truncate font-medium">{p.name}</span>
+                            <span className="ml-auto font-mono text-[10px] text-muted-foreground">{p.slug}</span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  ) : null
                 )}
+                {!scopeAll &&
+                  selectedProjectIds.length === 0 &&
+                  !projectsQuery.isPending &&
+                  !projectsQuery.isError &&
+                  selectableProjects.length > 0 && (
+                    <p className="text-[11px] text-amber-700">
+                      Select at least one project to approve this connection.
+                    </p>
+                  )}
               </div>
 
               <div className="flex items-start gap-2 rounded-md border border-border bg-secondary/20 px-3 py-2 text-[11px] text-muted-foreground">

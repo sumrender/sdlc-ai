@@ -25,7 +25,9 @@ import {
 } from "@sdlc-ai/shared";
 import {
   createAuthMiddleware,
+  createUserOnlyAuthMiddleware,
   getAuth,
+  getUserAuth,
   requireOrgParamAccess,
 } from "../auth/middleware.js";
 import { generateOpaqueToken, hashToken } from "../auth/session.js";
@@ -130,18 +132,20 @@ function toOrgInvitationDto(inv: OrgInvitationRow, inviteUrl?: string): OrgInvit
 }
 
 /**
- * Organization administration is browser-only. Every handler resolves its caller through `getAuth`
- * or `requireOrgParamAccess`, both of which reject API tokens (`sdlc_mcp_*` / `sdlc_oa_*`) with 403.
+ * Organization administration is browser-only. Every handler resolves its caller through `getAuth`,
+ * `getUserAuth`, or `requireOrgParamAccess`, all of which reject API tokens (`sdlc_mcp_*` / `sdlc_oa_*`) with 403.
  */
 export function orgRoutes(deps: OrgRoutesDeps): Hono {
   const r = new Hono();
-  const requireAuth = createAuthMiddleware({
+  const authDeps = {
     dbScope: deps.dbScope,
     vault: deps.vault,
     authMode: deps.authMode,
     controlPlaneUrl: deps.controlPlaneUrl,
     sessionTtlDays: deps.sessionTtlDays,
-  });
+  };
+  const requireAuth = createAuthMiddleware(authDeps);
+  const requireUserAuth = createUserOnlyAuthMiddleware(authDeps);
 
   r.get("/orgs", requireAuth, async (c) => {
     const auth = getAuth(c);
@@ -156,8 +160,8 @@ export function orgRoutes(deps: OrgRoutesDeps): Hono {
     return c.json(rows.map((row) => toOrgSummary(row.org, row.role)));
   });
 
-  r.post("/orgs", requireAuth, async (c) => {
-    const auth = getAuth(c);
+  r.post("/orgs", requireUserAuth, async (c) => {
+    const auth = getUserAuth(c);
     const input = await parseBody(c.req.raw, CreateOrganizationSchema);
     const slug = OrgSlugSchema.parse(input.slug ?? slugifyOrg(input.name));
     const { encryptedDek, dekVersion } = await deps.vault.generateWrappedDek();
@@ -436,8 +440,8 @@ export function orgRoutes(deps: OrgRoutesDeps): Hono {
     return c.json({ ok: true });
   });
 
-  r.post("/invitations/:token/accept", requireAuth, async (c) => {
-    const auth = getAuth(c);
+  r.post("/invitations/:token/accept", requireUserAuth, async (c) => {
+    const auth = getUserAuth(c);
     const rawToken = c.req.param("token")?.trim() ?? "";
     if (!rawToken) {
       throw new HttpError(400, "Invitation token is required");

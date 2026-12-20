@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { Link } from "@tanstack/react-router";
 import { Building2, Check, ChevronsUpDown, LogOut, Plus, Settings, UserRound } from "lucide-react";
 import { OrgSlugSchema, slugifyOrg, type AuthMeResponse } from "@sdlc-ai/shared";
@@ -25,7 +25,27 @@ export function OrgSwitcher({ authMe }: { authMe: AuthMeResponse }) {
   const [open, setOpen] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
   const switchOrg = useSwitchOrg();
+
+  const getMenuItems = useCallback((): HTMLElement[] => {
+    if (!menuRef.current) return [];
+    return Array.from(menuRef.current.querySelectorAll<HTMLElement>('[role="menuitem"]:not([disabled])'));
+  }, []);
+
+  const closeMenu = useCallback((restoreFocus = false) => {
+    setOpen(false);
+    if (restoreFocus) {
+      requestAnimationFrame(() => triggerRef.current?.focus());
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    const items = getMenuItems();
+    items[0]?.focus();
+  }, [open, getMenuItems]);
 
   useEffect(() => {
     if (!open) return;
@@ -35,7 +55,10 @@ export function OrgSwitcher({ authMe }: { authMe: AuthMeResponse }) {
       }
     };
     const onKeyDown = (evt: KeyboardEvent) => {
-      if (evt.key === "Escape") setOpen(false);
+      if (evt.key === "Escape") {
+        evt.preventDefault();
+        closeMenu(true);
+      }
     };
     document.addEventListener("mousedown", onPointerDown);
     document.addEventListener("keydown", onKeyDown);
@@ -43,16 +66,66 @@ export function OrgSwitcher({ authMe }: { authMe: AuthMeResponse }) {
       document.removeEventListener("mousedown", onPointerDown);
       document.removeEventListener("keydown", onKeyDown);
     };
-  }, [open]);
+  }, [open, closeMenu]);
+
+  const handleTriggerKeyDown = (evt: ReactKeyboardEvent<HTMLButtonElement>) => {
+    if (!open && (evt.key === "ArrowDown" || evt.key === "ArrowUp")) {
+      evt.preventDefault();
+      setOpen(true);
+    }
+  };
+
+  const handleMenuKeyDown = (evt: ReactKeyboardEvent<HTMLDivElement>) => {
+    const items = getMenuItems();
+    if (items.length === 0) return;
+    const currentIndex = items.indexOf(document.activeElement as HTMLElement);
+
+    switch (evt.key) {
+      case "ArrowDown": {
+        evt.preventDefault();
+        const next = currentIndex >= 0 ? (currentIndex + 1) % items.length : 0;
+        items[next]?.focus();
+        break;
+      }
+      case "ArrowUp": {
+        evt.preventDefault();
+        const prev = currentIndex >= 0 ? (currentIndex - 1 + items.length) % items.length : items.length - 1;
+        items[prev]?.focus();
+        break;
+      }
+      case "Home": {
+        evt.preventDefault();
+        items[0]?.focus();
+        break;
+      }
+      case "End": {
+        evt.preventDefault();
+        items[items.length - 1]?.focus();
+        break;
+      }
+      case "Escape": {
+        evt.preventDefault();
+        closeMenu(true);
+        break;
+      }
+      case "Tab": {
+        setOpen(false);
+        break;
+      }
+    }
+  };
 
   return (
     <div ref={containerRef} className="relative border-b border-border px-3 py-2.5">
       <button
+        ref={triggerRef}
         type="button"
         data-testid="org-switcher-trigger"
+        aria-label="Switch organization"
         aria-expanded={open}
         aria-haspopup="menu"
         onClick={() => setOpen((v) => !v)}
+        onKeyDown={handleTriggerKeyDown}
         disabled={switchOrg.isPending}
         className="flex w-full items-center justify-between gap-2 rounded-lg border border-border bg-secondary/40 px-2.5 py-2 text-left transition-colors hover:bg-secondary/80 disabled:opacity-60"
       >
@@ -70,8 +143,10 @@ export function OrgSwitcher({ authMe }: { authMe: AuthMeResponse }) {
 
       {open && (
         <div
+          ref={menuRef}
           role="menu"
           data-testid="org-switcher-menu"
+          onKeyDown={handleMenuKeyDown}
           className="absolute left-3 right-3 top-full z-40 mt-1 rounded-lg border border-border bg-card p-1.5 shadow-lg"
         >
           <p className="px-2 py-1 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
@@ -88,13 +163,13 @@ export function OrgSwitcher({ authMe }: { authMe: AuthMeResponse }) {
                   data-testid={`org-option-${org.slug}`}
                   disabled={switchOrg.isPending}
                   onClick={() => {
-                    setOpen(false);
+                    closeMenu(true);
                     if (!selected) {
                       switchOrg.mutate({ orgId: org.id });
                     }
                   }}
                   className={cn(
-                    "flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors hover:bg-secondary",
+                    "flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors hover:bg-secondary focus:bg-secondary focus:outline-none",
                     selected && "bg-secondary/70 font-medium",
                   )}
                 >
@@ -123,7 +198,7 @@ export function OrgSwitcher({ authMe }: { authMe: AuthMeResponse }) {
               setOpen(false);
               setCreateOpen(true);
             }}
-            className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs font-medium text-foreground transition-colors hover:bg-secondary"
+            className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs font-medium text-foreground transition-colors hover:bg-secondary focus:bg-secondary focus:outline-none"
           >
             <Plus className="h-3.5 w-3.5 text-muted-foreground" aria-hidden />
             Create Organization
@@ -132,8 +207,8 @@ export function OrgSwitcher({ authMe }: { authMe: AuthMeResponse }) {
           <Link
             to="/settings/org"
             role="menuitem"
-            onClick={() => setOpen(false)}
-            className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
+            onClick={() => closeMenu(false)}
+            className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground focus:bg-secondary focus:text-foreground focus:outline-none"
           >
             <Settings className="h-3.5 w-3.5" aria-hidden />
             Organization Settings
@@ -171,6 +246,16 @@ function CreateOrgDialog({
   // failed). A retry must switch to it instead of creating it again, which
   // would fail with a slug conflict.
   const createdRef = useRef<{ id: string; name: string; slug: string } | null>(null);
+
+  useEffect(() => {
+    if (!open) {
+      setName("");
+      setSlug("");
+      setSlugTouched(false);
+      setError(null);
+      createdRef.current = null;
+    }
+  }, [open]);
 
   const handleNameChange = (nextName: string) => {
     setName(nextName);
@@ -299,7 +384,7 @@ export function SidebarUserFooter({ authMe }: { authMe: AuthMeResponse }) {
           {user.avatarUrl ? (
             <img
               src={user.avatarUrl}
-              alt={user.name}
+              alt=""
               className="h-6 w-6 shrink-0 rounded-full border border-border object-cover"
             />
           ) : (
@@ -326,6 +411,11 @@ export function SidebarUserFooter({ authMe }: { authMe: AuthMeResponse }) {
           <LogOut className="h-3.5 w-3.5" aria-hidden />
         </Button>
       </div>
+      {logout.isError && (
+        <p role="alert" className="mt-1.5 text-[11px] text-red-600">
+          {logout.error instanceof Error ? logout.error.message : "Could not sign out"}
+        </p>
+      )}
       {authMode === "dev" && (
         <div className="mt-2 flex items-center justify-between text-[10px] text-muted-foreground">
           <span>Dev auth mode</span>

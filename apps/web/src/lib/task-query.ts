@@ -287,7 +287,9 @@ export function useTaskLive(taskId: string, options: { enabled?: boolean } = {})
       if (message.event.taskId !== taskId) return;
       if (message.event.type === "TASK_DELETED") {
         queryClient.removeQueries({ queryKey: key });
+        void queryClient.invalidateQueries({ queryKey: tasksQueryKey(message.projectId) });
         void queryClient.invalidateQueries({ queryKey: projectsQueryKey });
+        void queryClient.invalidateQueries({ queryKey: ["project-settings"] });
         return;
       }
       if (

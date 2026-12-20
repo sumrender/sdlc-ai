@@ -1,21 +1,55 @@
-import { useEffect } from "react";
-import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
-import { Play } from "lucide-react";
+import { useEffect, useState } from "react";
+import { createFileRoute, Link } from "@tanstack/react-router";
+import { Play, Plus, RotateCcw } from "lucide-react";
 import { KanbanBoard } from "~/components/KanbanBoard";
+import { NewTaskDialog } from "~/components/NewTaskDialog";
 import { ProjectNavTabs } from "~/components/ProjectNavTabs";
 import { ProjectPreviewBar } from "~/components/ProjectPreviewBar";
 import { Button } from "~/components/ui/button";
+import type { EventStreamStatus } from "~/lib/event-stream";
 import { useProjectSettings } from "~/lib/settings-query";
+import { cn } from "~/lib/utils";
 import { LAST_PROJECT_STORAGE_KEY } from "./index";
 
 export const Route = createFileRoute("/projects/$slug/")({
   component: ProjectBoardPage,
 });
 
+function LiveStatusIndicator({ status }: { status: EventStreamStatus }) {
+  const isLive = status === "open";
+  const isClosed = status === "closed";
+  const label = isLive
+    ? "Live"
+    : status === "reconnecting"
+      ? "Reconnecting…"
+      : isClosed
+        ? "Offline"
+        : "Connecting…";
+
+  return (
+    <span
+      className="inline-flex items-center gap-1.5 font-medium text-foreground"
+      title={isLive ? "Receiving live board updates" : label}
+    >
+      <span
+        aria-hidden
+        className={cn(
+          "inline-block h-2 w-2 rounded-full",
+          isLive && "bg-emerald-500",
+          !isLive && !isClosed && "bg-amber-500 animate-pulse",
+          isClosed && "bg-red-500",
+        )}
+      />
+      <span>{label}</span>
+    </span>
+  );
+}
+
 function ProjectBoardPage() {
   const { slug } = Route.useParams();
-  const navigate = useNavigate();
   const settings = useProjectSettings(slug);
+  const [newTaskOpen, setNewTaskOpen] = useState(false);
+  const [streamStatus, setStreamStatus] = useState<EventStreamStatus>("connecting");
 
   useEffect(() => {
     if (typeof window !== "undefined") {
@@ -23,24 +57,31 @@ function ProjectBoardPage() {
     }
   }, [slug]);
 
-  const openTask = (task: { id: string }) => void navigate({ to: "/tasks/$id", params: { id: task.id } });
-
   if (settings.isPending) {
     return <p className="p-6 text-sm text-muted-foreground">Loading {slug}…</p>;
   }
   if (settings.isError) {
     return (
       <div className="p-6">
-        <p role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">
-          Could not load project "{slug}": {settings.error.message}
-        </p>
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700"
+        >
+          <span>
+            Could not load project "{slug}": {settings.error.message}
+          </span>
+          <Button type="button" size="sm" variant="outline" onClick={() => void settings.refetch()}>
+            <RotateCcw className="h-3.5 w-3.5" aria-hidden />
+            Retry
+          </Button>
+        </div>
       </div>
     );
   }
 
   const { project, activeTaskCount, maxConcurrentTasks, orgActiveTaskCount, maxOrgConcurrentTasks, mainPreview } =
     settings.data;
-  const subtitle = `${project.owner}/${project.repo} (${project.defaultBranch}) · ${activeTaskCount} of ${maxConcurrentTasks} project slots · ${orgActiveTaskCount} of ${maxOrgConcurrentTasks} org slots · ${project.config.pipeline.length} pipeline stages · live over SSE.`;
+  const subtitle = `${project.owner}/${project.repo} (${project.defaultBranch}) · ${activeTaskCount} of ${maxConcurrentTasks} project slots · ${orgActiveTaskCount} of ${maxOrgConcurrentTasks} org slots · ${project.config.pipeline.length} pipeline stages`;
 
   return (
     <div className="flex flex-col gap-3 p-4 lg:p-6">
@@ -52,10 +93,23 @@ function ProjectBoardPage() {
             <span className="font-medium text-foreground">Board</span>
           </nav>
           <h1 className="mt-1.5 text-2xl font-medium tracking-[-0.025em]">{project.name}</h1>
-          <p className="mt-1 text-[13px] text-muted-foreground">{subtitle}</p>
+          <p className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[13px] text-muted-foreground">
+            <span>{subtitle}</span>
+            <span aria-hidden>·</span>
+            <LiveStatusIndicator status={streamStatus} />
+          </p>
         </div>
         {project.archivedAt === null && (
           <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              size="sm"
+              onClick={() => setNewTaskOpen(true)}
+              aria-label="Add task to project"
+            >
+              <Plus className="h-3.5 w-3.5" aria-hidden />
+              New Task
+            </Button>
             <Button asChild variant="outline" size="sm">
               <Link to="/projects/$slug/e2e" params={{ slug }} search={{ launch: true }}>
                 <Play className="h-3.5 w-3.5" aria-hidden />
@@ -78,8 +132,19 @@ function ProjectBoardPage() {
         <ProjectPreviewBar project={project} mainPreview={mainPreview ?? null} />
       )}
       <div className="overflow-x-auto rounded-lg border border-border bg-card">
-        <KanbanBoard projectId={project.id} projectSlug={slug} onOpenTask={openTask} />
+        <KanbanBoard
+          projectId={project.id}
+          projectSlug={slug}
+          projectSettings={settings.data}
+          onAddTask={project.archivedAt === null ? () => setNewTaskOpen(true) : undefined}
+          onStreamStatusChange={setStreamStatus}
+        />
       </div>
+      <NewTaskDialog
+        open={newTaskOpen}
+        onOpenChange={setNewTaskOpen}
+        defaultProjectId={project.archivedAt === null ? project.id : undefined}
+      />
     </div>
   );
 }

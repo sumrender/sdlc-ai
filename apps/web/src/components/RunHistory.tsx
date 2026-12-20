@@ -1,7 +1,8 @@
+import { useEffect, useState } from "react";
 import { FileText, Loader2, PauseCircle } from "lucide-react";
 import type { RunStatus, TaskDetail } from "@sdlc-ai/shared";
 import { Badge, type BadgeProps } from "~/components/ui/badge";
-import { allRuns, formatDuration, formatTime, logArtifactFor, runDuration, type Run } from "~/lib/task-detail";
+import { allRuns, formatDateTime, formatDuration, formatTime, logArtifactFor, runDuration, type Run } from "~/lib/task-detail";
 import { formatRunUsageSummary, hasTokenUsage } from "~/lib/usage-format";
 import { runLabel } from "./AgentActivity";
 
@@ -20,9 +21,33 @@ export interface RunHistoryProps {
   onOpenLog: (run: Run) => void;
 }
 
+function isSameLocalDay(date: Date, now: Date): boolean {
+  return (
+    date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate()
+  );
+}
+
+function formatRunStart(iso: string, nowMs: number): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  return isSameLocalDay(date, new Date(nowMs)) ? formatTime(iso) : formatDateTime(iso);
+}
+
 /** Every Agent Run and Test Run, newest first, each with its LOG Artifact once finished. */
 export function RunHistory({ task, onOpenLog }: RunHistoryProps) {
   const runs = allRuns(task);
+  const hasActiveRun = runs.some(({ run }) => run.status === "RUNNING" || run.status === "QUEUED");
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!hasActiveRun) return;
+    setNowMs(Date.now());
+    const id = setInterval(() => setNowMs(Date.now()), 1_000);
+    return () => clearInterval(id);
+  }, [hasActiveRun]);
+
   if (runs.length === 0) return <p className="text-sm text-muted-foreground">No runs yet.</p>;
   return (
     <ul className="flex flex-col divide-y divide-border text-sm">
@@ -49,7 +74,14 @@ export function RunHistory({ task, onOpenLog }: RunHistoryProps) {
                 </span>
               </p>
               <p className="truncate text-xs text-muted-foreground">
-                {run.startedAt ? formatTime(run.startedAt) : "queued"} · {formatDuration(runDuration(run))}
+                {run.startedAt ? (
+                  <time dateTime={run.startedAt} title={new Date(run.startedAt).toLocaleString()}>
+                    {formatRunStart(run.startedAt, nowMs)}
+                  </time>
+                ) : (
+                  "queued"
+                )}{" "}
+                · {formatDuration(runDuration(run, nowMs))}
                 {entry.kind === "agent" && entry.run.model ? ` · ${entry.run.model}` : ""}
               </p>
               {showUsage && (

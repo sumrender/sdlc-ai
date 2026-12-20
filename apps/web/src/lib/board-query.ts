@@ -4,7 +4,7 @@ import type { BoardTask, EventType, SseMessage } from "@sdlc-ai/shared";
 import { useApi } from "./api-context";
 import { applyEventToTasks } from "./board";
 import { connectEventStream, probeWith, type EventStreamStatus } from "./event-stream";
-import { allTasksQueryKey, projectsQueryKey, tasksQueryKey } from "./query-keys";
+import { allTasksQueryKey, projectPreviewQueryKey, projectsQueryKey, tasksQueryKey } from "./query-keys";
 
 export { allTasksQueryKey, tasksQueryKey };
 
@@ -30,6 +30,16 @@ export function upsertTask(queryClient: QueryClient, task: BoardTask) {
 
 const RECONCILE_DELAY_MS = 250;
 
+const PREVIEW_INVALIDATING_EVENTS = new Set<EventType>([
+  "PREVIEW_STARTED",
+  "PREVIEW_READY",
+  "PREVIEW_STOPPED",
+  "PREVIEW_FAILED",
+  "PREVIEW_EXTENDED",
+  "PREVIEW_PROMOTED",
+  "PREVIEW_DEMOTED",
+]);
+
 const PROJECT_SUMMARY_INVALIDATING_EVENTS = new Set<EventType>([
   "TASK_STAGE_CHANGED",
   "STAGE_ENTERED",
@@ -39,12 +49,7 @@ const PROJECT_SUMMARY_INVALIDATING_EVENTS = new Set<EventType>([
   "TASK_CREATED",
   "TASK_DELETED",
   "TASK_FAILED",
-  "PREVIEW_READY",
-  "PREVIEW_STOPPED",
-  "PREVIEW_FAILED",
-  "PREVIEW_EXTENDED",
-  "PREVIEW_PROMOTED",
-  "PREVIEW_DEMOTED",
+  ...PREVIEW_INVALIDATING_EVENTS,
 ]);
 
 /**
@@ -75,6 +80,9 @@ export function useBoardEvents(projectId: string): EventStreamStatus {
         void queryClient.invalidateQueries({ queryKey: projectsQueryKey });
         void queryClient.invalidateQueries({ queryKey: ["project-settings"] });
       }
+      if (PREVIEW_INVALIDATING_EVENTS.has(message.event.type)) {
+        void queryClient.invalidateQueries({ queryKey: projectPreviewQueryKey(projectId) });
+      }
       const current = queryClient.getQueryData<BoardTask[]>(key);
       if (!current) return reconcile();
       const { tasks, reconcile: stale } = applyEventToTasks(current, message.event);
@@ -90,6 +98,7 @@ export function useBoardEvents(projectId: string): EventStreamStatus {
           void queryClient.invalidateQueries({ queryKey: key });
           void queryClient.invalidateQueries({ queryKey: projectsQueryKey });
           void queryClient.invalidateQueries({ queryKey: ["project-settings"] });
+          void queryClient.invalidateQueries({ queryKey: projectPreviewQueryKey(projectId) });
         },
         onStatus: setStatus,
       },

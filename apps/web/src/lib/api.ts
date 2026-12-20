@@ -277,13 +277,23 @@ export function createApiClient({ origin, fetch = globalThis.fetch, onUnauthoriz
   }
 
   async function request<T>(path: string, schema: ZodType<T, ZodTypeDef, unknown>, init?: RequestInit): Promise<T> {
+    const headers = new Headers(init?.headers);
+    if (typeof init?.body === "string" && !headers.has("content-type")) {
+      headers.set("content-type", "application/json");
+    }
     const res = await fetch(`${baseOrigin}${path}`, {
       ...init,
       credentials: init?.credentials ?? "include",
-      headers: { "content-type": "application/json", ...init?.headers },
+      headers,
     });
     if (!res.ok) throw await toRequestError(res, path);
-    const parsed = schema.safeParse(await res.json());
+    let payload: unknown;
+    try {
+      payload = await res.json();
+    } catch {
+      throw new ApiRequestError(res.status, `Unexpected non-JSON response from ${path}`, "INVALID_JSON");
+    }
+    const parsed = schema.safeParse(payload);
     if (!parsed.success) {
       throw new Error(`Invalid response from ${path}: ${parsed.error.issues[0]?.message ?? "schema mismatch"}`);
     }

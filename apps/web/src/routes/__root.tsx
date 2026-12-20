@@ -84,6 +84,7 @@ function findCachedBoardTaskProjectId(queryClient: QueryClient, taskId: string |
 
 function useActiveProject(projects: readonly ProjectSummary[]): {
   activeProject: ProjectSummary | null;
+  onProjectRoute: boolean;
   onSettings: boolean;
   onTask: boolean;
   onBoard: boolean;
@@ -91,12 +92,14 @@ function useActiveProject(projects: readonly ProjectSummary[]): {
   onE2eRun: boolean;
   onMcpSettings: boolean;
   onOrgSettings: boolean;
+  onNewProject: boolean;
 } {
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const match = pathname.match(/^\/projects\/([^/]+)(?:\/(e2e|settings))?\/?$/);
   const rawSlug = safeDecodeParam(match?.[1]);
   const urlSlug = rawSlug && rawSlug !== "new" ? rawSlug : null;
   const subRoute = match?.[2] ?? null;
+  const onNewProject = pathname === "/projects/new" || pathname === "/projects/new/";
   const onSettings = Boolean(urlSlug && subRoute === "settings");
   const onE2eList = Boolean(urlSlug && subRoute === "e2e");
   const e2eMatch = pathname.match(/^\/e2e-runs\/([^/]+)\/?$/);
@@ -107,6 +110,7 @@ function useActiveProject(projects: readonly ProjectSummary[]): {
   const onMcpSettings = pathname === "/settings/mcp" || pathname === "/settings/mcp/";
   const onOrgSettings = pathname === "/settings/org" || pathname === "/settings/org/";
   const onBoard = Boolean(urlSlug && !onSettings && !onE2eList);
+  const onProjectRoute = Boolean(urlSlug) || onTask || onE2eRun;
 
   const taskMatch = pathname.match(/^\/tasks\/([^/]+)\/?$/);
   const taskId = safeDecodeParam(taskMatch?.[1]);
@@ -127,11 +131,21 @@ function useActiveProject(projects: readonly ProjectSummary[]): {
     projects.find((p) => p.archivedAt === null) ??
     null;
 
-  return { activeProject, onSettings, onTask, onBoard, onE2e, onE2eRun, onMcpSettings, onOrgSettings };
+  return {
+    activeProject,
+    onProjectRoute,
+    onSettings,
+    onTask,
+    onBoard,
+    onE2e,
+    onE2eRun,
+    onMcpSettings,
+    onOrgSettings,
+    onNewProject,
+  };
 }
 
 function RootComponent() {
-  const { client } = useApi();
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const searchStr = useRouterState({ select: (s) => s.location.searchStr });
   const navigate = useNavigate();
@@ -151,14 +165,16 @@ function RootComponent() {
   const hasStaleSession = isUnauthorized && authMe.data !== undefined;
 
   // The session is gone (any request that got a 401 re-validates `/auth/me`,
-  // see router.tsx). Drop the previous user's cached data, including the stale
-  // session payload, so nothing renders as signed-in. `hasStaleSession` turns
-  // false once the reset lands, which makes this run once per expiry.
+  // see router.tsx). Drop the previous user's cached data and clear the stale
+  // session payload without triggering a duplicate `/auth/me` refetch.
   useEffect(() => {
     if (!hasStaleSession) return;
-    void resetClientSessionCache(queryClient, { announce: false }).then(() =>
-      queryClient.resetQueries({ queryKey: authMeQueryKey }),
-    );
+    void resetClientSessionCache(queryClient, { announce: false }).then(() => {
+      queryClient
+        .getQueryCache()
+        .find<AuthMeResponse>({ queryKey: authMeQueryKey })
+        ?.setState({ data: undefined, dataUpdatedAt: 0 });
+    });
   }, [hasStaleSession, queryClient]);
 
   useEffect(() => {
@@ -213,24 +229,11 @@ function RootComponent() {
   if (authMe.isError || !authMe.data) {
     return (
       <RootDocument>
-        <div className="flex min-h-screen flex-col items-center justify-center gap-3 bg-background p-6 text-center">
-          <p role="alert" className="max-w-md rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
-            Could not load session: {authMe.error instanceof Error ? authMe.error.message : "Unknown error"}
-          </p>
-          <div className="flex items-center gap-2">
-            <Button type="button" variant="outline" size="sm" onClick={() => void authMe.refetch()}>
-              Retry
-            </Button>
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              onClick={() => void client.logout().then(() => authMe.refetch())}
-            >
-              Sign out
-            </Button>
-          </div>
-        </div>
+        <FatalSessionErrorScreen
+          errorMessage={authMe.error instanceof Error ? authMe.error.message : "Unknown error"}
+          retrying={authMe.isFetching}
+          onRetry={() => void authMe.refetch()}
+        />
       </RootDocument>
     );
   }
@@ -252,45 +255,104 @@ function RootComponent() {
   );
 }
 
+function FatalSessionErrorScreen({
+  errorMessage,
+  retrying,
+  onRetry,
+}: {
+  errorMessage: string;
+  retrying: boolean;
+  onRetry: () => void;
+}) {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  const navigate = useNavigate();
+  const [signingOut, setSigningOut] = useState(false);
+  const [logoutError, setLogoutError] = useState<string | null>(null);
+
+  const handleSignOut = async () => {
+    setSigningOut(true);
+    setLogoutError(null);
+    try {
+      await client.logout();
+      await resetClientSessionCache(queryClient);
+      await queryClient.resetQueries({ queryKey: authMeQueryKey });
+      void navigate({ to: "/login", replace: true });
+    } catch (err) {
+      setLogoutError(err instanceof Error ? err.message : "Could not sign out");
+    } finally {
+      setSigningOut(false);
+    }
+  };
+
+  return (
+    <div className="flex min-h-screen flex-col items-center justify-center gap-3 bg-background p-6 text-center">
+      <p role="alert" className="max-w-md rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
+        Could not load session: {errorMessage}
+      </p>
+      {logoutError && (
+        <p role="alert" className="max-w-md text-xs text-red-600">
+          Sign out failed: {logoutError}
+        </p>
+      )}
+      <div className="flex items-center gap-2">
+        <Button type="button" variant="outline" size="sm" disabled={retrying || signingOut} onClick={onRetry}>
+          {retrying ? "Retrying…" : "Retry"}
+        </Button>
+        <Button type="button" variant="ghost" size="sm" disabled={signingOut} onClick={() => void handleSignOut()}>
+          {signingOut ? "Signing out…" : "Sign out"}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
 function AuthenticatedShell({ authMe }: { authMe: AuthMeResponse }) {
   const projectsQuery = useProjectsQuery({ enabled: true });
   const projects = projectsQuery.data ?? [];
-  const { activeProject, onSettings, onTask, onBoard, onE2e, onE2eRun, onMcpSettings, onOrgSettings } =
-    useActiveProject(projects);
+  const {
+    activeProject,
+    onProjectRoute,
+    onSettings,
+    onTask,
+    onBoard,
+    onE2e,
+    onE2eRun,
+    onMcpSettings,
+    onOrgSettings,
+    onNewProject,
+  } = useActiveProject(projects);
+
+  const sidebarProps: SidebarProps = {
+    authMe,
+    projects,
+    projectsPending: projectsQuery.isPending,
+    projectsError: projectsQuery.isError,
+    onRetryProjects: () => void projectsQuery.refetch(),
+    activeProject,
+    onProjectRoute,
+    onSettings,
+    onTask,
+    onBoard,
+    onE2e,
+    onE2eRun,
+    onMcpSettings,
+    onOrgSettings,
+    onNewProject,
+  };
 
   return (
     <div className="flex min-h-screen bg-background text-foreground">
-      <Sidebar
-        authMe={authMe}
-        projects={projects}
-        activeProject={activeProject}
-        onSettings={onSettings}
-        onTask={onTask}
-        onBoard={onBoard}
-        onE2e={onE2e}
-        onE2eRun={onE2eRun}
-        onMcpSettings={onMcpSettings}
-        onOrgSettings={onOrgSettings}
-      />
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:left-3 focus:top-3 focus:z-50 focus:rounded-md focus:bg-background focus:px-3 focus:py-2 focus:text-sm focus:font-medium focus:text-foreground focus:shadow-md focus:ring-2 focus:ring-ring"
+      >
+        Skip to main content
+      </a>
+      <Sidebar {...sidebarProps} />
       <div className="flex min-w-0 flex-1 flex-col">
-        <AppHeader
-          activeProject={activeProject}
-          mobileMenu={
-            <MobileNav
-              authMe={authMe}
-              projects={projects}
-              activeProject={activeProject}
-              onSettings={onSettings}
-              onTask={onTask}
-              onBoard={onBoard}
-              onE2e={onE2e}
-              onE2eRun={onE2eRun}
-              onMcpSettings={onMcpSettings}
-              onOrgSettings={onOrgSettings}
-            />
-          }
-        />
-        <main className="min-w-0 flex-1">
+        <AppHeader activeProject={activeProject} mobileMenu={<MobileNav {...sidebarProps} />} />
+        <main id="main-content" tabIndex={-1} className="min-w-0 flex-1 focus:outline-none">
           <Outlet />
         </main>
       </div>
@@ -301,7 +363,11 @@ function AuthenticatedShell({ authMe }: { authMe: AuthMeResponse }) {
 interface SidebarProps {
   authMe: AuthMeResponse;
   projects: readonly ProjectSummary[];
+  projectsPending: boolean;
+  projectsError: boolean;
+  onRetryProjects: () => void;
   activeProject: ProjectSummary | null;
+  onProjectRoute: boolean;
   onSettings: boolean;
   onTask: boolean;
   onBoard: boolean;
@@ -309,11 +375,15 @@ interface SidebarProps {
   onE2eRun: boolean;
   onMcpSettings: boolean;
   onOrgSettings: boolean;
+  onNewProject: boolean;
 }
 
 function Sidebar(props: SidebarProps) {
   return (
-    <aside className="hidden w-60 shrink-0 flex-col border-r border-border bg-card md:flex">
+    <aside
+      aria-label="Primary sidebar"
+      className="hidden w-60 shrink-0 flex-col border-r border-border bg-card md:flex"
+    >
       <SidebarContent {...props} />
     </aside>
   );
@@ -327,11 +397,12 @@ function Sidebar(props: SidebarProps) {
 function MobileNav(props: SidebarProps) {
   const [open, setOpen] = useState(false);
   const pathname = useRouterState({ select: (s) => s.location.pathname });
+  const activeOrgId = props.authMe.activeOrg.id;
 
-  // Following any link in the sheet closes it.
+  // Following any link or switching organizations closes the sheet.
   useEffect(() => {
     setOpen(false);
-  }, [pathname]);
+  }, [pathname, activeOrgId]);
 
   return (
     <Dialog open={open} onOpenChange={setOpen}>
@@ -362,7 +433,11 @@ function MobileNav(props: SidebarProps) {
 function SidebarContent({
   authMe,
   projects,
+  projectsPending,
+  projectsError,
+  onRetryProjects,
   activeProject,
+  onProjectRoute,
   onSettings,
   onTask,
   onBoard,
@@ -370,9 +445,19 @@ function SidebarContent({
   onE2eRun,
   onMcpSettings,
   onOrgSettings,
+  onNewProject,
 }: SidebarProps) {
   const activeProjects = projects.filter((p) => p.archivedAt === null);
   const archivedProjects = projects.filter((p) => p.archivedAt !== null);
+  const isArchivedActive = Boolean(
+    onProjectRoute && activeProject && archivedProjects.some((p) => p.id === activeProject.id),
+  );
+  const [archivedOpen, setArchivedOpen] = useState(isArchivedActive);
+
+  useEffect(() => {
+    if (isArchivedActive) setArchivedOpen(true);
+  }, [isArchivedActive]);
+
   const projectSwitchTo = onSettings
     ? "/projects/$slug/settings"
     : onE2e
@@ -381,38 +466,64 @@ function SidebarContent({
 
   return (
     <>
-      <div className="flex items-center gap-2 border-b border-border px-4 py-3.5">
+      <Link
+        to="/"
+        className="flex items-center gap-2 border-b border-border px-4 py-3.5 transition-colors hover:bg-secondary/40"
+      >
         <BrandMark size="md" />
         <div className="min-w-0 leading-tight">
           <p className="truncate text-[13px] font-semibold">SDLC-AI</p>
           <p className="truncate text-[11px] text-muted-foreground">Control plane</p>
         </div>
-      </div>
+      </Link>
 
       <OrgSwitcher authMe={authMe} />
 
-      <nav className="flex flex-col gap-4 overflow-auto px-3 py-4 text-[13px]">
+      <nav aria-label="Navigation" className="flex flex-col gap-4 overflow-auto px-3 py-4 text-[13px]">
         <div>
           <div className="flex items-center justify-between px-2 pb-1.5">
             <p className="text-[11px] font-medium text-muted-foreground">Projects</p>
             <Link
               to="/projects/new"
-              className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
+              aria-current={onNewProject ? "page" : undefined}
+              className={cn(
+                "inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] font-medium transition-colors hover:bg-secondary hover:text-foreground",
+                onNewProject ? "bg-secondary text-foreground" : "text-muted-foreground",
+              )}
             >
               <Plus className="h-3 w-3" aria-hidden /> New
             </Link>
           </div>
-          {activeProjects.length === 0 ? (
+          {projectsPending ? (
+            <div className="flex flex-col gap-1 px-1" aria-busy="true" aria-label="Loading projects">
+              <div className="h-7 animate-pulse rounded-lg bg-secondary/60" />
+              <div className="h-7 animate-pulse rounded-lg bg-secondary/40" />
+              <div className="h-7 animate-pulse rounded-lg bg-secondary/30" />
+            </div>
+          ) : projectsError ? (
+            <div role="alert" className="rounded-lg border border-red-200 bg-red-50/70 px-2.5 py-2 text-xs text-red-700">
+              <p>Could not load projects.</p>
+              <button
+                type="button"
+                onClick={onRetryProjects}
+                className="mt-1 font-medium underline underline-offset-2 hover:text-red-900"
+              >
+                Retry
+              </button>
+            </div>
+          ) : activeProjects.length === 0 ? (
             <p className="px-2 py-1 text-xs text-muted-foreground">No active projects</p>
           ) : (
             <div className="flex flex-col gap-0.5">
               {activeProjects.map((p) => {
-                const isCurrent = activeProject?.id === p.id;
+                const isCurrent = onProjectRoute && activeProject?.id === p.id;
+                const slotLabel = `${p.activeTaskCount} of ${p.maxConcurrentTasks} concurrent task slots in use`;
                 return (
                   <Link
                     key={p.id}
                     to={projectSwitchTo}
                     params={{ slug: p.slug }}
+                    aria-current={isCurrent ? "page" : undefined}
                     className={cn(
                       "flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 transition-colors hover:bg-secondary/70",
                       isCurrent ? "bg-secondary font-medium text-foreground" : "text-muted-foreground hover:text-foreground",
@@ -427,7 +538,11 @@ function SidebarContent({
                       <span className="truncate">{p.name}</span>
                     </span>
                     <span className="flex shrink-0 items-center gap-1.5">
-                      <span className="rounded-md border border-border bg-card px-1.5 py-0.5 font-mono text-[10px] tabular text-muted-foreground">
+                      <span
+                        title={slotLabel}
+                        aria-label={slotLabel}
+                        className="rounded-md border border-border bg-card px-1.5 py-0.5 font-mono text-[10px] tabular text-muted-foreground"
+                      >
                         {p.activeTaskCount}/{p.maxConcurrentTasks}
                       </span>
                     </span>
@@ -436,8 +551,12 @@ function SidebarContent({
               })}
             </div>
           )}
-          {archivedProjects.length > 0 && (
-            <details className="group mt-2">
+          {!projectsPending && !projectsError && archivedProjects.length > 0 && (
+            <details
+              open={archivedOpen}
+              onToggle={(e) => setArchivedOpen(e.currentTarget.open)}
+              className="group mt-2"
+            >
               <summary className="flex cursor-pointer list-none items-center gap-1 px-2 py-1 text-[11px] font-medium text-muted-foreground hover:text-foreground">
                 <ChevronRight className="h-3 w-3 transition-transform group-open:rotate-90" aria-hidden />
                 <Archive className="h-3 w-3" aria-hidden />
@@ -445,12 +564,13 @@ function SidebarContent({
               </summary>
               <div className="mt-0.5 flex flex-col gap-0.5">
                 {archivedProjects.map((p) => {
-                  const isCurrent = activeProject?.id === p.id;
+                  const isCurrent = onProjectRoute && activeProject?.id === p.id;
                   return (
                     <Link
                       key={p.id}
                       to={projectSwitchTo}
                       params={{ slug: p.slug }}
+                      aria-current={isCurrent ? "page" : undefined}
                       className={cn(
                         "flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 opacity-65 transition-colors hover:bg-secondary/70 hover:opacity-100",
                         isCurrent ? "bg-secondary font-medium text-foreground opacity-100" : "text-muted-foreground hover:text-foreground",
@@ -477,6 +597,7 @@ function SidebarContent({
               <Link
                 to="/projects/$slug"
                 params={{ slug: activeProject.slug }}
+                aria-current={onBoard ? "page" : undefined}
                 className={cn(
                   "flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 transition-colors hover:bg-secondary/70",
                   onBoard || onTask ? "bg-secondary font-medium text-foreground" : "text-muted-foreground hover:text-foreground",
@@ -493,6 +614,7 @@ function SidebarContent({
               <Link
                 to="/projects/$slug/e2e"
                 params={{ slug: activeProject.slug }}
+                aria-current={onE2e && !onE2eRun ? "page" : undefined}
                 className={cn(
                   "flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 transition-colors hover:bg-secondary/70",
                   onE2e ? "bg-secondary font-medium text-foreground" : "text-muted-foreground hover:text-foreground",
@@ -509,6 +631,7 @@ function SidebarContent({
               <Link
                 to="/projects/$slug/settings"
                 params={{ slug: activeProject.slug }}
+                aria-current={onSettings ? "page" : undefined}
                 className={cn(
                   "flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 transition-colors hover:bg-secondary/70",
                   onSettings ? "bg-secondary font-medium text-foreground" : "text-muted-foreground hover:text-foreground",
@@ -526,6 +649,7 @@ function SidebarContent({
           <div className="flex flex-col gap-0.5">
             <Link
               to="/settings/org"
+              aria-current={onOrgSettings ? "page" : undefined}
               className={cn(
                 "flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 transition-colors hover:bg-secondary/70",
                 onOrgSettings ? "bg-secondary font-medium text-foreground" : "text-muted-foreground hover:text-foreground",
@@ -536,6 +660,7 @@ function SidebarContent({
             </Link>
             <Link
               to="/settings/mcp"
+              aria-current={onMcpSettings ? "page" : undefined}
               className={cn(
                 "flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 transition-colors hover:bg-secondary/70",
                 onMcpSettings ? "bg-secondary font-medium text-foreground" : "text-muted-foreground hover:text-foreground",

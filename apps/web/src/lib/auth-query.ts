@@ -35,11 +35,11 @@ export async function resetClientSessionCache(
   if (options.announce !== false) announceSessionChange();
 }
 
-const ORG_SCOPED_PATH = /^\/(?:tasks|e2e-runs|projects)\//;
+const ORG_SCOPED_PATH = /^\/(?:tasks|e2e-runs|projects|settings\/(?:org|mcp))(?:\/|$)/;
 
-/** Routes that show one organization's resource and make no sense after the active organization changed. */
+/** Routes that show one organization's resource or form state and should reset when the active organization changes. */
 export function isOrgScopedPath(pathname: string): boolean {
-  return ORG_SCOPED_PATH.test(pathname) && !/^\/projects\/new\/?$/.test(pathname);
+  return ORG_SCOPED_PATH.test(pathname);
 }
 
 /**
@@ -140,7 +140,7 @@ export function useLogout() {
     mutationFn: () => client.logout(),
     onSuccess: async () => {
       await resetClientSessionCache(queryClient);
-      await queryClient.resetQueries({ queryKey: authMeQueryKey });
+      queryClient.removeQueries({ queryKey: authMeQueryKey });
       void navigate({ to: "/login" });
     },
   });

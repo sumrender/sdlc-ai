@@ -80,6 +80,7 @@ export function LogViewer({ taskId, artifact, subtitle, onClose }: LogViewerProp
               key={f.id}
               type="button"
               onClick={() => setFilter(f.id)}
+              aria-pressed={filter === f.id}
               className={cn(
                 "rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors",
                 filter === f.id
@@ -127,7 +128,10 @@ export function LogViewer({ taskId, artifact, subtitle, onClose }: LogViewerProp
             return (
               <div className="flex justify-end">
                 <Button asChild variant="outline" size="sm">
-                  <a href={`${downloadUrl}?download=1`} download={artifact.name.split("/").pop() || artifact.name}>
+                  <a
+                    href={`${downloadUrl}${downloadUrl.includes("?") ? "&download=1" : "?download=1"}`}
+                    download={artifact.name.split("/").pop() || artifact.name}
+                  >
                     <Download /> Download
                   </a>
                 </Button>

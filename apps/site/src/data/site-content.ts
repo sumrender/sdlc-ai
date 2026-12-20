@@ -1,7 +1,7 @@
 export const GITHUB_REPO_URL = "https://github.com/sumrender/sdlc-ai";
 export const DEMO_VIDEO_URL = "https://drive.google.com/file/d/1M68KbXx7560ukndh5eSSoWD7BRFZ_DbY/view";
 export const DEFAULT_MCP_URL = "https://sdlc.sumrender.in/mcp";
-export const DEFAULT_SIGN_IN_URL = "https://sdlc.sumrender.in/login";
+export const DEFAULT_SIGN_IN_URL = "https://sdlc.sumrender.in/api/auth/github";
 
 export interface NavItem {
   readonly label: string;

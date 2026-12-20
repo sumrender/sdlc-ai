@@ -217,13 +217,13 @@ export function PreviewPanel({ task, previewConfig, mainPreview }: PreviewPanelP
                 )}
                 {LABEL[preview.status]}
               </Badge>
-              {preview.isMain && isActive && (
+              {preview.isMain && isActive && mainUrl && (
                 <Badge variant="info" className="gap-1" data-testid="main-preview-badge">
                   <Pin className="h-3 w-3" aria-hidden />
                   Main Preview
                 </Badge>
               )}
-              {preview.isMain && mainUrl ? (
+              {preview.isMain && isActive && mainUrl ? (
                 <>
                   <span className="font-mono text-xs font-medium text-foreground" title={mainUrl}>
                     {formatPreviewHost(mainUrl)}
@@ -270,7 +270,7 @@ export function PreviewPanel({ task, previewConfig, mainPreview }: PreviewPanelP
                     ) : (
                       <ExternalLink className="h-3.5 w-3.5" aria-hidden />
                     )}
-                    Open Main Preview
+                    Open Main
                   </Button>
                   <Button variant="outline" size="sm" onClick={() => void handleOpen("task")} disabled={busy}>
                     <ExternalLink className="h-3.5 w-3.5" aria-hidden />
@@ -310,7 +310,7 @@ export function PreviewPanel({ task, previewConfig, mainPreview }: PreviewPanelP
                       ) : (
                         <Pin className="h-3.5 w-3.5" aria-hidden />
                       )}
-                      Promote to Main
+                      Pin to Main
                     </Button>
                   )}
                 </>
@@ -361,7 +361,7 @@ export function PreviewPanel({ task, previewConfig, mainPreview }: PreviewPanelP
                     ) : (
                       <Pin className="h-3.5 w-3.5" aria-hidden />
                     )}
-                    Promote to Main
+                    Pin to Main
                   </Button>
                 )
               )}
@@ -403,7 +403,7 @@ export function PreviewPanel({ task, previewConfig, mainPreview }: PreviewPanelP
       {isActive && !preview?.isMain && otherPinnedTask && (
         <p className="text-xs text-muted-foreground">
           Main Preview{otherPinnedTask.mainHost ? ` (${otherPinnedTask.mainHost})` : ""} is currently pinned to{" "}
-          <span className="font-medium text-foreground">{otherPinnedTask.taskTitle}</span>. Promoting will switch it to this task.
+          <span className="font-medium text-foreground">{otherPinnedTask.taskTitle}</span>. Pinning will switch it to this task.
         </p>
       )}
 
@@ -416,12 +416,12 @@ export function PreviewPanel({ task, previewConfig, mainPreview }: PreviewPanelP
         <p className="text-xs text-muted-foreground">{preview.error}</p>
       )}
       {preview && (
-        <div className="rounded-lg border border-border bg-card">
+        <div className="overflow-hidden rounded-lg border border-border bg-card">
           <button
             type="button"
             onClick={() => setLogsOpen((v) => !v)}
             aria-expanded={logsOpen}
-            className="flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-xs font-medium text-foreground hover:bg-secondary/60"
+            className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs font-medium text-foreground hover:bg-secondary/60"
           >
             <span className="flex items-center gap-2">
               <ChevronRight
@@ -441,12 +441,12 @@ export function PreviewPanel({ task, previewConfig, mainPreview }: PreviewPanelP
           </button>
 
           {logsOpen && (
-            <div className="relative">
+            <div className="relative border-t border-border bg-[#121214] text-zinc-100">
               {logLines.length > 0 && (
                 <div
                   role="group"
                   aria-label="Filter preview logs by service"
-                  className="flex flex-wrap items-center gap-1.5 border-t border-border bg-secondary/20 px-3 py-1.5"
+                  className="flex flex-wrap items-center gap-1.5 border-b border-zinc-800 px-3 py-1.5"
                 >
                   <button
                     type="button"
@@ -455,8 +455,8 @@ export function PreviewPanel({ task, previewConfig, mainPreview }: PreviewPanelP
                     className={cn(
                       "rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors",
                       activeServiceFilter === "all"
-                        ? "bg-foreground text-background"
-                        : "bg-secondary text-muted-foreground hover:text-foreground",
+                        ? "bg-zinc-100 text-zinc-950"
+                        : "bg-zinc-900 text-zinc-400 hover:text-zinc-100",
                     )}
                   >
                     All ({logLines.length})
@@ -470,8 +470,8 @@ export function PreviewPanel({ task, previewConfig, mainPreview }: PreviewPanelP
                       className={cn(
                         "rounded-md px-2 py-0.5 font-mono text-[11px] font-medium transition-colors",
                         activeServiceFilter === svc
-                          ? "bg-blue-700 text-white"
-                          : "bg-secondary text-muted-foreground hover:text-foreground",
+                          ? "bg-brand text-brand-foreground"
+                          : "bg-zinc-900 text-zinc-400 hover:text-zinc-100",
                       )}
                     >
                       {svc} ({serviceCounts.get(svc) ?? 0})
@@ -485,18 +485,18 @@ export function PreviewPanel({ task, previewConfig, mainPreview }: PreviewPanelP
                 role="log"
                 aria-live="polite"
                 aria-label="Preview service logs"
-                className="h-64 overflow-auto border-t border-border bg-secondary/40 px-3 py-2.5 font-mono text-[12px] leading-5"
+                className="h-64 overflow-auto px-3 py-2.5 font-mono text-[12px] leading-5"
               >
                 {streamState === "stopped" && (
-                  <p role="status" className="mb-1 flex flex-wrap items-center gap-2 text-amber-800">
+                  <p role="status" className="mb-1 flex flex-wrap items-center gap-2 text-amber-300">
                     <span>Log stream stopped: your session expired or this preview is no longer available.</span>
-                    <button type="button" onClick={reconnectLogs} className="underline underline-offset-2 text-blue-700">
+                    <button type="button" onClick={reconnectLogs} className="underline underline-offset-2 text-zinc-100">
                       Retry
                     </button>
                   </p>
                 )}
                 {visibleLines.length === 0 ? (
-                  <p className="text-muted-foreground">
+                  <p className="text-zinc-400">
                     {streamState === "ended"
                       ? "No service log lines recorded for this preview."
                       : streamState === "stopped"
@@ -509,11 +509,11 @@ export function PreviewPanel({ task, previewConfig, mainPreview }: PreviewPanelP
                       key={`${entry.at}-${entry.service}-${idx}`}
                       className={cn(
                         "flex gap-2 whitespace-pre-wrap break-words",
-                        entry.stream === "stderr" ? "text-red-700" : "text-foreground",
+                        entry.stream === "stderr" ? "text-red-400" : "text-zinc-100",
                       )}
                     >
-                      <span className="shrink-0 select-none text-muted-foreground">{formatLogTime(entry.at)}</span>
-                      <span className="shrink-0 font-medium text-blue-700">[{entry.service}]</span>
+                      <span className="shrink-0 select-none text-zinc-500">{formatLogTime(entry.at)}</span>
+                      <span className="shrink-0 font-medium text-orange-400">[{entry.service}]</span>
                       <span className="min-w-0 flex-1">{entry.line}</span>
                     </div>
                   ))
@@ -525,7 +525,7 @@ export function PreviewPanel({ task, previewConfig, mainPreview }: PreviewPanelP
                   size="sm"
                   variant="secondary"
                   onClick={jumpToLatest}
-                  className="absolute bottom-3 right-4 h-7 gap-1 px-2 text-xs shadow-sm"
+                  className="absolute bottom-3 right-4 h-7 gap-1 border border-zinc-700 bg-zinc-900 px-2 text-xs text-zinc-100 shadow-sm hover:bg-zinc-800"
                 >
                   <ArrowDown className="h-3 w-3" aria-hidden /> Jump to latest
                 </Button>

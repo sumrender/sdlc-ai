@@ -206,6 +206,13 @@ export function TryMcpSection({ mcpUrl = DEFAULT_MCP_URL }: TryMcpSectionProps) 
                   </span>
                   {promptCopyStatus === "idle" && <Copy className="h-3.5 w-3.5 shrink-0 opacity-80" aria-hidden />}
                 </button>
+                <span className="sr-only" role="status" aria-live="polite">
+                  {promptCopyStatus === "copied"
+                    ? "Setup prompt copied to clipboard"
+                    : promptCopyStatus === "failed"
+                      ? "Copy failed"
+                      : ""}
+                </span>
               </div>
               <details className="mt-2.5 text-xs">
                 <summary className="cursor-pointer font-medium text-muted-foreground hover:text-foreground">
@@ -380,7 +387,7 @@ export function TryMcpSection({ mcpUrl = DEFAULT_MCP_URL }: TryMcpSectionProps) 
 
             <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border bg-secondary/45 px-4 py-3 sm:px-5">
               <div className="flex flex-wrap items-center gap-1.5">
-                <span className="mr-1 text-xs font-semibold text-foreground">Exposed tools</span>
+                <span className="mr-1 text-xs font-semibold text-foreground">Core tools (+31 more)</span>
                 {INBOUND_MCP_TOOLS.map((tool) => (
                   <code
                     key={tool}

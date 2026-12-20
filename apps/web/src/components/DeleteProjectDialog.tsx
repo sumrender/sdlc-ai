@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type FormEvent } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { Trash2 } from "lucide-react";
@@ -23,11 +23,27 @@ export function DeleteProjectDialog({ project, open, onOpenChange }: DeleteProje
   const matches = confirmSlug.trim() === project.slug;
 
   const handleOpenChange = (next: boolean) => {
+    if (!next && mutation.isPending) return;
     if (!next) {
       setConfirmSlug("");
       mutation.reset();
     }
     onOpenChange(next);
+  };
+
+  const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!matches || mutation.isPending) return;
+    mutation.mutate(undefined, {
+      onSuccess: async () => {
+        onOpenChange(false);
+        try {
+          await navigate({ to: "/" });
+        } finally {
+          cleanupDeletedProjectCaches(queryClient, project.id, project.slug);
+        }
+      },
+    });
   };
 
   return (
@@ -40,58 +56,48 @@ export function DeleteProjectDialog({ project, open, onOpenChange }: DeleteProje
           </DialogDescription>
         </DialogHeader>
 
-        <div className="flex flex-col gap-3 text-sm">
-          <p className="text-muted-foreground">
-            This action cannot be undone. Type{" "}
-            <span className="rounded bg-secondary px-1.5 py-0.5 font-mono text-xs font-medium text-foreground">{project.slug}</span> to
-            confirm deletion.
-          </p>
+        <form onSubmit={handleSubmit} className="flex flex-col gap-4">
+          <div className="flex flex-col gap-3 text-sm">
+            <p className="text-muted-foreground">
+              This action cannot be undone. Type{" "}
+              <span className="rounded bg-secondary px-1.5 py-0.5 font-mono text-xs font-medium text-foreground">{project.slug}</span> to
+              confirm deletion.
+            </p>
 
-          <div className="flex flex-col gap-1.5">
-            <Label htmlFor="delete-project-confirm" className="text-xs">
-              Project slug
-            </Label>
-            <Input
-              id="delete-project-confirm"
-              value={confirmSlug}
-              onChange={(e) => setConfirmSlug(e.target.value)}
-              placeholder={project.slug}
-              className="font-mono text-xs"
-              autoComplete="off"
-            />
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="delete-project-confirm" className="text-xs">
+                Project slug
+              </Label>
+              <Input
+                id="delete-project-confirm"
+                value={confirmSlug}
+                onChange={(e) => setConfirmSlug(e.target.value)}
+                placeholder={project.slug}
+                className="font-mono text-xs"
+                autoComplete="off"
+              />
+            </div>
+
+            {mutation.isError && (
+              <p role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+                {mutation.error.message}
+              </p>
+            )}
           </div>
 
-          {mutation.isError && (
-            <p role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
-              {mutation.error.message}
-            </p>
-          )}
-        </div>
-
-        <DialogFooter>
-          <Button type="button" variant="outline" onClick={() => handleOpenChange(false)} disabled={mutation.isPending}>
-            Cancel
-          </Button>
-          <Button
-            type="button"
-            variant="destructive"
-            disabled={!matches || mutation.isPending}
-            onClick={() => {
-              mutation.mutate(undefined, {
-                onSuccess: async () => {
-                  onOpenChange(false);
-                  try {
-                    await navigate({ to: "/" });
-                  } finally {
-                    cleanupDeletedProjectCaches(queryClient, project.id, project.slug);
-                  }
-                },
-              });
-            }}
-          >
-            <Trash2 /> {mutation.isPending ? "Deleting…" : "Delete project permanently"}
-          </Button>
-        </DialogFooter>
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={() => handleOpenChange(false)} disabled={mutation.isPending}>
+              Cancel
+            </Button>
+            <Button
+              type="submit"
+              variant="destructive"
+              disabled={!matches || mutation.isPending}
+            >
+              <Trash2 aria-hidden /> {mutation.isPending ? "Deleting…" : "Delete project permanently"}
+            </Button>
+          </DialogFooter>
+        </form>
       </DialogContent>
     </Dialog>
   );

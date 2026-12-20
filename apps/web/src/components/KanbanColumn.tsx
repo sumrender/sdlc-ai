@@ -22,10 +22,11 @@ export interface KanbanColumnProps {
   kind: TaskStageKind;
   archived: boolean;
   count: number;
+  headerAction?: ReactNode;
   children: ReactNode;
 }
 
-export function KanbanColumn({ id, name, kind, archived, count, children }: KanbanColumnProps) {
+export function KanbanColumn({ id, name, kind, archived, count, headerAction, children }: KanbanColumnProps) {
   return (
     <section
       aria-label={name}
@@ -53,6 +54,7 @@ export function KanbanColumn({ id, name, kind, archived, count, children }: Kanb
               Archived stage
             </Badge>
           )}
+          {headerAction}
         </div>
       </header>
       <div className="flex flex-1 flex-col gap-2 p-2">

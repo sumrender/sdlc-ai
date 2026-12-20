@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useNavigate } from "@tanstack/react-router";
+import { Play } from "lucide-react";
 import { DUPLICATE_TASK_ERROR_CODE } from "@sdlc-ai/shared";
 import { Button } from "~/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "~/components/ui/dialog";
@@ -23,6 +25,7 @@ export function NewTaskDialog({
 }) {
   const { client } = useApi();
   const queryClient = useQueryClient();
+  const navigate = useNavigate();
   const projectsQuery = useProjectsQuery();
   const activeProjects = (projectsQuery.data ?? []).filter((p) => p.archivedAt === null);
   const [projectId, setProjectId] = useState(defaultProjectId ?? "");
@@ -38,9 +41,11 @@ export function NewTaskDialog({
     }
   }, [open, defaultProjectId]);
 
+  const validDefaultProjectId =
+    defaultProjectId && activeProjects.some((p) => p.id === defaultProjectId) ? defaultProjectId : undefined;
   const effectiveProjectId =
     (projectId && activeProjects.some((p) => p.id === projectId) ? projectId : undefined) ??
-    defaultProjectId ??
+    validDefaultProjectId ??
     activeProjects[0]?.id ??
     "";
   const usingExisting = draftUsesExistingRef({ issueRef, pullRef });
@@ -56,20 +61,37 @@ export function NewTaskDialog({
   const parsed = buildInput();
 
   const create = useMutation({
-    mutationFn: (forceOverride?: boolean) => {
-      const check = buildInput(forceOverride);
+    mutationFn: async (opts?: { force?: boolean; startImmediately?: boolean }) => {
+      const check = buildInput(opts?.force);
       if (!check.success) throw new Error(check.error.issues[0]?.message ?? "Title is required");
-      return client.createTask(check.data);
-    },
-    onSuccess: (task) => {
-      upsertTask(queryClient, task);
+      const created = await client.createTask(check.data);
+      upsertTask(queryClient, created);
       void queryClient.invalidateQueries({ queryKey: projectsQueryKey });
+      if (!opts?.startImmediately) {
+        return created;
+      }
+      try {
+        const started = await client.startTask(created.id);
+        upsertTask(queryClient, started);
+        void queryClient.invalidateQueries({ queryKey: projectsQueryKey });
+        void queryClient.invalidateQueries({ queryKey: ["project-settings"] });
+        return started;
+      } catch {
+        // Task was created, even if immediate start was refused (e.g. concurrency limit);
+        // navigate to the task so the user can inspect or start it.
+        return created;
+      }
+    },
+    onSuccess: (task, vars) => {
       setTitle("");
       setDescription("");
       setIssueRef("");
       setPullRef("");
       setForce(false);
       onOpenChange(false);
+      if (vars?.startImmediately) {
+        void navigate({ to: "/tasks/$id", params: { id: task.id } });
+      }
     },
   });
   const isDuplicate = create.error instanceof ApiRequestError && create.error.code === DUPLICATE_TASK_ERROR_CODE;
@@ -89,7 +111,7 @@ export function NewTaskDialog({
           className="grid gap-4"
           onSubmit={(e) => {
             e.preventDefault();
-            create.mutate(undefined);
+            create.mutate({});
           }}
         >
           <DialogHeader>
@@ -159,7 +181,7 @@ export function NewTaskDialog({
             />
           </div>
           {create.error && (
-            <p className="text-sm text-red-600">
+            <p role="alert" className="text-sm text-red-600">
               {create.error.message}
               {isDuplicate && (
                 <Button
@@ -170,7 +192,7 @@ export function NewTaskDialog({
                   disabled={create.isPending}
                   onClick={() => {
                     setForce(true);
-                    create.mutate(true);
+                    create.mutate({ force: true, startImmediately: create.variables?.startImmediately });
                   }}
                 >
                   A task already exists — create anyway
@@ -182,8 +204,17 @@ export function NewTaskDialog({
             <Button type="button" variant="outline" onClick={() => handleOpenChange(false)}>
               Cancel
             </Button>
+            <Button
+              type="button"
+              variant="secondary"
+              disabled={!parsed.success || create.isPending}
+              onClick={() => create.mutate({ startImmediately: true })}
+            >
+              <Play className="h-3.5 w-3.5" aria-hidden />
+              {create.isPending && create.variables?.startImmediately ? "Creating & Starting…" : "Create & Start"}
+            </Button>
             <Button type="submit" disabled={!parsed.success || create.isPending}>
-              {create.isPending ? "Creating…" : "Create Task"}
+              {create.isPending && !create.variables?.startImmediately ? "Creating…" : "Create Task"}
             </Button>
           </DialogFooter>
         </form>

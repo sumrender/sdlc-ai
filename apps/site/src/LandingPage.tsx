@@ -45,7 +45,7 @@ export function LandingPage({
         isAuthenticated={isAuthenticated}
         dashboardUrl={dashboardUrl}
       />
-      <main id="main-content">
+      <main id="main-content" tabIndex={-1} className="focus:outline-none">
         <HeroWorkbench
           signInUrl={signInUrl}
           githubOAuthEnabled={githubOAuthEnabled}

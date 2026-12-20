@@ -29,6 +29,15 @@ export function SiteHeader({
     return () => window.removeEventListener("scroll", onScroll);
   }, []);
 
+  useEffect(() => {
+    if (!mobileMenuOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setMobileMenuOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [mobileMenuOpen]);
+
   return (
     <header className="sticky top-0 z-30 pt-3">
       <div className="mx-auto max-w-6xl px-4 sm:px-6">
@@ -97,7 +106,7 @@ export function SiteHeader({
                 title="GitHub sign-in is not configured on this server"
                 className="inline-flex h-8 shrink-0 cursor-not-allowed items-center whitespace-nowrap rounded-full bg-primary/50 px-3.5 text-[13px] font-medium text-primary-foreground/85"
               >
-                Sign in
+                Sign in with GitHub
               </button>
             )}
           </div>

@@ -15,7 +15,7 @@ import { useCreateOrg } from "~/lib/org-query";
  * raw "Could not load session" error; here they can start a new organization
  * or sign out.
  */
-export function NoOrganizationScreen({ reason }: { reason: string }) {
+export function NoOrganizationScreen(_props: { reason?: string }) {
   const [name, setName] = useState("");
   const [slug, setSlug] = useState("");
   const [slugTouched, setSlugTouched] = useState(false);
@@ -71,7 +71,6 @@ export function NoOrganizationScreen({ reason }: { reason: string }) {
                 <p className="mt-0.5 text-muted-foreground">
                   Create a new organization to continue, or ask an admin of an existing one for an invite link.
                 </p>
-                <p className="mt-1 font-mono text-[10px] text-muted-foreground">{reason}</p>
               </div>
             </div>
 
@@ -81,6 +80,7 @@ export function NoOrganizationScreen({ reason }: { reason: string }) {
                 <Input
                   id="no-org-name"
                   data-testid="no-org-name-input"
+                  autoFocus
                   value={name}
                   onChange={(e) => {
                     setName(e.target.value);

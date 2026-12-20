@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { createFileRoute, Link } from "@tanstack/react-router";
+import { createFileRoute } from "@tanstack/react-router";
 import { KeyRound } from "lucide-react";
 import { API_PATHS, OrgSlugSchema } from "@sdlc-ai/shared";
 import { LandingPage } from "../../../site/src/LandingPage";
@@ -84,8 +84,13 @@ function LoginPage() {
             <Input
               id="dev-github-login"
               data-testid="dev-login-github-input"
+              required
               value={githubLogin}
-              onChange={(e) => setGithubLogin(e.target.value)}
+              onChange={(e) => {
+                setGithubLogin(e.target.value);
+                if (formError) setFormError(null);
+                if (devLogin.isError) devLogin.reset();
+              }}
               placeholder="alice"
               className="h-8 font-mono text-xs"
             />
@@ -98,7 +103,11 @@ function LoginPage() {
               id="dev-org-slug"
               data-testid="dev-login-org-input"
               value={orgSlug}
-              onChange={(e) => setOrgSlug(e.target.value.toLowerCase())}
+              onChange={(e) => {
+                setOrgSlug(e.target.value.toLowerCase());
+                if (formError) setFormError(null);
+                if (devLogin.isError) devLogin.reset();
+              }}
               placeholder="org-alpha"
               className="h-8 font-mono text-xs"
             />
@@ -126,9 +135,9 @@ function LoginPage() {
             <KeyRound className="h-3.5 w-3.5" aria-hidden />
             {devLogin.isPending ? "Signing in…" : "Sign in (Dev Mode)"}
           </Button>
-          <Link to="/" className="text-xs text-blue-700 hover:underline">
+          <a href={returnTo} className="text-xs text-blue-700 hover:underline">
             Back to dashboard
-          </Link>
+          </a>
         </div>
       </form>
     </div>

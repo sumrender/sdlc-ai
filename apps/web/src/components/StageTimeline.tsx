@@ -1,7 +1,7 @@
 import { Check } from "lucide-react";
 import type { TaskStatus } from "@sdlc-ai/shared";
 import { Badge } from "~/components/ui/badge";
-import { formatTime, type TimelineEntry } from "~/lib/task-detail";
+import { formatDateTime, formatTime, type TimelineEntry } from "~/lib/task-detail";
 import { cn } from "~/lib/utils";
 import { STAGE_KIND_BADGE } from "./KanbanColumn";
 import { StatusBadge } from "./StatusBadge";
@@ -9,6 +9,16 @@ import { StatusBadge } from "./StatusBadge";
 export interface StageTimelineProps {
   entries: TimelineEntry[];
   status: TaskStatus;
+}
+
+function isToday(iso: string): boolean {
+  const date = new Date(iso);
+  const now = new Date();
+  return (
+    date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate()
+  );
 }
 
 /** Dynamic pipeline stepper: TODO -> N stages -> DONE, with visited/active/upcoming states and archived fallback. */
@@ -63,7 +73,15 @@ export function StageTimeline({ entries, status }: StageTimelineProps) {
                 )}
               </div>
               <div className="mt-1 flex items-center gap-2 text-[11px] text-muted-foreground">
-                {current ? <StatusBadge status={status} /> : entry.enteredAt ? <span>{formatTime(entry.enteredAt)}</span> : <span>—</span>}
+                {current ? (
+                  <StatusBadge status={status} />
+                ) : entry.enteredAt ? (
+                  <span title={new Date(entry.enteredAt).toLocaleString()}>
+                    {isToday(entry.enteredAt) ? formatTime(entry.enteredAt) : formatDateTime(entry.enteredAt)}
+                  </span>
+                ) : (
+                  <span>—</span>
+                )}
               </div>
             </div>
           </li>

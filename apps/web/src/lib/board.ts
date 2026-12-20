@@ -30,12 +30,18 @@ export function groupTasksIntoColumns(
   return buildBoardColumns(config, sorted);
 }
 
-/** Checks whether a TODO task can be started under the project's archive state and concurrency limit. */
+export interface BoardStartAvailabilityOptions {
+  projectArchived?: boolean;
+  orgActiveTaskCount?: number;
+  maxOrgConcurrentTasks?: number;
+}
+
+/** Checks whether a TODO task can be started under the project's archive state and project/org concurrency limits. */
 export function boardStartAvailability(
   tasks: readonly BoardTask[],
   candidate: BoardTask,
   limit: number = DEFAULT_MAX_CONCURRENT_TASKS,
-  options?: { projectArchived?: boolean },
+  options?: BoardStartAvailabilityOptions,
 ): ActionAvailability {
   if (options?.projectArchived) {
     return { allowed: false, reason: "Project is archived. Restore it in Settings to start tasks." };
@@ -47,6 +53,16 @@ export function boardStartAvailability(
     return {
       allowed: false,
       reason: `Max task limit reached (${blockers.length} of ${limit} active). Increase the limit in Settings to start more tasks.`,
+    };
+  }
+  if (
+    typeof options?.orgActiveTaskCount === "number" &&
+    typeof options?.maxOrgConcurrentTasks === "number" &&
+    options.orgActiveTaskCount >= options.maxOrgConcurrentTasks
+  ) {
+    return {
+      allowed: false,
+      reason: `Organization task limit reached (${options.orgActiveTaskCount} of ${options.maxOrgConcurrentTasks} active across projects). Wait for an active task to finish or increase the org limit in Settings.`,
     };
   }
   return { allowed: true };

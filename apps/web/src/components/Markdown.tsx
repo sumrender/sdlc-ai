@@ -48,14 +48,16 @@ const components: Components = {
   blockquote: ({ children }) => <blockquote className="my-2 border-l-2 border-border pl-3 text-muted-foreground">{children}</blockquote>,
   hr: () => <hr className="my-3 border-border" />,
   code: ({ children, className }) => {
-    // GFM code fence: react-markdown renders <pre><code class="language-x">.
-    // Inline code has no language class.
-    const isBlock = className?.includes("language-");
+    // Fenced code blocks either carry a `language-*` class or contain a newline
+    // (remark terminates fenced block text with `\n`). Inline code has neither.
+    const isBlock =
+      Boolean(className?.includes("language-")) ||
+      (typeof children === "string" && children.includes("\n"));
     if (isBlock) return <code className={className}>{children}</code>;
     return <code className="break-words rounded bg-secondary px-1 py-0.5 font-mono text-[13px]">{children}</code>;
   },
   pre: ({ children }) => (
-    <pre className="my-2 overflow-x-auto rounded-lg border border-border bg-secondary/40 p-3 font-mono text-[12px] leading-5 [&>code]:bg-transparent [&>code]:p-0">
+    <pre className="my-2 overflow-x-auto rounded-lg border border-border bg-secondary/40 p-3 font-mono text-[12px] leading-5 [&>code]:rounded-none [&>code]:bg-transparent [&>code]:p-0 [&>code]:text-[inherit] [&>code]:break-normal">
       {children}
     </pre>
   ),

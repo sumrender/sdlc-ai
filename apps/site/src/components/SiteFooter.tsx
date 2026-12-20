@@ -41,7 +41,7 @@ export function SiteFooter() {
             }}
           />
           <div className="relative z-10 flex flex-col items-center">
-            <div className="font-matrix text-3xl font-bold tracking-[0.18em] text-white/20 sm:text-6xl">
+            <div aria-hidden="true" className="font-matrix text-3xl font-bold tracking-[0.18em] text-white/20 sm:text-6xl">
               SDLC &middot; AI
             </div>
             <a

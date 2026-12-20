@@ -42,6 +42,7 @@ import { Label } from "~/components/ui/label";
 import { BE_ORIGIN } from "~/lib/api";
 import { useApi } from "~/lib/api-context";
 import { useAuthMe } from "~/lib/auth-query";
+import { COPY_FAILED_HINT, useCopyToClipboard } from "~/lib/clipboard";
 import {
   mcpOAuthGrantsQueryKey,
   mcpTokensQueryKey,
@@ -61,15 +62,15 @@ type ClientSnippetTab = "claude-code" | "cursor" | "opencode" | "generic";
 const ROLE_DESCRIPTIONS: Record<McpTokenRole, { label: string; summary: string }> = {
   read: {
     label: "Read",
-    summary: "Inspect projects, config schema, tasks, status, previews, and preview logs.",
+    summary: "Inspect projects, config schema, tasks, status, previews, logs, artifacts, and E2E runs.",
   },
   write: {
     label: "Write",
-    summary: "Read access + create, start, steer, retry, and stop tasks; manage previews.",
+    summary: "Read access + create/start/pause/resume/steer/retry/delete tasks, manage previews & E2E runs.",
   },
   admin: {
     label: "Admin",
-    summary: "Write access + register_project (requires All projects scope).",
+    summary: "Write access + register/update/archive/restore/delete projects (requires All projects scope for register_project).",
   },
 };
 
@@ -236,10 +237,18 @@ function buildClientSnippets(mcpUrl: string, rawToken: string | null) {
 }
 
 function McpAccessPage() {
-  const { client } = useApi();
-  const queryClient = useQueryClient();
   const authMe = useAuthMe();
   const activeOrg = authMe.data?.activeOrg;
+  return <McpAccessPageContent key={activeOrg?.id ?? "none"} activeOrg={activeOrg} />;
+}
+
+function McpAccessPageContent({
+  activeOrg,
+}: {
+  activeOrg?: { id: string; name: string; slug: string; role: OrgMemberRole };
+}) {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
   const projectsQuery = useProjectsQuery();
   const projects = projectsQuery.data ?? [];
 
@@ -266,19 +275,13 @@ function McpAccessPage() {
   const [activeTab, setActiveTab] = useState<ClientSnippetTab>("claude-code");
   const [actionError, setActionError] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<ConfirmRequest | null>(null);
-  const [setupPromptStatus, setSetupPromptStatus] = useState<"idle" | "copied" | "failed">("idle");
+  const setupPromptCopy = useCopyToClipboard();
 
   useEffect(() => {
     if (createdToken) {
       setAuthSnippetMode("bearer");
     }
   }, [createdToken]);
-
-  useEffect(() => {
-    if (setupPromptStatus === "idle") return;
-    const id = window.setTimeout(() => setSetupPromptStatus("idle"), 2000);
-    return () => window.clearTimeout(id);
-  }, [setupPromptStatus]);
 
   const agentSetupPrompt = useMemo(
     () =>
@@ -290,19 +293,6 @@ function McpAccessPage() {
       }),
     [mcpUrl, authSnippetMode, createdToken, activeOrg],
   );
-
-  const handleCopySetupPrompt = async () => {
-    try {
-      if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) {
-        setSetupPromptStatus("failed");
-        return;
-      }
-      await navigator.clipboard.writeText(agentSetupPrompt);
-      setSetupPromptStatus("copied");
-    } catch {
-      setSetupPromptStatus("failed");
-    }
-  };
 
   const revokeMutation = useMutation({
     mutationFn: (tokenId: string) => client.revokeMcpToken(tokenId),
@@ -415,6 +405,7 @@ function McpAccessPage() {
           <div className="flex items-center rounded-md border border-border bg-secondary/40 p-0.5 text-[11px]">
             <button
               type="button"
+              aria-pressed={authSnippetMode === "oauth"}
               onClick={() => setAuthSnippetMode("oauth")}
               className={cn(
                 "whitespace-nowrap rounded px-2 py-0.5 font-medium transition-colors",
@@ -427,6 +418,7 @@ function McpAccessPage() {
             </button>
             <button
               type="button"
+              aria-pressed={authSnippetMode === "bearer"}
               onClick={() => setAuthSnippetMode("bearer")}
               className={cn(
                 "whitespace-nowrap rounded px-2 py-0.5 font-medium transition-colors",
@@ -464,22 +456,28 @@ function McpAccessPage() {
               type="button"
               size="sm"
               data-testid="copy-mcp-setup-prompt-btn"
-              onClick={() => void handleCopySetupPrompt()}
+              title={setupPromptCopy.state === "failed" ? COPY_FAILED_HINT : undefined}
+              onClick={() => void setupPromptCopy.copy(agentSetupPrompt)}
               className="h-auto min-h-8 max-w-full whitespace-normal py-1.5 text-left sm:shrink-0 sm:whitespace-nowrap"
             >
-              {setupPromptStatus === "copied" ? (
+              {setupPromptCopy.state === "copied" ? (
                 <Check className="h-3.5 w-3.5 text-emerald-400" aria-hidden />
               ) : (
                 <Sparkles className="h-3.5 w-3.5" aria-hidden />
               )}
-              {setupPromptStatus === "copied"
+              {setupPromptCopy.state === "copied"
                 ? "Prompt Copied"
-                : setupPromptStatus === "failed"
+                : setupPromptCopy.state === "failed"
                   ? "Copy failed"
                   : "Copy Prompt to Setup MCP in Your Agent"}
-              {setupPromptStatus === "idle" && <Copy className="h-3.5 w-3.5 opacity-80" aria-hidden />}
+              {setupPromptCopy.state === "idle" && <Copy className="h-3.5 w-3.5 opacity-80" aria-hidden />}
             </Button>
           </div>
+          {setupPromptCopy.state === "failed" && (
+            <p role="alert" className="text-xs text-red-600">
+              {COPY_FAILED_HINT} Expand &ldquo;Preview agent setup prompt&rdquo; below to copy it manually.
+            </p>
+          )}
           <details className="text-xs">
             <summary className="cursor-pointer font-medium text-muted-foreground hover:text-foreground">
               Preview agent setup prompt
@@ -523,6 +521,7 @@ function McpAccessPage() {
             <div className="flex items-center rounded-md border border-border bg-secondary/40 p-0.5 text-[11px]">
               <button
                 type="button"
+                aria-pressed={authSnippetMode === "oauth"}
                 onClick={() => setAuthSnippetMode("oauth")}
                 className={cn(
                   "whitespace-nowrap rounded px-2 py-0.5 font-medium transition-colors",
@@ -535,6 +534,7 @@ function McpAccessPage() {
               </button>
               <button
                 type="button"
+                aria-pressed={authSnippetMode === "bearer"}
                 onClick={() => setAuthSnippetMode("bearer")}
                 className={cn(
                   "whitespace-nowrap rounded px-2 py-0.5 font-medium transition-colors",
@@ -546,7 +546,7 @@ function McpAccessPage() {
                 Static Token
               </button>
             </div>
-            <div className="flex flex-wrap items-center gap-1">
+            <div role="tablist" aria-label="MCP client setup snippets" className="flex flex-wrap items-center gap-1">
               {(
                 [
                   ["claude-code", "Claude Code"],
@@ -558,6 +558,8 @@ function McpAccessPage() {
                 <button
                   key={id}
                   type="button"
+                  role="tab"
+                  aria-selected={activeTab === id}
                   onClick={() => setActiveTab(id)}
                   className={cn(
                     "whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium transition-colors",
@@ -631,14 +633,26 @@ function McpAccessPage() {
         )}
 
         {activeTab === "generic" && (
-          <div className="min-w-0 max-w-full">
-            <div className="mb-1.5 flex items-center justify-between gap-2">
-              <p className="text-xs font-medium text-foreground">Smoke test with curl (MCP initialize)</p>
-              <CopyButton value={snippets.genericCurl} />
+          <div className="flex min-w-0 max-w-full flex-col gap-2.5">
+            {authSnippetMode === "oauth" && (
+              <p className="rounded-md border border-border bg-secondary/30 px-3 py-2 text-xs text-muted-foreground">
+                Generic HTTP curl snippets use a static Bearer token. For OAuth 2.1 + PKCE clients, configure the MCP
+                endpoint URL above — clients auto-discover OAuth metadata at{" "}
+                <code className="break-all rounded bg-secondary px-1 py-0.5 font-mono text-[11px]">
+                  /.well-known/oauth-protected-resource
+                </code>
+                .
+              </p>
+            )}
+            <div className="min-w-0 max-w-full">
+              <div className="mb-1.5 flex items-center justify-between gap-2">
+                <p className="text-xs font-medium text-foreground">Smoke test with curl (MCP initialize)</p>
+                <CopyButton value={snippets.genericCurl} />
+              </div>
+              <pre className="min-w-0 max-w-full overflow-x-auto rounded-xl border border-white/10 bg-console p-3.5 font-mono text-xs leading-relaxed text-stone-100">
+                {snippets.genericCurl}
+              </pre>
             </div>
-            <pre className="min-w-0 max-w-full overflow-x-auto rounded-xl border border-white/10 bg-console p-3.5 font-mono text-xs leading-relaxed text-stone-100">
-              {snippets.genericCurl}
-            </pre>
           </div>
         )}
       </Section>
@@ -647,10 +661,21 @@ function McpAccessPage() {
         {grantsQuery.isLoading ? (
           <p className="p-4 text-xs text-muted-foreground">Loading connected OAuth clients...</p>
         ) : grantsQuery.error ? (
-          <p className="p-4 text-xs text-red-600">
-            Failed to load OAuth clients:{" "}
-            {grantsQuery.error instanceof Error ? grantsQuery.error.message : String(grantsQuery.error)}
-          </p>
+          <div role="alert" className="flex flex-wrap items-center gap-2 p-4 text-xs text-red-600">
+            <span>
+              Failed to load OAuth clients:{" "}
+              {grantsQuery.error instanceof Error ? grantsQuery.error.message : String(grantsQuery.error)}
+            </span>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => void grantsQuery.refetch()}
+              disabled={grantsQuery.isFetching}
+            >
+              Retry
+            </Button>
+          </div>
         ) : grants.length === 0 ? (
           <p className="p-4 text-xs text-muted-foreground">
             No OAuth clients authorized yet. Add the MCP URL above in Claude Code, Cursor, or OpenCode and sign in
@@ -745,19 +770,32 @@ function McpAccessPage() {
       <Section
         title={`Static API Tokens (${tokens.length})`}
         aside={
-          <Button size="sm" variant="outline" onClick={() => setCreateOpen(true)}>
-            <Plus className="h-3.5 w-3.5" aria-hidden /> Create Token
-          </Button>
+          tokens.length > 0 ? (
+            <Button size="sm" variant="outline" onClick={() => setCreateOpen(true)}>
+              <Plus className="h-3.5 w-3.5" aria-hidden /> Create Token
+            </Button>
+          ) : null
         }
         flush
       >
         {tokensQuery.isLoading ? (
           <p className="p-4 text-xs text-muted-foreground">Loading tokens...</p>
         ) : tokensQuery.error ? (
-          <p className="p-4 text-xs text-red-600">
-            Failed to load MCP tokens:{" "}
-            {tokensQuery.error instanceof Error ? tokensQuery.error.message : String(tokensQuery.error)}
-          </p>
+          <div role="alert" className="flex flex-wrap items-center gap-2 p-4 text-xs text-red-600">
+            <span>
+              Failed to load MCP tokens:{" "}
+              {tokensQuery.error instanceof Error ? tokensQuery.error.message : String(tokensQuery.error)}
+            </span>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => void tokensQuery.refetch()}
+              disabled={tokensQuery.isFetching}
+            >
+              Retry
+            </Button>
+          </div>
         ) : tokens.length === 0 ? (
           <div className="flex flex-col items-center justify-center gap-2 px-4 py-10 text-center">
             <KeyRound className="h-6 w-6 text-muted-foreground" aria-hidden />
@@ -942,16 +980,28 @@ function CreateMcpTokenDialog({
   const createMutation = useMutation({
     mutationFn: (input: CreateMcpTokenInputRaw) => client.createMcpToken(input),
     onSuccess: (res) => {
-      setName("");
-      setRole("write");
-      setScopeChoice(null);
-      setProjectChoice(null);
-      setExpiryChoice("never");
-      setError(null);
+      resetForm();
       onCreated(res);
     },
     onError: (err) => setError(err instanceof Error ? err.message : String(err)),
   });
+
+  const resetForm = () => {
+    setName("");
+    setRole("write");
+    setScopeChoice(null);
+    setProjectChoice(null);
+    setExpiryChoice("never");
+    setError(null);
+    createMutation.reset();
+  };
+
+  const handleOpenChange = (nextOpen: boolean) => {
+    if (!nextOpen) {
+      resetForm();
+    }
+    onOpenChange(nextOpen);
+  };
 
   const toggleProject = (projectId: string) => {
     setProjectChoice(
@@ -971,8 +1021,8 @@ function CreateMcpTokenDialog({
     if (!scopeAll && selectedProjectIds.length === 0) {
       setError(
         isMemberOnly
-          ? projects.length === 0
-            ? "There are no projects to scope this token to. Ask an organization admin for access to a project."
+          ? selectableProjects.length === 0
+            ? "There are no active projects to scope this token to. Ask an organization admin for access to a project."
             : "Select at least one project."
           : "Select at least one project or switch scope to All projects.",
       );
@@ -988,7 +1038,7 @@ function CreateMcpTokenDialog({
   };
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent className="max-w-md">
         <DialogHeader>
           <DialogTitle>Create MCP API Token</DialogTitle>
@@ -1010,8 +1060,8 @@ function CreateMcpTokenDialog({
           </div>
 
           <div className="flex flex-col gap-1.5">
-            <Label>Role</Label>
-            <div className="grid grid-cols-1 gap-2">
+            <Label id="mcp-token-role-label">Role</Label>
+            <div role="group" aria-labelledby="mcp-token-role-label" className="grid grid-cols-1 gap-2">
               {MCP_TOKEN_ROLES.map((r) => {
                 const info = ROLE_DESCRIPTIONS[r];
                 const active = role === r;
@@ -1020,6 +1070,7 @@ function CreateMcpTokenDialog({
                   <button
                     key={r}
                     type="button"
+                    aria-pressed={active}
                     disabled={disabled}
                     onClick={() => setRole(r)}
                     className={cn(
@@ -1047,12 +1098,13 @@ function CreateMcpTokenDialog({
           </div>
 
           <div className="flex flex-col gap-1.5">
-            <Label>Project Scope</Label>
-            <div className="flex gap-2">
+            <Label id="mcp-token-scope-label">Project Scope</Label>
+            <div role="group" aria-labelledby="mcp-token-scope-label" className="flex gap-2">
               <Button
                 type="button"
                 size="sm"
                 variant={scopeAll ? "default" : "outline"}
+                aria-pressed={scopeAll}
                 disabled={isMemberOnly}
                 title={isMemberOnly ? "Requires org admin or owner" : undefined}
                 onClick={() => setScopeAll(true)}
@@ -1063,7 +1115,8 @@ function CreateMcpTokenDialog({
                 type="button"
                 size="sm"
                 variant={!scopeAll ? "default" : "outline"}
-                disabled={projects.length === 0 && !isMemberOnly}
+                aria-pressed={!scopeAll}
+                disabled={selectableProjects.length === 0 && !isMemberOnly}
                 onClick={() => setScopeAll(false)}
               >
                 Specific projects
@@ -1071,8 +1124,8 @@ function CreateMcpTokenDialog({
             </div>
             {isMemberOnly && (
               <p className="text-[11px] text-muted-foreground">
-                {projects.length === 0
-                  ? "Members can only create project-scoped tokens, and this organization has no projects yet."
+                {selectableProjects.length === 0
+                  ? "Members can only create project-scoped tokens, and this organization has no active projects yet."
                   : "Members can only create project-scoped tokens. All projects requires org admin or owner."}
               </p>
             )}
@@ -1082,9 +1135,9 @@ function CreateMcpTokenDialog({
                 <strong>All projects</strong> admin token.
               </p>
             )}
-            {!scopeAll && projects.length > 0 && (
+            {!scopeAll && selectableProjects.length > 0 && (
               <div className="mt-1 max-h-36 overflow-y-auto rounded-md border border-border p-2">
-                {projects.map((p) => {
+                {selectableProjects.map((p) => {
                   const checked = selectedProjectIds.includes(p.id);
                   return (
                     <label
@@ -1129,7 +1182,7 @@ function CreateMcpTokenDialog({
           )}
 
           <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
+            <Button type="button" variant="outline" onClick={() => handleOpenChange(false)}>
               Cancel
             </Button>
             <Button type="submit" disabled={createMutation.isPending}>

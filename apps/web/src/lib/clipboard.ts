@@ -58,6 +58,7 @@ export function useCopyToClipboard(options: { resetMs?: number; fallbackTargetId
       if (fallbackTargetId && typeof document !== "undefined") {
         selectElementText(document.getElementById(fallbackTargetId));
       }
+      timer.current = setTimeout(() => setState("idle"), Math.max(resetMs, 4000));
       return false;
     },
     [fallbackTargetId, resetMs],

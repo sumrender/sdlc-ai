@@ -19,7 +19,11 @@ import {
   orgMembersQueryKey,
   orgSecretsQueryKey,
   orgsQueryKey,
+  projectSettingsQueryKey,
 } from "./query-keys";
+import { announceSessionChange } from "./session-sync";
+
+const projectSettingsPrefix = [projectSettingsQueryKey("")[0]] as const;
 
 export function useOrgsQuery(enabled = true) {
   const { client } = useApi();
@@ -49,6 +53,7 @@ export function useCreateOrg(options?: { invalidateAuthMe?: boolean }) {
       if (options?.invalidateAuthMe !== false) {
         void queryClient.invalidateQueries({ queryKey: authMeQueryKey });
       }
+      announceSessionChange();
     },
   });
 }
@@ -62,7 +67,7 @@ export function useUpdateOrg(orgId: string) {
       queryClient.setQueryData(orgDetailQueryKey(orgId), detail);
       void queryClient.invalidateQueries({ queryKey: orgsQueryKey });
       void queryClient.invalidateQueries({ queryKey: authMeQueryKey });
-      void queryClient.invalidateQueries({ queryKey: ["project-settings"] });
+      void queryClient.invalidateQueries({ queryKey: projectSettingsPrefix });
     },
   });
 }
@@ -214,7 +219,7 @@ export function useUpsertOrgSecret(orgId: string) {
       client.upsertOrgSecret(orgId, name, input),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: orgSecretsQueryKey(orgId) });
-      void queryClient.invalidateQueries({ queryKey: ["project-settings"] });
+      void queryClient.invalidateQueries({ queryKey: projectSettingsPrefix });
     },
   });
 }
@@ -226,7 +231,7 @@ export function useDeleteOrgSecret(orgId: string) {
     mutationFn: (name: string) => client.deleteOrgSecret(orgId, name),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: orgSecretsQueryKey(orgId) });
-      void queryClient.invalidateQueries({ queryKey: ["project-settings"] });
+      void queryClient.invalidateQueries({ queryKey: projectSettingsPrefix });
     },
   });
 }
@@ -261,7 +266,7 @@ export function useDeleteGitHubInstallation(orgId: string) {
     mutationFn: (installationId: string) => client.deleteGitHubInstallation(orgId, installationId),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: githubInstallationsQueryKey(orgId) });
-      void queryClient.invalidateQueries({ queryKey: ["project-settings"] });
+      void queryClient.invalidateQueries({ queryKey: projectSettingsPrefix });
     },
   });
 }

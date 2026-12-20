@@ -1,14 +1,23 @@
-import { useState } from "react";
-import { createFileRoute, Link } from "@tanstack/react-router";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import type { E2eRunArtifactDto, RunStatus } from "@sdlc-ai/shared";
-import { ExternalLink, Eye, FileVideo, Loader2, Square } from "lucide-react";
+import { Check, Copy, ExternalLink, Eye, FileVideo, Loader2, RefreshCw, RotateCw, Square } from "lucide-react";
 import { ArtifactViewer } from "~/components/ArtifactViewer";
+import { ConfirmDialog, type ConfirmRequest } from "~/components/ConfirmDialog";
 import { Markdown } from "~/components/Markdown";
 import { Section } from "~/components/Section";
 import { Badge, type BadgeProps } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
-import { useCancelE2eRunMutation, useE2eRun, useE2eRunLogs } from "~/lib/e2e-query";
-import { formatBytes, formatDateTime, formatDuration } from "~/lib/task-detail";
+import {
+  E2E_LOG_LINES_LIMIT,
+  formatCaptureSummary,
+  useCancelE2eRunMutation,
+  useE2eRun,
+  useE2eRunLogs,
+  useStartE2eRunMutation,
+} from "~/lib/e2e-query";
+import { useProjectSettings } from "~/lib/settings-query";
+import { formatBytes, formatDateTime, formatDuration, safeAppUrl } from "~/lib/task-detail";
 
 const RUN_BADGE_VARIANT: Record<RunStatus, NonNullable<BadgeProps["variant"]>> = {
   QUEUED: "secondary",
@@ -20,18 +29,53 @@ const RUN_BADGE_VARIANT: Record<RunStatus, NonNullable<BadgeProps["variant"]>> =
   CANCELLED: "secondary",
 };
 
+const TERMINAL_STATUSES = new Set<RunStatus>(["COMPLETED", "FAILED", "TIMED_OUT", "CANCELLED"]);
+
 export const Route = createFileRoute("/e2e-runs/$id")({
   component: E2eRunDetailPage,
 });
 
 function E2eRunDetailPage() {
   const { id } = Route.useParams();
+  const navigate = useNavigate();
   const runQuery = useE2eRun(id);
   const run = runQuery.data;
   const isActive = run ? run.status === "QUEUED" || run.status === "RUNNING" : false;
+  const isTerminal = run ? TERMINAL_STATUSES.has(run.status) : false;
   const logsQuery = useE2eRunLogs(id, isActive);
+  const projectSettings = useProjectSettings(run?.projectSlug ?? run?.projectId);
+  const isProjectArchived = projectSettings.data?.project.archivedAt != null;
   const cancelMutation = useCancelE2eRunMutation(id);
+  const rerunMutation = useStartE2eRunMutation(run?.projectId ?? "", run?.projectSlug);
+
   const [selectedArtifact, setSelectedArtifact] = useState<E2eRunArtifactDto | null>(null);
+  const [confirmRequest, setConfirmRequest] = useState<ConfirmRequest | null>(null);
+  const [followTail, setFollowTail] = useState(true);
+  const [copiedLogs, setCopiedLogs] = useState(false);
+  const logPreRef = useRef<HTMLPreElement | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  const logLines = logsQuery.data?.lines ?? [];
+  const formattedLogs = useMemo(
+    () =>
+      logLines.length > 0
+        ? logLines.map((l) => `${l.at} [${l.stream}]${l.source ? ` (${l.source})` : ""} ${l.line}`).join("\n")
+        : "",
+    [logLines],
+  );
+
+  useEffect(() => {
+    if (!followTail || !logPreRef.current) return;
+    logPreRef.current.scrollTop = logPreRef.current.scrollHeight;
+  }, [followTail, formattedLogs]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   if (runQuery.isPending) {
     return <p className="p-6 text-sm text-muted-foreground">Loading E2E run…</p>;
@@ -39,12 +83,82 @@ function E2eRunDetailPage() {
   if (runQuery.isError || !run) {
     return (
       <div className="p-6">
-        <p role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">
-          Could not load E2E run: {runQuery.error?.message ?? "Not found"}
-        </p>
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700"
+        >
+          <span>Could not load E2E run: {runQuery.error?.message ?? "Not found"}</span>
+          <Button variant="outline" size="sm" onClick={() => void runQuery.refetch()} disabled={runQuery.isFetching}>
+            Retry
+          </Button>
+        </div>
       </div>
     );
   }
+
+  const safeReportUrl = safeAppUrl(run.reportUrl);
+  const isRefreshing = runQuery.isFetching || logsQuery.isFetching;
+  const hitLogCap = logLines.length >= E2E_LOG_LINES_LIMIT;
+
+  const handleRefresh = () => {
+    void Promise.all([runQuery.refetch(), logsQuery.refetch()]);
+  };
+
+  const handleRerun = async () => {
+    try {
+      const created = await rerunMutation.mutateAsync({
+        ...(run.ref ? { ref: run.ref } : {}),
+        ...(run.componentIds.length > 0 ? { componentIds: run.componentIds } : {}),
+        ...(run.grep ? { grep: run.grep } : {}),
+        ...(run.specPaths.length > 0 ? { specPaths: run.specPaths } : {}),
+        ...(run.pullRequestNumber != null ? { pullRequestNumber: run.pullRequestNumber } : {}),
+        postPrComment: run.postPrComment,
+        capture: {
+          video: run.capture.video,
+          trace: run.capture.trace,
+          htmlReport: run.capture.htmlReport,
+        },
+      });
+      void navigate({ to: "/e2e-runs/$id", params: { id: created.id } });
+    } catch {
+      // Error is surfaced via rerunMutation.isError banner below.
+    }
+  };
+
+  const handleCopyLogs = async () => {
+    if (!formattedLogs || typeof navigator === "undefined" || !navigator.clipboard) return;
+    try {
+      await navigator.clipboard.writeText(formattedLogs);
+      setCopiedLogs(true);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedLogs(false);
+        copyTimerRef.current = null;
+      }, 2_000);
+    } catch {
+      // Ignore clipboard permission errors.
+    }
+  };
+
+  const requestCancel = () => {
+    cancelMutation.reset();
+    setConfirmRequest({
+      title: "Cancel & tear down E2E run?",
+      description: (
+        <>
+          This will immediately stop the running test suite and tear down the ephemeral sandbox and sidecar
+          containers for <span className="font-mono text-foreground">{run.ref}</span>. Partial logs will remain
+          available, but uncollected artifacts may be lost.
+        </>
+      ),
+      confirmLabel: "Cancel & Tear Down",
+      pendingLabel: "Cancelling…",
+      destructive: true,
+      run: () => cancelMutation.mutateAsync(),
+    });
+  };
 
   return (
     <div className="mx-auto flex w-full max-w-6xl min-w-0 flex-col gap-5 p-4 lg:p-6">
@@ -79,24 +193,43 @@ function E2eRunDetailPage() {
           <p className="mt-1 text-xs text-muted-foreground">
             Components: <span className="font-mono">{run.componentIds.join(", ")}</span>
             {" · "}Trigger: <span className="font-mono">{run.triggerSource}</span>
-            {" · "}Capture: video={run.capture.video}, trace={run.capture.trace}, html={String(run.capture.htmlReport)}
+            {" · "}Capture: {formatCaptureSummary(run.capture)}
             {run.durationMs != null ? ` · Duration: ${formatDuration(run.durationMs)}` : ""}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {run.reportUrl && (
+          <Button variant="outline" size="sm" onClick={handleRefresh} disabled={isRefreshing}>
+            <RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? "animate-spin" : ""}`} aria-hidden />
+            Refresh
+          </Button>
+          {safeReportUrl && (
             <Button asChild variant="outline" size="sm">
-              <a href={run.reportUrl} target="_blank" rel="noreferrer">
+              <a href={safeReportUrl} target="_blank" rel="noreferrer">
                 <ExternalLink className="h-4 w-4" /> Open HTML Report
               </a>
+            </Button>
+          )}
+          {isTerminal && !isProjectArchived && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => void handleRerun()}
+              disabled={rerunMutation.isPending || projectSettings.isPending}
+            >
+              {rerunMutation.isPending ? (
+                <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
+              ) : (
+                <RotateCw className="h-3.5 w-3.5" aria-hidden />
+              )}
+              Re-run
             </Button>
           )}
           {isActive && (
             <Button
               variant="destructive"
               size="sm"
-              onClick={() => cancelMutation.mutate()}
+              onClick={requestCancel}
               disabled={cancelMutation.isPending}
             >
               {cancelMutation.isPending ? (
@@ -110,7 +243,13 @@ function E2eRunDetailPage() {
         </div>
       </header>
 
-      {cancelMutation.isError && (
+      {rerunMutation.isError && (
+        <div role="alert" className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800">
+          Could not start re-run: {rerunMutation.error.message}
+        </div>
+      )}
+
+      {cancelMutation.isError && confirmRequest === null && (
         <div role="alert" className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800">
           Could not cancel the run: {cancelMutation.error.message}
         </div>
@@ -212,11 +351,44 @@ function E2eRunDetailPage() {
         title="Execution Logs"
         flush
         aside={
-          isActive ? (
-            <span className="inline-flex items-center gap-1.5 text-xs text-blue-600">
-              <Loader2 className="h-3 w-3 animate-spin" /> Live polling
-            </span>
-          ) : null
+          <div className="flex flex-wrap items-center gap-2">
+            {isActive && (
+              <span className="inline-flex items-center gap-1.5 text-xs text-blue-600">
+                <Loader2 className="h-3 w-3 animate-spin" aria-hidden /> Live polling
+              </span>
+            )}
+            {hitLogCap && (
+              <span className="text-xs text-muted-foreground">
+                Showing latest {E2E_LOG_LINES_LIMIT} lines
+              </span>
+            )}
+            <Button
+              type="button"
+              variant={followTail ? "secondary" : "outline"}
+              size="sm"
+              aria-pressed={followTail}
+              onClick={() => setFollowTail((prev) => !prev)}
+            >
+              Follow tail
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => void handleCopyLogs()}
+              disabled={!formattedLogs}
+            >
+              {copiedLogs ? (
+                <>
+                  <Check className="h-3.5 w-3.5" aria-hidden /> Copied
+                </>
+              ) : (
+                <>
+                  <Copy className="h-3.5 w-3.5" aria-hidden /> Copy logs
+                </>
+              )}
+            </Button>
+          </div>
         }
       >
         {logsQuery.isError && (
@@ -233,11 +405,12 @@ function E2eRunDetailPage() {
             </Button>
           </div>
         )}
-        <pre className="max-h-[420px] overflow-auto bg-zinc-950 p-4 font-mono text-xs leading-relaxed text-zinc-100">
-          {logsQuery.data && logsQuery.data.lines.length > 0
-            ? logsQuery.data.lines
-                .map((l) => `${l.at} [${l.stream}]${l.source ? ` (${l.source})` : ""} ${l.line}`)
-                .join("\n")
+        <pre
+          ref={logPreRef}
+          className="max-h-[420px] overflow-auto bg-zinc-950 p-4 font-mono text-xs leading-relaxed text-zinc-100"
+        >
+          {formattedLogs
+            ? formattedLogs
             : logsQuery.isError
               ? "Logs unavailable."
               : logsQuery.isPending
@@ -252,6 +425,12 @@ function E2eRunDetailPage() {
         e2eRunId={run.id}
         artifact={selectedArtifact}
         onClose={() => setSelectedArtifact(null)}
+      />
+
+      <ConfirmDialog
+        request={confirmRequest}
+        onClose={() => setConfirmRequest(null)}
+        testId="cancel-e2e-run-dialog"
       />
     </div>
   );

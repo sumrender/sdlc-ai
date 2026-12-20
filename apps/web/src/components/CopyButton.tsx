@@ -33,6 +33,9 @@ export function CopyButton({ value, label = "Copy", fallbackTargetId }: CopyButt
         )}
         {state === "copied" ? "Copied" : state === "failed" ? "Copy failed" : label}
       </Button>
+      <span className="sr-only" role="status" aria-live="polite">
+        {state === "copied" ? "Copied to clipboard" : state === "failed" && !fallbackTargetId ? COPY_FAILED_HINT : ""}
+      </span>
       {state === "failed" && fallbackTargetId && (
         <span role="alert" className="basis-full text-[11px] font-medium text-red-700">
           {COPY_FAILED_HINT}

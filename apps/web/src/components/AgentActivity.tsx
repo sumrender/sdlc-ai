@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   ArrowDown,
@@ -25,7 +25,7 @@ import {
 import { LINE_STYLE } from "~/components/LogViewer";
 import { Markdown } from "~/components/Markdown";
 import { Button } from "~/components/ui/button";
-import { Input } from "~/components/ui/input";
+import { Textarea } from "~/components/ui/textarea";
 import { classifyLogLine, matchesLogFilter, type LogFilter } from "~/lib/log-format";
 import {
   activeRuns,
@@ -294,7 +294,7 @@ export function AgentActivity({ task, activity, onOpenLog }: AgentActivityProps)
   );
   const focus: Run | null = live[live.length - 1] ?? latestRun(task);
 
-  const [viewedRunId, setViewedRunId] = useState<string>("");
+  const [viewedRunId, setViewedRunId] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<ViewMode>("chat");
   const [filter, setFilter] = useState<LogFilter>("all");
   const [pinnedToBottom, setPinnedToBottom] = useState(true);
@@ -303,11 +303,17 @@ export function AgentActivity({ task, activity, onOpenLog }: AgentActivityProps)
   const [deliveryMode, setDeliveryMode] = useState<ChatDeliveryMode>("steer");
   const [selectedSkill, setSelectedSkill] = useState<AgentSkillDto | null>(null);
   const [skillMenuOpen, setSkillMenuOpen] = useState(false);
+  const [dismissedSlashQuery, setDismissedSlashQuery] = useState<string | null>(null);
   const [skillHighlightIdx, setSkillHighlightIdx] = useState(0);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const paneRef = useRef<HTMLDivElement>(null);
+  const steerInputRef = useRef<HTMLTextAreaElement>(null);
+  const runTabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const deliveryModeRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const pinnedRef = useRef(true);
   pinnedRef.current = pinnedToBottom;
+  const skillsListboxId = useId();
+  const skillOptionId = (index: number) => `${skillsListboxId}-option-${index}`;
 
   const steerMutation = useSteerTaskMutation(task.id);
   const pauseMutation = usePauseTaskMutation(task.id);
@@ -464,16 +470,25 @@ export function AgentActivity({ task, activity, onOpenLog }: AgentActivityProps)
     );
   }, [slashQuery, task.availableSkills]);
 
-  const autocompleteVisible =
-    task.availableSkills.length > 0 && (skillMenuOpen || slashQuery !== null);
+  const hasSkills = task.availableSkills.length > 0;
+  const slashMenuActive = slashQuery !== null && dismissedSlashQuery !== slashQuery;
+  const autocompleteVisible = hasSkills && (skillMenuOpen || slashMenuActive);
 
   useEffect(() => {
     setSkillHighlightIdx(0);
   }, [slashQuery, skillMenuOpen]);
 
+  useEffect(() => {
+    const el = steerInputRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 128)}px`;
+  }, [steerText]);
+
   const selectSkill = (skill: AgentSkillDto) => {
     setSelectedSkill(skill);
     setSkillMenuOpen(false);
+    setDismissedSlashQuery(null);
     if (steerText.trimStart().startsWith("/") && !/\s/.test(steerText.trimStart().slice(1))) {
       setSteerText("");
     }
@@ -481,35 +496,15 @@ export function AgentActivity({ task, activity, onOpenLog }: AgentActivityProps)
 
   const handleInputChange = (val: string) => {
     setSteerText(val);
-    if (val.trimStart().startsWith("/") && !/\s/.test(val.trimStart().slice(1))) {
+    setDismissedSlashQuery(null);
+    if (hasSkills && val.trimStart().startsWith("/") && !/\s/.test(val.trimStart().slice(1))) {
       setSkillMenuOpen(true);
     } else if (skillMenuOpen && !val.startsWith("/")) {
       setSkillMenuOpen(false);
     }
   };
 
-  const handleInputKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (!autocompleteVisible || filteredSkills.length === 0) return;
-    if (e.key === "ArrowDown") {
-      e.preventDefault();
-      setSkillHighlightIdx((idx) => (idx + 1) % filteredSkills.length);
-    } else if (e.key === "ArrowUp") {
-      e.preventDefault();
-      setSkillHighlightIdx((idx) => (idx - 1 + filteredSkills.length) % filteredSkills.length);
-    } else if (e.key === "Enter" || e.key === "Tab") {
-      const picked = filteredSkills[skillHighlightIdx];
-      if (picked && (slashQuery !== null || skillMenuOpen)) {
-        e.preventDefault();
-        selectSkill(picked);
-      }
-    } else if (e.key === "Escape") {
-      e.preventDefault();
-      setSkillMenuOpen(false);
-    }
-  };
-
-  const submitSteer = (e: React.FormEvent) => {
-    e.preventDefault();
+  const triggerSubmitSteer = () => {
     const trimmed = steerText.trim();
     const messageToSend = trimmed || (selectedSkill ? `/${selectedSkill.name}` : "");
     if (!messageToSend || steerMutation.isPending) return;
@@ -531,9 +526,88 @@ export function AgentActivity({ task, activity, onOpenLog }: AgentActivityProps)
           setSteerText("");
           setSelectedSkill(null);
           setSkillMenuOpen(false);
+          setDismissedSlashQuery(null);
         },
       },
     );
+  };
+
+  const handleInputKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (autocompleteVisible && e.key === "Escape") {
+      e.preventDefault();
+      setSkillMenuOpen(false);
+      if (slashQuery !== null) setDismissedSlashQuery(slashQuery);
+      return;
+    }
+    if (autocompleteVisible && filteredSkills.length > 0) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setSkillHighlightIdx((idx) => (idx + 1) % filteredSkills.length);
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setSkillHighlightIdx((idx) => (idx - 1 + filteredSkills.length) % filteredSkills.length);
+        return;
+      }
+      if ((e.key === "Enter" && !e.shiftKey) || e.key === "Tab") {
+        const picked = filteredSkills[skillHighlightIdx];
+        if (picked) {
+          e.preventDefault();
+          selectSkill(picked);
+          return;
+        }
+      }
+    }
+    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+      e.preventDefault();
+      triggerSubmitSteer();
+    }
+  };
+
+  const submitSteer = (e: React.FormEvent) => {
+    e.preventDefault();
+    triggerSubmitSteer();
+  };
+
+  const handleRunTabKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (orderedRuns.length < 2) return;
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight" && e.key !== "Home" && e.key !== "End") return;
+    e.preventDefault();
+    const currentIdx = Math.max(
+      0,
+      orderedRuns.findIndex((r) => r.run.id === viewedRun?.run.id),
+    );
+    const nextIdx =
+      e.key === "Home"
+        ? 0
+        : e.key === "End"
+          ? orderedRuns.length - 1
+          : e.key === "ArrowRight"
+            ? (currentIdx + 1) % orderedRuns.length
+            : (currentIdx - 1 + orderedRuns.length) % orderedRuns.length;
+    const nextRun = orderedRuns[nextIdx];
+    if (!nextRun) return;
+    setViewedRunId(nextRun.run.id);
+    if (nextRun.kind === "agent" && liveAgents.some((l) => l.run.id === nextRun.run.id)) {
+      setSelectedRunId(nextRun.run.id);
+    }
+    runTabRefs.current[nextIdx]?.focus();
+  };
+
+  const handleDeliveryModeKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight" && e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
+    e.preventDefault();
+    const currentIdx = Math.max(
+      0,
+      DELIVERY_MODES.findIndex((m) => m.id === deliveryMode),
+    );
+    const delta = e.key === "ArrowRight" || e.key === "ArrowDown" ? 1 : -1;
+    const nextIdx = (currentIdx + delta + DELIVERY_MODES.length) % DELIVERY_MODES.length;
+    const nextMode = DELIVERY_MODES[nextIdx];
+    if (!nextMode) return;
+    setDeliveryMode(nextMode.id);
+    deliveryModeRefs.current[nextIdx]?.focus();
   };
 
   const submitLabel = steerMutation.isPending
@@ -581,7 +655,7 @@ export function AgentActivity({ task, activity, onOpenLog }: AgentActivityProps)
               No run is active. Last run: {runLabel(focus)} ({focus.run.status.toLowerCase().replace("_", " ")}).
             </p>
           ) : (
-            <p className="text-muted-foreground">No Agent Run yet. Start the Task from the Kanban.</p>
+            <p className="text-muted-foreground">No Agent Run yet. Start the Task to begin planning.</p>
           )}
           {showUsageBadge && (
             <span
@@ -665,6 +739,7 @@ export function AgentActivity({ task, activity, onOpenLog }: AgentActivityProps)
               <button
                 key={f.id}
                 type="button"
+                aria-pressed={filter === f.id}
                 onClick={() => setFilter(f.id)}
                 className={cn(
                   "rounded px-1.5 py-0.5 text-[11px] font-medium transition-colors",
@@ -691,37 +766,54 @@ export function AgentActivity({ task, activity, onOpenLog }: AgentActivityProps)
 
       {/* Run / Thread switcher strip when multiple runs exist */}
       {orderedRuns.length > 1 && (
-        <div
-          className="flex items-center gap-1 overflow-x-auto border-t border-border bg-secondary/20 px-4 py-1.5"
-          role="tablist"
-          aria-label="Agent threads"
-        >
-          {orderedRuns.map((run) => {
-            const isSelected = viewedRun?.run.id === run.run.id;
-            return (
-              <button
-                key={run.run.id}
-                type="button"
-                role="tab"
-                aria-selected={isSelected}
-                onClick={() => {
-                  setViewedRunId(run.run.id);
-                  if (run.kind === "agent" && liveAgents.some((l) => l.run.id === run.run.id)) {
-                    setSelectedRunId(run.run.id);
-                  }
-                }}
-                className={cn(
-                  "inline-flex shrink-0 items-center gap-1.5 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors",
-                  isSelected
-                    ? "border-primary/40 bg-background text-foreground shadow-xs"
-                    : "border-transparent text-muted-foreground hover:bg-secondary/70 hover:text-foreground",
-                )}
-              >
-                <span className={cn("h-1.5 w-1.5 rounded-full", statusDotClass(run.run.status))} aria-hidden />
-                <span>{runLabel(run)}</span>
-              </button>
-            );
-          })}
+        <div className="flex items-center justify-between gap-2 border-t border-border bg-secondary/20 px-4 py-1.5">
+          <div
+            className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto"
+            role="tablist"
+            aria-label="Agent threads"
+            onKeyDown={handleRunTabKeyDown}
+          >
+            {orderedRuns.map((run, index) => {
+              const isSelected = viewedRun?.run.id === run.run.id;
+              return (
+                <button
+                  key={run.run.id}
+                  ref={(el) => {
+                    runTabRefs.current[index] = el;
+                  }}
+                  type="button"
+                  role="tab"
+                  aria-selected={isSelected}
+                  tabIndex={isSelected ? 0 : -1}
+                  onClick={() => {
+                    setViewedRunId(run.run.id);
+                    if (run.kind === "agent" && liveAgents.some((l) => l.run.id === run.run.id)) {
+                      setSelectedRunId(run.run.id);
+                    }
+                  }}
+                  className={cn(
+                    "inline-flex shrink-0 items-center gap-1.5 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors",
+                    isSelected
+                      ? "border-primary/40 bg-background text-foreground shadow-xs"
+                      : "border-transparent text-muted-foreground hover:bg-secondary/70 hover:text-foreground",
+                  )}
+                >
+                  <span className={cn("h-1.5 w-1.5 rounded-full", statusDotClass(run.run.status))} aria-hidden />
+                  <span>{runLabel(run)}</span>
+                </button>
+              );
+            })}
+          </div>
+          {viewedRunId !== null && (
+            <button
+              type="button"
+              onClick={() => setViewedRunId(null)}
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-blue-200 bg-blue-50 px-2.5 py-0.5 text-[11px] font-medium text-blue-700 transition-colors hover:bg-blue-100"
+            >
+              <span className="h-1.5 w-1.5 rounded-full bg-blue-500" aria-hidden />
+              Follow live
+            </button>
+          )}
         </div>
       )}
 
@@ -813,6 +905,7 @@ export function AgentActivity({ task, activity, onOpenLog }: AgentActivityProps)
         >
           {autocompleteVisible && (
             <div
+              id={skillsListboxId}
               role="listbox"
               aria-label="Available skills and commands"
               className="absolute bottom-full left-4 right-4 z-20 mb-1 max-h-60 overflow-auto rounded-lg border border-border bg-card p-1 shadow-lg"
@@ -825,6 +918,7 @@ export function AgentActivity({ task, activity, onOpenLog }: AgentActivityProps)
                 filteredSkills.map((skill, idx) => (
                   <button
                     key={`${skill.kind}:${skill.name}`}
+                    id={skillOptionId(idx)}
                     type="button"
                     role="option"
                     aria-selected={idx === skillHighlightIdx}
@@ -857,17 +951,28 @@ export function AgentActivity({ task, activity, onOpenLog }: AgentActivityProps)
               <button
                 type="button"
                 aria-label="Browse skills and commands"
-                onClick={() => setSkillMenuOpen((open) => !open)}
+                aria-expanded={hasSkills ? autocompleteVisible : undefined}
+                disabled={!hasSkills}
+                title={hasSkills ? "Browse skills and commands" : "No skills configured in this repository"}
+                onClick={() => {
+                  if (!hasSkills) return;
+                  setSkillMenuOpen((open) => {
+                    const next = !open;
+                    if (next) setDismissedSlashQuery(null);
+                    else if (slashQuery !== null) setDismissedSlashQuery(slashQuery);
+                    return next;
+                  });
+                }}
                 className={cn(
-                  "inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors",
-                  skillMenuOpen
+                  "inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50",
+                  hasSkills && autocompleteVisible
                     ? "border-primary/40 bg-primary/10 text-primary"
                     : "border-border bg-secondary/40 text-muted-foreground hover:text-foreground",
                 )}
               >
                 <Sparkles className="h-3 w-3" aria-hidden />
                 <span>/ Skills</span>
-                {task.availableSkills.length > 0 && (
+                {hasSkills && (
                   <span className="rounded-full bg-secondary px-1 text-[10px]">{task.availableSkills.length}</span>
                 )}
               </button>
@@ -905,13 +1010,18 @@ export function AgentActivity({ task, activity, onOpenLog }: AgentActivityProps)
                 className="flex items-center rounded-md border border-border bg-secondary/40 p-0.5"
                 role="radiogroup"
                 aria-label="Delivery mode"
+                onKeyDown={handleDeliveryModeKeyDown}
               >
-                {DELIVERY_MODES.map((m) => (
+                {DELIVERY_MODES.map((m, index) => (
                   <button
                     key={m.id}
+                    ref={(el) => {
+                      deliveryModeRefs.current[index] = el;
+                    }}
                     type="button"
                     role="radio"
                     aria-checked={deliveryMode === m.id}
+                    tabIndex={deliveryMode === m.id ? 0 : -1}
                     title={m.hint}
                     onClick={() => setDeliveryMode(m.id)}
                     className={cn(
@@ -928,16 +1038,27 @@ export function AgentActivity({ task, activity, onOpenLog }: AgentActivityProps)
             )}
           </div>
 
-          <div className="flex items-center gap-2">
-            <Input
+          <div className="flex items-end gap-2">
+            <Textarea
+              ref={steerInputRef}
+              rows={1}
               value={steerText}
               onChange={(e) => handleInputChange(e.target.value)}
               onKeyDown={handleInputKeyDown}
-              placeholder="Steer the agent or type / for skills…"
+              placeholder="Steer the agent or type / for skills… (Shift+Enter for newline)"
               aria-label="Steering guidance"
+              role="combobox"
+              aria-autocomplete="list"
+              aria-expanded={autocompleteVisible}
+              aria-controls={autocompleteVisible ? skillsListboxId : undefined}
+              aria-activedescendant={
+                autocompleteVisible && filteredSkills[skillHighlightIdx]
+                  ? skillOptionId(skillHighlightIdx)
+                  : undefined
+              }
               maxLength={4000}
               disabled={steerMutation.isPending}
-              className="h-8 flex-1 text-xs"
+              className="min-h-8 max-h-32 flex-1 resize-none overflow-y-auto px-3 py-1.5 text-xs leading-5"
             />
             <Button
               type="submit"

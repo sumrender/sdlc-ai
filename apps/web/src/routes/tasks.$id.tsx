@@ -55,11 +55,16 @@ function TaskDetailPage() {
         <p role="alert" className="mt-4 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">
           {deleted ? "This Task has been deleted." : `Could not load the Task: ${query.error.message}`}
         </p>
-        {deleted && (
-          <Link to="/" className="mt-3 inline-flex items-center gap-1 text-sm text-blue-700 hover:underline">
+        <div className="mt-3 flex flex-wrap items-center gap-3">
+          {!deleted && (
+            <Button size="sm" variant="outline" onClick={() => void query.refetch()} disabled={query.isFetching}>
+              {query.isFetching ? "Retrying…" : "Retry"}
+            </Button>
+          )}
+          <Link to="/" className="inline-flex items-center gap-1 text-sm text-blue-700 hover:underline">
             <ArrowLeft className="h-3.5 w-3.5" aria-hidden /> Back to the board
           </Link>
-        )}
+        </div>
       </div>
     );
   }
@@ -107,6 +112,60 @@ function TaskDetailView({ task, live }: { task: TaskDetail; live: ReturnType<typ
   const diffs = task.artifacts.filter((a) => a.type === "DIFF");
   const usageTotals = sumTaskUsage(task.agentRuns);
   const showUsageTotals = usageTotals.totalTokens > 0 || usageTotals.tiers.length > 0;
+  const showPreview = Boolean(effectivePreviewConfig?.enabled || task.preview || task.stageKind === "HUMAN_REVIEW");
+  const isAwaitingPlanApproval = Boolean(pendingApproval && task.stageKind === "PLANNING");
+  const isDecisionIdle = !pendingApproval && !currentDecided && olderDecided.length === 0;
+
+  const jumpLinks = [
+    { id: "decision", label: "Decision", highlight: Boolean(pendingApproval) },
+    { id: "agent-chat", label: "Agent chat", highlight: false },
+    { id: "plan", label: "Plan", highlight: isAwaitingPlanApproval },
+    { id: "reviews", label: "Reviews", highlight: false },
+    { id: "tests", label: "Tests", highlight: false },
+    ...(showPreview ? [{ id: "preview", label: "Preview", highlight: false }] : []),
+    { id: "logs", label: "Logs", highlight: false },
+    { id: "runs", label: "Runs", highlight: false },
+  ];
+
+  const decisionSection = isDecisionIdle ? (
+    <div
+      id="decision"
+      className="scroll-mt-20 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-card/60 px-3.5 py-2 text-xs text-muted-foreground"
+    >
+      <span className="font-semibold text-foreground">Decision</span>
+      <span>No pending approval right now. Approvals appear during PLANNING (when required) and HUMAN REVIEW.</span>
+    </div>
+  ) : (
+    <Section
+      id="decision"
+      title="Decision"
+      aside={
+        pendingApproval ? (
+          <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-medium text-amber-800">
+            Awaiting your decision
+          </span>
+        ) : undefined
+      }
+    >
+      {pendingApproval ? (
+        <div className="flex max-w-2xl flex-col gap-3">
+          <ApprovalPanel
+            key={pendingApproval.id}
+            task={task}
+            approval={pendingApproval}
+            stageConfig={currentStageConfig}
+            defaultBranch={settings.data?.project.defaultBranch}
+          />
+          {olderDecided.length > 0 && <PreviousDecisions approvals={olderDecided} />}
+        </div>
+      ) : currentDecided ? (
+        <div className="flex max-w-2xl flex-col gap-2">
+          <DecidedApproval key={currentDecided.id} approval={currentDecided} stageKind={task.stageKind} />
+          {olderDecided.length > 0 && <PreviousDecisions approvals={olderDecided} />}
+        </div>
+      ) : null}
+    </Section>
+  );
 
   const openRunLog = (run: Run) => {
     const artifact = logArtifactFor(task, run);
@@ -192,8 +251,25 @@ function TaskDetailView({ task, live }: { task: TaskDetail; live: ReturnType<typ
         <StageTimeline entries={buildTimeline(task, projectConfig)} status={task.status} />
       </div>
 
-      {(effectivePreviewConfig?.enabled || task.preview || task.stageKind === "HUMAN_REVIEW") && (
-        <Section title="Live Preview">
+      <nav
+        aria-label="Task sections"
+        data-testid="task-jump-nav"
+        className="sticky top-0 z-10 flex items-center gap-1 overflow-x-auto rounded-lg border border-border bg-background/95 px-2 py-1.5 backdrop-blur supports-[backdrop-filter]:bg-background/80"
+      >
+        {jumpLinks.map((item) => (
+          <a
+            key={item.id}
+            href={`#${item.id}`}
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
+          >
+            {item.highlight && <span className="h-1.5 w-1.5 rounded-full bg-amber-500" aria-hidden />}
+            {item.label}
+          </a>
+        ))}
+      </nav>
+
+      {showPreview && (
+        <Section id="preview" title="Live Preview">
           <PreviewPanel
             task={task}
             previewConfig={effectivePreviewConfig}
@@ -202,42 +278,22 @@ function TaskDetailView({ task, live }: { task: TaskDetail; live: ReturnType<typ
         </Section>
       )}
 
-      <Section
-        id="decision"
-        title="Decision"
-        aside={
-          pendingApproval ? (
-            <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-medium text-amber-800">
-              Awaiting your decision
-            </span>
-          ) : undefined
-        }
-      >
-        {pendingApproval ? (
-          <div className="flex max-w-2xl flex-col gap-3">
-            <ApprovalPanel
-              task={task}
-              approval={pendingApproval}
-              stageConfig={currentStageConfig}
-              defaultBranch={settings.data?.project.defaultBranch}
-            />
-            {olderDecided.length > 0 && <PreviousDecisions approvals={olderDecided} />}
+      {isAwaitingPlanApproval ? (
+        <div className="grid gap-3 lg:grid-cols-3">
+          <div className="min-w-0 lg:col-span-2">
+            <Section id="plan" title="Plan">
+              <PlanViewer plan={task.plan} pendingFeedback={task.pendingFeedback} />
+            </Section>
           </div>
-        ) : currentDecided ? (
-          <div className="flex max-w-2xl flex-col gap-2">
-            <DecidedApproval key={currentDecided.id} approval={currentDecided} stageKind={task.stageKind} />
-            {olderDecided.length > 0 && <PreviousDecisions approvals={olderDecided} />}
-          </div>
-        ) : (
-          <p className="text-sm text-muted-foreground">
-            No pending approval right now. Approvals appear during PLANNING (when required) and HUMAN REVIEW.
-          </p>
-        )}
-      </Section>
+          <div className="min-w-0">{decisionSection}</div>
+        </div>
+      ) : (
+        decisionSection
+      )}
 
       <div className="grid gap-3 lg:grid-cols-3">
         <div className="flex min-w-0 flex-col gap-3 lg:col-span-2">
-          <Section title="Agent chat" flush>
+          <Section id="agent-chat" title="Agent chat" flush>
             <AgentActivity task={task} activity={live.activity} onOpenLog={openRunLog} />
           </Section>
           <Section
@@ -259,10 +315,12 @@ function TaskDetailView({ task, live }: { task: TaskDetail; live: ReturnType<typ
               }}
             />
           </Section>
-          <Section title="Plan">
-            <PlanViewer plan={task.plan} pendingFeedback={task.pendingFeedback} />
-          </Section>
-          <Section title="Test & Verification Runs">
+          {!isAwaitingPlanApproval && (
+            <Section id="plan" title="Plan">
+              <PlanViewer plan={task.plan} pendingFeedback={task.pendingFeedback} />
+            </Section>
+          )}
+          <Section id="tests" title="Test & Verification Runs">
             <TestRunResults
               task={task}
               onOpenLog={(artifact, run) => setOpenLog({ artifact, subtitle: `${run.stageId} · attempt ${run.attempt}` })}
@@ -292,10 +350,10 @@ function TaskDetailView({ task, live }: { task: TaskDetail; live: ReturnType<typ
               </div>
             )}
           </Section>
-          <Section title="Runs">
+          <Section id="runs" title="Runs">
             <RunHistory task={task} onOpenLog={openRunLog} />
           </Section>
-          <Section title="Events">
+          <Section id="logs" title="Events">
             <EventTimeline events={task.events} />
           </Section>
         </div>

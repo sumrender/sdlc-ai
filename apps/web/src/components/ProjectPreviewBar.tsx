@@ -82,13 +82,21 @@ function formatLogTime(iso: string): string {
   return Number.isNaN(date.getTime()) ? iso : date.toLocaleTimeString(undefined, { hour12: false });
 }
 
-function CopyOriginButton({ copied, onClick }: { copied: boolean; onClick: () => void }) {
+function CopyOriginButton({
+  copied,
+  onClick,
+  label = "Copy Main Preview origin",
+}: {
+  copied: boolean;
+  onClick: () => void;
+  label?: string;
+}) {
   return (
     <button
       type="button"
       onClick={onClick}
-      aria-label="Copy Main Preview origin"
-      title={copied ? "Copied origin" : "Copy Main Preview origin"}
+      aria-label={label}
+      title={copied ? "Copied origin" : label}
       className="inline-flex h-6 w-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
     >
       {copied ? <Check className="h-3.5 w-3.5 text-emerald-600" aria-hidden /> : <Copy className="h-3.5 w-3.5" aria-hidden />}
@@ -116,7 +124,9 @@ export function ProjectPreviewBar({ project, mainPreview }: ProjectPreviewBarPro
   const demoteMainMutation = useDemoteProjectMainPreviewMutation(project.id);
 
   const [branchInput, setBranchInput] = useState(project.defaultBranch);
-  const [copiedOrigin, setCopiedOrigin] = useState(false);
+  const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
+  const [copyError, setCopyError] = useState<string | null>(null);
+  const copyTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [showStandaloneLauncher, setShowStandaloneLauncher] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [logsOpen, setLogsOpen] = useState(false);
@@ -184,6 +194,14 @@ export function ProjectPreviewBar({ project, mainPreview }: ProjectPreviewBarPro
   }, []);
 
   useEffect(() => {
+    return () => {
+      if (copyTimeoutRef.current !== null) {
+        clearTimeout(copyTimeoutRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
     if (!isActive) return;
     setNowMs(Date.now());
     const id = setInterval(() => setNowMs(Date.now()), 15_000);
@@ -237,15 +255,32 @@ export function ProjectPreviewBar({ project, mainPreview }: ProjectPreviewBarPro
     }
   };
 
-  const handleCopyOrigin = async () => {
-    if (!mainUrl) return;
+  const handleCopyOrigin = async (targetUrl: string) => {
+    if (copyTimeoutRef.current !== null) {
+      clearTimeout(copyTimeoutRef.current);
+      copyTimeoutRef.current = null;
+    }
+    setCopyError(null);
     try {
-      const origin = new URL(mainUrl).origin;
-      await navigator.clipboard.writeText(origin);
-      setCopiedOrigin(true);
-      setTimeout(() => setCopiedOrigin(false), 2000);
+      let textToCopy = targetUrl;
+      try {
+        textToCopy = new URL(targetUrl).origin;
+      } catch {
+        textToCopy = targetUrl;
+      }
+      await navigator.clipboard.writeText(textToCopy);
+      setCopiedUrl(targetUrl);
+      copyTimeoutRef.current = setTimeout(() => {
+        setCopiedUrl(null);
+        copyTimeoutRef.current = null;
+      }, 2000);
     } catch {
-      // Ignore clipboard failures in restricted environments.
+      setCopiedUrl(null);
+      setCopyError("Could not copy preview origin to clipboard.");
+      copyTimeoutRef.current = setTimeout(() => {
+        setCopyError(null);
+        copyTimeoutRef.current = null;
+      }, 4000);
     }
   };
 
@@ -289,7 +324,11 @@ export function ProjectPreviewBar({ project, mainPreview }: ProjectPreviewBarPro
             <span className="min-w-0 break-all font-mono text-xs text-foreground" title={mainUrl}>
               {formatHost(mainUrl)}
             </span>
-            <CopyOriginButton copied={copiedOrigin} onClick={() => void handleCopyOrigin()} />
+            <CopyOriginButton
+              copied={copiedUrl === mainUrl}
+              onClick={() => void handleCopyOrigin(mainUrl)}
+              label="Copy Main Preview origin"
+            />
             <span className="text-xs text-muted-foreground">
               pinned to{" "}
               {pinnedPreview.taskId ? (
@@ -371,21 +410,33 @@ export function ProjectPreviewBar({ project, mainPreview }: ProjectPreviewBarPro
                     <span className="font-mono text-xs text-foreground" title={mainUrl}>
                       {formatHost(mainUrl)}
                     </span>
-                    <CopyOriginButton copied={copiedOrigin} onClick={() => void handleCopyOrigin()} />
+                    <CopyOriginButton
+                      copied={copiedUrl === mainUrl}
+                      onClick={() => void handleCopyOrigin(mainUrl)}
+                      label="Copy Main Preview origin"
+                    />
                   </>
                 ) : preview.status === "RUNNING" || preview.status === "STARTING" ? (
                   <>
                     <span className="min-w-0 break-all font-mono text-xs text-foreground" title={preview.url}>
                       {formatHost(preview.url)}
                     </span>
-                    {mainUrl && <CopyOriginButton copied={copiedOrigin} onClick={() => void handleCopyOrigin()} />}
+                    <CopyOriginButton
+                      copied={copiedUrl === preview.url}
+                      onClick={() => void handleCopyOrigin(preview.url)}
+                      label="Copy preview origin"
+                    />
                   </>
                 ) : mainUrl ? (
                   <>
                     <span className="font-mono text-xs text-foreground" title={mainUrl}>
                       {formatHost(mainUrl)}
                     </span>
-                    <CopyOriginButton copied={copiedOrigin} onClick={() => void handleCopyOrigin()} />
+                    <CopyOriginButton
+                      copied={copiedUrl === mainUrl}
+                      onClick={() => void handleCopyOrigin(mainUrl)}
+                      label="Copy Main Preview origin"
+                    />
                   </>
                 ) : null}
                 <span className="text-xs text-muted-foreground">
@@ -407,7 +458,11 @@ export function ProjectPreviewBar({ project, mainPreview }: ProjectPreviewBarPro
                     <span className="font-mono text-xs text-foreground" title={mainUrl}>
                       {formatHost(mainUrl)}
                     </span>
-                    <CopyOriginButton copied={copiedOrigin} onClick={() => void handleCopyOrigin()} />
+                    <CopyOriginButton
+                      copied={copiedUrl === mainUrl}
+                      onClick={() => void handleCopyOrigin(mainUrl)}
+                      label="Copy Main Preview origin"
+                    />
                   </>
                 )}
                 <span className="text-xs text-muted-foreground">
@@ -566,6 +621,11 @@ export function ProjectPreviewBar({ project, mainPreview }: ProjectPreviewBarPro
       {activeError && (
         <p role="alert" className="border-t border-red-200 bg-red-50 px-4 py-2 text-xs text-red-700">
           {activeError.message}
+        </p>
+      )}
+      {copyError && (
+        <p role="alert" className="border-t border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-800">
+          {copyError}
         </p>
       )}
 

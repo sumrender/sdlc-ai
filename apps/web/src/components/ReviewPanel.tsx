@@ -370,29 +370,29 @@ function ReviewCard({ reviewerId, reviewerMeta, review, run, onOpenRun, taskId, 
       {review && (mode === "edit" || mode === "sendback") && (
         <div className="flex flex-col gap-2 border-t border-border p-3">
           <FindingsEditor
+            reviewId={review.id}
             verdict={draftVerdict}
             onVerdictChange={setDraftVerdict}
             findings={draftFindings}
             onChange={setDraftFindings}
             disabled={busy}
           />
-          <Label htmlFor={`${review.id}-${mode}-sendback-comment`}>
-            Your comment{" "}
-            {mode === "sendback" ? "(sent to the Developer with the findings above)" : "(optional, saved with the edit)"}
-          </Label>
-          <Textarea
-            id={`${review.id}-${mode}-sendback-comment`}
-            value={comment}
-            onChange={(e) => setComment(e.target.value)}
-            placeholder={
-              mode === "sendback"
-                ? "What must the Developer change? The findings above are attached automatically."
-                : "Note for future readers (optional)."
-            }
-            rows={3}
-          />
-          {mode === "sendback" && !canSendBack && (
-            <p className="text-[11px] text-amber-700">Send-back needs a PENDING Approval; the Task may have moved on. Refresh to check.</p>
+          {mode === "sendback" && (
+            <>
+              <Label htmlFor={`${review.id}-sendback-comment`}>
+                Your comment (sent to the Developer with the findings above)
+              </Label>
+              <Textarea
+                id={`${review.id}-sendback-comment`}
+                value={comment}
+                onChange={(e) => setComment(e.target.value)}
+                placeholder="What must the Developer change? The findings above are attached automatically."
+                rows={3}
+              />
+              {!canSendBack && (
+                <p className="text-[11px] text-amber-700">Send-back needs a PENDING Approval; the Task may have moved on. Refresh to check.</p>
+              )}
+            </>
           )}
           {errorMessage && (
             <p role="alert" className="text-xs text-red-600">
@@ -472,6 +472,7 @@ function FindingRow({ finding }: { finding: Finding }) {
 }
 
 interface FindingsEditorProps {
+  reviewId: string;
   verdict: Verdict;
   onVerdictChange: (v: Verdict) => void;
   findings: Finding[];
@@ -479,7 +480,7 @@ interface FindingsEditorProps {
   disabled?: boolean;
 }
 
-function FindingsEditor({ verdict, onVerdictChange, findings, onChange, disabled }: FindingsEditorProps) {
+function FindingsEditor({ reviewId, verdict, onVerdictChange, findings, onChange, disabled }: FindingsEditorProps) {
   const set = (index: number, patch: Partial<Finding>) => onChange(findings.map((f, i) => (i === index ? { ...f, ...patch } : f)));
   const remove = (index: number) => onChange(findings.filter((_, i) => i !== index));
   const add = () => onChange([...findings, { severity: "MEDIUM", message: "" }]);
@@ -496,16 +497,16 @@ function FindingsEditor({ verdict, onVerdictChange, findings, onChange, disabled
           ))}
         </div>
       </div>
-      {findings.length === 0 && <p className="text-xs text-muted-foreground">No findings — add one below or send with just your comment.</p>}
+      {findings.length === 0 && <p className="text-xs text-muted-foreground">No findings — add one below.</p>}
       <ul className="flex flex-col gap-2">
         {findings.map((finding, index) => (
           <li key={index} className="flex flex-col gap-1.5 rounded-md border border-border p-2">
             <div className="flex items-center gap-1.5">
-              <Label htmlFor={`finding-${index}-severity`} className="sr-only">
+              <Label htmlFor={`${reviewId}-finding-${index}-severity`} className="sr-only">
                 Severity
               </Label>
               <select
-                id={`finding-${index}-severity`}
+                id={`${reviewId}-finding-${index}-severity`}
                 value={finding.severity}
                 onChange={(e) => set(index, { severity: e.target.value as Severity })}
                 disabled={disabled}
@@ -532,6 +533,7 @@ function FindingsEditor({ verdict, onVerdictChange, findings, onChange, disabled
               </Button>
             </div>
             <Textarea
+              id={`${reviewId}-finding-${index}-message`}
               value={finding.message}
               onChange={(e) => set(index, { message: e.target.value })}
               placeholder="Finding text (edit or correct it)"
@@ -541,6 +543,7 @@ function FindingsEditor({ verdict, onVerdictChange, findings, onChange, disabled
             />
             <div className="grid grid-cols-[1fr_100px] gap-1.5">
               <Input
+                id={`${reviewId}-finding-${index}-file`}
                 value={finding.file ?? ""}
                 onChange={(e) => set(index, { file: e.target.value || undefined })}
                 placeholder="file (optional)"
@@ -548,6 +551,7 @@ function FindingsEditor({ verdict, onVerdictChange, findings, onChange, disabled
                 aria-label={`Finding ${index + 1} file`}
               />
               <Input
+                id={`${reviewId}-finding-${index}-line`}
                 value={finding.line?.toString() ?? ""}
                 onChange={(e) => {
                   const n = Number.parseInt(e.target.value, 10);

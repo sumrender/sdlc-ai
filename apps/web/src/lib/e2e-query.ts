@@ -1,15 +1,36 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { StartE2eRunInputRaw } from "@sdlc-ai/shared";
+import type { StartE2eRunInputRaw, VerifyCaptureConfig, VerifyCaptureMode } from "@sdlc-ai/shared";
 import { useApi } from "./api-context";
 import { e2eRunLogsQueryKey, e2eRunQueryKey, projectE2eRunsQueryKey } from "./query-keys";
 
 const ACTIVE_STATUSES = new Set(["QUEUED", "RUNNING"]);
 
+export const E2E_RUNS_LIST_LIMIT = 50;
+export const E2E_LOG_LINES_LIMIT = 500;
+
+const CAPTURE_MODE_LABELS: Record<VerifyCaptureMode, string> = {
+  "retain-on-failure": "On failure",
+  on: "Always",
+  off: "Off",
+};
+
+export function formatCaptureMode(mode: VerifyCaptureMode): string {
+  return CAPTURE_MODE_LABELS[mode];
+}
+
+export function formatCaptureSummary(capture: VerifyCaptureConfig): string {
+  const parts = [`Video: ${formatCaptureMode(capture.video)}`, `Trace: ${formatCaptureMode(capture.trace)}`];
+  if (capture.htmlReport) {
+    parts.push("HTML Report");
+  }
+  return parts.join(" · ");
+}
+
 export function useProjectE2eRuns(projectId: string) {
   const { client } = useApi();
   return useQuery({
     queryKey: projectE2eRunsQueryKey(projectId),
-    queryFn: () => client.listProjectE2eRuns(projectId, 50),
+    queryFn: () => client.listProjectE2eRuns(projectId, E2E_RUNS_LIST_LIMIT),
     enabled: Boolean(projectId),
     refetchInterval: (query) => {
       const runs = query.state.data;
@@ -36,7 +57,7 @@ export function useE2eRunLogs(runId: string, isActive: boolean) {
   const { client } = useApi();
   return useQuery({
     queryKey: e2eRunLogsQueryKey(runId),
-    queryFn: () => client.getE2eRunLogs(runId, 500),
+    queryFn: () => client.getE2eRunLogs(runId, E2E_LOG_LINES_LIMIT),
     enabled: Boolean(runId),
     refetchInterval: isActive ? 2_500 : false,
   });

@@ -1,5 +1,5 @@
-import { useEffect, useState, type ReactNode } from "react";
-import { createFileRoute, Link } from "@tanstack/react-router";
+import { useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import {
   AlertTriangle,
   Archive,
@@ -8,6 +8,7 @@ import {
   Copy,
   ExternalLink,
   KeyRound,
+  Loader2,
   Pencil,
   Plug,
   RefreshCw,
@@ -42,6 +43,7 @@ import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import { Input } from "~/components/ui/input";
 import { useApi } from "~/lib/api-context";
+import { COPY_FAILED_HINT, useCopyToClipboard } from "~/lib/clipboard";
 import {
   useArchiveProject,
   useProjectGitHubWorkflows,
@@ -68,14 +70,46 @@ const PROVIDER_LABEL: Record<DeployProviderKind, string> = {
   "http-health": "HTTP Health",
 };
 
+const SETTINGS_JUMP_SECTIONS = [
+  { id: "overview", label: "Overview" },
+  { id: "secrets", label: "Secrets" },
+  { id: "concurrency", label: "Concurrency" },
+  { id: "workflows", label: "Workflows" },
+  { id: "mcp", label: "MCP" },
+  { id: "danger-zone", label: "Danger Zone" },
+] as const;
+
 function ProjectSettingsPage() {
   const { slug } = Route.useParams();
   const { action } = Route.useSearch();
+  const navigate = useNavigate();
   const query = useProjectSettings(slug);
   const [editing, setEditing] = useState(action === "edit-secrets");
   const [saving, setSaving] = useState(false);
   const [unsavedSecret, setUnsavedSecret] = useState(false);
   const [discardRequest, setDiscardRequest] = useState<ConfirmRequest | null>(null);
+
+  const exitEditMode = () => {
+    setUnsavedSecret(false);
+    setEditing(false);
+    if (action) {
+      void navigate({
+        to: "/projects/$slug/settings",
+        params: { slug },
+        search: {},
+        replace: true,
+      });
+    }
+  };
+
+  const enterEditSecrets = () => {
+    setEditing(true);
+    if (typeof window !== "undefined") {
+      requestAnimationFrame(() => {
+        document.getElementById("secrets")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      });
+    }
+  };
 
   useEffect(() => {
     setEditing(action === "edit-secrets");
@@ -107,7 +141,7 @@ function ProjectSettingsPage() {
           </nav>
           <h1 className="mt-1.5 text-2xl font-medium tracking-[-0.025em]">Settings</h1>
           <p className="mt-1 max-w-2xl text-[13px] text-muted-foreground">
-            Project configuration (v3), pipeline stages, components, deploy targets, and encrypted secrets.
+            Project settings, pipeline stages, components, deploy targets, and encrypted secrets.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -124,34 +158,42 @@ function ProjectSettingsPage() {
                       "A secret name or value is typed in but has not been saved. Leaving edit mode discards it.",
                     confirmLabel: "Discard and leave",
                     run: async () => {
-                      setUnsavedSecret(false);
-                      setEditing(false);
+                      exitEditMode();
                     },
                   });
                   return;
                 }
-                setEditing((v) => !v);
+                if (editing) {
+                  exitEditMode();
+                } else {
+                  setEditing(true);
+                }
               }}
             >
               {editing ? (
                 <>
-                  <X /> Cancel editing
+                  <X aria-hidden /> Cancel editing
                 </>
               ) : (
                 <>
-                  <Pencil /> Edit Project
+                  <Pencil aria-hidden /> Edit Project
                 </>
               )}
             </Button>
           )}
           <Button variant="outline" size="sm" onClick={() => void query.refetch()} disabled={query.isFetching}>
-            <RefreshCw className={cn(query.isFetching && "animate-spin")} /> Re-read
+            <RefreshCw className={cn(query.isFetching && "animate-spin")} aria-hidden /> Refresh
           </Button>
         </div>
       </header>
       <ProjectNavTabs slug={slug} active="settings" />
 
-      {query.isPending && <p className="text-sm text-muted-foreground">Reading Project "{slug}"…</p>}
+      {query.isPending && (
+        <div role="status" className="flex items-center gap-2 py-4 text-sm text-muted-foreground">
+          <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
+          <span>Loading project settings…</span>
+        </div>
+      )}
       {query.isError && (
         <p role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">
           Could not read the Project: {query.error.message}
@@ -162,10 +204,8 @@ function ProjectSettingsPage() {
           key={query.data.project.id}
           settings={query.data}
           editing={editing}
-          onDoneEditing={() => {
-            setUnsavedSecret(false);
-            setEditing(false);
-          }}
+          onDoneEditing={exitEditMode}
+          onEditSecrets={enterEditSecrets}
           onSavingChange={setSaving}
           onUnsavedSecretChange={setUnsavedSecret}
         />
@@ -179,12 +219,14 @@ function SettingsContent({
   settings,
   editing,
   onDoneEditing,
+  onEditSecrets,
   onSavingChange,
   onUnsavedSecretChange,
 }: {
   settings: ProjectSettings;
   editing: boolean;
   onDoneEditing: () => void;
+  onEditSecrets: () => void;
   /** Lets the page header disable "Cancel editing" while the save is in flight. */
   onSavingChange: (saving: boolean) => void;
   onUnsavedSecretChange: (unsaved: boolean) => void;
@@ -194,6 +236,7 @@ function SettingsContent({
   const archiveProject = useArchiveProject(project.id);
   const restoreProject = useRestoreProject(project.id);
   const [deleteOpen, setDeleteOpen] = useState(false);
+  const [archiveConfirm, setArchiveConfirm] = useState<ConfirmRequest | null>(null);
 
   const saving = updateProject.isPending;
   useEffect(() => {
@@ -214,6 +257,22 @@ function SettingsContent({
     });
   };
 
+  const handleRequestArchive = () => {
+    setArchiveConfirm({
+      title: "Archive this project?",
+      description: (
+        <>
+          Archiving <span className="font-medium text-foreground">{project.name}</span> hides it from active views and
+          blocks new tasks and task starts until you restore it. Historical tasks, runs, and artifacts remain intact.
+        </>
+      ),
+      confirmLabel: "Archive Project",
+      pendingLabel: "Archiving…",
+      destructive: false,
+      run: () => archiveProject.mutateAsync(),
+    });
+  };
+
   return (
     <>
       {project.archivedAt !== null && (
@@ -228,7 +287,7 @@ function SettingsContent({
             </div>
           </div>
           <Button size="sm" variant="outline" onClick={() => restoreProject.mutate()} disabled={restoreProject.isPending}>
-            <RotateCcw /> {restoreProject.isPending ? "Restoring…" : "Restore Project"}
+            <RotateCcw aria-hidden /> {restoreProject.isPending ? "Restoring…" : "Restore Project"}
           </Button>
         </div>
       )}
@@ -255,13 +314,15 @@ function SettingsContent({
       ) : (
         <SettingsView
           settings={settings}
-          onArchive={() => archiveProject.mutate()}
+          onEditSecrets={onEditSecrets}
+          onArchive={handleRequestArchive}
           archiving={archiveProject.isPending}
           archiveError={archiveProject.isError ? archiveProject.error.message : null}
           onOpenDelete={() => setDeleteOpen(true)}
         />
       )}
 
+      <ConfirmDialog request={archiveConfirm} onClose={() => setArchiveConfirm(null)} testId="project-archive-confirm" />
       <DeleteProjectDialog project={project} open={deleteOpen} onOpenChange={setDeleteOpen} />
     </>
   );
@@ -269,12 +330,14 @@ function SettingsContent({
 
 function SettingsView({
   settings,
+  onEditSecrets,
   onArchive,
   archiving,
   archiveError,
   onOpenDelete,
 }: {
   settings: ProjectSettings;
+  onEditSecrets: () => void;
   onArchive: () => void;
   archiving: boolean;
   archiveError: string | null;
@@ -288,7 +351,7 @@ function SettingsView({
   const savedSecretNames = new Set([...projectSecretNames, ...orgSecretNames]);
   const missingSecrets = extractSecretRefs(config).filter((name) => !savedSecretNames.has(name));
   const workflowsQuery = useProjectGitHubWorkflows(project.id, github.ok);
-  const [copiedMainOrigin, setCopiedMainOrigin] = useState(false);
+  const mainOriginCopy = useCopyToClipboard();
 
   const mainPreviewOrigin = (() => {
     if (!mainPreview?.mainUrl) return null;
@@ -301,18 +364,28 @@ function SettingsView({
 
   const handleCopyMainOrigin = async () => {
     if (!mainPreviewOrigin) return;
-    try {
-      await navigator.clipboard.writeText(mainPreviewOrigin);
-      setCopiedMainOrigin(true);
-      setTimeout(() => setCopiedMainOrigin(false), 2000);
-    } catch {
-      // Ignore clipboard failures in restricted environments.
-    }
+    await mainOriginCopy.copy(mainPreviewOrigin);
   };
 
   return (
     <div className="grid gap-3 lg:grid-cols-2">
-      <Section title="Project">
+      <nav
+        aria-label="Settings sections"
+        data-testid="settings-jump-nav"
+        className="sticky top-0 z-10 flex flex-wrap items-center gap-1 rounded-lg border border-border bg-background/95 px-2.5 py-1.5 text-xs backdrop-blur supports-[backdrop-filter]:bg-background/80 lg:col-span-2"
+      >
+        {SETTINGS_JUMP_SECTIONS.map((sec) => (
+          <a
+            key={sec.id}
+            href={`#${sec.id}`}
+            className="rounded-md px-2 py-1 font-medium text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
+          >
+            {sec.label}
+          </a>
+        ))}
+      </nav>
+
+      <Section id="overview" title="Project" className="scroll-mt-16">
         <dl className="grid gap-y-2.5 text-sm sm:grid-cols-[8rem_minmax(0,1fr)]">
           <Row label="Name">{project.name}</Row>
           <Row label="Slug">
@@ -344,10 +417,19 @@ function SettingsView({
                     className="h-6 px-2 text-xs"
                     onClick={() => void handleCopyMainOrigin()}
                   >
-                    {copiedMainOrigin ? <Check className="h-3 w-3" aria-hidden /> : <Copy className="h-3 w-3" aria-hidden />}
-                    {copiedMainOrigin ? "Copied" : "Copy"}
+                    {mainOriginCopy.state === "copied" ? (
+                      <Check className="h-3 w-3" aria-hidden />
+                    ) : (
+                      <Copy className="h-3 w-3" aria-hidden />
+                    )}
+                    {mainOriginCopy.state === "copied" ? "Copied" : "Copy"}
                   </Button>
                 </div>
+                {mainOriginCopy.state === "failed" && (
+                  <p role="alert" className="text-[11px] text-red-600">
+                    {COPY_FAILED_HINT}
+                  </p>
+                )}
                 <span className="text-xs text-muted-foreground">
                   Register this fixed origin once in Google Cloud OAuth, then promote any task preview to test sign-in flows here.
                 </span>
@@ -490,6 +572,7 @@ function SettingsView({
         projectId={project.id}
         servers={config.agent.mcpServers}
         savedSecretNames={savedSecretNames}
+        onEditSecrets={onEditSecrets}
       />
 
       <Section title="Components" className="lg:col-span-2" aside={<span className="text-xs text-muted-foreground">{config.components.length} configured</span>}>
@@ -539,7 +622,7 @@ function SettingsView({
         )}
       </Section>
 
-      <Section title="Concurrency" aside={<span className="text-xs text-muted-foreground">Starts are blocked at the limit</span>}>
+      <Section id="concurrency" title="Concurrency" className="scroll-mt-16" aside={<span className="text-xs text-muted-foreground">Starts are blocked at the limit</span>}>
         <ConcurrencyEditor key={project.id} settings={settings} />
       </Section>
 
@@ -609,8 +692,8 @@ function SettingsView({
           {config.runtime.globalSetup.length > 0 && (
             <Row label="Global setup">
               <ul className="flex flex-col gap-1">
-                {config.runtime.globalSetup.map((cmd, idx) => (
-                  <li key={`${cmd.name}-${idx}`} className="overflow-x-auto rounded bg-secondary px-2 py-0.5 font-mono text-[11px]">
+                {config.runtime.globalSetup.map((cmd) => (
+                  <li key={`${cmd.name}:${cmd.command}`} className="overflow-x-auto rounded bg-secondary px-2 py-0.5 font-mono text-[11px]">
                     $ {cmd.command}
                   </li>
                 ))}
@@ -648,7 +731,7 @@ function SettingsView({
       <Section
         id="secrets"
         title="Project Secrets"
-        className="lg:col-span-2"
+        className="scroll-mt-16 lg:col-span-2"
         aside={
           <span className="flex items-center gap-1 text-xs text-muted-foreground">
             <KeyRound className="h-3.5 w-3.5" aria-hidden /> Encrypted at rest · write-only
@@ -657,12 +740,17 @@ function SettingsView({
       >
         <div className="flex flex-col gap-4">
           {missingSecrets.length > 0 && (
-            <div role="alert" className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
-              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" aria-hidden />
-              <span>
-                Missing secrets referenced in config:{" "}
-                <span className="font-mono font-medium">{missingSecrets.join(", ")}</span>. Click Edit Project to add them.
-              </span>
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" aria-hidden />
+                <span>
+                  Missing secrets referenced in config:{" "}
+                  <span className="font-mono font-medium">{missingSecrets.join(", ")}</span>.
+                </span>
+              </div>
+              <Button type="button" variant="outline" size="sm" className="h-7 bg-white text-xs" onClick={onEditSecrets}>
+                <Pencil className="h-3 w-3" aria-hidden /> Edit &amp; add secrets
+              </Button>
             </div>
           )}
           {secrets.length === 0 ? (
@@ -749,7 +837,7 @@ function SettingsView({
         </div>
       </Section>
 
-      <Section title="Danger Zone" className="lg:col-span-2">
+      <Section id="danger-zone" title="Danger Zone" className="scroll-mt-16 lg:col-span-2">
         <div className="flex flex-col gap-3">
           {project.archivedAt === null && (
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border p-3">
@@ -760,7 +848,7 @@ function SettingsView({
                 </p>
               </div>
               <Button type="button" variant="outline" size="sm" onClick={onArchive} disabled={archiving}>
-                <Archive /> {archiving ? "Archiving…" : "Archive Project"}
+                <Archive aria-hidden /> {archiving ? "Archiving…" : "Archive Project"}
               </Button>
             </div>
           )}
@@ -779,7 +867,7 @@ function SettingsView({
               </p>
             </div>
             <Button type="button" variant="destructive" size="sm" onClick={onOpenDelete}>
-              <Trash2 /> Delete Permanently
+              <Trash2 aria-hidden /> Delete Permanently
             </Button>
           </div>
         </div>
@@ -854,16 +942,16 @@ function StageDetails({ stage, config }: { stage: StageConfig; config: ProjectCo
       );
     }
     case "AGENT_REVIEW": {
-      const names = stage.reviewerIds.map(
-        (id) => config.reviewers.find((r) => r.id === id)?.name ?? id,
-      );
       return (
         <div className="mt-0.5 flex flex-wrap gap-1">
-          {names.map((name, i) => (
-            <Badge key={`${stage.reviewerIds[i]}-${i}`} variant="secondary" className="text-[10px]">
-              {name}
-            </Badge>
-          ))}
+          {stage.reviewerIds.map((reviewerId) => {
+            const name = config.reviewers.find((r) => r.id === reviewerId)?.name ?? reviewerId;
+            return (
+              <Badge key={reviewerId} variant="secondary" className="text-[10px]">
+                {name}
+              </Badge>
+            );
+          })}
         </div>
       );
     }
@@ -909,8 +997,9 @@ function GitHubWorkflowsSection({
 
   return (
     <Section
+      id="workflows"
       title="GitHub PR Workflows"
-      className="lg:col-span-2"
+      className="scroll-mt-16 lg:col-span-2"
       aside={
         <div className="flex items-center gap-2">
           {githubOk && !isPending && (
@@ -919,7 +1008,7 @@ function GitHubWorkflowsSection({
             </span>
           )}
           <Button type="button" variant="outline" size="sm" onClick={onRefresh} disabled={!githubOk || isFetching}>
-            <RefreshCw className={cn("h-3.5 w-3.5", isFetching && "animate-spin")} /> Refresh
+            <RefreshCw className={cn("h-3.5 w-3.5", isFetching && "animate-spin")} aria-hidden /> Refresh
           </Button>
         </div>
       }
@@ -1012,8 +1101,8 @@ function ReviewerCard({ reviewer }: { reviewer: ReviewerConfig }) {
         appliesTo: {Array.isArray(reviewer.appliesTo) ? reviewer.appliesTo.join(", ") : reviewer.appliesTo}
       </p>
       <ul className="list-disc space-y-0.5 pl-4 text-muted-foreground">
-        {reviewer.checklist.map((item, idx) => (
-          <li key={idx}>{item}</li>
+        {reviewer.checklist.map((item) => (
+          <li key={`${reviewer.id}:${item}`}>{item}</li>
         ))}
       </ul>
     </div>
@@ -1070,8 +1159,8 @@ function CommandSpecList({ label, specs }: { label: string; specs: readonly Comm
     <div>
       <span className="text-[11px] font-medium text-muted-foreground">{label}:</span>
       <ul className="mt-0.5 flex flex-col gap-0.5">
-        {specs.map((spec, idx) => (
-          <li key={`${spec.name}-${idx}`} className="rounded bg-secondary px-2 py-0.5 font-mono text-[11px]">
+        {specs.map((spec) => (
+          <li key={`${spec.name}:${spec.command}`} className="rounded bg-secondary px-2 py-0.5 font-mono text-[11px]">
             $ {spec.command}
           </li>
         ))}
@@ -1092,7 +1181,8 @@ function Row({ label, children }: { label: string; children: ReactNode }) {
 function ConcurrencyEditor({ settings }: { settings: ProjectSettings }) {
   const saved = settings.maxConcurrentTasks;
   const [value, setValue] = useState(String(saved));
-  const mutation = useUpdateMaxConcurrentTasks(settings.project.id);
+  const [savedNotice, setSavedNotice] = useState(false);
+  const mutation = useUpdateMaxConcurrentTasks(settings.project.id, settings.project.slug);
   const dirty = value.trim() !== String(saved);
 
   // Follow the server value (after a save here, or a change made elsewhere).
@@ -1102,12 +1192,26 @@ function ConcurrencyEditor({ settings }: { settings: ProjectSettings }) {
     setValue(String(saved));
   }, [saved]);
 
+  useEffect(() => {
+    if (!savedNotice) return;
+    const timer = setTimeout(() => setSavedNotice(false), 3000);
+    return () => clearTimeout(timer);
+  }, [savedNotice]);
+
   // `parseInt` would accept "3.7" (as 3) and "1e1" (as 1); only plain digits are a whole number.
   const parsed = /^\d+$/.test(value.trim()) ? Number(value.trim()) : Number.NaN;
   const valid = Number.isInteger(parsed) && parsed >= 1 && parsed <= MAX_CONCURRENT_TASKS_LIMIT;
 
+  const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!dirty || !valid || mutation.isPending) return;
+    mutation.mutate(parsed, {
+      onSuccess: () => setSavedNotice(true),
+    });
+  };
+
   return (
-    <div className="flex flex-col gap-2 text-sm">
+    <form onSubmit={handleSubmit} className="flex flex-col gap-2 text-sm">
       <p className="text-muted-foreground">
         {settings.activeTaskCount} of {settings.maxConcurrentTasks} project slots in use ({settings.orgActiveTaskCount} of{" "}
         {settings.maxOrgConcurrentTasks} org-wide). Lowering the limit never stops running Tasks; it only blocks new Starts.
@@ -1123,16 +1227,12 @@ function ConcurrencyEditor({ settings }: { settings: ProjectSettings }) {
           max={MAX_CONCURRENT_TASKS_LIMIT}
           className="w-24"
           value={value}
-          onChange={(e) => setValue(e.target.value)}
-        />
-        <Button
-          size="sm"
-          disabled={!dirty || !valid || mutation.isPending}
-          onClick={() => {
-            if (!valid) return;
-            mutation.mutate(parsed);
+          onChange={(e) => {
+            setValue(e.target.value);
+            setSavedNotice(false);
           }}
-        >
+        />
+        <Button type="submit" size="sm" disabled={!dirty || !valid || mutation.isPending}>
           {mutation.isPending ? "Saving…" : "Save"}
         </Button>
       </div>
@@ -1146,8 +1246,12 @@ function ConcurrencyEditor({ settings }: { settings: ProjectSettings }) {
           Could not save the limit: {mutation.error.message}
         </p>
       )}
-      {mutation.isSuccess && !dirty && <p className="text-xs text-emerald-700">Limit saved.</p>}
-    </div>
+      {savedNotice && !dirty && (
+        <p role="status" className="text-xs text-emerald-700">
+          Limit saved.
+        </p>
+      )}
+    </form>
   );
 }
 
@@ -1168,15 +1272,18 @@ function McpServersSection({
   projectId,
   servers,
   savedSecretNames,
+  onEditSecrets,
 }: {
   projectId: string;
   servers: readonly McpServerConfig[];
   savedSecretNames: ReadonlySet<string>;
+  onEditSecrets: () => void;
 }) {
   return (
     <Section
+      id="mcp"
       title="MCP Tool Servers"
-      className="lg:col-span-2"
+      className="scroll-mt-16 lg:col-span-2"
       aside={<span className="text-xs text-muted-foreground">{servers.length} configured</span>}
     >
       {servers.length === 0 ? (
@@ -1189,22 +1296,24 @@ function McpServersSection({
             <span className="font-medium text-foreground">Edit Project</span>.
           </p>
           <pre className="overflow-x-auto rounded-lg bg-secondary/60 p-2.5 font-mono text-[11px] text-foreground">
-{`mcpServers: [
-  {
-    type: "remote",
-    id: "figma",
-    url: "https://mcp.figma.com/mcp",
-    apiKeySecret: "\${{ secrets.FIGMA_TOKEN }}",
-    stages: ["PLANNING", "DEVELOPMENT"]
-  },
-  {
-    type: "local",
-    id: "jira",
-    command: ["npx", "-y", "@sooperset/mcp-atlassian"],
-    env: { JIRA_API_TOKEN: "\${{ secrets.JIRA_API_TOKEN }}" },
-    stages: ["PLANNING", "DEVELOPMENT"]
-  }
-]`}
+{`{
+  "mcpServers": [
+    {
+      "type": "remote",
+      "id": "figma",
+      "url": "https://mcp.figma.com/mcp",
+      "apiKeySecret": "\${{ secrets.FIGMA_TOKEN }}",
+      "stages": ["PLANNING", "DEVELOPMENT"]
+    },
+    {
+      "type": "local",
+      "id": "jira",
+      "command": ["npx", "-y", "@sooperset/mcp-atlassian"],
+      "env": { "JIRA_API_TOKEN": "\${{ secrets.JIRA_API_TOKEN }}" },
+      "stages": ["PLANNING", "DEVELOPMENT"]
+    }
+  ]
+}`}
           </pre>
         </div>
       ) : (
@@ -1215,6 +1324,7 @@ function McpServersSection({
               projectId={projectId}
               server={srv}
               savedSecretNames={savedSecretNames}
+              onEditSecrets={onEditSecrets}
             />
           ))}
         </div>
@@ -1227,10 +1337,12 @@ function McpServerCard({
   projectId,
   server,
   savedSecretNames,
+  onEditSecrets,
 }: {
   projectId: string;
   server: McpServerConfig;
   savedSecretNames: ReadonlySet<string>;
+  onEditSecrets: () => void;
 }) {
   const { client } = useApi();
   const [testing, setTesting] = useState(false);
@@ -1289,7 +1401,7 @@ function McpServerCard({
           </Badge>
           {server.type === "remote" && (
             <Button type="button" variant="outline" size="sm" onClick={() => void handleTest()} disabled={testing}>
-              <Plug className="h-3 w-3" /> {testing ? "Testing…" : "Test"}
+              <Plug className="h-3 w-3" aria-hidden /> {testing ? "Testing…" : "Test"}
             </Button>
           )}
         </div>
@@ -1321,9 +1433,18 @@ function McpServerCard({
       )}
 
       {missingRefs.length > 0 && (
-        <p className="text-[11px] text-amber-700">
-          Add <span className="font-mono">{missingRefs.join(", ")}</span> in Project Secrets before running tasks.
-        </p>
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-200 bg-amber-50/80 px-2.5 py-1.5 text-[11px] text-amber-800">
+          <span>
+            Add <span className="font-mono font-medium">{missingRefs.join(", ")}</span> in Project Secrets before running tasks.
+          </span>
+          <button
+            type="button"
+            onClick={onEditSecrets}
+            className="font-medium text-amber-950 underline underline-offset-2 hover:text-foreground"
+          >
+            Edit &amp; add secrets
+          </button>
+        </div>
       )}
 
       {server.type === "remote" && server.allowedTools && server.allowedTools.length > 0 && (

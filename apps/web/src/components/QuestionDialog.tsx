@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState, type KeyboardEvent } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { AnswerQuestionSchema, type BoardTask, type QuestionDto } from "@sdlc-ai/shared";
 import { Markdown } from "~/components/Markdown";
@@ -10,6 +10,8 @@ import { useApi } from "~/lib/api-context";
 import { upsertTask } from "~/lib/board-query";
 import { taskQueryKey } from "~/lib/task-query";
 import { cn } from "~/lib/utils";
+
+const OTHER_OPTION = "__OTHER__";
 
 export interface QuestionDialogProps {
   task: Pick<BoardTask, "id" | "title">;
@@ -23,8 +25,10 @@ export function QuestionDialog({ task, question, open, onOpenChange }: QuestionD
   const queryClient = useQueryClient();
   const [selected, setSelected] = useState<string | null>(null);
   const [freeText, setFreeText] = useState("");
+  const radioRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const options = question.options ?? [];
-  const answer = options.length > 0 ? selected : freeText;
+  const isCustom = options.length === 0 || selected === OTHER_OPTION;
+  const answer = isCustom ? freeText : selected;
   const parsed = AnswerQuestionSchema.safeParse({ answer: answer ?? "" });
 
   const submit = useMutation({
@@ -46,6 +50,16 @@ export function QuestionDialog({ task, question, open, onOpenChange }: QuestionD
     onOpenChange(nextOpen);
   };
 
+  const handleRadioKeyDown = (e: KeyboardEvent<HTMLButtonElement>, index: number) => {
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+    e.preventDefault();
+    const total = options.length + 1;
+    const nextIndex = e.key === "ArrowDown" ? (index + 1) % total : (index - 1 + total) % total;
+    const nextValue = nextIndex < options.length ? options[nextIndex]! : OTHER_OPTION;
+    setSelected(nextValue);
+    radioRefs.current[nextIndex]?.focus();
+  };
+
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent>
@@ -57,25 +71,62 @@ export function QuestionDialog({ task, question, open, onOpenChange }: QuestionD
         <Markdown text={question.text} />
 
         {options.length > 0 ? (
-          <div role="radiogroup" aria-label="Options" className="flex flex-col gap-2">
-            {options.map((option) => {
-              const checked = selected === option;
-              return (
-                <button
-                  key={option}
-                  type="button"
-                  role="radio"
-                  aria-checked={checked}
-                  onClick={() => setSelected(option)}
-                  className={cn(
-                    "rounded-md border px-3 py-2 text-left text-sm transition-colors hover:bg-accent",
-                    checked && "border-primary bg-accent",
-                  )}
-                >
-                  {option}
-                </button>
-              );
-            })}
+          <div className="flex flex-col gap-3">
+            <div role="radiogroup" aria-label="Options" className="flex flex-col gap-2">
+              {options.map((option, index) => {
+                const checked = selected === option;
+                const tabIndex = checked || (selected === null && index === 0) ? 0 : -1;
+                return (
+                  <button
+                    key={option}
+                    ref={(el) => {
+                      radioRefs.current[index] = el;
+                    }}
+                    type="button"
+                    role="radio"
+                    aria-checked={checked}
+                    tabIndex={tabIndex}
+                    onClick={() => setSelected(option)}
+                    onKeyDown={(e) => handleRadioKeyDown(e, index)}
+                    className={cn(
+                      "rounded-md border px-3 py-2 text-left text-sm transition-colors hover:bg-accent",
+                      checked && "border-primary bg-accent",
+                    )}
+                  >
+                    {option}
+                  </button>
+                );
+              })}
+              <button
+                ref={(el) => {
+                  radioRefs.current[options.length] = el;
+                }}
+                type="button"
+                role="radio"
+                aria-checked={selected === OTHER_OPTION}
+                tabIndex={selected === OTHER_OPTION ? 0 : -1}
+                onClick={() => setSelected(OTHER_OPTION)}
+                onKeyDown={(e) => handleRadioKeyDown(e, options.length)}
+                className={cn(
+                  "rounded-md border px-3 py-2 text-left text-sm transition-colors hover:bg-accent",
+                  selected === OTHER_OPTION && "border-primary bg-accent",
+                )}
+              >
+                Other (custom answer)
+              </button>
+            </div>
+            {selected === OTHER_OPTION && (
+              <div className="grid gap-2">
+                <Label htmlFor="question-custom-answer">Your custom answer</Label>
+                <Textarea
+                  id="question-custom-answer"
+                  value={freeText}
+                  onChange={(e) => setFreeText(e.target.value)}
+                  placeholder="Write your own answer…"
+                  autoFocus
+                />
+              </div>
+            )}
           </div>
         ) : (
           <div className="grid gap-2">
@@ -84,7 +135,11 @@ export function QuestionDialog({ task, question, open, onOpenChange }: QuestionD
           </div>
         )}
 
-        {submit.error && <p className="text-sm text-red-600">{submit.error.message}</p>}
+        {submit.error && (
+          <p role="alert" className="text-sm text-red-600">
+            {submit.error.message}
+          </p>
+        )}
 
         <DialogFooter>
           <Button variant="outline" onClick={() => handleOpenChange(false)}>

@@ -28,6 +28,13 @@ export interface AuthContext {
   verifiedEmails: readonly string[];
 }
 
+export interface UserAuthContext {
+  user: UserRow;
+  sessionId: string | null;
+  authMethod: "session" | "dev";
+  verifiedEmails: readonly string[];
+}
+
 export interface AuthMiddlewareDeps {
   dbScope: DbScope;
   vault: TenantVault;
@@ -38,6 +45,8 @@ export interface AuthMiddlewareDeps {
 }
 
 const AUTH_CONTEXT_KEY = "auth";
+const USER_AUTH_CONTEXT_KEY = "userAuth";
+const USER_ONLY_POST_PATH = /^(?:\/api)?\/(?:orgs\/?|invitations\/[^/]+\/accept\/?)$/;
 
 async function findMembership(
   dbScope: DbScope,
@@ -323,9 +332,92 @@ export function isProjectScopedToken(auth: AuthContext): boolean {
   return auth.authMethod === "token" && auth.tokenProjectIds !== null && auth.tokenProjectIds !== undefined;
 }
 
+export async function resolveUserOnlyAuth(
+  c: Context,
+  deps: AuthMiddlewareDeps,
+): Promise<UserAuthContext> {
+  const authHeader = c.req.header("authorization")?.trim();
+  if (authHeader && /^Bearer\s+/i.test(authHeader)) {
+    throw new HttpError(403, TOKEN_NOT_ALLOWED_MESSAGE);
+  }
+
+  const cookieName = sessionCookieName(deps.controlPlaneUrl);
+  const cookies = parseCookies(c.req.header("cookie"));
+  const rawToken = cookies.get(cookieName);
+
+  if (rawToken) {
+    const resolved = await resolveSession(deps.dbScope, rawToken, {
+      ttlDays: deps.sessionTtlDays,
+    });
+    if (resolved) {
+      return {
+        user: resolved.user,
+        sessionId: resolved.session.id,
+        authMethod: "session",
+        verifiedEmails: verifiedEmailsForUser(resolved.user),
+      };
+    }
+
+    if (deps.authMode === "required") {
+      throw new HttpError(401, "Authentication required");
+    }
+  }
+
+  if (deps.authMode === "dev") {
+    const dev = await ensureDevUserAndOrg(deps.dbScope, deps.vault);
+    return {
+      user: dev.user,
+      sessionId: null,
+      authMethod: "dev",
+      verifiedEmails: verifiedEmailsForUser(dev.user),
+    };
+  }
+
+  throw new HttpError(401, "Authentication required");
+}
+
+function isUserOnlyBootstrapRequest(c: Context): boolean {
+  return c.req.method.toUpperCase() === "POST" && USER_ONLY_POST_PATH.test(c.req.path);
+}
+
+export function createUserOnlyAuthMiddleware(deps: AuthMiddlewareDeps): MiddlewareHandler {
+  return async (c, next) => {
+    if (c.get(USER_AUTH_CONTEXT_KEY)) {
+      await next();
+      return;
+    }
+    const existingAuth = c.get(AUTH_CONTEXT_KEY) as AuthContext | undefined;
+    if (existingAuth) {
+      if (existingAuth.authMethod === "token") {
+        throw new HttpError(403, TOKEN_NOT_ALLOWED_MESSAGE);
+      }
+      const userAuth: UserAuthContext = {
+        user: existingAuth.user,
+        sessionId: existingAuth.sessionId,
+        authMethod: existingAuth.authMethod,
+        verifiedEmails: existingAuth.verifiedEmails,
+      };
+      c.set(USER_AUTH_CONTEXT_KEY, userAuth);
+      await next();
+      return;
+    }
+    const userAuth = await resolveUserOnlyAuth(c, deps);
+    c.set(USER_AUTH_CONTEXT_KEY, userAuth);
+    await next();
+  };
+}
+
 export function createAuthMiddleware(deps: AuthMiddlewareDeps): MiddlewareHandler {
   return async (c, next) => {
     if (c.get(AUTH_CONTEXT_KEY)) {
+      await next();
+      return;
+    }
+    if (isUserOnlyBootstrapRequest(c)) {
+      if (!c.get(USER_AUTH_CONTEXT_KEY)) {
+        const userAuth = await resolveUserOnlyAuth(c, deps);
+        c.set(USER_AUTH_CONTEXT_KEY, userAuth);
+      }
       await next();
       return;
     }
@@ -353,6 +445,28 @@ function readAuth(c: Context): AuthContext {
     throw new HttpError(401, "Authentication required");
   }
   return auth;
+}
+
+/**
+ * Returns the authenticated browser user without requiring an active organization membership.
+ * Intended for bootstrap endpoints (`POST /orgs`, `POST /invitations/:token/accept`) that must
+ * remain reachable when a signed-in user belongs to zero organizations.
+ */
+export function getUserAuth(c: Context): UserAuthContext {
+  const userAuth = c.get(USER_AUTH_CONTEXT_KEY) as UserAuthContext | undefined;
+  if (userAuth) {
+    return userAuth;
+  }
+  const auth = readAuth(c);
+  if (auth.authMethod === "token") {
+    throw new HttpError(403, TOKEN_NOT_ALLOWED_MESSAGE);
+  }
+  return {
+    user: auth.user,
+    sessionId: auth.sessionId,
+    authMethod: auth.authMethod,
+    verifiedEmails: auth.verifiedEmails,
+  };
 }
 
 /**

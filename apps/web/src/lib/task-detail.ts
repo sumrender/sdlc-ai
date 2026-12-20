@@ -94,7 +94,9 @@ export function buildTimeline(
   const entered = new Map<string, { at: string; visits: number }>();
   entered.set("TODO", { at: task.createdAt, visits: 1 });
 
-  for (const event of task.events) {
+  const sortedEvents = [...task.events].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+
+  for (const event of sortedEvents) {
     if (event.type !== "TASK_STAGE_CHANGED") continue;
     const parsed = TaskStageChangedPayloadSchema.safeParse(event.payload);
     if (!parsed.success) continue;
@@ -110,17 +112,23 @@ export function buildTimeline(
 
   return steps.map((step, index) => {
     const info = entered.get(step.id);
-    const state: TimelineState =
-      completed || (currentIndex !== -1 && index < currentIndex)
-        ? "done"
-        : index === currentIndex
-          ? "current"
+    const visits = info?.visits ?? 0;
+    const enteredAt = info?.at ?? null;
+    const isPrior = currentIndex !== -1 && index < currentIndex;
+    const state: TimelineState = completed
+      ? "done"
+      : index === currentIndex
+        ? "current"
+        : isPrior
+          ? isKnown || visits > 0 || enteredAt !== null
+            ? "done"
+            : "upcoming"
           : "upcoming";
     return {
       ...step,
       state,
-      enteredAt: info?.at ?? null,
-      visits: info?.visits ?? 0,
+      enteredAt,
+      visits,
     };
   });
 }

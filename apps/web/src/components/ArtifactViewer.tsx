@@ -94,7 +94,10 @@ export function ArtifactViewer({ taskId, e2eRunId, artifact, onClose }: Artifact
             )}
             {url && (
               <Button asChild variant="outline" size="sm">
-                <a href={`${url}?download=1`} download={artifact.name.split("/").pop()}>
+                <a
+                  href={`${url}${url.includes("?") ? "&download=1" : "?download=1"}`}
+                  download={artifact.name.split("/").pop()}
+                >
                   <Download /> Download
                 </a>
               </Button>

@@ -1,5 +1,5 @@
 import type { EventDto, EventType } from "@sdlc-ai/shared";
-import { formatTime } from "~/lib/task-detail";
+import { formatDateTime, formatTime } from "~/lib/task-detail";
 import { cn } from "~/lib/utils";
 
 const LABEL: Record<EventType, string> = {
@@ -193,18 +193,37 @@ const TONE: Partial<Record<EventType, string>> = {
   AGENT_RUN_STEERED: "text-blue-700",
 };
 
+function isSameLocalDay(date: Date, now: Date): boolean {
+  return (
+    date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate()
+  );
+}
+
+function formatEventTimestamp(iso: string, now: Date): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  return isSameLocalDay(date, now) ? formatTime(iso) : formatDateTime(iso);
+}
+
 /** Every persisted Event for the Task, newest first. */
 export function EventTimeline({ events }: { events: readonly EventDto[] }) {
   const ordered = [...events].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   if (ordered.length === 0) return <p className="text-sm text-muted-foreground">No Events yet.</p>;
+  const now = new Date();
   return (
     <ol className="flex max-h-96 flex-col gap-1.5 overflow-auto text-xs">
       {ordered.map((event) => {
         const detail = summarize(event);
         return (
           <li key={event.id} className="flex gap-3">
-            <time dateTime={event.createdAt} className="shrink-0 font-mono text-muted-foreground/70">
-              {formatTime(event.createdAt)}
+            <time
+              dateTime={event.createdAt}
+              title={new Date(event.createdAt).toLocaleString()}
+              className="shrink-0 font-mono text-muted-foreground/70"
+            >
+              {formatEventTimestamp(event.createdAt, now)}
             </time>
             <span className={cn("shrink-0 font-medium", TONE[event.type])}>{LABEL[event.type]}</span>
             {detail && (

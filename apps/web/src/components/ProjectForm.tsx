@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
 import { Link } from "@tanstack/react-router";
 import {
   AlertTriangle,
@@ -42,6 +42,7 @@ import { Label } from "~/components/ui/label";
 import { Textarea } from "~/components/ui/textarea";
 import { useApi } from "~/lib/api-context";
 import { useAuthMe } from "~/lib/auth-query";
+import { COPY_FAILED_HINT, useCopyToClipboard } from "~/lib/clipboard";
 import { partitionModelsByTier, type PartitionedModels } from "~/lib/models";
 import { useGitHubInstallationRepos, useGitHubInstallations, useOrgSecrets } from "~/lib/org-query";
 import {
@@ -78,6 +79,141 @@ interface DraftSecretRow {
   name: string;
   value: string;
 }
+
+interface StarterTemplate {
+  id: string;
+  label: string;
+  description: string;
+  config: ProjectConfigV3;
+}
+
+const STARTER_TEMPLATES: readonly StarterTemplate[] = [
+  {
+    id: "node-vite-spa",
+    label: "Node / Vite SPA",
+    description: "TypeScript frontend with typecheck, build, and unit tests",
+    config: ProjectConfigV3Schema.parse({
+      version: 3,
+      runtime: {
+        toolchains: { pnpm: "9" },
+        globalSetup: [{ name: "install", command: "pnpm install --frozen-lockfile" }],
+      },
+      components: [
+        {
+          id: "web",
+          name: "Web App",
+          dir: ".",
+          paths: ["src/**", "index.html", "package.json"],
+          testPaths: ["src/**/*.test.*"],
+          checks: [
+            { name: "typecheck", command: "pnpm typecheck" },
+            { name: "build", command: "pnpm build" },
+          ],
+          unitTests: [{ name: "unit", command: "pnpm test" }],
+        },
+      ],
+      pipeline: [
+        { id: "planning", name: "Planning", kind: "PLANNING", requireApproval: true },
+        { id: "development", name: "Development", kind: "DEVELOPMENT", maxCheckFixLoops: 2 },
+        { id: "human-review", name: "Human Review", kind: "HUMAN_REVIEW", allowMerge: true },
+      ],
+    }),
+  },
+  {
+    id: "node-api-postgres",
+    label: "Node API + Postgres",
+    description: "Backend service with a Postgres 16 sidecar and DB secret",
+    config: ProjectConfigV3Schema.parse({
+      version: 3,
+      runtime: {
+        toolchains: { pnpm: "9" },
+        env: {
+          DATABASE_URL: "postgres://postgres:${{ secrets.DB_PASSWORD }}@postgres:5432/app",
+        },
+        globalSetup: [{ name: "install", command: "pnpm install --frozen-lockfile" }],
+        sidecars: [
+          {
+            name: "postgres",
+            image: "postgres:16-alpine",
+            ports: [5432],
+            env: {
+              POSTGRES_USER: "postgres",
+              POSTGRES_PASSWORD: "${{ secrets.DB_PASSWORD }}",
+              POSTGRES_DB: "app",
+            },
+            readyTimeoutSec: 60,
+          },
+        ],
+      },
+      components: [
+        {
+          id: "api",
+          name: "Backend API",
+          dir: ".",
+          paths: ["src/**", "package.json"],
+          testPaths: ["src/**/*.test.*"],
+          checks: [{ name: "typecheck", command: "pnpm typecheck" }],
+          unitTests: [{ name: "unit", command: "pnpm test" }],
+        },
+      ],
+      pipeline: [
+        { id: "planning", name: "Planning", kind: "PLANNING", requireApproval: true },
+        { id: "development", name: "Development", kind: "DEVELOPMENT", maxCheckFixLoops: 2 },
+        { id: "human-review", name: "Human Review", kind: "HUMAN_REVIEW", allowMerge: true },
+      ],
+    }),
+  },
+  {
+    id: "python-fastapi",
+    label: "Python / FastAPI",
+    description: "Python 3.12 + uv service with ruff checks and pytest",
+    config: ProjectConfigV3Schema.parse({
+      version: 3,
+      runtime: {
+        toolchains: { python: "3.12", uv: "latest" },
+        globalSetup: [{ name: "install", command: "uv sync" }],
+      },
+      components: [
+        {
+          id: "api",
+          name: "FastAPI Service",
+          dir: ".",
+          paths: ["app/**", "tests/**", "pyproject.toml"],
+          testPaths: ["tests/**/*.py"],
+          checks: [{ name: "lint", command: "uv run ruff check ." }],
+          unitTests: [{ name: "pytest", command: "uv run pytest" }],
+        },
+      ],
+      pipeline: [
+        { id: "planning", name: "Planning", kind: "PLANNING", requireApproval: true },
+        { id: "development", name: "Development", kind: "DEVELOPMENT", maxCheckFixLoops: 2 },
+        { id: "human-review", name: "Human Review", kind: "HUMAN_REVIEW", allowMerge: true },
+      ],
+    }),
+  },
+  {
+    id: "minimal-check-only",
+    label: "Minimal Check-Only",
+    description: "Lightweight single-component manifest running npm test",
+    config: ProjectConfigV3Schema.parse({
+      version: 3,
+      components: [
+        {
+          id: "app",
+          name: "Application",
+          dir: ".",
+          paths: ["**"],
+          checks: [{ name: "test", command: "npm test" }],
+        },
+      ],
+      pipeline: [
+        { id: "planning", name: "Planning", kind: "PLANNING", requireApproval: true },
+        { id: "development", name: "Development", kind: "DEVELOPMENT", maxCheckFixLoops: 2 },
+        { id: "human-review", name: "Human Review", kind: "HUMAN_REVIEW", allowMerge: true },
+      ],
+    }),
+  },
+];
 
 type ConfigParseResult =
   | { ok: true; empty: false; config: ProjectConfigV3 }
@@ -136,7 +272,8 @@ export function ProjectForm(props: ProjectFormProps) {
   const [configJson, setConfigJson] = useState<string>(() =>
     initialProject ? JSON.stringify(initialProject.config, null, 2) : "",
   );
-  const [promptCopied, setPromptCopied] = useState(false);
+  const promptCopy = useCopyToClipboard();
+  const secretValueInputRef = useRef<HTMLInputElement | null>(null);
 
   const [draftSecrets, setDraftSecrets] = useState<DraftSecretRow[]>([]);
   const [newSecretName, setNewSecretName] = useState("");
@@ -183,8 +320,8 @@ export function ProjectForm(props: ProjectFormProps) {
   const orgSecretsQuery = useOrgSecrets(activeOrgId, Boolean(activeOrgId) && !isEdit);
 
   const testConn = useTestProjectConnection();
-  const upsertSecret = useUpsertProjectSecret(initialProject?.id ?? "");
-  const deleteSecret = useDeleteProjectSecret(initialProject?.id ?? "");
+  const upsertSecret = useUpsertProjectSecret(initialProject?.id ?? "", initialProject?.slug);
+  const deleteSecret = useDeleteProjectSecret(initialProject?.id ?? "", initialProject?.slug);
   const modelsQuery = useAvailableModels(initialProject?.id);
   const availableModels = hydrated ? (modelsQuery.data?.models ?? []) : [];
   const partitionedModels = useMemo(() => partitionModelsByTier(availableModels), [availableModels]);
@@ -202,9 +339,12 @@ export function ProjectForm(props: ProjectFormProps) {
     return ProjectSlugSchema.safeParse(candidate);
   }, [isEdit, slug]);
 
-  const parsedConcurrency = Number.parseInt(maxConcurrentTasks, 10);
+  // `parseInt` would accept "3.7" (as 3) and "1e1" (as 1); only plain digits are a whole number.
+  const trimmedConcurrency = maxConcurrentTasks.trim();
+  const parsedConcurrency = /^\d+$/.test(trimmedConcurrency) ? Number(trimmedConcurrency) : Number.NaN;
   const concurrencyValid =
     Number.isInteger(parsedConcurrency) && parsedConcurrency >= 1 && parsedConcurrency <= MAX_CONCURRENT_TASKS_LIMIT;
+  const defaultBranchValid = defaultBranch.trim().length > 0;
 
   const referencedSecrets = useMemo(
     () => (configResult.ok ? extractSecretRefs(configResult.config) : []),
@@ -270,15 +410,15 @@ export function ProjectForm(props: ProjectFormProps) {
   );
 
   const handleCopyAgentPrompt = async () => {
-    try {
-      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(agentConfigPrompt);
-      }
-      setPromptCopied(true);
-      setTimeout(() => setPromptCopied(false), 2000);
-    } catch {
-      setPromptCopied(false);
-    }
+    await promptCopy.copy(agentConfigPrompt);
+  };
+
+  const prefillSecretName = (secretName: string) => {
+    setNewSecretName(secretName);
+    setSecretError(null);
+    requestAnimationFrame(() => {
+      secretValueInputRef.current?.focus();
+    });
   };
 
   const handleFormatJson = () => {
@@ -411,7 +551,7 @@ export function ProjectForm(props: ProjectFormProps) {
     if (!configResult.ok) {
       setValidationError(
         configResult.empty
-          ? "Paste or enter a valid ProjectConfigV3 JSON."
+          ? "Choose a starter template or paste a valid Project Manifest JSON."
           : configResult.syntaxError ?? configResult.issues[0]?.message ?? "Project config is invalid.",
       );
       return;
@@ -462,6 +602,7 @@ export function ProjectForm(props: ProjectFormProps) {
       <div className="min-w-0 text-xs">
         {testConn.data ? (
           <div
+            role={testConn.data.ok ? "status" : "alert"}
             className={cn(
               "flex items-center gap-1.5",
               testConn.data.ok ? "text-emerald-700" : "text-red-600",
@@ -469,18 +610,18 @@ export function ProjectForm(props: ProjectFormProps) {
           >
             {testConn.data.ok ? (
               <>
-                <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden />
                 <span>Connected as {testConn.data.login ?? "unknown"}</span>
               </>
             ) : (
               <>
-                <XCircle className="h-3.5 w-3.5 shrink-0" />
+                <XCircle className="h-3.5 w-3.5 shrink-0" aria-hidden />
                 <span>{testConn.data.error ?? "Connection failed"}</span>
               </>
             )}
           </div>
         ) : testConn.isError ? (
-          <p className="text-red-600">{testConn.error.message}</p>
+          <p role="alert" className="text-red-600">{testConn.error.message}</p>
         ) : githubAppEnabled ? (
           <p className="text-[11px] text-muted-foreground">
             {selectedRepoFullName ? (
@@ -540,7 +681,7 @@ export function ProjectForm(props: ProjectFormProps) {
                   <span>Loading GitHub App installations…</span>
                 </div>
               ) : installationsQuery.isError ? (
-                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-red-600">
+                <div role="alert" className="flex flex-wrap items-center justify-between gap-2 text-xs text-red-600">
                   <span>Could not load GitHub App installations: {installationsQuery.error.message}</span>
                   <Button
                     type="button"
@@ -609,6 +750,9 @@ export function ProjectForm(props: ProjectFormProps) {
                     <p role="alert" className="text-xs text-red-600">
                       {connectInstallError}
                     </p>
+                  )}
+                  {isEdit && selectedRepoFullName && (
+                    <div className="border-t border-border/70 pt-2.5">{testConnectionSection}</div>
                   )}
                 </div>
               ) : (
@@ -750,7 +894,7 @@ export function ProjectForm(props: ProjectFormProps) {
                         ))}
                       </select>
                       {reposQuery.isError && (
-                        <p className="mt-1 text-xs text-red-600">{reposQuery.error.message}</p>
+                        <p role="alert" className="mt-1 text-xs text-red-600">{reposQuery.error.message}</p>
                       )}
                     </Field>
                   </div>
@@ -798,7 +942,7 @@ export function ProjectForm(props: ProjectFormProps) {
               className="font-mono text-xs"
             />
             {slugValidation && !slugValidation.success && (
-              <p className="mt-1 text-xs text-red-600">{slugValidation.error.issues[0]?.message}</p>
+              <p role="alert" className="mt-1 text-xs text-red-600">{slugValidation.error.issues[0]?.message}</p>
             )}
           </Field>
 
@@ -834,8 +978,14 @@ export function ProjectForm(props: ProjectFormProps) {
               value={defaultBranch}
               onChange={(e) => setDefaultBranch(e.target.value)}
               placeholder="main"
+              aria-invalid={!defaultBranchValid}
               className="font-mono text-xs"
             />
+            {!defaultBranchValid && (
+              <p role="alert" className="mt-1 text-xs text-red-600">
+                Default branch is required.
+              </p>
+            )}
           </Field>
           <Field label={`Max concurrent tasks (1–${MAX_CONCURRENT_TASKS_LIMIT})`} htmlFor="pf-max-tasks">
             <Input
@@ -845,8 +995,14 @@ export function ProjectForm(props: ProjectFormProps) {
               min={1}
               max={MAX_CONCURRENT_TASKS_LIMIT}
               value={maxConcurrentTasks}
+              aria-invalid={!concurrencyValid}
               onChange={(e) => setMaxConcurrentTasks(e.target.value)}
             />
+            {!concurrencyValid && (
+              <p role="alert" className="mt-1 text-xs text-red-600">
+                Enter a whole number between 1 and {MAX_CONCURRENT_TASKS_LIMIT}.
+              </p>
+            )}
           </Field>
 
           {!githubAppEnabled && (
@@ -889,8 +1045,7 @@ export function ProjectForm(props: ProjectFormProps) {
                   <span>Generate Config with Your Coding Agent</span>
                 </div>
                 <p className="mt-1 text-xs text-muted-foreground">
-                  Copy this prompt (includes schema rules and a generic reference config) into your coding agent inside your repository, then paste the generated JSON below.{" "}
-                  <span className="italic">TODO: Built-in Onboarding Agent coming later.</span>
+                  Copy this prompt (includes schema rules and a generic reference config) into your coding agent inside your repository, then paste the generated JSON below.
                 </p>
               </div>
               <Button
@@ -900,10 +1055,19 @@ export function ProjectForm(props: ProjectFormProps) {
                 data-testid="copy-config-agent-prompt-btn"
                 onClick={() => void handleCopyAgentPrompt()}
               >
-                {promptCopied ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
-                {promptCopied ? "Copied Prompt" : "Copy Agent Prompt"}
+                {promptCopy.state === "copied" ? (
+                  <Check className="h-3.5 w-3.5 text-emerald-600" aria-hidden />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" aria-hidden />
+                )}
+                {promptCopy.state === "copied" ? "Copied Prompt" : "Copy Agent Prompt"}
               </Button>
             </div>
+            {promptCopy.state === "failed" && (
+              <p role="alert" className="text-xs text-red-600">
+                {COPY_FAILED_HINT}
+              </p>
+            )}
             <details className="text-xs">
               <summary className="cursor-pointer font-medium text-muted-foreground hover:text-foreground">
                 Preview agent prompt &amp; config reference
@@ -954,33 +1118,56 @@ export function ProjectForm(props: ProjectFormProps) {
             </Field>
           </div>
 
-          <div className="flex flex-col gap-1.5">
-            <div className="flex items-center justify-between gap-2">
-              <Label htmlFor="pf-config-json">ProjectConfigV3 JSON</Label>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                data-testid="project-format-json-btn"
-                onClick={handleFormatJson}
-                disabled={configResult.empty || (!configResult.ok && Boolean(configResult.syntaxError))}
-              >
-                <Wand2 className="h-3.5 w-3.5" /> Format JSON
-              </Button>
+          <div className="flex flex-col gap-2">
+            <div className="flex flex-wrap items-center gap-1.5" data-testid="project-starter-templates">
+              <span className="text-xs font-medium text-muted-foreground">Quick Starter Templates:</span>
+              {STARTER_TEMPLATES.map((tpl) => (
+                <Button
+                  key={tpl.id}
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-7 px-2.5 text-xs"
+                  title={tpl.description}
+                  data-testid={`project-starter-template-${tpl.id}`}
+                  onClick={() => {
+                    setConfigJson(JSON.stringify(tpl.config, null, 2));
+                    setValidationError(null);
+                  }}
+                >
+                  {tpl.label}
+                </Button>
+              ))}
             </div>
-            <Textarea
-              id="pf-config-json"
-              data-testid="project-config-editor"
-              value={configJson}
-              onChange={(e) => {
-                setConfigJson(e.target.value);
-                setValidationError(null);
-              }}
-              placeholder='Paste your ProjectConfigV3 JSON here (e.g. { "version": 3, "components": [...], "pipeline": [...] })'
-              rows={20}
-              spellCheck={false}
-              className="font-mono text-xs leading-5"
-            />
+
+            <div className="flex flex-col gap-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <Label htmlFor="pf-config-json">Project Manifest JSON</Label>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  data-testid="project-format-json-btn"
+                  onClick={handleFormatJson}
+                  disabled={configResult.empty || (!configResult.ok && Boolean(configResult.syntaxError))}
+                >
+                  <Wand2 className="h-3.5 w-3.5" aria-hidden /> Format JSON
+                </Button>
+              </div>
+              <Textarea
+                id="pf-config-json"
+                data-testid="project-config-editor"
+                value={configJson}
+                onChange={(e) => {
+                  setConfigJson(e.target.value);
+                  setValidationError(null);
+                }}
+                placeholder='Choose a starter template above or paste your Project Manifest JSON here (e.g. { "version": 3, "components": [...], "pipeline": [...] })'
+                rows={20}
+                spellCheck={false}
+                className="font-mono text-xs leading-5"
+              />
+            </div>
           </div>
 
           {!configResult.ok && !configResult.empty && (
@@ -1056,11 +1243,11 @@ export function ProjectForm(props: ProjectFormProps) {
                   <button
                     key={refName}
                     type="button"
-                    onClick={() => setNewSecretName(refName)}
+                    onClick={() => prefillSecretName(refName)}
                     className="inline-flex items-center gap-1 rounded border border-amber-300 bg-white px-2 py-0.5 font-mono text-[11px] font-medium text-amber-900 hover:bg-amber-100"
                     title={`Pre-fill ${refName} below`}
                   >
-                    <Plus className="h-3 w-3" /> {refName}
+                    <Plus className="h-3 w-3" aria-hidden /> {refName}
                   </button>
                 ))}
               </div>
@@ -1097,7 +1284,7 @@ export function ProjectForm(props: ProjectFormProps) {
                             type="button"
                             variant="ghost"
                             size="sm"
-                            onClick={() => setNewSecretName(secret.name)}
+                            onClick={() => prefillSecretName(secret.name)}
                             title={`Rotate ${secret.name}`}
                           >
                             Rotate
@@ -1127,7 +1314,7 @@ export function ProjectForm(props: ProjectFormProps) {
                             }}
                             aria-label={`Delete secret ${secret.name}`}
                           >
-                            <Trash2 className="h-3.5 w-3.5 text-red-600" />
+                            <Trash2 className="h-3.5 w-3.5 text-red-600" aria-hidden />
                           </Button>
                         </div>
                       </td>
@@ -1155,7 +1342,7 @@ export function ProjectForm(props: ProjectFormProps) {
                     onClick={() => setDraftSecrets((prev) => prev.filter((r) => r.id !== row.id))}
                     aria-label={`Remove staged secret ${row.name}`}
                   >
-                    <Trash2 className="h-3.5 w-3.5 text-muted-foreground hover:text-red-600" />
+                    <Trash2 className="h-3.5 w-3.5 text-muted-foreground hover:text-red-600" aria-hidden />
                   </Button>
                 </li>
               ))}
@@ -1179,6 +1366,7 @@ export function ProjectForm(props: ProjectFormProps) {
             </Field>
             <Field label="Secret value" htmlFor="pf-sec-val">
               <Input
+                ref={secretValueInputRef}
                 id="pf-sec-val"
                 data-testid="project-secret-value-input"
                 type="password"
@@ -1198,7 +1386,7 @@ export function ProjectForm(props: ProjectFormProps) {
               disabled={!newSecretName.trim() || !newSecretValue || upsertSecret.isPending}
               onClick={saveSecret}
             >
-              <Plus /> {isEdit ? (upsertSecret.isPending ? "Saving…" : "Save secret") : "Stage secret"}
+              <Plus aria-hidden /> {isEdit ? (upsertSecret.isPending ? "Saving…" : "Save secret") : "Stage secret"}
             </Button>
           </div>
           {hasUnsavedSecret && (

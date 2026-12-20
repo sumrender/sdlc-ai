@@ -51,6 +51,7 @@ export function ModelSelector({ activeProject }: { activeProject?: ProjectSummar
   const [refreshError, setRefreshError] = useState<string | null>(null);
 
   const containerRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
 
   const { client } = useApi();
@@ -79,6 +80,7 @@ export function ModelSelector({ activeProject }: { activeProject?: ProjectSummar
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         setOpen(false);
+        triggerRef.current?.focus();
       }
     };
 
@@ -198,6 +200,7 @@ export function ModelSelector({ activeProject }: { activeProject?: ProjectSummar
       await updateSettings.mutateAsync({ models: nextModels });
       if (targetMode === "both") {
         setOpen(false);
+        triggerRef.current?.focus();
       }
     } catch {
       // Mutation error state is rendered via updateSettings.isError.
@@ -262,6 +265,7 @@ export function ModelSelector({ activeProject }: { activeProject?: ProjectSummar
   return (
     <div ref={containerRef} className="relative">
       <Button
+        ref={triggerRef}
         type="button"
         variant="outline"
         size="sm"
@@ -352,6 +356,7 @@ export function ModelSelector({ activeProject }: { activeProject?: ProjectSummar
                 <button
                   key={mode.id}
                   type="button"
+                  aria-pressed={targetMode === mode.id}
                   disabled={updateSettings.isPending}
                   onClick={() => handleTargetModeChange(mode.id)}
                   className={cn(

@@ -252,8 +252,11 @@ export function HeroWorkbench({
                       {activeStage.summaryTitle}
                     </p>
                   </div>
-                  <Badge variant="warning" className="font-mono text-[11px]">
-                    HUMAN_REVIEW · Browser Gate
+                  <Badge
+                    variant={activeStage.stageKind === "HUMAN_REVIEW" ? "warning" : "success"}
+                    className="font-mono text-[11px]"
+                  >
+                    {activeStage.stageKind} &middot; {activeStage.badgeText}
                   </Badge>
                 </div>
 
@@ -390,6 +393,7 @@ export function HeroWorkbench({
                       </button>
                       <button
                         type="button"
+                        aria-pressed={isMainPinned}
                         onClick={() => setIsMainPinned((v) => !v)}
                         className={cn(
                           "inline-flex h-7 items-center gap-1 rounded-md border px-2.5 text-xs font-medium transition-colors",
@@ -421,6 +425,7 @@ export function HeroWorkbench({
                           <button
                             key={svc}
                             type="button"
+                            aria-pressed={serviceFilter === svc}
                             onClick={() => setServiceFilter(svc)}
                             className={cn(
                               "rounded px-2 py-0.5 text-[11px] transition-colors",

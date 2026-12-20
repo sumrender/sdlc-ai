@@ -28,6 +28,30 @@ import {
 
 export { modelsQueryKey, projectPreviewQueryKey, projectSettingsQueryKey, projectsQueryKey };
 
+function resolveProjectSlug(
+  queryClient: QueryClient,
+  projectId: string,
+  projectSlug?: string,
+): string | undefined {
+  if (projectSlug) return projectSlug;
+  const cachedById = queryClient.getQueryData<ProjectSettings>(projectSettingsQueryKey(projectId))?.project.slug;
+  if (cachedById) return cachedById;
+  const list = queryClient.getQueryData<ProjectSummary[]>(projectsQueryKey);
+  return list?.find((p) => p.id === projectId)?.slug;
+}
+
+function invalidateProjectSettings(
+  queryClient: QueryClient,
+  projectId: string,
+  projectSlug?: string,
+): void {
+  const resolvedSlug = resolveProjectSlug(queryClient, projectId, projectSlug);
+  void queryClient.invalidateQueries({ queryKey: projectSettingsQueryKey(projectId) });
+  if (resolvedSlug && resolvedSlug !== projectId) {
+    void queryClient.invalidateQueries({ queryKey: projectSettingsQueryKey(resolvedSlug) });
+  }
+}
+
 function cacheProjectSettings(
   queryClient: QueryClient,
   settings: ProjectSettings,
@@ -189,28 +213,26 @@ export function useDeleteProject(projectId: string, projectSlug?: string) {
 }
 
 /** PUT /projects/:projectId/secrets/:name */
-export function useUpsertProjectSecret(projectId: string) {
+export function useUpsertProjectSecret(projectId: string, projectSlug?: string) {
   const { client } = useApi();
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: ({ name, input }: { name: string; input: UpsertSecretInput }) =>
       client.upsertProjectSecret(projectId, name, input),
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: projectSettingsQueryKey(projectId) });
-      void queryClient.invalidateQueries({ queryKey: ["project-settings"] });
+      invalidateProjectSettings(queryClient, projectId, projectSlug);
     },
   });
 }
 
 /** DELETE /projects/:projectId/secrets/:name */
-export function useDeleteProjectSecret(projectId: string) {
+export function useDeleteProjectSecret(projectId: string, projectSlug?: string) {
   const { client } = useApi();
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (name: string) => client.deleteProjectSecret(projectId, name),
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: projectSettingsQueryKey(projectId) });
-      void queryClient.invalidateQueries({ queryKey: ["project-settings"] });
+      invalidateProjectSettings(queryClient, projectId, projectSlug);
     },
   });
 }
@@ -233,7 +255,7 @@ export function useUpdateProjectSettings(projectId: string, projectSlug?: string
     mutationFn: (input: UpdateProjectSettingsInput) => client.updateProjectSettings(projectId, input),
     onSuccess: (settings) => {
       cacheProjectSettings(queryClient, settings, projectSlug ?? projectId);
-      void queryClient.invalidateQueries({ queryKey: ["project-settings"] });
+      invalidateProjectSettings(queryClient, settings.project.id, settings.project.slug);
       void queryClient.invalidateQueries({ queryKey: projectsQueryKey });
       void queryClient.invalidateQueries({ queryKey: allTasksQueryKey });
     },
@@ -241,14 +263,16 @@ export function useUpdateProjectSettings(projectId: string, projectSlug?: string
 }
 
 /** PATCH /projects/:projectId/settings: change the max concurrent Tasks limit. */
-export function useUpdateMaxConcurrentTasks(projectId: string) {
+export function useUpdateMaxConcurrentTasks(projectId: string, projectSlug?: string) {
   const { client } = useApi();
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (limit: number) => client.updateMaxConcurrentTasks(projectId, limit),
     onSuccess: (settings) => {
-      cacheProjectSettings(queryClient, settings, projectId);
+      cacheProjectSettings(queryClient, settings, projectSlug ?? projectId);
+      invalidateProjectSettings(queryClient, settings.project.id, settings.project.slug);
       void queryClient.invalidateQueries({ queryKey: projectsQueryKey });
+      void queryClient.invalidateQueries({ queryKey: allTasksQueryKey });
     },
   });
 }
@@ -262,13 +286,13 @@ export function useOpenProjectMainPreviewMutation(projectId: string) {
 }
 
 /** POST /projects/:projectId/preview/main/demote */
-export function useDemoteProjectMainPreviewMutation(projectId: string) {
+export function useDemoteProjectMainPreviewMutation(projectId: string, projectSlug?: string) {
   const { client } = useApi();
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: () => client.demoteProjectMainPreview(projectId),
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["project-settings"] });
+      invalidateProjectSettings(queryClient, projectId, projectSlug);
       void queryClient.invalidateQueries({ queryKey: projectPreviewQueryKey(projectId) });
       void queryClient.invalidateQueries({ queryKey: ["task"] });
     },
@@ -292,7 +316,7 @@ export function useProjectPreview(projectId: string | undefined, enabled = true)
 }
 
 /** POST /projects/:projectId/preview/start */
-export function useStartProjectPreviewMutation(projectId: string) {
+export function useStartProjectPreviewMutation(projectId: string, projectSlug?: string) {
   const { client } = useApi();
   const queryClient = useQueryClient();
   return useMutation({
@@ -300,13 +324,13 @@ export function useStartProjectPreviewMutation(projectId: string) {
     onSuccess: (preview) => {
       queryClient.setQueryData(projectPreviewQueryKey(projectId), preview);
       void queryClient.invalidateQueries({ queryKey: projectPreviewQueryKey(projectId) });
-      void queryClient.invalidateQueries({ queryKey: ["project-settings"] });
+      invalidateProjectSettings(queryClient, projectId, projectSlug);
     },
   });
 }
 
 /** POST /projects/:projectId/preview/stop */
-export function useStopProjectPreviewMutation(projectId: string) {
+export function useStopProjectPreviewMutation(projectId: string, projectSlug?: string) {
   const { client } = useApi();
   const queryClient = useQueryClient();
   return useMutation({
@@ -314,13 +338,13 @@ export function useStopProjectPreviewMutation(projectId: string) {
     onSuccess: (preview) => {
       queryClient.setQueryData(projectPreviewQueryKey(projectId), preview);
       void queryClient.invalidateQueries({ queryKey: projectPreviewQueryKey(projectId) });
-      void queryClient.invalidateQueries({ queryKey: ["project-settings"] });
+      invalidateProjectSettings(queryClient, projectId, projectSlug);
     },
   });
 }
 
 /** POST /projects/:projectId/preview/extend */
-export function useExtendProjectPreviewMutation(projectId: string) {
+export function useExtendProjectPreviewMutation(projectId: string, projectSlug?: string) {
   const { client } = useApi();
   const queryClient = useQueryClient();
   return useMutation({
@@ -328,7 +352,7 @@ export function useExtendProjectPreviewMutation(projectId: string) {
     onSuccess: (preview) => {
       queryClient.setQueryData(projectPreviewQueryKey(projectId), preview);
       void queryClient.invalidateQueries({ queryKey: projectPreviewQueryKey(projectId) });
-      void queryClient.invalidateQueries({ queryKey: ["project-settings"] });
+      invalidateProjectSettings(queryClient, projectId, projectSlug);
     },
   });
 }
@@ -343,7 +367,7 @@ export function useOpenProjectPreviewMutation(projectId: string) {
 }
 
 /** POST /projects/:projectId/preview/promote */
-export function usePromoteProjectPreviewMutation(projectId: string) {
+export function usePromoteProjectPreviewMutation(projectId: string, projectSlug?: string) {
   const { client } = useApi();
   const queryClient = useQueryClient();
   return useMutation({
@@ -351,7 +375,7 @@ export function usePromoteProjectPreviewMutation(projectId: string) {
     onSuccess: (preview) => {
       queryClient.setQueryData(projectPreviewQueryKey(projectId), preview);
       void queryClient.invalidateQueries({ queryKey: projectPreviewQueryKey(projectId) });
-      void queryClient.invalidateQueries({ queryKey: ["project-settings"] });
+      invalidateProjectSettings(queryClient, projectId, projectSlug);
       void queryClient.invalidateQueries({ queryKey: ["task"] });
     },
   });

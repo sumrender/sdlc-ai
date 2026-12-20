@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { createFileRoute } from "@tanstack/react-router";
 import {
   Building2,
@@ -12,6 +12,7 @@ import {
   RefreshCw,
   Trash2,
   Users,
+  X,
 } from "lucide-react";
 import {
   MAX_CONCURRENT_TASKS_LIMIT,
@@ -122,7 +123,26 @@ function OrganizationSettingsPage() {
         </div>
       )}
 
+      {orgDetail.isError && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-xs text-red-700"
+        >
+          <span>Could not load organization details: {orgDetail.error.message}</span>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => void orgDetail.refetch()}
+            disabled={orgDetail.isFetching}
+          >
+            Retry
+          </Button>
+        </div>
+      )}
+
       <GeneralSection
+        key={`general-${activeOrg.id}`}
         orgId={orgId}
         initialName={orgDetail.data?.name ?? activeOrg.name}
         initialSlug={activeOrg.slug}
@@ -130,12 +150,12 @@ function OrganizationSettingsPage() {
         dekVersion={orgDetail.data?.dekVersion}
         hasEfsAccessPoint={orgDetail.data?.hasEfsAccessPoint}
         isAdmin={isAdmin}
-        isOwner={isOwner}
       />
 
-      <OrgSecretsSection orgId={orgId} isAdmin={isAdmin} />
+      <OrgSecretsSection key={`secrets-${activeOrg.id}`} orgId={orgId} isAdmin={isAdmin} />
 
       <MembersAndInvitationsSection
+        key={`members-${activeOrg.id}`}
         orgId={orgId}
         currentUserId={authMe.data.user.id}
         isAdmin={isAdmin}
@@ -143,10 +163,13 @@ function OrganizationSettingsPage() {
       />
 
       <GitHubAppSection
+        key={`github-${activeOrg.id}`}
         orgId={orgId}
         isAdmin={isAdmin}
         githubAppEnabled={authMe.data.githubAppEnabled}
       />
+
+      {isOwner && <DangerZoneSection key={`danger-${activeOrg.id}`} orgId={orgId} orgSlug={activeOrg.slug} />}
     </div>
   );
 }
@@ -159,7 +182,6 @@ function GeneralSection({
   dekVersion,
   hasEfsAccessPoint,
   isAdmin,
-  isOwner,
 }: {
   orgId: string;
   initialName: string;
@@ -168,13 +190,11 @@ function GeneralSection({
   dekVersion?: number;
   hasEfsAccessPoint?: boolean;
   isAdmin: boolean;
-  isOwner: boolean;
 }) {
   const [name, setName] = useState(initialName);
   const [maxConcurrent, setMaxConcurrent] = useState(String(initialMaxConcurrentTasks));
   const [savedNotice, setSavedNotice] = useState(false);
-  const [deleteOpen, setDeleteOpen] = useState(false);
-  const [confirmSlug, setConfirmSlug] = useState("");
+  const savedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     setName(initialName);
@@ -184,24 +204,32 @@ function GeneralSection({
     setMaxConcurrent(String(initialMaxConcurrentTasks));
   }, [initialMaxConcurrentTasks]);
 
+  useEffect(
+    () => () => {
+      if (savedTimerRef.current) clearTimeout(savedTimerRef.current);
+    },
+    [],
+  );
+
   const updateOrg = useUpdateOrg(orgId);
-  const deleteOrg = useDeleteOrg(orgId);
 
   // `parseInt` would accept "3.7" (as 3) and "1e1" (as 1); only plain digits are a whole number.
   const parsedMax = /^\d+$/.test(maxConcurrent.trim()) ? Number(maxConcurrent.trim()) : Number.NaN;
   const maxValid = MaxConcurrentTasksSchema.safeParse(parsedMax).success;
-  const canSave = isAdmin && Boolean(name.trim()) && maxValid && !updateOrg.isPending;
+  const isDirty = name.trim() !== initialName.trim() || parsedMax !== initialMaxConcurrentTasks;
+  const canSave = isAdmin && isDirty && Boolean(name.trim()) && maxValid && !updateOrg.isPending;
 
   const handleSave = (e: FormEvent) => {
     e.preventDefault();
     if (!canSave) return;
+    if (savedTimerRef.current) clearTimeout(savedTimerRef.current);
     setSavedNotice(false);
     updateOrg.mutate(
       { name: name.trim(), maxConcurrentTasks: parsedMax },
       {
         onSuccess: () => {
           setSavedNotice(true);
-          setTimeout(() => setSavedNotice(false), 2500);
+          savedTimerRef.current = setTimeout(() => setSavedNotice(false), 2500);
         },
       },
     );
@@ -213,12 +241,20 @@ function GeneralSection({
       aside={
         <div className="flex items-center gap-2 text-xs text-muted-foreground">
           {dekVersion !== undefined && (
-            <Badge variant="outline" className="font-mono text-[10px]">
+            <Badge
+              variant="outline"
+              className="font-mono text-[10px]"
+              title="Data Encryption Key version used to envelope-encrypt organization secrets"
+            >
               DEK v{dekVersion}
             </Badge>
           )}
           {hasEfsAccessPoint && (
-            <Badge variant="success" className="text-[10px]">
+            <Badge
+              variant="success"
+              className="text-[10px]"
+              title="Organization workspaces use a dedicated isolated Amazon EFS access point"
+            >
               EFS isolated
             </Badge>
           )}
@@ -287,31 +323,57 @@ function GeneralSection({
               Only organization admins or owners can modify organization settings.
             </p>
           )}
-
-          {isOwner && (
-            <Button
-              type="button"
-              variant="destructive"
-              size="sm"
-              data-testid="delete-org-open-btn"
-              onClick={() => {
-                setConfirmSlug("");
-                setDeleteOpen(true);
-              }}
-            >
-              <Trash2 className="h-3.5 w-3.5" aria-hidden />
-              Delete Organization
-            </Button>
-          )}
         </div>
       </form>
+    </Section>
+  );
+}
 
-      <Dialog open={deleteOpen} onOpenChange={setDeleteOpen}>
+function DangerZoneSection({ orgId, orgSlug }: { orgId: string; orgSlug: string }) {
+  const [deleteOpen, setDeleteOpen] = useState(false);
+  const [confirmSlug, setConfirmSlug] = useState("");
+  const deleteOrg = useDeleteOrg(orgId);
+
+  const handleOpenChange = (open: boolean) => {
+    setDeleteOpen(open);
+    deleteOrg.reset();
+    if (!open) {
+      setConfirmSlug("");
+    }
+  };
+
+  return (
+    <Section title="Danger Zone">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0 flex-1">
+          <p className="text-xs font-medium text-foreground">Delete this organization</p>
+          <p className="mt-0.5 text-xs text-muted-foreground">
+            Permanently remove <span className="font-mono text-foreground">{orgSlug}</span> and all its projects,
+            tasks, secrets, GitHub App installations, and MCP tokens. This cannot be undone.
+          </p>
+        </div>
+        <Button
+          type="button"
+          variant="destructive"
+          size="sm"
+          data-testid="delete-org-open-btn"
+          onClick={() => {
+            deleteOrg.reset();
+            setConfirmSlug("");
+            setDeleteOpen(true);
+          }}
+        >
+          <Trash2 className="h-3.5 w-3.5" aria-hidden />
+          Delete Organization
+        </Button>
+      </div>
+
+      <Dialog open={deleteOpen} onOpenChange={handleOpenChange}>
         <DialogContent className="max-w-md">
           <DialogHeader>
             <DialogTitle>Delete organization permanently</DialogTitle>
             <DialogDescription>
-              This permanently deletes <span className="font-mono font-semibold text-foreground">{initialSlug}</span> and
+              This permanently deletes <span className="font-mono font-semibold text-foreground">{orgSlug}</span> and
               all its projects, tasks, secrets, installations, and MCP tokens. Type the organization slug to confirm.
             </DialogDescription>
           </DialogHeader>
@@ -321,7 +383,7 @@ function GeneralSection({
               id="delete-org-confirm-slug"
               value={confirmSlug}
               onChange={(e) => setConfirmSlug(e.target.value)}
-              placeholder={initialSlug}
+              placeholder={orgSlug}
               className="font-mono text-xs"
             />
             {deleteOrg.isError && (
@@ -334,7 +396,7 @@ function GeneralSection({
             <Button
               type="button"
               variant="outline"
-              onClick={() => setDeleteOpen(false)}
+              onClick={() => handleOpenChange(false)}
               disabled={deleteOrg.isPending}
             >
               Cancel
@@ -342,7 +404,7 @@ function GeneralSection({
             <Button
               type="button"
               variant="destructive"
-              disabled={confirmSlug !== initialSlug || deleteOrg.isPending}
+              disabled={confirmSlug !== orgSlug || deleteOrg.isPending}
               onClick={() => deleteOrg.mutate()}
             >
               {deleteOrg.isPending ? "Deleting…" : "Delete organization permanently"}
@@ -363,6 +425,12 @@ function OrgSecretsSection({ orgId, isAdmin }: { orgId: string; isAdmin: boolean
   const [value, setValue] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<ConfirmRequest | null>(null);
+  const valueInputRef = useRef<HTMLInputElement>(null);
+
+  const selectSecretName = (secretName: string) => {
+    setName(secretName);
+    valueInputRef.current?.focus();
+  };
 
   const secrets = secretsQuery.data?.secrets ?? [];
 
@@ -405,21 +473,29 @@ function OrgSecretsSection({ orgId, isAdmin }: { orgId: string; isAdmin: boolean
       <div className="flex flex-col gap-3">
         <p className="text-xs text-muted-foreground">
           Store shared LLM keys or tokens (such as{" "}
-          <button
-            type="button"
-            onClick={() => isAdmin && setName("ANTHROPIC_API_KEY")}
-            className="rounded bg-secondary px-1 py-0.5 font-mono text-[11px] hover:text-foreground"
-          >
-            ANTHROPIC_API_KEY
-          </button>{" "}
+          {isAdmin ? (
+            <button
+              type="button"
+              onClick={() => selectSecretName("ANTHROPIC_API_KEY")}
+              className="rounded bg-secondary px-1 py-0.5 font-mono text-[11px] hover:text-foreground"
+            >
+              ANTHROPIC_API_KEY
+            </button>
+          ) : (
+            <span className="rounded bg-secondary px-1 py-0.5 font-mono text-[11px]">ANTHROPIC_API_KEY</span>
+          )}{" "}
           or{" "}
-          <button
-            type="button"
-            onClick={() => isAdmin && setName("OPENCODE_API_KEY")}
-            className="rounded bg-secondary px-1 py-0.5 font-mono text-[11px] hover:text-foreground"
-          >
-            OPENCODE_API_KEY
-          </button>
+          {isAdmin ? (
+            <button
+              type="button"
+              onClick={() => selectSecretName("OPENCODE_API_KEY")}
+              className="rounded bg-secondary px-1 py-0.5 font-mono text-[11px] hover:text-foreground"
+            >
+              OPENCODE_API_KEY
+            </button>
+          ) : (
+            <span className="rounded bg-secondary px-1 py-0.5 font-mono text-[11px]">OPENCODE_API_KEY</span>
+          )}
           ) once for your organization. Individual projects can override any key in Project Settings.
         </p>
 
@@ -455,7 +531,7 @@ function OrgSecretsSection({ orgId, isAdmin }: { orgId: string; isAdmin: boolean
                             type="button"
                             variant="ghost"
                             size="sm"
-                            onClick={() => setName(sec.name)}
+                            onClick={() => selectSecretName(sec.name)}
                           >
                             Rotate
                           </Button>
@@ -516,6 +592,7 @@ function OrgSecretsSection({ orgId, isAdmin }: { orgId: string; isAdmin: boolean
                 Secret value
               </Label>
               <Input
+                ref={valueInputRef}
                 id="org-secret-value"
                 data-testid="org-secret-value-input"
                 type="password"
@@ -573,13 +650,13 @@ function MembersAndInvitationsSection({
   const [inviteEmail, setInviteEmail] = useState("");
   const [inviteRole, setInviteRole] = useState<OrgMemberRole>("member");
   const [latestInvite, setLatestInvite] = useState<OrgInvitationDto | null>(null);
-  const [memberError, setMemberError] = useState<string | null>(null);
   const [inviteError, setInviteError] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<ConfirmRequest | null>(null);
 
   const members = membersQuery.data ?? [];
   const invitations = invitationsQuery.data ?? [];
   const assignableInviteRoles: readonly OrgMemberRole[] = isOwner ? ORG_MEMBER_ROLES : ["admin", "member"];
+  const showActionsColumn = isAdmin || members.some((m) => m.userId === currentUserId);
 
   const handleCreateInvite = (e: FormEvent) => {
     e.preventDefault();
@@ -627,13 +704,13 @@ function MembersAndInvitationsSection({
                   <th className="px-3 py-2 font-semibold">Email</th>
                   <th className="px-3 py-2 font-semibold">Role</th>
                   <th className="px-3 py-2 font-semibold">Joined</th>
-                  {isAdmin && <th className="px-3 py-2 text-right font-semibold">Actions</th>}
+                  {showActionsColumn && <th className="px-3 py-2 text-right font-semibold">Actions</th>}
                 </tr>
               </thead>
               <tbody className="divide-y divide-border">
                 {members.map((m) => {
                   const isSelf = m.userId === currentUserId;
-                  const canRemove = isAdmin && (m.role !== "owner" || isOwner);
+                  const canRemove = isSelf || (isAdmin && (m.role !== "owner" || isOwner));
                   return (
                     <tr key={m.id}>
                       <td className="px-3 py-2">
@@ -658,7 +735,6 @@ function MembersAndInvitationsSection({
                               // The select stays on the saved role until the change is confirmed and applied.
                               const nextRole = ORG_MEMBER_ROLES.find((r) => r === e.target.value);
                               if (!nextRole || nextRole === m.role) return;
-                              setMemberError(null);
                               setConfirm({
                                 title: isSelf ? "Change your own role" : "Change member role",
                                 description: (
@@ -693,7 +769,7 @@ function MembersAndInvitationsSection({
                         )}
                       </td>
                       <td className="px-3 py-2 text-muted-foreground">{formatDateTime(m.createdAt)}</td>
-                      {isAdmin && (
+                      {showActionsColumn && (
                         <td className="px-3 py-2 text-right">
                           {canRemove && (
                             <Button
@@ -702,7 +778,6 @@ function MembersAndInvitationsSection({
                               size="sm"
                               disabled={removeMember.isPending || leaveOrg.isPending}
                               onClick={() => {
-                                setMemberError(null);
                                 setConfirm(
                                   isSelf
                                     ? {
@@ -748,12 +823,6 @@ function MembersAndInvitationsSection({
               </tbody>
             </table>
           </div>
-        )}
-
-        {memberError && (
-          <p role="alert" className="text-xs text-red-600">
-            {memberError}
-          </p>
         )}
 
         {isAdmin && (
@@ -822,6 +891,14 @@ function MembersAndInvitationsSection({
                   {latestInvite.inviteUrl}
                 </code>
                 <CopyButton value={latestInvite.inviteUrl} label="Copy Invite URL" fallbackTargetId="org-invite-created-url" />
+                <button
+                  type="button"
+                  onClick={() => setLatestInvite(null)}
+                  aria-label="Dismiss invite link banner"
+                  className="rounded p-1 text-emerald-800 hover:bg-emerald-200/60"
+                >
+                  <X className="h-4 w-4" aria-hidden />
+                </button>
               </div>
             )}
 
@@ -855,6 +932,7 @@ function MembersAndInvitationsSection({
                   <tbody className="divide-y divide-border">
                     {invitations.map((inv) => {
                       const expired = !inv.acceptedAt && Date.parse(inv.expiresAt) <= Date.now();
+                      const isPending = !inv.acceptedAt && !expired;
                       return (
                         <tr key={inv.id}>
                           <td className="px-3 py-2 font-mono text-[11px]">{inv.email ?? "Anyone with link"}</td>
@@ -880,30 +958,35 @@ function MembersAndInvitationsSection({
                           </td>
                           <td className="px-3 py-2 text-muted-foreground">{formatDateTime(inv.expiresAt)}</td>
                           <td className="px-3 py-2 text-right">
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="sm"
-                              aria-label="Revoke invitation"
-                              disabled={deleteInvitation.isPending}
-                              onClick={() =>
-                                setConfirm({
-                                  title: "Revoke invitation",
-                                  description: (
-                                    <>
-                                      Revoke the invitation for{" "}
-                                      <span className="font-medium text-foreground">{inv.email ?? "anyone with the link"}</span>?
-                                      The link stops working immediately.
-                                    </>
-                                  ),
-                                  confirmLabel: "Revoke invitation",
-                                  pendingLabel: "Revoking…",
-                                  run: () => deleteInvitation.mutateAsync(inv.id),
-                                })
-                              }
-                            >
-                              <Trash2 className="h-3.5 w-3.5 text-red-600" />
-                            </Button>
+                            {isPending && (
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="sm"
+                                aria-label={`Revoke invitation for ${inv.email ?? inv.id}`}
+                                disabled={deleteInvitation.isPending}
+                                onClick={() =>
+                                  setConfirm({
+                                    title: "Revoke invitation",
+                                    description: (
+                                      <>
+                                        Revoke the invitation for{" "}
+                                        <span className="font-medium text-foreground">{inv.email ?? "anyone with the link"}</span>?
+                                        The link stops working immediately.
+                                      </>
+                                    ),
+                                    confirmLabel: "Revoke invitation",
+                                    pendingLabel: "Revoking…",
+                                    run: async () => {
+                                      await deleteInvitation.mutateAsync(inv.id);
+                                      setLatestInvite((prev) => (prev?.id === inv.id ? null : prev));
+                                    },
+                                  })
+                                }
+                              >
+                                <Trash2 className="h-3.5 w-3.5 text-red-600" />
+                              </Button>
+                            )}
                           </td>
                         </tr>
                       );
@@ -1068,7 +1151,7 @@ function InstallationCard({
           {installation.accountAvatarUrl ? (
             <img
               src={installation.accountAvatarUrl}
-              alt={installation.accountLogin}
+              alt=""
               className="h-6 w-6 rounded-full border border-border"
             />
           ) : (

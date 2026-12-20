@@ -22,19 +22,24 @@ function isProjectOrTaskPath(pathname: string): boolean {
 }
 
 export function AppHeader({
-  nav,
   activeProject,
   mobileMenu,
 }: {
-  nav?: ReactNode;
   activeProject?: ProjectSummary | null;
   /** Navigation trigger shown below the `md` breakpoint, where the sidebar is hidden. */
   mobileMenu?: ReactNode;
 }) {
   const [newTaskOpen, setNewTaskOpen] = useState(false);
   const pathname = useRouterState({ select: (s) => s.location.pathname });
-  const showProjectPill = isProjectOrTaskPath(pathname) && Boolean(activeProject);
+  const isProjectRoute = isProjectOrTaskPath(pathname);
+  const showProjectPill = isProjectRoute && Boolean(activeProject);
   const sectionLabel = getHeaderSectionLabel(pathname);
+  const newTaskDisabled = !activeProject || activeProject.archivedAt !== null;
+  const newTaskDisabledReason = !activeProject
+    ? "Create or select a project to start a task"
+    : activeProject.archivedAt !== null
+      ? "Archived projects cannot accept new tasks"
+      : undefined;
 
   return (
     <header className="sticky top-0 z-30 border-b border-border bg-background/85 backdrop-blur-md">
@@ -43,9 +48,17 @@ export function AppHeader({
           {mobileMenu}
           <span className="flex shrink-0 items-center gap-2 whitespace-nowrap md:hidden">
             <BrandMark size="sm" />
-            <span className={activeProject ? "hidden text-sm font-semibold tracking-tight sm:inline" : "text-sm font-semibold tracking-tight"}>
-              SDLC-AI
-            </span>
+            <span className="hidden text-sm font-semibold tracking-tight sm:inline">SDLC-AI</span>
+          </span>
+          <span
+            title={
+              showProjectPill && activeProject
+                ? `${activeProject.name} (${activeProject.owner}/${activeProject.repo})`
+                : sectionLabel
+            }
+            className="min-w-0 truncate text-xs font-medium tracking-tight text-foreground sm:hidden"
+          >
+            {showProjectPill && activeProject ? activeProject.name : sectionLabel}
           </span>
           {showProjectPill && activeProject ? (
             <span
@@ -60,11 +73,15 @@ export function AppHeader({
             </span>
           )}
         </div>
-        {nav}
         <div className="ml-auto flex shrink-0 items-center gap-1.5 sm:gap-2">
-          <ModelSelector activeProject={activeProject} />
-          <Button size="sm" onClick={() => setNewTaskOpen(true)} disabled={!activeProject || activeProject.archivedAt !== null}>
-            <Plus /> New Task
+          {showProjectPill && <ModelSelector activeProject={activeProject} />}
+          <Button
+            size="sm"
+            onClick={() => setNewTaskOpen(true)}
+            disabled={newTaskDisabled}
+            title={newTaskDisabledReason}
+          >
+            <Plus aria-hidden /> New Task
           </Button>
         </div>
       </div>

@@ -2,13 +2,14 @@ import { useState, type ReactNode } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { CircleStop, GitBranch, Pause, Play, RotateCcw, Trash2, Undo2 } from "lucide-react";
 import { availableActions, type ProjectConfigV3, type TaskDetail } from "@sdlc-ai/shared";
+import { ConfirmDialog, type ConfirmRequest } from "~/components/ConfirmDialog";
 import { DeleteTaskDialog } from "~/components/DeleteTaskDialog";
 import { Button } from "~/components/ui/button";
 import { useApi } from "~/lib/api-context";
 import { allTasksQueryKey, tasksQueryKey } from "~/lib/board-query";
 import { projectsQueryKey } from "~/lib/settings-query";
 import { resolveStageName } from "~/lib/task-detail";
-import { setTaskDetail, usePauseTaskMutation, useResumeTaskMutation } from "~/lib/task-query";
+import { setTaskDetail, taskQueryKey, usePauseTaskMutation, useResumeTaskMutation } from "~/lib/task-query";
 
 export interface TaskActionsProps {
   task: TaskDetail;
@@ -16,13 +17,14 @@ export interface TaskActionsProps {
 }
 
 /**
- * Detail-page actions: Retry after a failure, Retry with new branch, Send back to Development,
- * Stop while a run is live, and Delete at any time.
+ * Detail-page actions: Start a TODO/READY task, Retry after a failure, Retry with new branch,
+ * Send back to Development, Stop while a run is live, and Delete at any time.
  */
 export function TaskActions({ task, projectConfig }: TaskActionsProps) {
   const { client } = useApi();
   const queryClient = useQueryClient();
   const [deleteOpen, setDeleteOpen] = useState(false);
+  const [confirmRequest, setConfirmRequest] = useState<ConfirmRequest | null>(null);
 
   const onSuccess = (detail: TaskDetail) => {
     setTaskDetail(queryClient, detail);
@@ -30,6 +32,14 @@ export function TaskActions({ task, projectConfig }: TaskActionsProps) {
     void queryClient.invalidateQueries({ queryKey: projectsQueryKey });
   };
 
+  const start = useMutation({
+    mutationFn: () => client.startTask(task.id),
+    onSuccess: (updated) => {
+      void queryClient.invalidateQueries({ queryKey: taskQueryKey(task.id) });
+      void queryClient.invalidateQueries({ queryKey: tasksQueryKey(updated.projectId) });
+      void queryClient.invalidateQueries({ queryKey: projectsQueryKey });
+    },
+  });
   const retry = useMutation({ mutationFn: () => client.retryTask(task.id), onSuccess });
   const retryNewBranch = useMutation({ mutationFn: () => client.retryWithNewBranchTask(task.id), onSuccess });
   const sendBack = useMutation({ mutationFn: () => client.sendBackTask(task.id), onSuccess });
@@ -44,8 +54,10 @@ export function TaskActions({ task, projectConfig }: TaskActionsProps) {
   const effectiveConfig = task.configSnapshot ?? projectConfig ?? null;
   const actions = availableActions(task, { ...task, configSnapshot: effectiveConfig });
   const stageName = resolveStageName(task.stageId, task.stageKind, effectiveConfig);
+  const canStart = task.stageKind === "TODO" && task.status === "READY";
 
   if (
+    !canStart &&
     !actions.retry.allowed &&
     !actions.retryWithNewBranch.allowed &&
     !actions.sendBack.allowed &&
@@ -53,11 +65,22 @@ export function TaskActions({ task, projectConfig }: TaskActionsProps) {
     !actions.resume.allowed &&
     !actions.stop.allowed
   ) {
-    return <TaskActionsWithDelete task={task} deleteOpen={deleteOpen} setDeleteOpen={setDeleteOpen} others={null} />;
+    return (
+      <TaskActionsWithDelete
+        task={task}
+        deleteOpen={deleteOpen}
+        setDeleteOpen={setDeleteOpen}
+        confirmRequest={confirmRequest}
+        setConfirmRequest={setConfirmRequest}
+        others={null}
+      />
+    );
   }
 
-  const error = retry.error ?? retryNewBranch.error ?? sendBack.error ?? pause.error ?? resume.error ?? stop.error;
+  const error =
+    start.error ?? retry.error ?? retryNewBranch.error ?? sendBack.error ?? pause.error ?? resume.error ?? stop.error;
   const busy =
+    start.isPending ||
     retry.isPending ||
     retryNewBranch.isPending ||
     sendBack.isPending ||
@@ -70,8 +93,21 @@ export function TaskActions({ task, projectConfig }: TaskActionsProps) {
       task={task}
       deleteOpen={deleteOpen}
       setDeleteOpen={setDeleteOpen}
+      confirmRequest={confirmRequest}
+      setConfirmRequest={setConfirmRequest}
       others={
         <div className="flex flex-wrap items-center gap-2">
+          {canStart && (
+            <Button
+              size="sm"
+              onClick={() => start.mutate()}
+              disabled={busy}
+              title="Start this task and enter the pipeline"
+              data-testid="start-task-btn"
+            >
+              <Play /> {start.isPending ? "Starting…" : "Start Task"}
+            </Button>
+          )}
           {actions.pause.allowed && (
             <Button
               size="sm"
@@ -97,7 +133,17 @@ export function TaskActions({ task, projectConfig }: TaskActionsProps) {
             <Button
               size="sm"
               variant="outline"
-              onClick={() => stop.mutate()}
+              onClick={() =>
+                setConfirmRequest({
+                  title: "Stop this task?",
+                  description:
+                    "Stopping terminates the active agent or sandbox run and parks the task as failed. You can retry it later.",
+                  confirmLabel: "Stop task",
+                  pendingLabel: "Stopping…",
+                  destructive: true,
+                  run: () => stop.mutateAsync(),
+                })
+              }
               disabled={busy}
               title="Cancel live runs and park the task as failed"
             >
@@ -113,11 +159,22 @@ export function TaskActions({ task, projectConfig }: TaskActionsProps) {
             <Button
               size="sm"
               variant="outline"
-              onClick={() => {
-                if (window.confirm(`Give this task a fresh branch (${task.branchName ?? "current"} will be abandoned) and retry?`)) {
-                  retryNewBranch.mutate();
-                }
-              }}
+              onClick={() =>
+                setConfirmRequest({
+                  title: "Retry with a new branch?",
+                  description: (
+                    <>
+                      This will abandon{" "}
+                      <span className="font-mono text-foreground">{task.branchName ?? "the current branch"}</span>, clear
+                      the current branch/PR references, and retry this task on a fresh branch.
+                    </>
+                  ),
+                  confirmLabel: "Retry with new branch",
+                  pendingLabel: "Retrying…",
+                  destructive: true,
+                  run: () => retryNewBranch.mutateAsync(),
+                })
+              }
               disabled={busy}
               title="Clear branch/PR refs and retry on a fresh branch"
             >
@@ -150,10 +207,19 @@ interface WithDeleteProps {
   task: TaskDetail;
   deleteOpen: boolean;
   setDeleteOpen: (open: boolean) => void;
+  confirmRequest: ConfirmRequest | null;
+  setConfirmRequest: (request: ConfirmRequest | null) => void;
   others: ReactNode | null;
 }
 
-function TaskActionsWithDelete({ task, deleteOpen, setDeleteOpen, others }: WithDeleteProps) {
+function TaskActionsWithDelete({
+  task,
+  deleteOpen,
+  setDeleteOpen,
+  confirmRequest,
+  setConfirmRequest,
+  others,
+}: WithDeleteProps) {
   return (
     <div className="flex flex-wrap items-center gap-2">
       {others}
@@ -167,6 +233,11 @@ function TaskActionsWithDelete({ task, deleteOpen, setDeleteOpen, others }: With
         <Trash2 /> Delete
       </Button>
       <DeleteTaskDialog task={task} open={deleteOpen} onOpenChange={setDeleteOpen} key={deleteOpen ? "open" : "closed"} />
+      <ConfirmDialog
+        request={confirmRequest}
+        onClose={() => setConfirmRequest(null)}
+        testId="task-action-confirm-dialog"
+      />
     </div>
   );
 }
