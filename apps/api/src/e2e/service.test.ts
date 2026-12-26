@@ -465,7 +465,7 @@ describe("EphemeralE2EService and REST/Bearer endpoints", () => {
   }
 
   function hasRunMeta(service: EphemeralE2EService, runId: string): boolean {
-    return (service as unknown as { runMeta: Map<string, unknown> }).runMeta.has(runId);
+    return (service as unknown as { ctx: { state: { runMeta: Map<string, unknown> } } }).ctx.state.runMeta.has(runId);
   }
 
   it("rebuilds the run spec from the database after an API restart, but not for settled runs", async () => {
