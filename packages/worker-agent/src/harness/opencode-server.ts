@@ -7,32 +7,30 @@ import path from "node:path";
 import {
   redactSecrets,
   type AgentSkillDto,
-  type AgentSkillKind,
   type TokenUsage,
 } from "@sdlc-ai/shared";
 import { buildChildEnv } from "../child-env.js";
-import { emptyTokenUsage, type QueuedSteer } from "../control.js";
+import { emptyTokenUsage } from "../control.js";
 import { runCommand } from "../shell.js";
 import { readSseStream } from "../sse-stream.js";
 import { sleep } from "../utils.js";
 import { AgentFileLeaseManager } from "./agent-file-leases.js";
-import { OpenCodeEventTranslator } from "./event-translator.js";
 import { buildOpenCodeConfig, normalizeModel, splitProviderAndModel } from "./opencode.js";
+import { OpenCodeSessionApi } from "./opencode-session-api.js";
+import { runOpenCodeTurn, type OpenCodeTurnResult } from "./opencode-turn.js";
 import { OutputTail } from "./output-tail.js";
 import { discoverRepoSkills, mergeDiscoveredSkills } from "./skills.js";
 import {
-  asNonNegInt,
   asObject,
   asString,
   buildFallbackContextPrompt,
   cancelledHarnessResult,
   collectHarnessSecrets,
   createSecretScrubber,
-  formatSteerLogSummary,
   handleControlInterruption,
-  recordStepUsage,
   type CommandRunner,
   type JsonObject,
+  type PromptSkill,
 } from "./shared.js";
 import type {
   AgentHarness,
@@ -466,35 +464,8 @@ export class OpenCodeServerManager {
   }
 }
 
-interface SessionInfoResponse {
-  data?: {
-    id?: string;
-    outcome?: "succeeded" | "failed" | "interrupted";
-    cost?: number;
-    tokens?: {
-      input?: number;
-      output?: number;
-      reasoning?: number;
-      cache?: { read?: number; write?: number };
-    };
-  };
-}
-
-interface SessionMessagesResponse {
-  data?: Array<{
-    id?: string;
-    type?: string;
-    text?: string;
-    content?: Array<{ type?: string; text?: string }>;
-    tokens?: {
-      input?: number;
-      output?: number;
-      reasoning?: number;
-      cache?: { read?: number; write?: number };
-    };
-    cost?: number;
-  }>;
-}
+/** How many times a run may recover from a failed turn by continuing in a fresh session. */
+const MAX_SERVER_CRASH_RETRIES = 1;
 
 /**
  * `AgentHarness` backed by a long-lived `opencode serve` process.
@@ -502,14 +473,16 @@ interface SessionMessagesResponse {
  * concurrently over HTTP + a single multiplexed `/api/event` SSE stream.
  */
 export class OpenCodeServerHarness implements AgentHarness {
+  private readonly sessions: OpenCodeSessionApi;
+
   constructor(
     private readonly server: OpenCodeServerManager,
     private readonly execCommand: CommandRunner = runCommand,
-  ) {}
+  ) {
+    this.sessions = new OpenCodeSessionApi(server);
+  }
 
   async run(options: HarnessRunOptions): Promise<HarnessResult> {
-    const fullModel = normalizeModel(options.model);
-    const modelRef = splitProviderAndModel(fullModel);
     const releaseAgentFile = await this.server.acquireAgentFile(
       options.repoDir,
       options.agentName,
@@ -517,476 +490,171 @@ export class OpenCodeServerHarness implements AgentHarness {
       options.permissionMode,
       options.agentRolePrompt,
     );
+    try {
+      return await this.runTurns(options);
+    } finally {
+      await releaseAgentFile();
+    }
+  }
 
+  private createSession(options: HarnessRunOptions): Promise<string> {
+    return this.sessions.create({
+      title: `${options.agentName}:${options.runId.slice(0, 8)}`,
+      agentName: options.agentName,
+      model: splitProviderAndModel(normalizeModel(options.model)),
+      repoDir: options.repoDir,
+    });
+  }
+
+  /** Resumes the requested session when the server still knows it, otherwise creates one. */
+  private async resumeOrCreateSession(options: HarnessRunOptions): Promise<string> {
+    if (options.sessionId && (await this.sessions.exists(options.sessionId))) {
+      return options.sessionId;
+    }
+    // Not tied to the abort signal on purpose: if the request were aborted mid-flight
+    // the server could still create a session whose id we never learn.
+    return this.createSession(options);
+  }
+
+  /** Runs turns until the agent finishes, handling pause/steer interruptions and crash recovery between them. */
+  private async runTurns(options: HarnessRunOptions): Promise<HarnessResult> {
+    const { control } = options;
     const scrubber = createSecretScrubber(collectHarnessSecrets(options));
     const { scrub } = scrubber;
-
     const totalUsage: TokenUsage = emptyTokenUsage();
+    const accumulatedSteers: string[] = [];
+    let accumulatedProse = "";
+    let remainingTimeoutMs = options.timeoutMs;
+    let serverCrashRetries = 0;
+    let currentPrompt = options.prompt;
+    let currentSkill: PromptSkill | null = null;
 
-    const createSession = async (): Promise<string> => {
-      const created = await this.server.requestJson<SessionInfoResponse>("POST", "/api/session", {
-        title: `${options.agentName}:${options.runId.slice(0, 8)}`,
-        agent: options.agentName,
-        model: {
-          providerID: modelRef.provider,
-          id: modelRef.modelId,
-          ...(modelRef.variant ? { variant: modelRef.variant } : {}),
-        },
-        location: { directory: path.resolve(options.repoDir) },
+    const cancelledResult = (sessionId: string | null, exitCode = 1): HarnessResult =>
+      cancelledHarnessResult(scrub(accumulatedProse.trim()), sessionId, totalUsage, exitCode);
+    const isCancelRequested = (): boolean =>
+      Boolean(options.signal?.aborted) || Boolean(control?.isCancelled());
+
+    // Cancelled before any session work started: do not create a session at all.
+    if (isCancelRequested()) {
+      return cancelledResult(options.sessionId ?? null);
+    }
+
+    let currentSessionId = "";
+    const useSession = (sessionId: string): void => {
+      currentSessionId = sessionId;
+      control?.setSessionId(sessionId);
+      options.onSessionId?.(sessionId);
+    };
+    useSession(await this.resumeOrCreateSession(options));
+
+    /** Waits out a pause / consumes steers and sets up the next prompt. Returns false if the run was cancelled. */
+    const applyInterruption = async (): Promise<boolean> => {
+      const outcome = await handleControlInterruption({
+        control,
+        currentPrompt,
+        sessionId: currentSessionId,
+        execCommand: this.execCommand,
+        basePrompt: options.prompt,
+        repoDir: options.repoDir,
+        accumulatedProse,
+        accumulatedSteers,
+        scrub,
+        onLine: options.onLine,
+        onChatEvent: options.onChatEvent,
       });
-      const id = created.data?.id;
-      if (!id) throw new Error("opencode POST /api/session did not return session id");
-      return id;
+      if (outcome.cancelled) return false;
+      currentPrompt = outcome.nextPrompt;
+      currentSkill = outcome.nextSkill;
+      return true;
     };
 
-    const sessionExists = async (sid: string): Promise<boolean> => {
-      try {
-        const res = await this.server.requestJson<SessionInfoResponse>("GET", `/api/session/${encodeURIComponent(sid)}`);
-        return Boolean(res.data?.id);
-      } catch {
-        return false;
-      }
-    };
-
-    /**
-     * Asks the server to stop a session and waits for the acknowledgement. Used on
-     * every cancellation path so an aborted run never leaves a session executing.
-     */
-    const interruptSession = async (sid: string): Promise<void> => {
-      await this.server
-        .requestJson("POST", `/api/session/${encodeURIComponent(sid)}/interrupt`, undefined, 5000)
-        .catch(() => undefined);
-    };
-
-    const runTurn = async (
-      sessionId: string,
-      promptText: string,
-      timeoutMs: number,
-      signal: AbortSignal | undefined,
-      promptSkill?: { skillName: string; skillKind: AgentSkillKind | null } | null,
-    ): Promise<{
-      text: string;
-      exitCode: number;
-      timedOut: boolean;
-      cancelled: boolean;
-      serverFailed: boolean;
-    }> => {
-      return new Promise((resolve) => {
-        let settled = false;
-        let timedOut = false;
-        let cancelled = false;
-        let serverFailed = false;
-        let timer: ReturnType<typeof setTimeout> | null = null;
-        let reconcilePollTimer: ReturnType<typeof setInterval> | null = null;
-        let unsubscribe: (() => void) | null = null;
-        /** Settles once the server has answered (or failed) the prompt request. */
-        let promptRequest: Promise<void> | null = null;
-        let promptRequestSettled = false;
-
-        const cleanup = (): void => {
-          options.control?.setLiveSteerHandler(null);
-          if (timer) {
-            clearTimeout(timer);
-            timer = null;
-          }
-          if (reconcilePollTimer) {
-            clearInterval(reconcilePollTimer);
-            reconcilePollTimer = null;
-          }
-          signal?.removeEventListener("abort", onAbort);
-          unsubscribe?.();
-          unsubscribe = null;
-        };
-
-        const finish = (exitCode: number, fallbackText = ""): void => {
-          if (settled) return;
-          settled = true;
-          cleanup();
-          translator.flush();
-          const streamedText = translator.getStreamedText();
-          resolve({
-            text: scrub(streamedText || fallbackText),
-            exitCode,
-            timedOut,
-            cancelled,
-            serverFailed,
-          });
-        };
-
-        const interruptRemote = (): void => {
-          void interruptSession(sessionId);
-          // The prompt request may still be in flight: an interrupt that reaches the
-          // server before the prompt is accepted would be a no-op and leave the
-          // session running unobserved. Interrupt again once the prompt has landed.
-          if (promptRequest && !promptRequestSettled) {
-            void promptRequest.then(() => interruptSession(sessionId));
-          }
-        };
-
-        const onAbort = (): void => {
-          cancelled = true;
-          interruptRemote();
-          finish(1);
-        };
-
-        const reconcileSessionState = async (): Promise<void> => {
-          if (settled) return;
-          try {
-            const info = await this.server.requestJson<SessionInfoResponse>(
-              "GET",
-              `/api/session/${encodeURIComponent(sessionId)}`,
-              undefined,
-              5000,
-            );
-            const outcome = info.data?.outcome;
-            if (!outcome) return;
-
-            let assistantText = "";
-            if (!translator.hasCompletedText()) {
-              const msgs = await this.server
-                .requestJson<SessionMessagesResponse>(
-                  "GET",
-                  `/api/session/${encodeURIComponent(sessionId)}/message?limit=10`,
-                  undefined,
-                  5000,
-                )
-                .catch(() => null);
-              const latestAssistant = msgs?.data?.find((m) => m.type === "assistant");
-              if (latestAssistant?.content) {
-                assistantText = latestAssistant.content
-                  .filter((p) => p.type === "text" && typeof p.text === "string")
-                  .map((p) => p.text ?? "")
-                  .join("\n")
-                  .trim();
-                if (assistantText) {
-                  for (const line of assistantText.split(/\r?\n/)) {
-                    if (line.trim().length > 0) options.onLine(scrub(line.trimEnd()), "stdout");
-                  }
-                }
-              }
-            }
-
-            if (totalUsage.inputTokens === 0 && totalUsage.outputTokens === 0 && info.data?.tokens) {
-              const t = info.data.tokens;
-              recordStepUsage(totalUsage, {
-                inputTokens: asNonNegInt(t.input),
-                outputTokens: asNonNegInt(t.output),
-                reasoningTokens: asNonNegInt(t.reasoning),
-                cacheReadTokens: asNonNegInt(t.cache?.read),
-                cacheWriteTokens: asNonNegInt(t.cache?.write),
-                costUsd: typeof info.data.cost === "number" ? info.data.cost : null,
-              }, options.control);
-            }
-
-            if (outcome === "succeeded") {
-              finish(0, assistantText);
-            } else if (outcome === "interrupted") {
-              cancelled = true;
-              finish(1, assistantText);
-            } else {
-              serverFailed = true;
-              finish(1, assistantText);
-            }
-          } catch {
-            // Keep waiting for SSE or next reconcile tick.
-          }
-        };
-
-        const translator = new OpenCodeEventTranslator({
-          repoDir: options.repoDir,
-          scrubber,
-          onLine: options.onLine,
-          onChatEvent: options.onChatEvent,
-          onStepUsage: (usage) => recordStepUsage(totalUsage, usage, options.control),
-          onPermissionAsked: (reqId) => {
-            void this.server
-              .requestJson(
-                "POST",
-                `/api/session/${encodeURIComponent(sessionId)}/permission/${encodeURIComponent(reqId)}/reply`,
-                { decision: "reject", message: "Permission denied in headless SDLC worker" },
-                5000,
-              )
-              .catch((err) => {
-                options.onLine(
-                  scrub(
-                    `[stderr] Failed to reject permission ${reqId}: ${err instanceof Error ? err.message : String(err)}`,
-                  ),
-                  "stderr",
-                );
-              });
-          },
-          onExecutionSucceeded: () => finish(0),
-          onExecutionInterrupted: () => {
-            cancelled = true;
-            finish(1);
-          },
-          onExecutionFailed: () => {
-            serverFailed = true;
-            finish(1);
-          },
-        });
-
-        unsubscribe = this.server.subscribeSession(sessionId, {
-          onEvent: (event) => {
-            if (settled) return;
-            translator.handleEvent(event);
-          },
-          onSseReconnect: () => {
-            void reconcileSessionState();
-          },
-          onServerCrash: (err) => {
-            options.onLine(scrub(`[stderr] ${err.message}`), "stderr");
-            serverFailed = true;
-            finish(1);
-          },
-        });
-
-        if (signal) {
-          if (signal.aborted) {
-            onAbort();
-            return;
-          }
-          signal.addEventListener("abort", onAbort, { once: true });
-        }
-
-        timer = setTimeout(() => {
-          timedOut = true;
-          interruptRemote();
-          finish(1);
-        }, Math.max(1000, timeoutMs));
-        timer.unref?.();
-
-        // Safety poll in case session.execution.succeeded is missed across a reconnect.
-        reconcilePollTimer = setInterval(() => {
-          void reconcileSessionState();
-        }, 15_000);
-        reconcilePollTimer.unref?.();
-
-        options.control?.setLiveSteerHandler(async (steer: QueuedSteer) => {
-          if (settled || cancelled || timedOut) return false;
-          const delivery = steer.delivery === "queue" ? "queue" : "steer";
-          try {
-            if (steer.skillKind === "command" && steer.skillName) {
-              await this.server.requestJson(
-                "POST",
-                `/api/session/${encodeURIComponent(sessionId)}/command`,
-                {
-                  name: steer.skillName,
-                  text: steer.message,
-                  delivery,
-                },
-                10_000,
-                signal,
-              );
-            } else {
-              await this.server.requestJson(
-                "POST",
-                `/api/session/${encodeURIComponent(sessionId)}/prompt`,
-                {
-                  text: steer.message,
-                  delivery,
-                  ...(steer.skillName ? { skills: [{ id: steer.skillName }] } : {}),
-                },
-                10_000,
-                signal,
-              );
-            }
-            options.onLine(scrub(formatSteerLogSummary([steer.message])), "system");
-            return true;
-          } catch {
-            return false;
-          }
-        });
-
-        const promptTimeoutMs = Math.min(Math.max(timeoutMs, 15_000), 300_000);
-        const promptEndpoint =
-          promptSkill?.skillKind === "command" && promptSkill.skillName
-            ? `/api/session/${encodeURIComponent(sessionId)}/command`
-            : `/api/session/${encodeURIComponent(sessionId)}/prompt`;
-        const promptBody =
-          promptSkill?.skillKind === "command" && promptSkill.skillName
-            ? { name: promptSkill.skillName, text: promptText }
-            : {
-                text: promptText,
-                ...(promptSkill?.skillName ? { skills: [{ id: promptSkill.skillName }] } : {}),
-              };
-        // Deliberately not tied to `signal`: aborting the HTTP request does not tell us
-        // whether the server accepted the prompt. Cancellation goes through
-        // `interruptRemote`, which re-sends the interrupt after this request settles.
-        promptRequest = this.server
-          .requestJson("POST", promptEndpoint, promptBody, promptTimeoutMs)
-          .then(
-            () => {
-              promptRequestSettled = true;
-            },
-            (err: unknown) => {
-              promptRequestSettled = true;
-              if (settled) return;
-              options.onLine(scrub(`[stderr] ${err instanceof Error ? err.message : String(err)}`), "stderr");
-              serverFailed = true;
-              finish(1);
-            },
-          );
-      });
-    };
-
-    try {
-      let remainingTimeoutMs = options.timeoutMs;
-      let serverCrashRetries = 0;
-      const MAX_SERVER_CRASH_RETRIES = 1;
-      let currentSessionId = options.sessionId ?? null;
-      let currentPrompt = options.prompt;
-      let currentSkill: { skillName: string; skillKind: AgentSkillKind | null } | null = null;
-      let accumulatedProse = "";
-      const accumulatedSteers: string[] = [];
-
-      const cancelledResult = (sessionId: string | null, exitCode = 1): HarnessResult =>
-        cancelledHarnessResult(scrub(accumulatedProse.trim()), sessionId, totalUsage, exitCode);
-      const isCancelRequested = (): boolean =>
-        Boolean(options.signal?.aborted) || Boolean(options.control?.isCancelled());
-
-      // Cancelled before any session work started: do not create a session at all.
+    while (true) {
       if (isCancelRequested()) {
+        // The abort may have arrived while the session was being created/resumed,
+        // i.e. before any turn could register its own abort handler. Make sure the
+        // server-side session is stopped before reporting the cancellation.
+        await this.sessions.interrupt(currentSessionId);
         return cancelledResult(currentSessionId);
       }
 
-      if (currentSessionId) {
-        const exists = await sessionExists(currentSessionId);
-        if (!exists) {
-          currentSessionId = null;
-        }
+      if (control?.isPauseRequested() || control?.hasPendingSteer()) {
+        if (!(await applyInterruption())) return cancelledResult(currentSessionId);
       }
-      if (!currentSessionId) {
-        // Not tied to the abort signal on purpose: if the request were aborted mid-flight
-        // the server could still create a session whose id we never learn.
-        currentSessionId = await createSession();
-      }
-      options.control?.setSessionId(currentSessionId);
-      options.onSessionId?.(currentSessionId);
 
-      const interrupt = async (
-        sessionId: string | null,
-      ): Promise<{
-        cancelled: boolean;
-        nextPrompt: string;
-        nextSkill: { skillName: string; skillKind: AgentSkillKind | null } | null;
-      }> =>
-        handleControlInterruption({
-          control: options.control,
-          currentPrompt,
-          sessionId,
-          execCommand: this.execCommand,
-          basePrompt: options.prompt,
-          repoDir: options.repoDir,
-          accumulatedProse,
-          accumulatedSteers,
-          scrub,
-          onLine: options.onLine,
-          onChatEvent: options.onChatEvent,
+      const segSignal = control ? control.beginSegment(options.signal) : options.signal;
+      const segStartMs = Date.now();
+      let turnResult: OpenCodeTurnResult;
+      try {
+        turnResult = await runOpenCodeTurn({
+          server: this.server,
+          sessions: this.sessions,
+          sessionId: currentSessionId,
+          prompt: currentPrompt,
+          skill: currentSkill,
+          timeoutMs: Math.max(1000, remainingTimeoutMs),
+          signal: segSignal,
+          run: options,
+          scrubber,
+          totalUsage,
         });
+        currentSkill = null;
+      } finally {
+        control?.endSegment();
+      }
+      remainingTimeoutMs = Math.max(0, remainingTimeoutMs - (Date.now() - segStartMs));
 
-      while (true) {
-        if (isCancelRequested()) {
-          // The abort may have arrived while the session was being created/resumed,
-          // i.e. before any turn could register its own abort handler. Make sure the
-          // server-side session is stopped before reporting the cancellation.
-          await interruptSession(currentSessionId);
-          return cancelledResult(currentSessionId);
+      if (turnResult.text) {
+        accumulatedProse = accumulatedProse ? `${accumulatedProse}\n${turnResult.text}` : turnResult.text;
+      }
+
+      if (control && !turnResult.timedOut && !isCancelRequested()) {
+        await control.takePendingInterruption();
+      }
+
+      if (isCancelRequested()) {
+        return cancelledResult(currentSessionId, turnResult.exitCode || 1);
+      }
+
+      if (control?.wasSegmentInterrupted() || control?.isPauseRequested() || control?.hasPendingSteer()) {
+        if (!(await applyInterruption())) return cancelledResult(currentSessionId);
+        if (remainingTimeoutMs <= 0) {
+          return {
+            text: scrub(accumulatedProse.trim()),
+            sessionId: currentSessionId,
+            exitCode: turnResult.exitCode || 1,
+            timedOut: true,
+            cancelled: false,
+            usage: totalUsage,
+          };
         }
+        continue;
+      }
 
-        if (options.control?.isPauseRequested() || options.control?.hasPendingSteer()) {
-          const ctrlOutcome = await interrupt(currentSessionId);
-          if (ctrlOutcome.cancelled) {
-            return cancelledResult(currentSessionId);
-          }
-          currentPrompt = ctrlOutcome.nextPrompt;
-          currentSkill = ctrlOutcome.nextSkill;
-        }
-
-        const segSignal = options.control ? options.control.beginSegment(options.signal) : options.signal;
-        const segStartMs = Date.now();
-        let turnResult: Awaited<ReturnType<typeof runTurn>>;
-        try {
-          turnResult = await runTurn(
-            currentSessionId,
-            currentPrompt,
-            Math.max(1000, remainingTimeoutMs),
-            segSignal,
-            currentSkill,
+      if (turnResult.serverFailed && !turnResult.timedOut && serverCrashRetries < MAX_SERVER_CRASH_RETRIES) {
+        serverCrashRetries += 1;
+        // If server crashed mid-turn, try creating a fresh session once if time remains.
+        const freshId = await this.createSession(options).catch(() => null);
+        if (freshId && freshId !== currentSessionId && remainingTimeoutMs > 5000) {
+          useSession(freshId);
+          currentPrompt = await buildFallbackContextPrompt(
+            this.execCommand,
+            options.prompt,
+            options.repoDir,
+            accumulatedProse,
+            accumulatedSteers,
           );
-          currentSkill = null;
-        } finally {
-          options.control?.endSegment();
-        }
-        remainingTimeoutMs = Math.max(0, remainingTimeoutMs - (Date.now() - segStartMs));
-
-        if (turnResult.text) {
-          accumulatedProse = accumulatedProse ? `${accumulatedProse}\n${turnResult.text}` : turnResult.text;
-        }
-
-        if (options.control && !turnResult.timedOut && !options.signal?.aborted && !options.control.isCancelled()) {
-          await options.control.takePendingInterruption();
-        }
-
-        if (options.signal?.aborted || options.control?.isCancelled()) {
-          return cancelledResult(currentSessionId, turnResult.exitCode || 1);
-        }
-
-        if (
-          options.control?.wasSegmentInterrupted() ||
-          options.control?.isPauseRequested() ||
-          options.control?.hasPendingSteer()
-        ) {
-          const ctrlOutcome = await interrupt(currentSessionId);
-          if (ctrlOutcome.cancelled) {
-            return cancelledResult(currentSessionId);
-          }
-          currentPrompt = ctrlOutcome.nextPrompt;
-          currentSkill = ctrlOutcome.nextSkill;
-
-          if (remainingTimeoutMs <= 0) {
-            return {
-              text: scrub(accumulatedProse.trim()),
-              sessionId: currentSessionId,
-              exitCode: turnResult.exitCode || 1,
-              timedOut: true,
-              cancelled: false,
-              usage: totalUsage,
-            };
-          }
           continue;
         }
-
-        if (turnResult.serverFailed && !turnResult.timedOut && serverCrashRetries < MAX_SERVER_CRASH_RETRIES) {
-          serverCrashRetries += 1;
-          // If server crashed mid-turn, try creating a fresh session once if time remains.
-          const freshId = await createSession().catch(() => null);
-          if (freshId && freshId !== currentSessionId && remainingTimeoutMs > 5000) {
-            currentSessionId = freshId;
-            options.control?.setSessionId(currentSessionId);
-            options.onSessionId?.(currentSessionId);
-            currentPrompt = await buildFallbackContextPrompt(
-              this.execCommand,
-              options.prompt,
-              options.repoDir,
-              accumulatedProse,
-              accumulatedSteers,
-            );
-            continue;
-          }
-        }
-
-        return {
-          text: scrub(accumulatedProse.trim() || turnResult.text),
-          sessionId: currentSessionId,
-          exitCode: turnResult.exitCode,
-          timedOut: turnResult.timedOut,
-          cancelled: false,
-          usage: totalUsage,
-        };
       }
-    } finally {
-      await releaseAgentFile();
+
+      return {
+        text: scrub(accumulatedProse.trim() || turnResult.text),
+        sessionId: currentSessionId,
+        exitCode: turnResult.exitCode,
+        timedOut: turnResult.timedOut,
+        cancelled: false,
+        usage: totalUsage,
+      };
     }
   }
 }

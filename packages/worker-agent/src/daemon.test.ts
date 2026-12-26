@@ -256,6 +256,8 @@ describe("runSandboxDaemon", () => {
         executeStage: async (ctx) => {
           if (ctx.spec.runKind === "PREVIEW") {
             await new Promise<void>((resolve) => {
+              // Under load the cancel can land before the stage starts.
+              if (ctx.signal.aborted) return resolve();
               ctx.signal.addEventListener("abort", () => resolve(), { once: true });
             });
             return { status: "CANCELLED", exitCode: 0, error: null };
@@ -745,9 +747,13 @@ describe("runSandboxDaemon durability, idle and watchdog", () => {
       await waitUntil(() => !fs.existsSync(pendingFile), "pending completion file removal");
 
       // Once delivered the run is no longer reported active and the normal idle timeout applies again.
+      // A heartbeat sent just before the delivery was acknowledged can still arrive
+      // afterwards, so wait for the reports to settle rather than checking them all.
       plane.heartbeats.length = 0;
-      await waitUntil(() => plane.heartbeats.length >= 2, "post-delivery heartbeats");
-      assert.ok(plane.heartbeats.every((hb) => hb.activeRunIds.length === 0));
+      await waitUntil(
+        () => plane.heartbeats.length >= 2 && plane.heartbeats.slice(-2).every((hb) => hb.activeRunIds.length === 0),
+        "two consecutive idle heartbeats after delivery",
+      );
       await waitUntil(() => exited !== null, "idle shutdown after delivery", 4000);
       assert.equal(exited, 0);
       assert.equal(stageRuns, 1);
@@ -849,11 +855,9 @@ describe("runSandboxDaemon durability, idle and watchdog", () => {
           if (ctx.spec.runId === "r-slow") {
             // Well-behaved but too slow: unwinds when aborted.
             return new Promise((resolve) => {
-              ctx.signal.addEventListener(
-                "abort",
-                () => resolve({ status: "FAILED", exitCode: 1, error: "interrupted" }),
-                { once: true },
-              );
+              const onAbort = (): void => resolve({ status: "FAILED", exitCode: 1, error: "interrupted" });
+              if (ctx.signal.aborted) return onAbort();
+              ctx.signal.addEventListener("abort", onAbort, { once: true });
             });
           }
           // Stuck: never settles and ignores the abort signal.

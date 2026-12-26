@@ -196,10 +196,16 @@ export async function buildResumePrompt(input: {
       );
 }
 
+/** Skill or slash command the operator attached to a prompt. */
+export interface PromptSkill {
+  skillName: string;
+  skillKind: AgentSkillKind | null;
+}
+
 export interface ControlInterruptionOutcome {
   cancelled: boolean;
   nextPrompt: string;
-  nextSkill: { skillName: string; skillKind: AgentSkillKind | null } | null;
+  nextSkill: PromptSkill | null;
 }
 
 export async function handleControlInterruption(input: {
