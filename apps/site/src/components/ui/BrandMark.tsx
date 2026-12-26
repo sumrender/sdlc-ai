@@ -7,6 +7,10 @@ const SIZE_CLASS: Record<"sm" | "md" | "lg", string> = {
   lg: "h-8 w-8",
 };
 
+/**
+ * Geometric split-stroke SDLC-AI brand mark on a warm orange gradient. Single
+ * source for the landing page and the web app (`@sdlc-ai/site/brand-mark`).
+ */
 export function BrandMark({ size = "md", className }: { size?: "sm" | "md" | "lg"; className?: string }) {
   const gradientId = useId();
 

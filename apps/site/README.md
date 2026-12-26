@@ -12,6 +12,7 @@ pnpm --filter @sdlc-ai/site dev
 
 # Typecheck
 pnpm --filter @sdlc-ai/site typecheck
+pnpm --filter @sdlc-ai/site test
 
 # Static production build (outputs to apps/site/dist/)
 pnpm --filter @sdlc-ai/site build
