@@ -17,6 +17,7 @@ import { closeDb, db, runMigrations } from "../db/index.js";
 import { organizations, projects, taskPreviews, tasks } from "../db/schema.js";
 import { createDbScope, type DbScope, type DbTx } from "../db/tenant.js";
 import { env } from "../env.js";
+import { HttpError } from "../errors.js";
 import { EventBus } from "../events/bus.js";
 import { FakeExecutionPlane } from "../fakes/index.js";
 import { ProjectRegistry } from "../integrations/project-registry.js";
@@ -1016,5 +1017,107 @@ describe("PreviewService lifecycle", () => {
       const inspected = await executionPlane.inspect(mainExecRef);
       assert.notEqual(inspected.state, "RUNNING");
     }
+  });
+
+  describe("when the project runtime cannot be loaded", () => {
+    async function captureWarnings(run: () => Promise<void>): Promise<unknown[][]> {
+      const calls: unknown[][] = [];
+      const original = console.warn;
+      console.warn = (...args: unknown[]) => {
+        calls.push(args);
+      };
+      try {
+        await run();
+      } finally {
+        console.warn = original;
+      }
+      return calls;
+    }
+
+    async function seedStoppedPreview(label: string) {
+      const harness = setupHarness();
+      const { orgId } = await seedOrg(label);
+      const slug = `${label}-${randomUUID().slice(0, 8)}`;
+      const [project] = await db
+        .insert(projects)
+        .values({
+          orgId,
+          slug,
+          previewSlug: `${slug}-pv`,
+          name: label,
+          owner: "org",
+          repo: "app",
+          config: harness.config,
+          configHash: hashProjectConfig(harness.config),
+        })
+        .returning();
+      assert.ok(project);
+      const [preview] = await db
+        .insert(taskPreviews)
+        .values({
+          orgId,
+          projectId: project.id,
+          slug: randomUUID().replaceAll("-", "").slice(0, 8),
+          status: "STOPPED",
+          branchName: "main",
+          targetPort: 5173,
+          ttlMinutes: 30,
+          expiresAt: new Date(),
+        })
+        .returning();
+      assert.ok(preview);
+      return { ...harness, orgId, project, preview };
+    }
+
+    it("keeps returning empty context or fallback data but logs unexpected errors by message only", async () => {
+      const { deps, workflow, orgId, project, preview } = await seedStoppedPreview("prev-warn");
+      deps.registry.forProject = async () => {
+        throw new Error("vault unavailable", { cause: "cause-must-not-be-logged" });
+      };
+
+      const contextWarnings = await captureWarnings(async () => {
+        const ctx = await workflow.preview.getPreviewLogsContextById(orgId, preview.id);
+        assert.equal(ctx.preview?.id, preview.id);
+        assert.deepEqual([ctx.services, ctx.sidecars, ctx.secretValues], [[], [], []]);
+      });
+      assert.deepEqual(contextWarnings, [
+        [
+          `[preview] project runtime load failed for logs context of preview ${preview.id} (project ${project.id}): vault unavailable`,
+        ],
+      ]);
+
+      const slugWarnings = await captureWarnings(async () => {
+        const dto = await workflow.preview.getById(orgId, preview.id);
+        assert.ok(dto?.mainUrl?.includes(project.previewSlug), "slug still comes from the projects table");
+      });
+      assert.deepEqual(slugWarnings, [
+        [`[preview] project runtime load failed for preview slug lookup (project ${project.id}): vault unavailable`],
+      ]);
+
+      const logWarnings = await captureWarnings(() =>
+        workflow.preview.onPreviewLogs(preview.id, {
+          runId: preview.id,
+          entries: [{ seq: 0, source: "web", stream: "stdout", line: "still buffered", at: new Date().toISOString() }],
+        }),
+      );
+      assert.deepEqual(logWarnings, [
+        [
+          `[preview] project runtime load failed for log redaction of preview ${preview.id} (project ${project.id}): vault unavailable`,
+        ],
+      ]);
+      assert.equal(workflow.preview.getBufferedServiceLogs(preview.id)[0]?.line, "still buffered");
+    });
+
+    it("stays silent when the project simply does not exist", async () => {
+      const { deps, workflow, orgId, preview } = await seedStoppedPreview("prev-gone");
+      deps.registry.forProject = async () => {
+        throw new HttpError(404, "Project not found");
+      };
+      const warnings = await captureWarnings(async () => {
+        const ctx = await workflow.preview.getPreviewLogsContextById(orgId, preview.id);
+        assert.deepEqual(ctx.services, []);
+      });
+      assert.deepEqual(warnings, []);
+    });
   });
 });
