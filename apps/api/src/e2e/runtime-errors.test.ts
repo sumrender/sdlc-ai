@@ -129,15 +129,42 @@ describe("EphemeralE2EService project runtime failures", () => {
     assertWarnedOnce(/run spec rebuild/);
   });
 
-  it("logs an unexpected failure while loading redaction secrets and still returns none", async () => {
-    assert.deepEqual(await serviceFailingWith(vaultFailure()).getSecretsForRun(orgId, projectId, runId), []);
+  it("logs an unexpected failure while loading redaction secrets and reports them as unavailable", async () => {
+    assert.equal(await serviceFailingWith(vaultFailure()).getSecretsForRun(orgId, projectId, runId), null);
     assertWarnedOnce(/log redaction secrets/);
   });
 
   it("stays silent when the project no longer exists", async () => {
     const service = serviceFailingWith(new HttpError(404, "Project not found"));
     assert.equal(await service.getRunSpec(runId), null);
-    assert.deepEqual(await service.getSecretsForRun(orgId, projectId, runId), []);
+    assert.equal(await service.getSecretsForRun(orgId, projectId, runId), null);
     assert.equal(warn.mock.callCount(), 0);
   });
+
+  for (const [label, failure] of [
+    ["the project runtime cannot be loaded", vaultFailure()],
+    ["the project no longer exists", new HttpError(404, "Project not found")],
+  ] as const) {
+    it(`accepts logs but withholds their content when ${label}`, async () => {
+      const service = serviceFailingWith(failure);
+      const live: string[] = [];
+      const unsubscribe = service.subscribeLogs(runId, (event) => live.push(JSON.stringify(event)));
+      const at = new Date().toISOString();
+      await service.onLogs(runId, {
+        runId,
+        entries: [
+          { seq: 0, stream: "stdout", line: "token=raw-secret-value", at },
+          { seq: 1, stream: "stderr", source: "raw-secret-source", line: "raw-secret-value again", at },
+        ],
+      });
+      unsubscribe();
+
+      const { lines } = await service.getLogsSnapshot(orgId, runId);
+      assert.deepEqual(lines, [
+        { seq: 0, stream: "system", line: "[2 log lines withheld: secret redaction is unavailable]", at },
+      ]);
+      assert.equal(live.length, 1);
+      assert.doesNotMatch(live.join(), /raw-secret/);
+    });
+  }
 });

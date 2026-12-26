@@ -66,7 +66,7 @@ export class EphemeralE2EService {
     return this.settlement.getControl(runId);
   }
 
-  getSecretsForRun(orgId: string, projectId: string, runId: string): Promise<readonly string[]> {
+  getSecretsForRun(orgId: string, projectId: string, runId: string): Promise<readonly string[] | null> {
     return this.logs.getSecretsForRun(orgId, projectId, runId);
   }
 

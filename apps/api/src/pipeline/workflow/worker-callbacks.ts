@@ -66,8 +66,9 @@ export class WorkerCallbackHandler {
     const isTestRun = spec.runKind === "VERIFY" || spec.runKind === "COMMAND_GATE";
     const ref = isTestRun ? { testRunId: runId } : { agentRunId: runId };
 
-    const runtime = await this.ctx.deps.registry.forProject(orgId, spec.projectId).catch(() => null);
-    const secretValues = runtime ? Object.values(runtime.secrets) : [];
+    // A failed lookup rejects the batch before anything is stored, since it could not be redacted.
+    const runtime = await this.ctx.deps.registry.forProject(orgId, spec.projectId);
+    const secretValues = Object.values(runtime.secrets);
     const shouldBuffer = this.ctx.state.activeRunSpecs.has(runId);
 
     let buf = shouldBuffer ? this.ctx.state.logBuffers.get(runId) : undefined;
@@ -96,8 +97,9 @@ export class WorkerCallbackHandler {
     const orgId = this.ctx.state.runOrgIds.get(runId) ?? (await this.resolveOrgIdForProject(spec.projectId));
     if (!orgId) return;
 
-    const runtime = await this.ctx.deps.registry.forProject(orgId, spec.projectId).catch(() => null);
-    const secretValues = runtime ? Object.values(runtime.secrets) : [];
+    // A failed lookup rejects the batch before anything is stored, since it could not be redacted.
+    const runtime = await this.ctx.deps.registry.forProject(orgId, spec.projectId);
+    const secretValues = Object.values(runtime.secrets);
     const redactVal = (val: unknown): unknown => {
       if (typeof val === "string") return redactSecrets(val, secretValues);
       if (Array.isArray(val)) return val.map(redactVal);

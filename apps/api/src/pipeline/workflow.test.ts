@@ -1477,6 +1477,34 @@ describe("WorkflowService & App v3 pipeline engine", () => {
       assert.equal(toolRows[0]!.text, "Read src/index.ts (lines 1-42)");
       assert.equal(toolRows[0]!.durationMs, 18);
 
+      // Without the project's secrets nothing can be redacted, so batches are rejected, not stored raw.
+      const { registry } = workflow.deps;
+      const loadRuntime = registry.forProject.bind(registry);
+      registry.forProject = async () => {
+        throw new Error("vault unavailable");
+      };
+      try {
+        const at = new Date().toISOString();
+        await assert.rejects(
+          workflow.onWorkerChat(activeRunId, {
+            runId: activeRunId,
+            events: [{ seq: 3, itemKey: "raw-item", kind: "tool", role: "assistant", text: "raw-secret-value", at }],
+          }),
+          /vault unavailable/,
+        );
+        await assert.rejects(
+          workflow.onWorkerLogs(activeRunId, {
+            runId: activeRunId,
+            entries: [{ seq: 0, stream: "stdout", line: "raw-secret-value", at }],
+          }),
+          /vault unavailable/,
+        );
+      } finally {
+        registry.forProject = loadRuntime;
+      }
+      const afterFailure = await workflow.taskDetail(defaultOrgId, created.id);
+      assert.equal(afterFailure.chatItems.some((c) => c.itemKey === "raw-item"), false);
+
       const userRows = afterDetail.chatItems.filter((c) => c.kind === "user");
       assert.ok(
         userRows.some(

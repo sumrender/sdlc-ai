@@ -1,6 +1,7 @@
 import { redactSecrets, type E2eLogLine, type WorkerLogBatch } from "@sdlc-ai/shared";
 import { TenantArtifactStore } from "../artifacts/store.js";
 import { e2eRunArtifacts, type E2eRunRow } from "../db/schema.js";
+import { withheldLinesNotice } from "../execution/log-redaction.js";
 import type { E2eContext, E2eLogEvent } from "./context.js";
 import type { E2eReadModel } from "./read-model.js";
 
@@ -27,14 +28,14 @@ export class E2eRunLogs {
     private readonly readModel: E2eReadModel,
   ) {}
 
-  async getSecretsForRun(orgId: string, projectId: string, runId: string): Promise<readonly string[]> {
+  /** Values to redact from the run's output, or null when they cannot be determined. */
+  async getSecretsForRun(orgId: string, projectId: string, runId: string): Promise<readonly string[] | null> {
     const spec = this.ctx.state.activeRunSpecs.get(runId);
     if (spec) {
       return Object.values(spec.resolvedSecrets);
     }
     const runtime = await this.ctx.projectRuntimeOrNull(orgId, projectId, runId, "log redaction secrets");
-    if (!runtime) return [];
-    return Object.values(runtime.secrets);
+    return runtime ? Object.values(runtime.secrets) : null;
   }
 
   async onLogs(runId: string, batch: WorkerLogBatch): Promise<void> {
@@ -51,12 +52,26 @@ export class E2eRunLogs {
       this.ctx.state.logBuffers.set(runId, buf);
     }
 
-    for (const entry of batch.entries) {
-      const cleanLine = redactSecrets(entry.line, secretValues);
+    // Without the secret values nothing can be redacted, so a notice stands in for the lines.
+    const entries: WorkerLogBatch["entries"] =
+      secretValues || batch.entries.length === 0
+        ? batch.entries
+        : [
+            {
+              seq: batch.entries[0]!.seq,
+              at: batch.entries[0]!.at,
+              stream: "system",
+              line: withheldLinesNotice(batch.entries.length),
+            },
+          ];
+    const redactions = secretValues ?? [];
+
+    for (const entry of entries) {
+      const cleanLine = redactSecrets(entry.line, redactions);
       const line: E2eLogLine = {
         seq: buf.nextSeq++,
         stream: entry.stream,
-        ...(entry.source ? { source: redactSecrets(entry.source, secretValues) } : {}),
+        ...(entry.source ? { source: redactSecrets(entry.source, redactions) } : {}),
         line: cleanLine,
         at: entry.at,
       };

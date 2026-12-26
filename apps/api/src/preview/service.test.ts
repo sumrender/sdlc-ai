@@ -1097,7 +1097,7 @@ describe("PreviewService lifecycle", () => {
       const logWarnings = await captureWarnings(() =>
         workflow.preview.onPreviewLogs(preview.id, {
           runId: preview.id,
-          entries: [{ seq: 0, source: "web", stream: "stdout", line: "still buffered", at: new Date().toISOString() }],
+          entries: [{ seq: 0, source: "web", stream: "stdout", line: "raw-secret-value", at: new Date().toISOString() }],
         }),
       );
       assert.deepEqual(logWarnings, [
@@ -1105,7 +1105,10 @@ describe("PreviewService lifecycle", () => {
           `[preview] project runtime load failed for log redaction of preview ${preview.id} (project ${project.id}): vault unavailable`,
         ],
       ]);
-      assert.equal(workflow.preview.getBufferedServiceLogs(preview.id)[0]?.line, "still buffered");
+      assert.deepEqual(
+        workflow.preview.getBufferedServiceLogs(preview.id).map((l) => [l.service, l.line]),
+        [["system", "[1 log line withheld: secret redaction is unavailable]"]],
+      );
     });
 
     it("stays silent when the project simply does not exist", async () => {
@@ -1116,8 +1119,60 @@ describe("PreviewService lifecycle", () => {
       const warnings = await captureWarnings(async () => {
         const ctx = await workflow.preview.getPreviewLogsContextById(orgId, preview.id);
         assert.deepEqual(ctx.services, []);
+        await workflow.preview.onPreviewLogs(preview.id, {
+          runId: preview.id,
+          entries: [
+            { seq: 0, source: "web", stream: "stdout", line: "raw-secret-value", at: new Date().toISOString() },
+            { seq: 1, source: "raw-secret-source", stream: "stderr", line: "again", at: new Date().toISOString() },
+          ],
+        });
       });
       assert.deepEqual(warnings, []);
+      assert.deepEqual(
+        workflow.preview.getBufferedServiceLogs(preview.id).map((l) => [l.service, l.line]),
+        [["system", "[2 log lines withheld: secret redaction is unavailable]"]],
+      );
+    });
+
+    it("lists no log sources from a Task's config snapshot, since their output could not be redacted", async () => {
+      const { deps, workflow, orgId, project, preview, config } = await seedStoppedPreview("prev-snapshot");
+      const configSnapshot = ProjectConfigV3Schema.parse({
+        ...config,
+        runtime: { ...config.runtime, sidecars: [{ name: "postgres", image: "postgres:16", ports: [5432] }] },
+      });
+      const [task] = await db
+        .insert(tasks)
+        .values({
+          orgId,
+          projectId: project.id,
+          title: "Snapshot sources",
+          stageId: "human-review",
+          stageKind: "HUMAN_REVIEW",
+          status: "WAITING",
+          branchName: "task/snapshot-sources",
+          configHash: project.configHash,
+          configSnapshot,
+        })
+        .returning();
+      assert.ok(task);
+      await db.update(taskPreviews).set({ taskId: task.id }).where(eq(taskPreviews.id, preview.id));
+
+      const loaded = await workflow.preview.getPreviewLogsContext(orgId, task.id);
+      assert.equal(loaded.services.length > 0, true);
+      assert.deepEqual(loaded.sidecars, ["postgres"]);
+
+      deps.registry.forProject = async () => {
+        throw new Error("vault unavailable");
+      };
+      await captureWarnings(async () => {
+        for (const ctx of [
+          await workflow.preview.getPreviewLogsContext(orgId, task.id),
+          await workflow.preview.getPreviewLogsContextById(orgId, preview.id),
+        ]) {
+          assert.equal(ctx.preview?.id, preview.id);
+          assert.deepEqual([ctx.services, ctx.sidecars, ctx.secretValues], [[], [], []]);
+        }
+      });
     });
   });
 });

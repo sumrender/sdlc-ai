@@ -2,6 +2,7 @@ import { and, desc, eq } from "drizzle-orm";
 import { redactSecrets, type PreviewLogLine, type ProjectConfigV3, type WorkerLogBatch } from "@sdlc-ai/shared";
 import { taskPreviews, tasks, type TaskPreviewRow } from "../db/schema.js";
 import { HttpError } from "../errors.js";
+import { withheldLinesNotice } from "../execution/log-redaction.js";
 import { isUuid, parseSnapshotConfig, requireProject, requireTask } from "../pipeline/tasks.js";
 import type { PreviewContext, PreviewLogBuffer, PreviewMeta } from "./context.js";
 import type { PreviewReadModel } from "./read-model.js";
@@ -56,8 +57,21 @@ export class PreviewLogs {
       ...(activeSpec ? Object.values(activeSpec.resolvedSecrets) : []),
     ];
 
+    // Without the secret values nothing can be redacted, so a notice stands in for the lines.
+    const entries =
+      runtime || activeSpec
+        ? serviceEntries
+        : [
+            {
+              source: "system",
+              stream: "stdout" as const,
+              line: withheldLinesNotice(serviceEntries.length),
+              at: serviceEntries[0]!.at,
+            },
+          ];
+
     const buf = this.bufferFor(previewId, meta);
-    for (const entry of serviceEntries) {
+    for (const entry of entries) {
       const safeLine = redactSecrets(entry.line, secretValues);
       const safeService = redactSecrets(entry.source, secretValues);
       const logLine: PreviewLogLine = {
@@ -146,9 +160,11 @@ export class PreviewLogs {
     );
     const config = parseSnapshotConfig(configSnapshot) ?? runtime?.config ?? null;
     const previewCfg = config?.preview ?? runtime?.config.preview ?? null;
-    const services = previewCfg?.processes.map((p) => p.name) ?? [];
-    const sidecars = config?.runtime.sidecars.map((s) => s.name) ?? [];
     const activeSpec = row ? this.ctx.state.activeRunSpecs.get(row.id) : undefined;
+    // Readers fetch raw output for these names, so none are listed when it could not be redacted.
+    const canRedact = Boolean(runtime || activeSpec);
+    const services = canRedact ? (previewCfg?.processes.map((p) => p.name) ?? []) : [];
+    const sidecars = canRedact ? (config?.runtime.sidecars.map((s) => s.name) ?? []) : [];
     const secretValues = [
       ...(runtime ? Object.values(runtime.secrets) : []),
       ...(activeSpec ? Object.values(activeSpec.resolvedSecrets) : []),
