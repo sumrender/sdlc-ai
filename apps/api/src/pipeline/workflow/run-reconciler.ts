@@ -1,6 +1,5 @@
 import { and, desc, eq, inArray, lte, notInArray, sql } from "drizzle-orm";
 import { agentRuns, approvals, deployments, questions, tasks, testRuns } from "../../db/schema.js";
-import { env } from "../../env.js";
 import { errorMessage } from "../../errors.js";
 import type { ProjectRuntime } from "../../integrations/project-registry.js";
 import { TIMEOUTS } from "../deps.js";
@@ -244,7 +243,8 @@ export class RunReconciler {
     }
 
     const now = Date.now();
-    const maxPausedMs = env.MAX_PAUSED_RUN_MIN * 60_000;
+    const { maxPausedRunMin } = this.ctx.deps.settings.workflow;
+    const maxPausedMs = maxPausedRunMin * 60_000;
     const cancelledPauseRunIds = new Set<string>();
 
     for (const run of liveAgents) {
@@ -256,7 +256,7 @@ export class RunReconciler {
           runId: run.id,
           status: "CANCELLED",
           exitCode: 1,
-          error: `Paused run exceeded ${env.MAX_PAUSED_RUN_MIN}m idle limit`,
+          error: `Paused run exceeded ${maxPausedRunMin}m idle limit`,
           opencodeSessionId: run.opencodeSessionId,
           durationMs: run.startedAt ? Math.max(0, now - run.startedAt.getTime()) : null,
           planner: null,
@@ -276,7 +276,7 @@ export class RunReconciler {
               type: "RUN_CONTROL",
               runId: run.id,
               kind: "CANCEL",
-              message: `Paused run exceeded ${env.MAX_PAUSED_RUN_MIN}m idle limit`,
+              message: `Paused run exceeded ${maxPausedRunMin}m idle limit`,
             })
             .catch(() => undefined);
           await this.ctx.sandboxManager.onRunCompleted(run.sandboxId, run.id).catch(() => undefined);

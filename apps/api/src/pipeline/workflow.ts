@@ -20,7 +20,6 @@ import type {
   WorkerStateReport,
 } from "@sdlc-ai/shared";
 import type { TaskRow } from "../db/schema.js";
-import { env } from "../env.js";
 import {
   FORBIDDEN_WORKER_SECRET_NAMES,
   TaskSandboxManager,
@@ -92,7 +91,7 @@ export class WorkflowService {
     this.deps = deps;
     const reconcileGraceMs =
       options.reconcileGraceMs ?? deps.executionPlane.capabilities.reconcileGraceMs ?? TIMEOUTS.RECONCILE_GRACE_MS;
-    const controlPlanePublicUrl = (options.controlPlanePublicUrl ?? env.CONTROL_PLANE_URL).replace(/\/+$/, "");
+    const controlPlanePublicUrl = (options.controlPlanePublicUrl ?? deps.settings.controlPlaneUrl).replace(/\/+$/, "");
     this.sandboxManager =
       options.sandboxManager ??
       new TaskSandboxManager(
@@ -108,8 +107,8 @@ export class WorkflowService {
         },
         {
           enabled: options.sandboxManagerEnabled,
-          mode: options.sandboxManagerMode,
-          idleTimeoutSec: options.sandboxIdleTimeoutSec,
+          mode: options.sandboxManagerMode ?? deps.settings.sandbox.mode,
+          idleTimeoutSec: options.sandboxIdleTimeoutSec ?? deps.settings.sandbox.idleTimeoutSec,
           reconcileGraceMs,
         },
       );
@@ -132,7 +131,7 @@ export class WorkflowService {
       preview: this.preview,
       e2e: this.e2e,
       reconcileGraceMs,
-      maxGlobalConcurrentTasks: options.maxGlobalConcurrentTasks ?? env.MAX_GLOBAL_CONCURRENT_TASKS,
+      maxGlobalConcurrentTasks: options.maxGlobalConcurrentTasks ?? deps.settings.workflow.maxGlobalConcurrentTasks,
       controlPlanePublicUrl,
       stalledTaskThresholdMs: options.stalledTaskThresholdMs ?? DEFAULT_STALLED_TASK_THRESHOLD_MS,
       resolvePeers: () => this.peers,

@@ -20,7 +20,7 @@ import {
   DbMcpOAuthStore,
   type McpOAuthStore,
 } from "../mcp/oauth.js";
-import { createInboundMcpRouter } from "../mcp/server.js";
+import { createInboundMcpRouter, type InboundMcpOptions } from "../mcp/server.js";
 import { DbMcpTokenStore, type McpTokenStore } from "../mcp/tokens.js";
 import { bodyLimit } from "../middleware/body-limit.js";
 import { rateLimit, RateLimiter } from "../middleware/rate-limit.js";
@@ -298,6 +298,14 @@ export function createApp(workflow: WorkflowService, options: CreateAppOptions =
       }
     : {};
 
+  const listModels: InboundMcpOptions["listModels"] = (query) =>
+    resolveAvailableModelsForOrg({
+      deps,
+      ...query,
+      platformKeys: allowPlatformLlmFallback ? { OPENCODE_API_KEY: env.OPENCODE_API_KEY } : {},
+      lookupFn: options.lookupFn,
+    });
+
   // Worker callbacks degrade to "unconfigured" when a project runtime cannot load, but a DB or vault
   // failure must still be visible in the logs.
   const runtimeOrNull = (orgId: string, projectId: string, purpose: string): Promise<ProjectRuntime | null> =>
@@ -463,14 +471,7 @@ export function createApp(workflow: WorkflowService, options: CreateAppOptions =
     const refreshParam = c.req.query("refresh")?.trim().toLowerCase();
     const refresh = refreshParam === "true" || refreshParam === "1";
 
-    const result = await resolveAvailableModelsForOrg({
-      deps,
-      orgId: auth.orgId,
-      projectId,
-      refresh,
-      allowPlatformLlmFallback,
-      lookupFn: options.lookupFn,
-    });
+    const result = await listModels({ orgId: auth.orgId, projectId, refresh });
     return c.json(result);
   });
 
@@ -528,8 +529,7 @@ export function createApp(workflow: WorkflowService, options: CreateAppOptions =
     workflow,
     tokenStore,
     controlPlaneUrl,
-    allowPlatformLlmFallback,
-    lookupFn: options.lookupFn,
+    listModels,
   });
   app.route("/mcp", inboundMcpRouter);
   app.route("/api/mcp", inboundMcpRouter);

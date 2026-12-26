@@ -20,7 +20,6 @@ import {
   type AgentRunCommandRow,
   type TaskRow,
 } from "../../db/schema.js";
-import { env } from "../../env.js";
 import { HttpError } from "../../errors.js";
 import { classifyPricingTier, computeCostUsd, getCachedModelPricing } from "../../integrations/opencode-models.js";
 import {
@@ -509,7 +508,7 @@ export class LiveSteeringService {
     return {
       controlState: run.controlState,
       commands: commands.map(toAgentRunCommandDto),
-      maxIdlePauseMs: env.MAX_PAUSED_RUN_MIN * 60_000,
+      maxIdlePauseMs: this.ctx.deps.settings.workflow.maxPausedRunMin * 60_000,
     };
   }
 

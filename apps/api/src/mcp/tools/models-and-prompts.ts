@@ -1,7 +1,5 @@
 import { z } from "zod";
 import { buildMcpProjectOnboardingPrompt } from "@sdlc-ai/shared";
-import { env } from "../../env.js";
-import { resolveAvailableModelsForOrg } from "../../integrations/models-resolver.js";
 import { requireProject, requireTask } from "../../pipeline/tasks.js";
 import { buildOrgLinks, buildProjectLinks, buildTaskLinks, type TaskLinks } from "../links.js";
 import { assertMcpRole, assertProjectAccess } from "../tokens.js";
@@ -79,14 +77,7 @@ export function registerModelsAndPrompts({ server, auth, opts }: McpToolContext)
           assertProjectAccess(auth, project.id);
           resolvedProjectId = project.id;
         }
-        return resolveAvailableModelsForOrg({
-          deps,
-          orgId: auth.orgId,
-          projectId: resolvedProjectId,
-          refresh,
-          allowPlatformLlmFallback: opts.allowPlatformLlmFallback ?? env.ALLOW_PLATFORM_LLM_FALLBACK,
-          lookupFn: opts.lookupFn,
-        });
+        return opts.listModels({ orgId: auth.orgId, projectId: resolvedProjectId, refresh });
       }),
   );
 

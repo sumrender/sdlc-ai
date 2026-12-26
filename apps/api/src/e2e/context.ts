@@ -2,7 +2,6 @@ import { EventEmitter } from "node:events";
 import { eq } from "drizzle-orm";
 import type { E2eLogLine, RunSpec } from "@sdlc-ai/shared";
 import { e2eRuns, type E2eRunRow } from "../db/schema.js";
-import { env } from "../env.js";
 import { errorMessage, HttpError } from "../errors.js";
 import type { ProjectRuntime } from "../integrations/project-registry.js";
 import type { Deps } from "../pipeline/deps.js";
@@ -63,8 +62,8 @@ export class E2eContext {
 
   constructor(deps: Deps, options: EphemeralE2EServiceOptions) {
     this.deps = deps;
-    this.controlPlanePublicUrl = (options.controlPlanePublicUrl ?? env.CONTROL_PLANE_URL).replace(/\/+$/, "");
-    this.maxConcurrentRuns = options.maxConcurrentRuns ?? env.MAX_CONCURRENT_E2E_RUNS;
+    this.controlPlanePublicUrl = (options.controlPlanePublicUrl ?? deps.settings.controlPlaneUrl).replace(/\/+$/, "");
+    this.maxConcurrentRuns = options.maxConcurrentRuns ?? deps.settings.e2e.maxConcurrentRuns;
     this.reconcileGraceMs =
       options.reconcileGraceMs ?? deps.executionPlane.capabilities.reconcileGraceMs ?? 15_000;
   }

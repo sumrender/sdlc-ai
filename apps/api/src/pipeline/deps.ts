@@ -10,6 +10,7 @@ import { FakeExecutionPlane } from "../fakes/index.js";
 import { GitHubAppService } from "../integrations/github-app.js";
 import { ProjectRegistry } from "../integrations/project-registry.js";
 import type { ArtifactStore, ExecutionPlane } from "../ports.js";
+import { buildServiceSettings, type ServiceSettings } from "../settings.js";
 
 export interface Deps {
   dbScope: DbScope;
@@ -22,6 +23,7 @@ export interface Deps {
   registry: ProjectRegistry;
   runTokenSecret: RunTokenSecret;
   workerControlPlaneUrl: string;
+  settings: ServiceSettings;
 }
 
 export const TIMEOUTS = {
@@ -89,5 +91,6 @@ export function createDeps(overrides: CreateDepsOverrides = {}): Deps {
     registry,
     runTokenSecret,
     workerControlPlaneUrl: context.workerControlPlaneUrl,
+    settings: overrides.settings ?? buildServiceSettings(env),
   };
 }

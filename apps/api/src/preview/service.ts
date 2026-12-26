@@ -11,7 +11,6 @@ import {
   type WorkerLogBatch,
 } from "@sdlc-ai/shared";
 import type { TaskPreviewRow } from "../db/schema.js";
-import { env } from "../env.js";
 import type { TaskSandboxManager } from "../execution/sandbox-manager.js";
 import type { ProjectRuntime } from "../integrations/project-registry.js";
 import type { Deps } from "../pipeline/deps.js";
@@ -28,7 +27,7 @@ import { PreviewReadModel } from "./read-model.js";
 import { PreviewReconciler } from "./reconciler.js";
 import { PreviewRunSpecs } from "./run-spec.js";
 import { PreviewSessions } from "./sessions.js";
-import { derivePreviewSigningKey, resolvePreviewHostConfig, type PreviewHostConfig } from "./tokens.js";
+import { derivePreviewSigningKey, type PreviewHostConfig } from "./tokens.js";
 import { PreviewWorkerCallbacks } from "./worker-callbacks.js";
 
 export { toTaskPreviewDto } from "./dto.js";
@@ -90,9 +89,9 @@ export class PreviewService {
 
   constructor(deps: Deps, options: PreviewServiceOptions = {}) {
     this.deps = deps;
-    this.hostConfig = options.hostConfig ?? resolvePreviewHostConfig(env);
-    this.controlPlanePublicUrl = (options.controlPlanePublicUrl ?? env.CONTROL_PLANE_URL).replace(/\/+$/, "");
-    const maxConcurrentPreviews = options.maxConcurrentPreviews ?? env.MAX_CONCURRENT_PREVIEWS;
+    this.hostConfig = options.hostConfig ?? deps.settings.preview.hostConfig;
+    this.controlPlanePublicUrl = (options.controlPlanePublicUrl ?? deps.settings.controlPlaneUrl).replace(/\/+$/, "");
+    const maxConcurrentPreviews = options.maxConcurrentPreviews ?? deps.settings.preview.maxConcurrentPreviews;
     this.maxConcurrentPreviewsPerOrg = Math.max(
       1,
       Math.floor(options.maxConcurrentPreviewsPerOrg ?? Math.ceil(maxConcurrentPreviews / 2)),

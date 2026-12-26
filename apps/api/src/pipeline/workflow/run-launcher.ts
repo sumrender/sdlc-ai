@@ -20,7 +20,6 @@ import {
   type TaskRow,
   type TestRunRow,
 } from "../../db/schema.js";
-import { env } from "../../env.js";
 import { HttpError, errorMessage } from "../../errors.js";
 import { mintRunTokenForStage } from "../../execution/run-tokens.js";
 import type { ProjectRuntime } from "../../integrations/project-registry.js";
@@ -394,7 +393,7 @@ export class RunLauncher {
         projectSlug: runtime.project.slug,
         stageId: stage.id,
         stageKind: stage.kind,
-        image: config.runtime.image?.trim() || runtime.sandboxImage || env.SANDBOX_IMAGE,
+        image: config.runtime.image?.trim() || runtime.sandboxImage || this.ctx.deps.settings.workflow.sandboxImage,
         resources: config.runtime.resources,
         sidecars: stageNeedsRuntimeEnv(stage.kind) ? config.runtime.sidecars : [],
         env: config.runtime.env,

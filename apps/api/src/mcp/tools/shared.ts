@@ -4,6 +4,7 @@ import {
   CONFIG_REFERENCE_EXAMPLE,
   LOCAL_DEPENDENCY_AUDIT_RULES,
   extractSecretRefs,
+  type AvailableModelsResponse,
   type ProjectConfigV3,
   type ProjectConfigV3Input,
   type TaskDetail,
@@ -12,7 +13,6 @@ import { HttpError } from "../../errors.js";
 import type { Deps } from "../../pipeline/deps.js";
 import { listOrgSecretsMeta, listProjectSecretsMeta } from "../../pipeline/tasks.js";
 import type { WorkflowService } from "../../pipeline/workflow.js";
-import type { OutboundDnsLookupFn } from "../../security/outbound-url.js";
 import { buildProjectLinks, buildTaskLinks, type TaskLinks } from "../links.js";
 import type { AuthenticatedMcpToken, McpTokenStore } from "../tokens.js";
 
@@ -21,8 +21,8 @@ export interface InboundMcpOptions {
   workflow: WorkflowService;
   tokenStore: McpTokenStore;
   controlPlaneUrl: string;
-  allowPlatformLlmFallback?: boolean;
-  lookupFn?: OutboundDnsLookupFn;
+  /** Models available to an org; the composition root binds the platform key so it never reaches the tools. */
+  listModels: (query: { orgId: string; projectId?: string; refresh?: boolean }) => Promise<AvailableModelsResponse>;
 }
 
 export interface McpToolContext {

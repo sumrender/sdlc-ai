@@ -30,7 +30,6 @@ import {
 } from "../db/schema.js";
 import { syncProjectPrimaryRepo } from "../db/repos.js";
 import type { DbExecutor, DbScope } from "../db/tenant.js";
-import { env } from "../env.js";
 import { findPgError } from "../db/errors.js";
 import { requireReturnedRow } from "../db/returning.js";
 import { HttpError } from "../errors.js";
@@ -58,8 +57,9 @@ export async function generateUniquePreviewSlug(
   orgSlug: string,
   projectSlug: string,
   dbScope: DbScope,
+  hostPrefix: string,
 ): Promise<string> {
-  const prefixLen = env.PREVIEW_HOST_PREFIX.trim().length;
+  const prefixLen = hostPrefix.trim().length;
   const maxLen = Math.min(55, Math.max(16, MAX_DNS_LABEL_LENGTH - prefixLen));
   const base = sanitizePreviewSlugBase(orgSlug, projectSlug, maxLen);
 
@@ -195,7 +195,12 @@ export async function createProjectRecord(
   }
 
   for (let attempt = 0; attempt < 3; attempt += 1) {
-    const previewSlug = await generateUniquePreviewSlug(orgSlug, slug, deps.dbScope);
+    const previewSlug = await generateUniquePreviewSlug(
+      orgSlug,
+      slug,
+      deps.dbScope,
+      deps.settings.preview.hostConfig.hostPrefix,
+    );
 
     try {
       const project = await deps.dbScope.forOrg(orgId).transaction(async (tx) => {

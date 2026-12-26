@@ -1,12 +1,17 @@
 import type { RunSpec, SandboxCommand } from "@sdlc-ai/shared";
 import type { TaskSandboxRow } from "../../db/schema.js";
 import type { DbScope } from "../../db/tenant.js";
-import { env } from "../../env.js";
 import type { EventBus } from "../../events/bus.js";
 import type { ProjectRegistry } from "../../integrations/project-registry.js";
 import type { ExecutionPlane, ExecutionStatus } from "../../ports.js";
 import type { RunTokenSecret } from "../run-tokens.js";
 
+/**
+ * Used only when a manager is built without these options; `WorkflowService` always passes the configured
+ * values. Keep in step with the `TASK_SANDBOX_*` defaults in `env.ts`.
+ */
+const DEFAULT_SANDBOX_MODE = "persistent";
+const DEFAULT_SANDBOX_IDLE_TIMEOUT_SEC = 1200;
 const DEFAULT_SANDBOX_TOKEN_TTL_SEC = 3600;
 const DEFAULT_GRACEFUL_STOP_WAIT_MS = 5_000;
 /** Hard cap on how long one sandbox container may live, however busy it is. */
@@ -93,10 +98,10 @@ export interface SandboxSettings {
 }
 
 function resolveSettings(deps: TaskSandboxManagerDeps, options: TaskSandboxManagerOptions): SandboxSettings {
-  const mode = options.mode ?? env.TASK_SANDBOX_MODE;
+  const mode = options.mode ?? DEFAULT_SANDBOX_MODE;
   return {
     enabled: options.enabled ?? (mode === "persistent" && deps.executionPlane.kind !== "fake"),
-    idleTimeoutSec: options.idleTimeoutSec ?? env.TASK_SANDBOX_IDLE_TIMEOUT_SEC,
+    idleTimeoutSec: options.idleTimeoutSec ?? DEFAULT_SANDBOX_IDLE_TIMEOUT_SEC,
     reconcileGraceMs: options.reconcileGraceMs ?? deps.executionPlane.capabilities.reconcileGraceMs ?? 15_000,
     gracefulStopWaitMs: options.gracefulStopWaitMs ?? DEFAULT_GRACEFUL_STOP_WAIT_MS,
     tokenTtlSec: options.tokenTtlSec ?? DEFAULT_SANDBOX_TOKEN_TTL_SEC,
