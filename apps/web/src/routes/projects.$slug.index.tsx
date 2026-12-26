@@ -6,6 +6,7 @@ import { NewTaskDialog } from "~/components/NewTaskDialog";
 import { ProjectNavTabs } from "~/components/ProjectNavTabs";
 import { ProjectPreviewBar } from "~/components/ProjectPreviewBar";
 import { Button } from "~/components/ui/button";
+import { ErrorBanner } from "~/components/ui/error-banner";
 import type { EventStreamStatus } from "~/lib/event-stream";
 import { rememberLastProject } from "~/lib/last-project";
 import { useProjectSettings } from "~/lib/settings-query";
@@ -61,18 +62,18 @@ function ProjectBoardPage() {
   if (settings.isError) {
     return (
       <div className="p-6">
-        <div
-          role="alert"
-          className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700"
+        <ErrorBanner
+          size="sm"
+          className="gap-3 rounded-lg"
+          action={
+            <Button type="button" size="sm" variant="outline" onClick={() => void settings.refetch()}>
+              <RotateCcw className="h-3.5 w-3.5" aria-hidden />
+              Retry
+            </Button>
+          }
         >
-          <span>
-            Could not load project "{slug}": {settings.error.message}
-          </span>
-          <Button type="button" size="sm" variant="outline" onClick={() => void settings.refetch()}>
-            <RotateCcw className="h-3.5 w-3.5" aria-hidden />
-            Retry
-          </Button>
-        </div>
+          Could not load project "{slug}": {settings.error.message}
+        </ErrorBanner>
       </div>
     );
   }

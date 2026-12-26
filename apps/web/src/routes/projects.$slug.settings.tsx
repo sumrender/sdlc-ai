@@ -5,6 +5,7 @@ import { ConfirmDialog, type ConfirmRequest } from "~/components/ConfirmDialog";
 import { ProjectNavTabs } from "~/components/ProjectNavTabs";
 import { SettingsContent } from "~/components/project-settings/SettingsContent";
 import { Button } from "~/components/ui/button";
+import { ErrorBanner } from "~/components/ui/error-banner";
 import { rememberLastProject } from "~/lib/last-project";
 import { useProjectSettings } from "~/lib/settings-query";
 import { cn } from "~/lib/utils";
@@ -130,9 +131,9 @@ function ProjectSettingsPage() {
         </div>
       )}
       {query.isError && (
-        <p role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">
+        <ErrorBanner size="sm" className="rounded-lg">
           Could not read the Project: {query.error.message}
-        </p>
+        </ErrorBanner>
       )}
       {query.data && (
         <SettingsContent

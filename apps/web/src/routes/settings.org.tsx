@@ -7,6 +7,7 @@ import { MembersAndInvitationsSection } from "~/components/org-settings/MembersA
 import { OrgSecretsSection } from "~/components/org-settings/OrgSecretsSection";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
+import { ErrorBanner } from "~/components/ui/error-banner";
 import { useAuthMe } from "~/lib/auth-query";
 import { useOrgDetail } from "~/lib/org-query";
 
@@ -74,21 +75,22 @@ function OrganizationSettingsPage() {
       )}
 
       {orgDetail.isError && (
-        <div
-          role="alert"
-          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-xs text-red-700"
+        <ErrorBanner
+          className="rounded-lg px-4 py-2.5"
+          action={
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => void orgDetail.refetch()}
+              disabled={orgDetail.isFetching}
+            >
+              Retry
+            </Button>
+          }
         >
-          <span>Could not load organization details: {orgDetail.error.message}</span>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            onClick={() => void orgDetail.refetch()}
-            disabled={orgDetail.isFetching}
-          >
-            Retry
-          </Button>
-        </div>
+          Could not load organization details: {orgDetail.error.message}
+        </ErrorBanner>
       )}
 
       <GeneralSection

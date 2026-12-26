@@ -377,3 +377,35 @@ export function usePromoteProjectPreviewMutation(projectId: string, projectSlug?
     },
   });
 }
+
+/** Every standalone and Main Preview mutation for a project, with combined busy and error state. */
+export function useProjectPreviewActions(projectId: string) {
+  const start = useStartProjectPreviewMutation(projectId);
+  const stop = useStopProjectPreviewMutation(projectId);
+  const extend = useExtendProjectPreviewMutation(projectId);
+  const open = useOpenProjectPreviewMutation(projectId);
+  const promote = usePromoteProjectPreviewMutation(projectId);
+  const openMain = useOpenProjectMainPreviewMutation(projectId);
+  const demoteMain = useDemoteProjectMainPreviewMutation(projectId);
+
+  return {
+    start,
+    stop,
+    extend,
+    open,
+    promote,
+    openMain,
+    demoteMain,
+    busy: [start, stop, extend, open, promote, openMain, demoteMain].some((m) => m.isPending),
+    /** First mutation error in the order above, if any. */
+    error: start.error ??
+      stop.error ??
+      extend.error ??
+      open.error ??
+      promote.error ??
+      openMain.error ??
+      demoteMain.error,
+  };
+}
+
+export type ProjectPreviewActions = ReturnType<typeof useProjectPreviewActions>;

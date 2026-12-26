@@ -16,6 +16,7 @@ import type { AuthMeResponse, ProjectSummary } from "@sdlc-ai/shared";
 import { BrandMark } from "~/components/BrandMark";
 import { OrgSwitcher, SidebarUserFooter } from "~/components/OrgSwitcher";
 import { Button } from "~/components/ui/button";
+import { ErrorBanner } from "~/components/ui/error-banner";
 import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "~/components/ui/dialog";
 import { cn } from "~/lib/utils";
 
@@ -160,7 +161,7 @@ function SidebarContent({
               <div className="h-7 animate-pulse rounded-lg bg-secondary/30" />
             </div>
           ) : projectsError ? (
-            <div role="alert" className="rounded-lg border border-red-200 bg-red-50/70 px-2.5 py-2 text-xs text-red-700">
+            <ErrorBanner className="rounded-lg bg-red-50/70 px-2.5">
               <p>Could not load projects.</p>
               <button
                 type="button"
@@ -169,7 +170,7 @@ function SidebarContent({
               >
                 Retry
               </button>
-            </div>
+            </ErrorBanner>
           ) : activeProjects.length === 0 ? (
             <p className="px-2 py-1 text-xs text-muted-foreground">No active projects</p>
           ) : (

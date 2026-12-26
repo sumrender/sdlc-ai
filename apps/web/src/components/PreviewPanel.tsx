@@ -1,38 +1,18 @@
 import { useState } from "react";
-import {
-  ChevronRight,
-  Clock,
-  ExternalLink,
-  Loader2,
-  Pin,
-  PinOff,
-  Play,
-  RotateCcw,
-  Square,
-} from "lucide-react";
+import { ChevronRight } from "lucide-react";
 import type { PreviewConfig, ProjectMainPreview, TaskDetail } from "@sdlc-ai/shared";
 import { PreviewLogDrawer, usePreviewServiceFilter } from "~/components/preview/PreviewLogDrawer";
+import { TaskPreviewControls } from "~/components/preview/TaskPreviewControls";
+import { TaskPreviewSummary } from "~/components/preview/TaskPreviewSummary";
 import {
   MAX_UI_PREVIEW_LOG_LINES,
-  PREVIEW_STATUS_LABEL,
-  PREVIEW_STATUS_VARIANT,
   formatPreviewHost,
-  formatRemaining,
   openPreviewSessionWindow,
 } from "~/components/preview/preview-format";
-import { Badge } from "~/components/ui/badge";
-import { Button } from "~/components/ui/button";
 import { ErrorBanner } from "~/components/ui/error-banner";
 import { useApi } from "~/lib/api-context";
 import { previewLogStreamLabel, usePreviewLogStream } from "~/lib/preview-log-stream";
-import {
-  useDemotePreviewMutation,
-  useExtendPreviewMutation,
-  useOpenPreviewMutation,
-  usePromotePreviewMutation,
-  useStartPreviewMutation,
-  useStopPreviewMutation,
-} from "~/lib/task-query";
+import { useTaskPreviewActions } from "~/lib/task-query";
 import { useNowTick } from "~/lib/use-now-tick";
 import { cn } from "~/lib/utils";
 
@@ -45,12 +25,7 @@ export interface PreviewPanelProps {
 export function PreviewPanel({ task, previewConfig, mainPreview }: PreviewPanelProps) {
   const preview = task.preview;
   const { client } = useApi();
-  const startMutation = useStartPreviewMutation(task.id);
-  const stopMutation = useStopPreviewMutation(task.id);
-  const extendMutation = useExtendPreviewMutation(task.id);
-  const openMutation = useOpenPreviewMutation(task.id);
-  const promoteMutation = usePromotePreviewMutation(task.id);
-  const demoteMutation = useDemotePreviewMutation(task.id);
+  const actions = useTaskPreviewActions(task.id);
   const [logsOpen, setLogsOpen] = useState(false);
 
   const previewId = preview?.id;
@@ -73,16 +48,8 @@ export function PreviewPanel({ task, previewConfig, mainPreview }: PreviewPanelP
   const isActive = preview?.status === "STARTING" || preview?.status === "RUNNING";
   const nowMs = useNowTick(isActive, 15_000, preview?.expiresAt);
 
-  const activeMutationError =
-    startMutation.error ??
-    stopMutation.error ??
-    extendMutation.error ??
-    openMutation.error ??
-    promoteMutation.error ??
-    demoteMutation.error;
-
-  const handleOpen = (target: "task" | "main" = "task") =>
-    openPreviewSessionWindow(() => openMutation.mutateAsync({ target }));
+  const handleOpen = (target: "task" | "main") =>
+    openPreviewSessionWindow(() => actions.open.mutateAsync({ target }));
 
   if (!previewConfig?.enabled && !preview) {
     return (
@@ -91,15 +58,6 @@ export function PreviewPanel({ task, previewConfig, mainPreview }: PreviewPanelP
       </p>
     );
   }
-
-  const canStart = Boolean(previewConfig?.enabled && task.branchName);
-  const busy =
-    startMutation.isPending ||
-    stopMutation.isPending ||
-    extendMutation.isPending ||
-    openMutation.isPending ||
-    promoteMutation.isPending ||
-    demoteMutation.isPending;
 
   const mainUrl = preview?.mainUrl ?? mainPreview?.mainUrl ?? null;
   const otherPinnedTask =
@@ -113,196 +71,21 @@ export function PreviewPanel({ task, previewConfig, mainPreview }: PreviewPanelP
   return (
     <div className="flex flex-col gap-3">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2.5 text-sm">
-          {preview ? (
-            <>
-              <Badge variant={PREVIEW_STATUS_VARIANT[preview.status]} className="gap-1">
-                {(preview.status === "STARTING" || preview.status === "STOPPING") && (
-                  <Loader2 className="h-3 w-3 animate-spin" aria-hidden />
-                )}
-                {PREVIEW_STATUS_LABEL[preview.status]}
-              </Badge>
-              {preview.isMain && isActive && mainUrl && (
-                <Badge variant="info" className="gap-1" data-testid="main-preview-badge">
-                  <Pin className="h-3 w-3" aria-hidden />
-                  Main Preview
-                </Badge>
-              )}
-              {preview.isMain && isActive && mainUrl ? (
-                <>
-                  <span className="font-mono text-xs font-medium text-foreground" title={mainUrl}>
-                    {formatPreviewHost(mainUrl)}
-                  </span>
-                  <span className="font-mono text-xs text-muted-foreground" title={preview.url}>
-                    ({formatPreviewHost(preview.url)})
-                  </span>
-                </>
-              ) : (
-                <span className="font-mono text-xs text-muted-foreground" title={preview.url}>
-                  {formatPreviewHost(preview.url)}
-                </span>
-              )}
-              <span className="text-xs text-muted-foreground">
-                branch <code className="font-mono">{preview.branchName}</code> · port {preview.targetPort}
-              </span>
-              {preview.status === "RUNNING" && (
-                <span className="inline-flex items-center gap-1 rounded-full border border-border bg-secondary/60 px-2 py-0.5 text-xs text-muted-foreground">
-                  <Clock className="h-3 w-3" aria-hidden />
-                  {formatRemaining(preview.expiresAt, nowMs)}
-                </span>
-              )}
-            </>
-          ) : (
-            <>
-              <Badge variant="secondary">Idle</Badge>
-              <span className="text-xs text-muted-foreground">
-                {task.branchName
-                  ? `Ready to launch preview on branch ${task.branchName} (${previewConfig?.ttlMinutes ?? 30}m TTL)`
-                  : "Available once Development creates a feature branch"}
-              </span>
-            </>
-          )}
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          {preview?.status === "RUNNING" && (
-            <>
-              {preview.isMain && mainUrl ? (
-                <>
-                  <Button size="sm" onClick={() => void handleOpen("main")} disabled={busy}>
-                    {openMutation.isPending ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
-                    ) : (
-                      <ExternalLink className="h-3.5 w-3.5" aria-hidden />
-                    )}
-                    Open Main
-                  </Button>
-                  <Button variant="outline" size="sm" onClick={() => void handleOpen("task")} disabled={busy}>
-                    <ExternalLink className="h-3.5 w-3.5" aria-hidden />
-                    Open Task URL
-                  </Button>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    onClick={() => demoteMutation.mutate()}
-                    disabled={busy}
-                    title="Unpin from project Main Preview (keeps dynamic task URL running)"
-                  >
-                    <PinOff className="h-3.5 w-3.5" aria-hidden />
-                    Unpin Main
-                  </Button>
-                </>
-              ) : (
-                <>
-                  <Button size="sm" onClick={() => void handleOpen("task")} disabled={busy}>
-                    {openMutation.isPending ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
-                    ) : (
-                      <ExternalLink className="h-3.5 w-3.5" aria-hidden />
-                    )}
-                    Open Preview
-                  </Button>
-                  {mainUrl && (
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={() => promoteMutation.mutate()}
-                      disabled={busy}
-                      title={`Pin to ${formatPreviewHost(mainUrl)}`}
-                    >
-                      {promoteMutation.isPending ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
-                      ) : (
-                        <Pin className="h-3.5 w-3.5" aria-hidden />
-                      )}
-                      Pin to Main
-                    </Button>
-                  )}
-                </>
-              )}
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => extendMutation.mutate({ minutes: 30 })}
-                disabled={busy}
-                title="Extend preview lifetime by 30 minutes"
-              >
-                +30m
-              </Button>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => stopMutation.mutate()}
-                disabled={busy}
-              >
-                <Square className="h-3.5 w-3.5" aria-hidden /> Stop
-              </Button>
-            </>
-          )}
-
-          {preview?.status === "STARTING" && (
-            <>
-              {preview.isMain ? (
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => demoteMutation.mutate()}
-                  disabled={busy}
-                >
-                  <PinOff className="h-3.5 w-3.5" aria-hidden />
-                  Unpin Main
-                </Button>
-              ) : (
-                mainUrl && (
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    onClick={() => promoteMutation.mutate()}
-                    disabled={busy}
-                    title={`Pin to ${formatPreviewHost(mainUrl)}`}
-                  >
-                    {promoteMutation.isPending ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
-                    ) : (
-                      <Pin className="h-3.5 w-3.5" aria-hidden />
-                    )}
-                    Pin to Main
-                  </Button>
-                )
-              )}
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => stopMutation.mutate()}
-                disabled={busy}
-              >
-                <Square className="h-3.5 w-3.5" aria-hidden /> Cancel
-              </Button>
-            </>
-          )}
-
-          {(!preview || preview.status === "STOPPED" || preview.status === "FAILED") && canStart && (
-            <Button
-              size="sm"
-              variant={preview?.status === "FAILED" ? "outline" : "default"}
-              onClick={() => startMutation.mutate({})}
-              disabled={busy}
-            >
-              {startMutation.isPending ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
-              ) : preview?.status === "FAILED" || preview?.status === "STOPPED" ? (
-                <RotateCcw className="h-3.5 w-3.5" aria-hidden />
-              ) : (
-                <Play className="h-3.5 w-3.5" aria-hidden />
-              )}
-              {preview?.status === "FAILED"
-                ? "Retry Preview"
-                : preview?.status === "STOPPED"
-                  ? "Restart Preview"
-                  : "Start Preview"}
-            </Button>
-          )}
-        </div>
+        <TaskPreviewSummary
+          preview={preview}
+          branchName={task.branchName}
+          ttlMinutes={previewConfig?.ttlMinutes ?? 30}
+          mainUrl={mainUrl}
+          isActive={isActive}
+          nowMs={nowMs}
+        />
+        <TaskPreviewControls
+          preview={preview}
+          mainUrl={mainUrl}
+          canStart={Boolean(previewConfig?.enabled && task.branchName)}
+          actions={actions}
+          onOpen={(target) => void handleOpen(target)}
+        />
       </div>
 
       {isActive && !preview?.isMain && otherPinnedTask && (
@@ -354,7 +137,7 @@ export function PreviewPanel({ task, previewConfig, mainPreview }: PreviewPanelP
         </div>
       )}
 
-      {activeMutationError && <ErrorBanner>{activeMutationError.message}</ErrorBanner>}
+      {actions.error && <ErrorBanner>{actions.error.message}</ErrorBanner>}
     </div>
   );
 }

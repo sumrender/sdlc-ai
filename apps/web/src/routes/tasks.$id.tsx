@@ -21,6 +21,7 @@ import { StatusBadge } from "~/components/StatusBadge";
 import { TaskActions } from "~/components/TaskActions";
 import { TestRunResults } from "~/components/TestRunResults";
 import { Button } from "~/components/ui/button";
+import { ErrorBanner } from "~/components/ui/error-banner";
 import { ApiRequestError } from "~/lib/api";
 import { useProjectSettings } from "~/lib/settings-query";
 import {
@@ -52,9 +53,9 @@ function TaskDetailPage() {
     const deleted = query.error instanceof ApiRequestError && query.error.status === 404;
     return (
       <div className="p-6">
-        <p role="alert" className="mt-4 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">
+        <ErrorBanner size="sm" className="mt-4 rounded-lg">
           {deleted ? "This Task has been deleted." : `Could not load the Task: ${query.error.message}`}
-        </p>
+        </ErrorBanner>
         <div className="mt-3 flex flex-wrap items-center gap-3">
           {!deleted && (
             <Button size="sm" variant="outline" onClick={() => void query.refetch()} disabled={query.isFetching}>
@@ -228,9 +229,9 @@ function TaskDetailView({ task, live }: { task: TaskDetail; live: ReturnType<typ
       </div>
 
       {task.status === "FAILED" && task.error && (
-        <div role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">
+        <ErrorBanner size="sm" className="rounded-lg">
           {task.error}
-        </div>
+        </ErrorBanner>
       )}
       {pendingQuestion && (
         <div className="flex flex-wrap items-start justify-between gap-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm">

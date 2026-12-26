@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { Button } from "~/components/ui/button";
+import { ErrorBanner } from "~/components/ui/error-banner";
 import { useApi } from "~/lib/api-context";
 import { resetClientSessionCache } from "~/lib/auth-query";
 import { authMeQueryKey } from "~/lib/query-keys";
@@ -39,9 +40,9 @@ export function FatalSessionErrorScreen({
 
   return (
     <div className="flex min-h-screen flex-col items-center justify-center gap-3 bg-background p-6 text-center">
-      <p role="alert" className="max-w-md rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
+      <ErrorBanner size="sm" className="max-w-md rounded-lg px-4 py-3">
         Could not load session: {errorMessage}
-      </p>
+      </ErrorBanner>
       {logoutError && (
         <p role="alert" className="max-w-md text-xs text-red-600">
           Sign out failed: {logoutError}

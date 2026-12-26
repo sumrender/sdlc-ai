@@ -4,6 +4,7 @@ import { API_PATHS } from "@sdlc-ai/shared";
 import { BrandMark } from "~/components/BrandMark";
 import { Section } from "~/components/Section";
 import { Button } from "~/components/ui/button";
+import { ErrorBanner } from "~/components/ui/error-banner";
 import { ApiRequestError, BE_ORIGIN } from "~/lib/api";
 import { useAuthMe, useLogout } from "~/lib/auth-query";
 import { useAcceptInvitation } from "~/lib/org-query";
@@ -66,9 +67,7 @@ function InviteAcceptPage() {
             </div>
           ) : isUnexpectedError ? (
             <div className="flex flex-col items-start gap-3">
-              <p role="alert" className="w-full rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
-                Could not verify session: {authMe.error.message}
-              </p>
+              <ErrorBanner className="w-full">Could not verify session: {authMe.error.message}</ErrorBanner>
               <Button
                 type="button"
                 variant="outline"
@@ -101,9 +100,7 @@ function InviteAcceptPage() {
               </div>
 
               {(acceptMutation.isError || logout.isError) && (
-                <p role="alert" className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
-                  {acceptMutation.error?.message ?? logout.error?.message}
-                </p>
+                <ErrorBanner>{acceptMutation.error?.message ?? logout.error?.message}</ErrorBanner>
               )}
 
               <div className="flex flex-wrap items-center justify-between gap-2">

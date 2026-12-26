@@ -2,6 +2,7 @@ import { useEffect } from "react";
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { Plus } from "lucide-react";
 import { Button } from "~/components/ui/button";
+import { ErrorBanner } from "~/components/ui/error-banner";
 import { LAST_PROJECT_STORAGE_KEY } from "~/lib/query-keys";
 import { readLastProject } from "~/lib/last-project";
 import { useProjectsQuery } from "~/lib/settings-query";
@@ -36,10 +37,7 @@ function IndexRedirectPage() {
   if (projectsQuery.isError) {
     return (
       <div className="p-6">
-        <div
-          role="alert"
-          className="flex max-w-xl flex-col items-start gap-3 rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-700"
-        >
+        <ErrorBanner size="sm" className="flex max-w-xl flex-col items-start gap-3 rounded-lg p-4">
           <p>Could not load projects: {projectsQuery.error.message}</p>
           <Button
             type="button"
@@ -50,7 +48,7 @@ function IndexRedirectPage() {
           >
             {projectsQuery.isFetching ? "Retrying…" : "Retry"}
           </Button>
-        </div>
+        </ErrorBanner>
       </div>
     );
   }

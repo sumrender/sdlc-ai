@@ -353,3 +353,32 @@ export function useTaskLive(taskId: string, options: { enabled?: boolean } = {})
 
   return { streamStatus, activity };
 }
+
+/** Every preview mutation for a Task, with combined busy and error state. */
+export function useTaskPreviewActions(taskId: string) {
+  const start = useStartPreviewMutation(taskId);
+  const stop = useStopPreviewMutation(taskId);
+  const extend = useExtendPreviewMutation(taskId);
+  const open = useOpenPreviewMutation(taskId);
+  const promote = usePromotePreviewMutation(taskId);
+  const demote = useDemotePreviewMutation(taskId);
+
+  return {
+    start,
+    stop,
+    extend,
+    open,
+    promote,
+    demote,
+    busy: [start, stop, extend, open, promote, demote].some((m) => m.isPending),
+    /** First mutation error in the order above, if any. */
+    error: start.error ??
+      stop.error ??
+      extend.error ??
+      open.error ??
+      promote.error ??
+      demote.error,
+  };
+}
+
+export type TaskPreviewActions = ReturnType<typeof useTaskPreviewActions>;
