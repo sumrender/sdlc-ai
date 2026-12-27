@@ -1,6 +1,7 @@
 import { eq } from "drizzle-orm";
 import { RunSpecSchema, type ProjectConfigV3, type RunSpec } from "@sdlc-ai/shared";
 import { e2eRuns, type E2eRunRow } from "../db/schema.js";
+import { errorMessage } from "../errors.js";
 import type { ProjectRuntime } from "../integrations/project-registry.js";
 import { isUuid, parseSnapshotConfig } from "../pipeline/tasks.js";
 import { isTerminalRunStatus, type E2eContext } from "./context.js";
@@ -92,7 +93,7 @@ export class E2eRunSpecs {
     try {
       spec = this.buildRunSpec(row, runtime, config);
     } catch (err) {
-      console.warn(`[e2e] failed to rebuild run spec for ${runId}:`, err);
+      console.warn(`[e2e] failed to rebuild run spec for ${runId}: ${errorMessage(err)}`);
       return null;
     }
     // Another terminal path may have run while this was being rebuilt; do not resurrect its state.

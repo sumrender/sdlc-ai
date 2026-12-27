@@ -46,9 +46,11 @@ export class E2eRunLogs {
     const { meta } = resolved;
 
     const secretValues = await this.getSecretsForRun(meta.orgId, meta.projectId, runId);
+    // The run settled while its secrets were loading; a buffer created now would never be released.
+    if (!this.ctx.state.runMeta.has(runId)) return;
     let buf = this.ctx.state.logBuffers.get(runId);
     if (!buf) {
-      buf = { orgId: meta.orgId, projectId: meta.projectId, bytes: 0, lines: [], nextSeq: 0 };
+      buf = { orgId: meta.orgId, projectId: meta.projectId, bytes: 0, lines: [], nextSeq: 0, storedSeq: 0 };
       this.ctx.state.logBuffers.set(runId, buf);
     }
 
@@ -90,8 +92,9 @@ export class E2eRunLogs {
 
   async flushLogArtifact(orgId: string, runId: string): Promise<void> {
     const buf = this.ctx.state.logBuffers.get(runId);
-    if (!buf || buf.lines.length === 0) return;
+    if (!buf || buf.storedSeq === buf.nextSeq) return;
 
+    const flushedSeq = buf.nextSeq;
     const text = buf.lines
       .map((l) => `${l.at} [${l.stream}]${l.source ? ` (${l.source})` : ""} ${l.line}`)
       .join("\n");
@@ -113,6 +116,7 @@ export class E2eRunLogs {
         sizeBytes: stored.sizeBytes,
       }),
     );
+    buf.storedSeq = flushedSeq;
   }
 
   async getLogsSnapshot(

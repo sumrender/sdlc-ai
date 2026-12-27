@@ -23,7 +23,6 @@ export class E2eRunReconciler {
     for (const run of active) {
       const startedMs = (run.startedAt ?? run.createdAt).getTime();
       if (now - startedMs > run.timeoutSec * 1000) {
-        await this.logs.flushLogArtifact(run.orgId, run.id).catch(() => undefined);
         await this.ctx.deps.dbScope
           .forOrg(run.orgId)
           .query((tx) =>
@@ -41,6 +40,8 @@ export class E2eRunReconciler {
         if (run.executionRef) {
           await this.ctx.deps.executionPlane.stop(run.executionRef).catch(() => undefined);
         }
+        // After the stop, so that what the run printed until then is stored too.
+        await this.logs.flushLogArtifact(run.orgId, run.id).catch(() => undefined);
         this.ctx.releaseRunState(run.id);
         this.ctx.emitDone(run.id, "TIMED_OUT");
         continue;

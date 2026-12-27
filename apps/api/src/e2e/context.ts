@@ -19,7 +19,12 @@ interface BufferedLogs {
   bytes: number;
   lines: E2eLogLine[];
   nextSeq: number;
+  /** `nextSeq` when the lines were last stored as the run's log artifact; equal to it when nothing is unstored. */
+  storedSeq: number;
 }
+
+/** Settled runs whose output could not be stored keep their buffer, the only copy, up to this many. */
+const MAX_UNSTORED_LOG_BUFFERS = 20;
 
 export type E2eLogEvent =
   | { kind: "line"; line: E2eLogLine }
@@ -46,6 +51,8 @@ export class E2eRunState {
   readonly logBuffers = new Map<string, BufferedLogs>();
   readonly logEmitter = new EventEmitter();
   readonly missingOrExitedSince = new Map<string, number>();
+  /** Settled runs still holding a buffer because storing it failed, oldest first. */
+  readonly unstoredLogRuns = new Set<string>();
 
   constructor() {
     this.logEmitter.setMaxListeners(0);
@@ -77,11 +84,29 @@ export class E2eContext {
     return Boolean(row);
   }
 
-  /** Drops every per-run in-memory entry that is only needed while the run is active. */
+  /** Drops every per-run in-memory entry that is only needed while the run is active, its stored output included. */
   releaseRunState(runId: string): void {
     this.state.activeRunSpecs.delete(runId);
     this.state.runMeta.delete(runId);
     this.state.missingOrExitedSince.delete(runId);
+    this.releaseLogBuffer(runId);
+  }
+
+  private releaseLogBuffer(runId: string): void {
+    const { logBuffers, unstoredLogRuns } = this.state;
+    const buffer = logBuffers.get(runId);
+    if (!buffer) return;
+    if (buffer.storedSeq === buffer.nextSeq) {
+      logBuffers.delete(runId);
+      unstoredLogRuns.delete(runId);
+      return;
+    }
+    unstoredLogRuns.add(runId);
+    for (const oldest of unstoredLogRuns) {
+      if (unstoredLogRuns.size <= MAX_UNSTORED_LOG_BUFFERS) break;
+      unstoredLogRuns.delete(oldest);
+      logBuffers.delete(oldest);
+    }
   }
 
   /**

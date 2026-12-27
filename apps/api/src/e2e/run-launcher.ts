@@ -222,32 +222,32 @@ export class E2eRunLauncher {
     const { config } = runtime;
     const base = this.ctx.deps.workerControlPlaneUrl;
 
-    const spec = this.runSpecs.buildRunSpec(created, runtime, config);
-
-    this.ctx.state.activeRunSpecs.set(created.id, spec);
-    this.ctx.state.runMeta.set(created.id, {
-      orgId,
-      projectId: runtime.project.id,
-      componentIds: created.componentIds,
-    });
-
-    const runToken = mintRunTokenForStage(
-      {
-        orgId,
-        runId: created.id,
-        taskId: created.id,
-        projectId: runtime.project.id,
-        stageId: "standalone-e2e",
-        stageKind: "VERIFY_COMPONENT",
-        runKind: "STANDALONE_E2E",
-        runScope: "e2e",
-        allowedBranch: null,
-        ttlSec: Math.max(3600, created.timeoutSec + 600),
-      },
-      this.ctx.deps.runTokenSecret,
-    );
-
     try {
+      const spec = this.runSpecs.buildRunSpec(created, runtime, config);
+
+      this.ctx.state.activeRunSpecs.set(created.id, spec);
+      this.ctx.state.runMeta.set(created.id, {
+        orgId,
+        projectId: runtime.project.id,
+        componentIds: created.componentIds,
+      });
+
+      const runToken = mintRunTokenForStage(
+        {
+          orgId,
+          runId: created.id,
+          taskId: created.id,
+          projectId: runtime.project.id,
+          stageId: "standalone-e2e",
+          stageKind: "VERIFY_COMPONENT",
+          runKind: "STANDALONE_E2E",
+          runScope: "e2e",
+          allowedBranch: null,
+          ttlSec: Math.max(3600, created.timeoutSec + 600),
+        },
+        this.ctx.deps.runTokenSecret,
+      );
+
       const handle = await this.ctx.deps.executionPlane.launch({
         orgId,
         ...(efsAccessPointId ? { efsAccessPointId } : {}),
@@ -312,6 +312,7 @@ export class E2eRunLauncher {
             ),
         )
         .catch(() => undefined);
+      this.ctx.emitDone(created.id, "FAILED");
       throw err;
     }
   }

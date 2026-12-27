@@ -468,6 +468,12 @@ describe("EphemeralE2EService and REST/Bearer endpoints", () => {
     return (service as unknown as { ctx: { state: { runMeta: Map<string, unknown> } } }).ctx.state.runMeta.has(runId);
   }
 
+  function hasLogBuffer(service: EphemeralE2EService, runId: string): boolean {
+    return (service as unknown as { ctx: { state: { logBuffers: Map<string, unknown> } } }).ctx.state.logBuffers.has(
+      runId,
+    );
+  }
+
   it("rebuilds the run spec from the database after an API restart, but not for settled runs", async () => {
     const first = setupHarness(5_000);
     const org = await seedOrgAndProject("respec");
@@ -569,5 +575,67 @@ describe("EphemeralE2EService and REST/Bearer endpoints", () => {
     await service.reconcileRuns();
     assert.equal((await service.getRun(org.orgId, timedOut.id)).status, "TIMED_OUT");
     assert.equal(hasRunMeta(service, timedOut.id), false);
+  });
+
+  it("frees a settled run's log buffer once stored, and keeps serving it when storing failed", async () => {
+    const { workflow } = setupHarness(5_000);
+    const service = workflow.e2e;
+    const org = await seedOrgAndProject("logbuf");
+    const logs = (line: string) => ({ entries: [{ stream: "stdout" as const, line, at: new Date().toISOString() }] });
+
+    const stored = await service.startRun(org.orgId, org.slug, { componentId: "web" });
+    await service.onLogs(stored.id, logs("stored line"));
+    assert.equal(hasLogBuffer(service, stored.id), true);
+    await service.onComplete(stored.id, completionPayload(stored.id, "COMPLETED"));
+    assert.equal(hasLogBuffer(service, stored.id), false);
+    const snapshot = await service.getLogsSnapshot(org.orgId, stored.id);
+    assert.deepEqual(snapshot.lines.map((l) => l.line), ["stored line"]);
+
+    const realPut = service.deps.artifacts.put.bind(service.deps.artifacts);
+    const warnings: unknown[][] = [];
+    const originalWarn = console.warn;
+    console.warn = (...args: unknown[]) => void warnings.push(args);
+    try {
+      service.deps.artifacts.put = async () => {
+        throw new Error("bucket unavailable");
+      };
+      const unstored = await service.startRun(org.orgId, org.slug, { componentId: "web" });
+      await service.onLogs(unstored.id, logs("only copy"));
+      await service.onComplete(unstored.id, completionPayload(unstored.id, "COMPLETED"));
+      const kept = await service.getLogsSnapshot(org.orgId, unstored.id);
+      assert.deepEqual(kept.lines.map((l) => l.line), ["only copy"]);
+      assert.deepEqual(warnings, [[`[e2e] failed to flush log artifact for ${unstored.id}: bucket unavailable`]]);
+    } finally {
+      console.warn = originalWarn;
+      service.deps.artifacts.put = realPut;
+    }
+  });
+
+  it("stores the lines a run prints while it is being cancelled", async () => {
+    const { workflow, executionPlane } = setupHarness(5_000);
+    const service = workflow.e2e;
+    const org = await seedOrgAndProject("cancellog");
+    const run = await service.startRun(org.orgId, org.slug, { componentId: "web" });
+    const stop = executionPlane.stop.bind(executionPlane);
+    executionPlane.stop = async (ref) => {
+      await service.onLogs(run.id, {
+        entries: [{ stream: "stdout", line: "shutting down", at: new Date().toISOString() }],
+      });
+      await stop(ref);
+    };
+    await service.cancelRun(org.orgId, run.id);
+    assert.equal(hasLogBuffer(service, run.id), false);
+    const { lines } = await service.getLogsSnapshot(org.orgId, run.id);
+    assert.deepEqual(lines.map((l) => l.line), ["shutting down"]);
+  });
+
+  it("fails a run right away when its spec cannot be built", async () => {
+    const { workflow } = setupHarness(5_000);
+    const org = await seedOrgAndProject("badspec");
+    // The artifact/log/complete URLs in the spec are built from this and must be valid URLs.
+    Object.assign(workflow.deps, { workerControlPlaneUrl: "not a url" });
+    await assert.rejects(workflow.e2e.startRun(org.orgId, org.slug, { componentId: "web" }));
+    const [run] = await workflow.e2e.listRuns(org.orgId, org.slug);
+    assert.equal(run?.status, "FAILED");
   });
 });

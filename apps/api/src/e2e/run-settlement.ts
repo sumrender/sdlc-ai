@@ -42,7 +42,7 @@ export class E2eRunSettlement {
 
     if (!isTerminalRunStatus(row.status)) {
       await this.logs.flushLogArtifact(row.orgId, runId).catch((err) => {
-        console.warn(`[e2e] failed to flush log artifact for ${runId}:`, err);
+        console.warn(`[e2e] failed to flush log artifact for ${runId}: ${errorMessage(err)}`);
       });
 
       const now = new Date();
@@ -94,7 +94,7 @@ export class E2eRunSettlement {
 
       if (updated && updated.postPrComment && updated.pullRequestNumber) {
         await this.postPrCommentForRun(updated).catch((err) => {
-          console.warn(`[e2e] failed to post PR comment for ${runId}:`, err);
+          console.warn(`[e2e] failed to post PR comment for ${runId}: ${errorMessage(err)}`);
         });
       }
     } else if (row.executionRef) {
@@ -160,7 +160,6 @@ export class E2eRunSettlement {
 
     if (!isTerminalRunStatus(row.status)) {
       this.ctx.state.cancelledRuns.add(runId);
-      await this.logs.flushLogArtifact(orgId, runId).catch(() => undefined);
       const now = new Date();
       const cancelled = await this.ctx.deps.dbScope.forOrg(orgId).query((tx) =>
         tx
@@ -180,6 +179,8 @@ export class E2eRunSettlement {
       if (row.executionRef) {
         await this.ctx.deps.executionPlane.stop(row.executionRef).catch(() => undefined);
       }
+      // After the stop, so that what the run printed until then is stored too.
+      await this.logs.flushLogArtifact(orgId, runId).catch(() => undefined);
       this.ctx.releaseRunState(runId);
       if (cancelled.length > 0) {
         this.ctx.emitDone(runId, "CANCELLED");
@@ -210,6 +211,7 @@ export class E2eRunSettlement {
       this.ctx.state.activeRunSpecs.delete(row.id);
       this.ctx.state.runMeta.delete(row.id);
       this.ctx.state.logBuffers.delete(row.id);
+      this.ctx.state.unstoredLogRuns.delete(row.id);
       this.ctx.state.cancelledRuns.delete(row.id);
       this.ctx.state.missingOrExitedSince.delete(row.id);
       await tenantArtifacts.deletePrefix(`e2e-runs/${row.id}/`).catch(() => undefined);
