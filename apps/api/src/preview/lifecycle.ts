@@ -3,9 +3,11 @@ import { MAX_PREVIEW_TTL_MINUTES, type TaskPreviewDto } from "@sdlc-ai/shared";
 import { taskPreviews, tasks, type TaskPreviewRow } from "../db/schema.js";
 import { HttpError } from "../errors.js";
 import { isUuid, requireProject } from "../pipeline/tasks.js";
-import type { PreviewContext } from "./context.js";
+import { ACTIVE_PREVIEW_STATUSES, type PreviewContext } from "./context.js";
 import type { PreviewLogs } from "./logs.js";
 import type { PreviewReadModel } from "./read-model.js";
+
+export const TTL_EXPIRED_REASON = "Preview TTL expired";
 
 /** Operator- and system-driven stop and TTL extension of previews. */
 export class PreviewLifecycle {
@@ -30,16 +32,14 @@ export class PreviewLifecycle {
           and(
             eq(taskPreviews.orgId, orgId),
             eq(taskPreviews.id, row.id),
-            inArray(taskPreviews.status, ["STARTING", "RUNNING", "STOPPING"]),
+            inArray(taskPreviews.status, [...ACTIVE_PREVIEW_STATUSES]),
           ),
         )
         .returning(),
     );
 
-    this.ctx.state.activeRunSpecs.delete(row.id);
     await this.ctx.invalidatePreviewAndProject(orgId, row);
-    this.ctx.state.metaCache.delete(row.id);
-    this.ctx.state.logEmitter.emit(`end:${row.id}`);
+    this.ctx.endPreview(row.id);
 
     await this.ctx.releaseExecution(row, reason);
     if (row.sandboxId && row.taskId) {
@@ -89,7 +89,7 @@ export class PreviewLifecycle {
           and(
             eq(taskPreviews.orgId, orgId),
             eq(taskPreviews.taskId, taskId),
-            inArray(taskPreviews.status, ["STARTING", "RUNNING", "STOPPING"]),
+            inArray(taskPreviews.status, [...ACTIVE_PREVIEW_STATUSES]),
           ),
         )
         .orderBy(desc(taskPreviews.createdAt)),
@@ -139,7 +139,7 @@ export class PreviewLifecycle {
             eq(taskPreviews.projectId, project.id),
             isNull(taskPreviews.taskId),
             ...(cleanBranch ? [eq(taskPreviews.branchName, cleanBranch)] : []),
-            inArray(taskPreviews.status, ["STARTING", "RUNNING", "STOPPING"]),
+            inArray(taskPreviews.status, [...ACTIVE_PREVIEW_STATUSES]),
           ),
         )
         .orderBy(desc(taskPreviews.createdAt)),
@@ -165,7 +165,7 @@ export class PreviewLifecycle {
           and(
             eq(taskPreviews.orgId, orgId),
             eq(taskPreviews.projectId, projectId),
-            inArray(taskPreviews.status, ["STARTING", "RUNNING", "STOPPING"]),
+            inArray(taskPreviews.status, [...ACTIVE_PREVIEW_STATUSES]),
           ),
         ),
     );
@@ -195,7 +195,7 @@ export class PreviewLifecycle {
 
       const nowMs = Date.now();
       // Repeated extensions may never push a preview past its maximum total lifetime.
-      const lifetimeCapMs = row.createdAt.getTime() + this.ctx.maxPreviewTotalLifetimeMs;
+      const lifetimeCapMs = this.ctx.lifetimeCapMs(row);
       if (lifetimeCapMs <= Math.max(row.expiresAt.getTime(), nowMs)) {
         throw new HttpError(
           409,

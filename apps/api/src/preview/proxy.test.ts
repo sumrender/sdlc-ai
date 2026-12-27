@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import http from "node:http";
 import net from "node:net";
-import { afterEach, describe, it } from "node:test";
+import { afterEach, describe, it, mock } from "node:test";
 import type { TaskPreviewRow } from "../db/schema.js";
 import {
   PreviewProxy,
@@ -11,7 +11,7 @@ import {
   type PreviewProxyOptions,
   type ResolvedPreviewTarget,
 } from "./proxy.js";
-import { derivePreviewSigningKey, PREVIEW_COOKIE_NAME, signPreviewCookie, signPreviewTicket } from "./tokens.js";
+import { derivePreviewSigningKey, PREVIEW_COOKIE_NAME, signPreviewCookie, signPreviewTicket, verifyPreviewCookie } from "./tokens.js";
 
 const SECRET = "test-preview-proxy-secret";
 const cleanups: Array<() => Promise<void>> = [];
@@ -79,6 +79,40 @@ describe("PreviewProxy HTTP and WebSocket forwarding", () => {
       stripPreviewCookieHeader(`${PREVIEW_COOKIE_NAME}=onlyme; SDLC_SESSION=abc; __HOST-SDLC_SESSION=def`),
       undefined,
     );
+  });
+
+  it("answers 503, not 404 or 403, when the preview host lookup fails", async () => {
+    const proxy = new PreviewProxy({
+      resolvePreviewHost: async () => {
+        throw new Error("database unavailable");
+      },
+      runTokenSecret: SECRET,
+      controlPlaneUrl: "https://sdlc.example.com",
+      hostConfig: { hostPrefix: "preview-", baseDomain: "example.com", scheme: "https" },
+    });
+    const server = http.createServer((req, res) => void proxy.handleHttp(req, res));
+    server.on("upgrade", (req, socket, head) => void proxy.handleUpgrade(req, socket, head));
+    const port = await listenServer(server);
+    const headers = { Host: "preview-abcd1234.example.com" };
+    const logged = mock.method(console, "error", () => undefined);
+    try {
+      const statusFor = (path: string, extra: Record<string, string> = {}): Promise<number | undefined> =>
+        new Promise((resolve, reject) => {
+          http
+            .get({ host: "127.0.0.1", port, path, headers: { ...headers, ...extra } }, (res) => {
+              res.resume();
+              resolve(res.statusCode);
+            })
+            .on("error", reject);
+        });
+      assert.equal(await statusFor("/"), 503);
+      assert.equal(await statusFor("/__sdlc_preview_auth?ticket=x"), 503);
+      assert.equal(await statusFor("/ws", { Connection: "Upgrade", Upgrade: "websocket" }), 503);
+      assert.equal(logged.mock.callCount(), 3);
+      assert.match(String(logged.mock.calls[0]?.arguments[0]), /database unavailable/);
+    } finally {
+      logged.mock.restore();
+    }
   });
 
   it("handles STARTING, STOPPED, unauthenticated 401, ticket auth exchange, Host/Location rewrites, and WebSocket upgrades", async () => {
@@ -793,7 +827,7 @@ describe("PreviewProxy HTTP and WebSocket forwarding", () => {
       previewId: row.id,
       slug: row.slug,
       taskId: row.taskId,
-      expSec: Math.floor(Date.now() / 1000) + 600,
+      expSec: Math.floor(row.expiresAt.getTime() / 1000),
     });
     const headers = {
       Host: `preview-${row.slug}.example.com`,
@@ -896,6 +930,58 @@ describe("PreviewProxy HTTP and WebSocket forwarding", () => {
     assert.ok(!/domain=/i.test(wsHead), "Domain attributes are stripped from the 101 response");
     assert.match(wsHead, /Set-Cookie: ws=1; Path=\/\r\n/);
     assert.match(wsHead, /\r\n\r\nFIRST_FRAMEECHO_ME$/, "bytes after the head still flow in both directions");
+  });
+
+  it("renews a session that would end before its extended preview, and only then", async () => {
+    const upstream = http.createServer((_req, res) => {
+      res.writeHead(200, { "Set-Cookie": "app=1; Path=/", "Cache-Control": "public, max-age=60" });
+      res.end("ok");
+    });
+    const row = makePreviewRow({ upstreamPort: await listenServer(upstream) });
+    const proxy = new PreviewProxy({
+      resolvePreviewHost: async (slug) => ({ kind: "task", orgId: row.orgId, hostSlug: slug, preview: row }),
+      runTokenSecret: SECRET,
+      controlPlaneUrl: "https://sdlc.example.com",
+      hostConfig: { hostPrefix: "preview-", baseDomain: "example.com", scheme: "https" },
+    });
+    const port = await listenServer(http.createServer((req, res) => void proxy.handleHttp(req, res)));
+    const key = derivePreviewSigningKey(SECRET);
+    const originalExpSec = Math.floor(row.expiresAt.getTime() / 1000);
+    const get = (expSec: number): Promise<http.IncomingMessage> =>
+      new Promise((resolve, reject) => {
+        const cookie = signPreviewCookie(key, {
+          orgId: row.orgId,
+          previewId: row.id,
+          slug: row.slug,
+          taskId: row.taskId,
+          expSec,
+        });
+        const headers = { Host: `preview-${row.slug}.example.com`, Cookie: `${PREVIEW_COOKIE_NAME}=${cookie}` };
+        http
+          .get({ host: "127.0.0.1", port, headers }, (res) => {
+            res.resume();
+            resolve(res);
+          })
+          .on("error", reject);
+      });
+
+    const unextended = await get(originalExpSec);
+    assert.deepEqual(unextended.headers["set-cookie"], ["app=1; Path=/"]);
+    assert.equal(unextended.headers["cache-control"], "public, max-age=60");
+
+    row.expiresAt = new Date(row.expiresAt.getTime() + 60 * 60_000);
+    const extended = await get(originalExpSec);
+    const [appCookie, renewed] = extended.headers["set-cookie"] ?? [];
+    assert.equal(appCookie, "app=1; Path=/");
+    assert.match(renewed ?? "", /; HttpOnly; SameSite=Lax; Max-Age=\d+; Secure$/);
+    assert.equal(extended.headers["cache-control"], "no-store");
+    const claims = verifyPreviewCookie(key, (renewed ?? "").split(";")[0]!.slice(PREVIEW_COOKIE_NAME.length + 1));
+    assert.ok(claims && Math.abs(claims.exp - row.expiresAt.getTime() / 1000) <= 2);
+
+    // A session that already ended is refused, not renewed.
+    const ended = await get(Math.floor(Date.now() / 1000) - 1);
+    assert.equal(ended.statusCode, 401);
+    assert.equal(ended.headers["set-cookie"], undefined);
   });
 
   it("closes the upstream connection when the client disconnects mid-stream", async () => {

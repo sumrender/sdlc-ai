@@ -10,6 +10,9 @@ import { toTaskPreviewDto } from "./dto.js";
 import type { PreviewHostCache } from "./host-cache.js";
 import type { PreviewHostConfig } from "./tokens.js";
 
+/** Statuses a preview can still be settled from; STOPPED and FAILED are final and never overwritten. */
+export const ACTIVE_PREVIEW_STATUSES = ["STARTING", "RUNNING", "STOPPING"] as const;
+
 export interface PreviewMeta {
   orgId: string;
   taskId: string | null;
@@ -69,6 +72,21 @@ export class PreviewContext {
     this.signingKey = init.signingKey;
   }
 
+  /** The latest moment a preview may still be running, however often it is extended. */
+  lifetimeCapMs(row: Pick<TaskPreviewRow, "createdAt">): number {
+    return row.createdAt.getTime() + this.maxPreviewTotalLifetimeMs;
+  }
+
+  /**
+   * Seconds the worker may keep a preview up on its own. It covers every possible extension, which a running
+   * worker is not told about: `expiresAt` is enforced here, by the control poll and the reconciler, and this
+   * only bounds a worker that lost contact.
+   */
+  workerTimeoutSec(row: Pick<TaskPreviewRow, "createdAt" | "expiresAt">): number {
+    const latestEndMs = Math.max(this.lifetimeCapMs(row), row.expiresAt.getTime());
+    return Math.max(60, Math.ceil((latestEndMs - Date.now()) / 1000));
+  }
+
   async findRow(orgId: string, previewId: string): Promise<TaskPreviewRow | undefined> {
     const [row] = await this.deps.dbScope.forOrg(orgId).query((tx) =>
       tx
@@ -103,6 +121,13 @@ export class PreviewContext {
       }
       return null;
     }
+  }
+
+  /** Forgets a finished preview's spec and metadata and ends its log streams. Its buffered lines are kept. */
+  endPreview(previewId: string): void {
+    this.state.activeRunSpecs.delete(previewId);
+    this.state.metaCache.delete(previewId);
+    this.state.logEmitter.emit(`end:${previewId}`);
   }
 
   async resolveProjectPreviewSlug(orgId: string, projectId: string): Promise<string | null> {

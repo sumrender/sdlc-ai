@@ -129,7 +129,7 @@ export class PreviewRunSpecs {
       config: effective.config,
       pinBranchRef: !task && Boolean(row.commitSha),
       workerControlPlaneUrl: this.ctx.deps.workerControlPlaneUrl,
-      timeoutSec: Math.max(60, Math.ceil((row.expiresAt.getTime() - Date.now()) / 1000)),
+      timeoutSec: this.ctx.workerTimeoutSec(row),
     });
 
     if (row.status === "STARTING" || row.status === "RUNNING") {

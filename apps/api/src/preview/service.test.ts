@@ -7,6 +7,7 @@ import { eq, inArray } from "drizzle-orm";
 import {
   MAX_CONCURRENT_PREVIEWS_ERROR_CODE,
   ProjectConfigV3Schema,
+  WorkerCompletePayloadSchema,
   hashProjectConfig,
   type PreviewLogLine,
   type TaskDetail,
@@ -19,6 +20,7 @@ import { createDbScope, type DbScope, type DbTx } from "../db/tenant.js";
 import { env } from "../env.js";
 import { HttpError } from "../errors.js";
 import { EventBus } from "../events/bus.js";
+import { verifyRunToken } from "../execution/run-tokens.js";
 import { FakeExecutionPlane } from "../fakes/index.js";
 import { ProjectRegistry } from "../integrations/project-registry.js";
 import { createDeps } from "../pipeline/deps.js";
@@ -1017,6 +1019,175 @@ describe("PreviewService lifecycle", () => {
       const inspected = await executionPlane.inspect(mainExecRef);
       assert.notEqual(inspected.state, "RUNNING");
     }
+  });
+
+  describe("settling previews", () => {
+    async function seedActivePreview(label: string, overrides: Partial<typeof taskPreviews.$inferInsert> = {}) {
+      const harness = setupHarness();
+      const { orgId } = await seedOrg(label);
+      const slug = `${label}-${randomUUID().slice(0, 8)}`;
+      const [project] = await db
+        .insert(projects)
+        .values({
+          orgId,
+          slug,
+          previewSlug: `${slug}-pv`,
+          name: label,
+          owner: "org",
+          repo: "app",
+          config: harness.config,
+          configHash: hashProjectConfig(harness.config),
+        })
+        .returning();
+      assert.ok(project);
+      const old = new Date(Date.now() - 60_000);
+      const [preview] = await db
+        .insert(taskPreviews)
+        .values({
+          orgId,
+          projectId: project.id,
+          slug: randomUUID().replaceAll("-", "").slice(0, 8),
+          status: "RUNNING",
+          branchName: "main",
+          targetPort: 5173,
+          ttlMinutes: 30,
+          expiresAt: new Date(Date.now() + 600_000),
+          createdAt: old,
+          startedAt: old,
+          ...overrides,
+        })
+        .returning();
+      assert.ok(preview);
+      let ends = 0;
+      harness.workflow.preview.subscribeServiceLogs(preview.id, () => undefined, () => {
+        ends += 1;
+      });
+      const current = async () => {
+        const [row] = await db.select().from(taskPreviews).where(eq(taskPreviews.id, preview.id));
+        assert.ok(row);
+        return row;
+      };
+      return { ...harness, orgId, project, preview, current, ends: () => ends };
+    }
+
+    const completion = (runId: string, status: "CANCELLED" | "FAILED") =>
+      WorkerCompletePayloadSchema.parse({ runId, status, exitCode: 1, error: status === "FAILED" ? "late" : null });
+
+    for (const [exitCode, status, error] of [
+      [1, "FAILED", "Preview exited (1)"],
+      [0, "STOPPED", null],
+    ] as const) {
+      it(`records a container that exited with ${exitCode} and no error text as ${status}, ending its logs`, async () => {
+        const s = await seedActivePreview(`prev-exit-${exitCode}`, { executionRef: "gone" });
+        s.executionPlane.inspect = async () => ({ state: "EXITED", exitCode, error: null });
+        await s.workflow.preview.reconcilePreviews();
+        const row = await s.current();
+        assert.deepEqual([row.status, row.error], [status, error]);
+        assert.equal(s.ends(), 1);
+      });
+    }
+
+    it("ends log streams when a preview never got a container, times out starting, or has no endpoint", async () => {
+      const noRef = await seedActivePreview("prev-noref", { status: "STARTING" });
+      await noRef.workflow.preview.reconcilePreviews();
+      assert.equal((await noRef.current()).status, "FAILED");
+      assert.equal(noRef.ends(), 1);
+
+      const slow = await seedActivePreview("prev-slow", {
+        status: "STARTING",
+        executionRef: "slow",
+        startedAt: new Date(Date.now() - 11 * 60_000),
+      });
+      await slow.workflow.preview.reconcilePreviews();
+      assert.equal((await slow.current()).error, "Preview timed out while starting");
+      assert.equal(slow.ends(), 1);
+
+      const noEndpoint = await seedActivePreview("prev-noend", { status: "STARTING" });
+      await noEndpoint.workflow.preview.onPreviewReady(noEndpoint.preview.id, { targetPort: 5173, bridgePort: 1 });
+      assert.equal((await noEndpoint.current()).status, "FAILED");
+      assert.equal(noEndpoint.ends(), 1);
+    });
+
+    it("finishes a stop that was left in STOPPING", async () => {
+      const s = await seedActivePreview("prev-stopping", { status: "STOPPING" });
+      await s.workflow.preview.reconcilePreviews();
+      assert.equal((await s.current()).status, "STOPPED");
+      assert.equal(s.ends(), 1);
+    });
+
+    it("does not overwrite a preview stopped while the reconciler was inspecting it", async () => {
+      const s = await seedActivePreview("prev-race", { executionRef: "racing" });
+      s.executionPlane.inspect = async () => {
+        await s.workflow.preview.stopPreviewById(s.orgId, s.preview.id);
+        return { state: "EXITED", exitCode: 137, error: "killed" };
+      };
+      await s.workflow.preview.reconcilePreviews();
+      const row = await s.current();
+      assert.deepEqual([row.status, row.error], ["STOPPED", null]);
+    });
+
+    it("keeps the TTL message when the worker's completion lands before the reconciler", async () => {
+      const s = await seedActivePreview("prev-ttl", { expiresAt: new Date(Date.now() - 1_000) });
+      await s.workflow.preview.onPreviewComplete(s.preview.id, completion(s.preview.id, "CANCELLED"));
+      const row = await s.current();
+      assert.deepEqual([row.status, row.error], ["STOPPED", "Preview TTL expired"]);
+    });
+
+    it("keeps the worker's reason when it ends a preview by itself", async () => {
+      const s = await seedActivePreview("prev-extended");
+      await s.workflow.preview.onPreviewComplete(s.preview.id, {
+        ...completion(s.preview.id, "CANCELLED"),
+        error: "Preview lifetime expired",
+      });
+      const row = await s.current();
+      assert.deepEqual([row.status, row.error], ["STOPPED", "Preview lifetime expired"]);
+    });
+
+    it("lets the worker run for as long as the preview can be extended, also after an API restart", async () => {
+      const s = await seedActivePreview("prev-extend", { status: "STOPPED" });
+      let runToken = "";
+      s.executionPlane.launch = async (req) => {
+        runToken = req.runToken;
+        return { executionRef: "extendable" };
+      };
+      const { preview } = s.workflow;
+      const started = await preview.startProjectPreview(s.orgId, s.project.id, { ttlMinutes: 15 });
+      const extended = await preview.extendPreviewById(s.orgId, started.id, 60);
+      assert.equal(Date.parse(extended.expiresAt) - Date.parse(started.expiresAt), 60 * 60_000);
+
+      const lifetimeCapMs = Date.parse(started.createdAt) + 12 * 60 * 60_000;
+      const workerEndMs = async (service: PreviewService): Promise<number> => {
+        const spec = await service.getRunSpecForPreview(started.id);
+        assert.ok(spec?.timeoutSec);
+        return Date.now() + spec.timeoutSec * 1000;
+      };
+      assert.ok((await workerEndMs(preview)) >= lifetimeCapMs);
+      assert.ok((await workerEndMs(new PreviewService(s.deps))) >= lifetimeCapMs);
+      assert.ok(verifyRunToken(runToken, "preview-service-test-secret").exp * 1000 >= lifetimeCapMs);
+
+      // The longer worker limit does not outlive the preview: the API still ends it at its expiry.
+      assert.equal((await preview.getPreviewControl(started.id))?.controlState, "RUNNING");
+      await db.update(taskPreviews).set({ expiresAt: new Date(Date.now() - 1) }).where(eq(taskPreviews.id, started.id));
+      assert.equal((await preview.getPreviewControl(started.id))?.controlState, "CANCEL_REQUESTED");
+    });
+
+    it("fails a preview whose launch throws and ends its logs, but keeps one stopped meanwhile", async () => {
+      for (const stopFirst of [false, true]) {
+        const s = await seedActivePreview(`prev-launch-${stopFirst}`, { status: "STOPPED" });
+        let ends = 0;
+        s.executionPlane.launch = async (req) => {
+          s.workflow.preview.subscribeServiceLogs(req.runId, () => undefined, () => {
+            ends += 1;
+          });
+          if (stopFirst) await s.workflow.preview.stopPreviewById(s.orgId, req.runId);
+          throw new Error("no capacity");
+        };
+        await assert.rejects(s.workflow.preview.startProjectPreview(s.orgId, s.project.id), /no capacity/);
+        const latest = await s.workflow.preview.getLatestStandaloneForProject(s.orgId, s.project.id);
+        assert.equal(latest?.status, stopFirst ? "STOPPED" : "FAILED");
+        assert.ok(ends >= 1);
+      }
+    });
   });
 
   describe("when the project runtime cannot be loaded", () => {

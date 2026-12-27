@@ -1,7 +1,8 @@
 import { and, eq, inArray } from "drizzle-orm";
 import { taskPreviews, type TaskPreviewRow } from "../db/schema.js";
-import type { PreviewContext } from "./context.js";
-import type { PreviewLifecycle } from "./lifecycle.js";
+import { errorMessage } from "../errors.js";
+import { ACTIVE_PREVIEW_STATUSES, type PreviewContext } from "./context.js";
+import { TTL_EXPIRED_REASON, type PreviewLifecycle } from "./lifecycle.js";
 
 const STARTUP_TIMEOUT_MS = 10 * 60_000;
 
@@ -17,7 +18,7 @@ export class PreviewReconciler {
       tx
         .select()
         .from(taskPreviews)
-        .where(inArray(taskPreviews.status, ["STARTING", "RUNNING"])),
+        .where(inArray(taskPreviews.status, [...ACTIVE_PREVIEW_STATUSES])),
     );
 
     const nowMs = Date.now();
@@ -28,7 +29,12 @@ export class PreviewReconciler {
 
   private async reconcileRow(row: TaskPreviewRow, nowMs: number): Promise<void> {
     if (row.expiresAt.getTime() <= nowMs) {
-      await this.lifecycle.stopPreviewRow(row, "Preview TTL expired").catch(() => undefined);
+      await this.lifecycle.stopPreviewRow(row, TTL_EXPIRED_REASON).catch(() => undefined);
+      return;
+    }
+    if (row.status === "STOPPING") {
+      // A stop that was requested but never finished.
+      await this.lifecycle.stopPreviewRow(row, row.error ?? "Preview stopped").catch(() => undefined);
       return;
     }
 
@@ -53,21 +59,18 @@ export class PreviewReconciler {
     if (!execStatus || execStatus.state === "RUNNING") return;
     if (row.status === "STARTING" && ageMs < this.ctx.reconcileGraceMs) return;
 
-    const failed = execStatus.exitCode !== 0 && execStatus.error !== null;
-    await this.settle(
-      row,
-      {
-        status: failed ? "FAILED" : "STOPPED",
-        message:
-          execStatus.error ?? (failed ? `Preview exited (${execStatus.exitCode ?? "?"})` : "Preview container stopped"),
-      },
-      () => {
-        this.ctx.state.logEmitter.emit(`end:${row.id}`);
-      },
-    );
+    const failed = execStatus.exitCode !== 0;
+    await this.settle(row, {
+      status: failed ? "FAILED" : "STOPPED",
+      message:
+        execStatus.error ?? (failed ? `Preview exited (${execStatus.exitCode ?? "?"})` : "Preview container stopped"),
+    });
   }
 
-  /** Best-effort terminal transition: updates the row, drops in-memory state, runs `cleanup`, tells the Task. */
+  /**
+   * Terminal transition: updates the row, drops in-memory state, runs `cleanup`, tells the Task. Does nothing
+   * when the preview left the status it was read with; the next sweep looks at it again.
+   */
   private async settle(
     row: TaskPreviewRow,
     outcome: { status: "FAILED" | "STOPPED"; message: string },
@@ -75,18 +78,24 @@ export class PreviewReconciler {
   ): Promise<void> {
     const { orgId, projectId } = row;
     const { status, message } = outcome;
-    await this.ctx.deps.dbScope
+    const settled = await this.ctx.deps.dbScope
       .forOrg(orgId)
       .query((tx) =>
         tx
           .update(taskPreviews)
           .set({ status, isMain: false, stoppedAt: new Date(), error: status === "FAILED" ? message : null })
-          .where(and(eq(taskPreviews.orgId, orgId), eq(taskPreviews.id, row.id))),
+          .where(
+            and(eq(taskPreviews.orgId, orgId), eq(taskPreviews.id, row.id), eq(taskPreviews.status, row.status)),
+          )
+          .returning({ id: taskPreviews.id }),
       )
-      .catch(() => undefined);
-    this.ctx.state.activeRunSpecs.delete(row.id);
+      .catch((err: unknown) => {
+        console.warn(`[preview] could not settle preview ${row.id}: ${errorMessage(err)}`);
+        return [];
+      });
+    if (settled.length === 0) return;
     await this.ctx.invalidatePreviewAndProject(orgId, row).catch(() => undefined);
-    this.ctx.state.metaCache.delete(row.id);
+    this.ctx.endPreview(row.id);
     await cleanup?.();
 
     if (row.taskId) {

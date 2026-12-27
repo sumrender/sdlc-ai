@@ -1,4 +1,4 @@
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, inArray } from "drizzle-orm";
 import {
   PREVIEW_BRIDGE_PORT,
   type ProjectConfigV3,
@@ -14,7 +14,7 @@ import type { ProjectRuntime } from "../integrations/project-registry.js";
 import { resolveVcsTokenOrEmpty } from "../integrations/vcs-token.js";
 import { requireTask } from "../pipeline/tasks.js";
 import type { PreviewAllocator, PreviewLaunchTarget } from "./allocation.js";
-import type { PreviewContext } from "./context.js";
+import { ACTIVE_PREVIEW_STATUSES, type PreviewContext } from "./context.js";
 import type { PreviewPromotion } from "./promotion.js";
 import { buildPreviewRunSpec, resolvePreviewConfig } from "./run-spec.js";
 
@@ -76,9 +76,9 @@ export class PreviewLauncher {
       projectId: created.projectId,
       previewSlug,
     });
-    const dispatch = this.prepareDispatch(request, created, allocation.efsAccessPointId);
 
     try {
+      const dispatch = this.prepareDispatch(request, created, allocation.efsAccessPointId);
       const finalRow =
         target.kind === "task" && this.ctx.sandboxManager?.isEnabled()
           ? await this.dispatchToSandbox(dispatch, target.task, this.ctx.sandboxManager)
@@ -117,9 +117,11 @@ export class PreviewLauncher {
     created: TaskPreviewRow,
     efsAccessPointId: string | undefined,
   ): PreviewDispatch {
-    const { orgId, runtime, config, ttlMinutes, target } = request;
+    const { orgId, runtime, config, target } = request;
     const { runTokenSecret, workerControlPlaneUrl } = this.ctx.deps;
     const runTaskId = target.kind === "task" ? target.task.id : created.id;
+
+    const timeoutSec = this.ctx.workerTimeoutSec(created);
 
     const spec = buildPreviewRunSpec({
       row: created,
@@ -128,7 +130,7 @@ export class PreviewLauncher {
       config,
       pinBranchRef: target.kind === "standalone" && Boolean(target.commitShaInput),
       workerControlPlaneUrl,
-      timeoutSec: ttlMinutes * 60,
+      timeoutSec,
     });
     this.ctx.state.activeRunSpecs.set(created.id, spec);
 
@@ -142,7 +144,8 @@ export class PreviewLauncher {
         stageKind: "HUMAN_REVIEW",
         runKind: "PREVIEW",
         allowedBranch: created.branchName,
-        ttlSec: ttlMinutes * 60 + 300,
+        // Refused as soon as the preview ends, whatever its expiry (see `rejectIfRunInactive`).
+        ttlSec: timeoutSec + 300,
       },
       runTokenSecret,
     );
@@ -226,12 +229,7 @@ export class PreviewLauncher {
   ): Promise<void> {
     const { orgId, runtime, target } = request;
     const msg = errorMessage(err);
-    this.ctx.state.activeRunSpecs.delete(created.id);
-    this.ctx.state.metaCache.delete(created.id);
-    await this.ctx
-      .invalidatePreviewAndProject(orgId, created, runtime.project.previewSlug)
-      .catch(() => undefined);
-    await this.ctx.deps.dbScope
+    const settled = await this.ctx.deps.dbScope
       .forOrg(orgId)
       .query((tx) =>
         tx
@@ -242,11 +240,23 @@ export class PreviewLauncher {
             stoppedAt: new Date(),
             error: `Failed to launch preview: ${msg}`,
           })
-          .where(and(eq(taskPreviews.orgId, orgId), eq(taskPreviews.id, created.id))),
+          .where(
+            and(
+              eq(taskPreviews.orgId, orgId),
+              eq(taskPreviews.id, created.id),
+              inArray(taskPreviews.status, [...ACTIVE_PREVIEW_STATUSES]),
+            ),
+          )
+          .returning({ id: taskPreviews.id }),
       )
+      .catch(() => null);
+    await this.ctx
+      .invalidatePreviewAndProject(orgId, created, runtime.project.previewSlug)
       .catch(() => undefined);
+    this.ctx.endPreview(created.id);
 
-    if (target.kind === "task") {
+    // Nothing updated: the preview was stopped while launching, which was already announced.
+    if (target.kind === "task" && settled?.length !== 0) {
       await this.ctx.deps.bus
         .emit(
           target.task.id,
@@ -299,7 +309,10 @@ export class PreviewLauncher {
             { owner: runtime.primaryRepo.owner, repo: runtime.primaryRepo.repo, branch: task.branchName },
             token,
           )
-          .catch(() => null);
+          .catch((err: unknown) => {
+            console.warn(`[preview] head commit lookup failed for Task ${taskId}: ${errorMessage(err)}`);
+            return null;
+          });
         if (fetched) headSha = fetched;
       }
     }
@@ -350,7 +363,14 @@ export class PreviewLauncher {
     if (!headSha && token) {
       const fetched = await runtime.vcs
         .getBranchHeadSha({ owner, repo, branch: branchName }, token)
-        .catch(() => null);
+        .catch((err: unknown) => {
+          console.warn(`[preview] head commit lookup failed for project ${runtime.project.id}: ${errorMessage(err)}`);
+          // A failed lookup says nothing about whether the requested branch exists.
+          if (!isFakes && opts.branchName) {
+            throw new HttpError(502, `Could not look up branch "${branchName}" in ${owner}/${repo}. Please retry.`);
+          }
+          return null;
+        });
       if (fetched) {
         headSha = fetched;
       } else if (!isFakes && opts.branchName) {

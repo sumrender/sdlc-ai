@@ -2,6 +2,7 @@ import http, { type IncomingHttpHeaders, type IncomingMessage, type ServerRespon
 import net from "node:net";
 import type { Duplex } from "node:stream";
 import type { TaskPreviewRow } from "../db/schema.js";
+import { errorMessage } from "../errors.js";
 import type { RunTokenSecret } from "../execution/run-tokens.js";
 import {
   buildPreviewOrigin,
@@ -41,6 +42,8 @@ export interface PreviewProxyOptions {
 
 const DEFAULT_UPSTREAM_CONNECT_TIMEOUT_MS = 10_000;
 const DEFAULT_UPSTREAM_IDLE_TIMEOUT_MS = 5 * 60_000;
+/** A session this close to the preview's own expiry is not renewed; it only differs by rounding. */
+const SESSION_RENEWAL_SLACK_MS = 5_000;
 /** Upper bound on the upstream's HTTP 101 response head buffered while sanitizing an upgrade. */
 const MAX_UPGRADE_RESPONSE_HEAD_BYTES = 64 * 1024;
 
@@ -246,6 +249,16 @@ export class PreviewProxy {
     return parsePreviewSlugFromHost(hostHeader, this.hostConfig);
   }
 
+  /** Tells a host that maps to nothing (`target: null`) from a lookup that failed. */
+  private async lookUpHost(slug: string): Promise<{ ok: true; target: ResolvedPreviewTarget | null } | { ok: false }> {
+    try {
+      return { ok: true, target: await this.resolvePreviewHost(slug) };
+    } catch (err) {
+      console.error(`[preview] host lookup failed for "${slug}": ${errorMessage(err)}`);
+      return { ok: false };
+    }
+  }
+
   private taskUrl(taskId: string | null | undefined): string {
     return taskId ? `${this.controlPlaneUrl}/tasks/${encodeURIComponent(taskId)}` : this.controlPlaneUrl;
   }
@@ -258,6 +271,21 @@ export class PreviewProxy {
       return `${this.controlPlaneUrl}/projects/${encodeURIComponent(target.project.slug)}`;
     }
     return this.controlPlaneUrl;
+  }
+
+  /** A `Set-Cookie` value for a session on `target` that lasts until the preview expires. */
+  private sessionCookie(target: ResolvedPreviewTarget, preview: TaskPreviewRow, https: boolean): string {
+    const remainingSec = Math.max(60, Math.floor((preview.expiresAt.getTime() - Date.now()) / 1000));
+    const value = signPreviewCookie(this.signingKey, {
+      orgId: target.orgId,
+      previewId: preview.id,
+      slug: target.hostSlug,
+      taskId: preview.taskId,
+      expSec: Math.floor(Date.now() / 1000) + remainingSec,
+    });
+    const parts = [`${PREVIEW_COOKIE_NAME}=${value}`, "Path=/", "HttpOnly", "SameSite=Lax", `Max-Age=${remainingSec}`];
+    if (https) parts.push("Secure");
+    return parts.join("; ");
   }
 
   async handleHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -278,7 +306,16 @@ export class PreviewProxy {
       return;
     }
 
-    const target = await this.resolvePreviewHost(slug).catch(() => null);
+    const lookup = await this.lookUpHost(slug);
+    if (!lookup.ok) {
+      req.resume();
+      sendHtml(res, 503, "Preview Temporarily Unavailable", "This preview could not be looked up. Please retry shortly.", {
+        backUrl: this.controlPlaneUrl,
+        refreshSec: 5,
+      });
+      return;
+    }
+    const { target } = lookup;
     const preview = target?.preview ?? null;
     const https = isRequestHttps(req, this.hostConfig.scheme);
 
@@ -325,26 +362,8 @@ export class PreviewProxy {
         return;
       }
 
-      const remainingSec = Math.max(60, Math.floor((preview.expiresAt.getTime() - Date.now()) / 1000));
-      const expSec = Math.floor(Date.now() / 1000) + remainingSec;
-      const cookieVal = signPreviewCookie(this.signingKey, {
-        orgId: target.orgId,
-        previewId: preview.id,
-        slug: target.hostSlug,
-        taskId: preview.taskId,
-        expSec,
-      });
-      const cookieParts = [
-        `${PREVIEW_COOKIE_NAME}=${cookieVal}`,
-        "Path=/",
-        "HttpOnly",
-        "SameSite=Lax",
-        `Max-Age=${remainingSec}`,
-      ];
-      if (https) cookieParts.push("Secure");
-
       res.writeHead(302, {
-        "Set-Cookie": cookieParts.join("; "),
+        "Set-Cookie": this.sessionCookie(target, preview, https),
         Location: sanitizeExposePath(preview.exposePath),
         "Cache-Control": "no-store",
       });
@@ -469,6 +488,12 @@ export class PreviewProxy {
       return;
     }
 
+    // The preview was extended after this session started: let the session last as long as the preview.
+    const renewedCookie =
+      preview.expiresAt.getTime() - session.exp * 1000 > SESSION_RENEWAL_SLACK_MS
+        ? this.sessionCookie(target, preview, https)
+        : null;
+
     const upstreamHost = preview.upstreamHost;
     const upstreamPort = preview.upstreamPort;
     const publicOrigin = buildPreviewOrigin(target.hostSlug, {
@@ -518,6 +543,12 @@ export class PreviewProxy {
             } else {
               responseHeaders[key] = val;
             }
+          }
+          if (renewedCookie) {
+            const appCookies = responseHeaders["set-cookie"];
+            responseHeaders["set-cookie"] = [...(Array.isArray(appCookies) ? appCookies : []), renewedCookie];
+            // No cache may keep a response that carries a session.
+            responseHeaders["cache-control"] = "no-store";
           }
           responseHeaders["x-sdlc-preview-id"] = preview.id;
           if (preview.taskId) {
@@ -611,7 +642,12 @@ export class PreviewProxy {
       }
     };
 
-    const target = await this.resolvePreviewHost(slug).catch(() => null);
+    const lookup = await this.lookUpHost(slug);
+    if (!lookup.ok) {
+      rejectSocket("503 Service Unavailable");
+      return true;
+    }
+    const { target } = lookup;
     const preview = target?.preview ?? null;
     if (!target || !preview || preview.status !== "RUNNING" || preview.expiresAt.getTime() <= Date.now()) {
       rejectSocket("404 Not Found");

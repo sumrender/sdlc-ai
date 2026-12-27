@@ -3,7 +3,8 @@ import type { WorkerCompletePayload, WorkerControlResponse } from "@sdlc-ai/shar
 import { taskPreviews } from "../db/schema.js";
 import { isUuid } from "../pipeline/tasks.js";
 import type { PreviewEndpoint } from "../ports.js";
-import type { PreviewContext } from "./context.js";
+import { ACTIVE_PREVIEW_STATUSES, type PreviewContext } from "./context.js";
+import { TTL_EXPIRED_REASON } from "./lifecycle.js";
 import { buildPreviewUrl } from "./tokens.js";
 
 /** Applies what the preview worker reports (ready, complete) and answers its control polls. */
@@ -49,11 +50,17 @@ export class PreviewWorkerCallbacks {
         tx
           .update(taskPreviews)
           .set({ status: "FAILED", isMain: false, stoppedAt: new Date(), error: errorMsg })
-          .where(and(eq(taskPreviews.orgId, orgId), eq(taskPreviews.id, previewId)))
+          .where(
+            and(
+              eq(taskPreviews.orgId, orgId),
+              eq(taskPreviews.id, previewId),
+              inArray(taskPreviews.status, [...ACTIVE_PREVIEW_STATUSES]),
+            ),
+          )
           .returning(),
       );
       await this.ctx.invalidatePreviewAndProject(orgId, row);
-      this.ctx.state.activeRunSpecs.delete(previewId);
+      this.ctx.endPreview(previewId);
       await this.ctx.releaseExecution(row, errorMsg);
       if (failed && failed.taskId) {
         await this.ctx.deps.bus.emit(
@@ -114,7 +121,12 @@ export class PreviewWorkerCallbacks {
     const orgId = row.orgId;
     const isStopped = payload.status === "CANCELLED" || row.status === "STOPPING";
     const nextStatus = isStopped ? ("STOPPED" as const) : ("FAILED" as const);
-    const errorMsg = nextStatus === "FAILED" ? (payload.error ?? "Preview server exited unexpectedly") : row.error;
+    // The control poll cancels an expired preview, so its completion can land before the reconciler's stop.
+    const expired = row.expiresAt.getTime() <= Date.now();
+    const errorMsg =
+      nextStatus === "FAILED"
+        ? (payload.error ?? "Preview server exited unexpectedly")
+        : (row.error ?? (expired ? TTL_EXPIRED_REASON : payload.error));
 
     const [updated] = await this.ctx.deps.dbScope.forOrg(orgId).query((tx) =>
       tx
@@ -125,14 +137,19 @@ export class PreviewWorkerCallbacks {
           stoppedAt: new Date(),
           error: errorMsg,
         })
-        .where(and(eq(taskPreviews.orgId, orgId), eq(taskPreviews.id, previewId)))
+        // A stop or the reconciler may have settled the preview since it was read; that result stands.
+        .where(
+          and(
+            eq(taskPreviews.orgId, orgId),
+            eq(taskPreviews.id, previewId),
+            inArray(taskPreviews.status, [...ACTIVE_PREVIEW_STATUSES]),
+          ),
+        )
         .returning(),
     );
 
-    this.ctx.state.activeRunSpecs.delete(previewId);
     await this.ctx.invalidatePreviewAndProject(orgId, row);
-    this.ctx.state.metaCache.delete(previewId);
-    this.ctx.state.logEmitter.emit(`end:${previewId}`);
+    this.ctx.endPreview(previewId);
 
     if (row.sandboxId && this.ctx.sandboxManager) {
       await this.ctx.sandboxManager.onRunCompleted(row.sandboxId, previewId).catch(() => undefined);
