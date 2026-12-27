@@ -182,16 +182,20 @@ class OpenCodeTurn {
 
   /** Reads the session's outcome over HTTP, for when its terminal SSE event was missed. */
   private async reconcileSessionState(): Promise<void> {
-    if (this.settled) return;
     const { sessions, sessionId } = this.options;
     try {
+      // Until the server has taken this prompt, a resumed session still reports its previous turn's outcome.
+      await this.promptRequest;
+      if (this.settled) return;
       const info = await sessions.getInfo(sessionId);
-      if (!info?.outcome) return;
+      if (this.settled || !info?.outcome) return;
 
       let assistantText = "";
       if (!this.translator.hasCompletedText()) {
         assistantText = await sessions.getLatestAssistantText(sessionId);
-        this.logAssistantText(assistantText);
+        if (this.settled) return;
+        // The text may have arrived over SSE meanwhile, which already logged it.
+        if (!this.translator.hasCompletedText()) this.logAssistantText(assistantText);
       }
       this.recordSessionUsageIfMissing(info);
 

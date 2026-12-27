@@ -410,6 +410,11 @@ interface FakeControlPlane {
   heartbeats: Array<{ activeRunIds: string[] }>;
   runTokenRefreshes: string[];
   specs: Map<string, RunSpec>;
+  /** Raw 200 bodies served instead of a spec. */
+  rawSpecs: Map<string, string>;
+  /** Holds every spec response until it resolves. */
+  specGate: Promise<void> | null;
+  specRequests: string[];
   /** Number of upcoming `POST ready` calls to fail with 503. */
   readyFailures: number;
   readyAttempts: number;
@@ -441,6 +446,9 @@ async function startFakeControlPlane(cfg: ProjectConfigV3, idleTimeoutSec: numbe
     heartbeats: [],
     runTokenRefreshes: [],
     specs: new Map(),
+    rawSpecs: new Map(),
+    specGate: null,
+    specRequests: [],
     readyFailures: 0,
     readyAttempts: 0,
     stream401s: 0,
@@ -521,8 +529,19 @@ async function startFakeControlPlane(cfg: ProjectConfigV3, idleTimeoutSec: numbe
       }
       const specMatch = url.pathname.match(/^\/internal\/runs\/([^/]+)\/spec$/);
       if (req.method === "GET" && specMatch?.[1]) {
-        const spec = plane.specs.get(specMatch[1]);
-        return json(res, spec ? 200 : 404, spec ?? {});
+        const rid = specMatch[1];
+        plane.specRequests.push(rid);
+        void Promise.resolve(plane.specGate).then(() => {
+          const raw = plane.rawSpecs.get(rid);
+          if (raw !== undefined) {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(raw);
+            return;
+          }
+          const spec = plane.specs.get(rid);
+          json(res, spec ? 200 : 404, spec ?? {});
+        });
+        return;
       }
       const compMatch = url.pathname.match(/^\/internal\/runs\/([^/]+)\/complete$/);
       if (req.method === "POST" && compMatch?.[1]) {
@@ -905,6 +924,102 @@ describe("runSandboxDaemon durability, idle and watchdog", () => {
       daemonAbort.abort();
       await Promise.race([daemonPromise, new Promise((r) => setTimeout(r, 1000))]);
     }
+  });
+
+  it("reports runs that end before their RunSpec loads, so the control plane does not keep them active", async () => {
+    const base = makeTempDir();
+    const workspace = path.join(base, "workspace");
+    fs.mkdirSync(workspace, { recursive: true });
+    const cfg = makeConfig();
+    const plane = await startFakeControlPlane(cfg, 1200);
+    planes.push(plane);
+    let stageRuns = 0;
+    const daemonAbort = new AbortController();
+    const daemonPromise = runSandboxDaemon(
+      {
+        SDLC_SANDBOX_ID: "sb-1",
+        SDLC_SANDBOX_SPEC_URL: `${plane.origin}/internal/sandboxes/sb-1/spec`,
+        SDLC_SANDBOX_TOKEN: "sb-tok",
+        SDLC_WORKSPACE_DIR: workspace,
+      },
+      baseDeps(base, daemonAbort.signal, {
+        executeStage: async () => {
+          stageRuns += 1;
+          return { status: "COMPLETED", exitCode: 0, error: null };
+        },
+      }),
+    );
+    const start = (runId: string): void =>
+      plane.send({ type: "START_RUN", runId, runSpecUrl: `${plane.origin}/internal/runs/${runId}/spec`, runToken: `t-${runId}` });
+
+    try {
+      await Promise.race([plane.ready, daemonPromise.then(() => Promise.reject(new Error("daemon exited early")))]);
+
+      start("r-missing");
+      await waitUntil(() => plane.completions.has("r-missing"), "completion for the run without a spec");
+      assert.equal(plane.completions.get("r-missing")?.status, "FAILED");
+      assert.match(String(plane.completions.get("r-missing")?.error), /Could not load the RunSpec: .*404/);
+      assert.equal(plane.completeAttempts.get("r-missing")?.[0]?.auth, "Bearer t-r-missing");
+
+      plane.rawSpecs.set("r-garbled", 'spec-secret-value {"broken');
+      start("r-garbled");
+      await waitUntil(() => plane.completions.has("r-garbled"), "completion for the run with a garbled spec");
+      assert.equal(plane.completions.get("r-garbled")?.status, "FAILED");
+      assert.doesNotMatch(String(plane.completions.get("r-garbled")?.error), /secret/);
+
+      let openGate!: () => void;
+      plane.specGate = new Promise((resolve) => (openGate = resolve));
+      plane.specs.set("r-cancel", makeVerifySpec(plane, cfg, "r-cancel"));
+      start("r-cancel");
+      await waitUntil(() => plane.specRequests.includes("r-cancel"), "spec request");
+      plane.send({ type: "RUN_CONTROL", runId: "r-cancel", kind: "CANCEL", message: "Changed my mind" });
+      // Commands are handled in stream order: once this later run asks for its spec, the cancel has been applied.
+      start("r-after");
+      await waitUntil(() => plane.specRequests.includes("r-after"), "later command");
+      // The spec response is still held back: a cancel does not wait for it.
+      await waitUntil(() => plane.completions.has("r-cancel"), "completion for the cancelled run");
+      openGate();
+      assert.equal(plane.completions.get("r-cancel")?.status, "CANCELLED");
+      assert.equal(plane.completions.get("r-cancel")?.error, "Changed my mind");
+      assert.equal(stageRuns, 0);
+    } finally {
+      daemonAbort.abort();
+      await Promise.race([daemonPromise, new Promise((r) => setTimeout(r, 1000))]);
+    }
+  });
+
+  it("listens for shutdown while bootstrapping and stops without announcing itself ready", async () => {
+    const base = makeTempDir();
+    const plane = await startFakeControlPlane(makeConfig(), 1200);
+    planes.push(plane);
+    const listenersBefore = process.listenerCount("SIGTERM");
+    const daemonAbort = new AbortController();
+    let bootstrapping!: () => void;
+    const inBootstrap = new Promise<void>((resolve) => (bootstrapping = resolve));
+    const daemonPromise = runSandboxDaemon(
+      {
+        SDLC_SANDBOX_ID: "sb-1",
+        SDLC_SANDBOX_SPEC_URL: `${plane.origin}/internal/sandboxes/sb-1/spec`,
+        SDLC_SANDBOX_TOKEN: "sb-tok",
+        SDLC_WORKSPACE_DIR: path.join(base, "workspace"),
+      },
+      baseDeps(base, daemonAbort.signal, {
+        runPreflight: async (_runtime, _log, options) => {
+          bootstrapping();
+          const signal = options?.signal;
+          await new Promise<void>((_resolve, reject) => {
+            signal?.addEventListener("abort", () => reject(new Error("preflight interrupted")), { once: true });
+          });
+        },
+      }),
+    );
+    await inBootstrap;
+    assert.equal(process.listenerCount("SIGTERM"), listenersBefore + 1);
+    daemonAbort.abort();
+    const exitCode = await Promise.race([daemonPromise, new Promise<string>((r) => setTimeout(() => r("hung"), 2000))]);
+    assert.equal(exitCode, 0);
+    assert.equal(plane.readyAttempts, 0);
+    assert.equal(process.listenerCount("SIGTERM"), listenersBefore);
   });
 
   it("does not clean up .opencode files in repoDir when a read-only stage finishes in a detached worktree", async () => {

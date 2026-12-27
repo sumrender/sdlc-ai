@@ -1,4 +1,5 @@
-import type { RunSpec, SandboxCommand } from "@sdlc-ai/shared";
+import { WorkerCompletePayloadSchema, type RunSpec, type SandboxCommand } from "@sdlc-ai/shared";
+import { ZodError } from "zod";
 import { fetchRunSpec, type LogFn } from "../client.js";
 import type { CompletionOutbox } from "../completion-outbox.js";
 import { RunControlMonitor } from "../control.js";
@@ -54,6 +55,23 @@ async function settlesWithin(settled: Promise<unknown>, timeoutMs: number): Prom
   return inTime;
 }
 
+/**
+ * Where to report a run whose RunSpec (which carries `completeUrl`) never loaded. The control plane serves
+ * both under `/internal/runs/:runId/`. Null when the spec URL does not have that shape.
+ */
+function completeUrlFor(runSpecUrl: string): string | null {
+  const url = new URL(runSpecUrl);
+  if (!url.pathname.endsWith("/spec")) return null;
+  url.pathname = url.pathname.replace(/\/spec$/, "/complete");
+  return url.toString();
+}
+
+/** Parse errors can quote the response body, which holds the run's secrets, so they are not repeated. */
+function describeSpecError(err: unknown): string {
+  if (err instanceof SyntaxError || err instanceof ZodError) return "the control plane returned an invalid RunSpec";
+  return err instanceof Error ? err.message : String(err);
+}
+
 /** Executes the runs dispatched to this sandbox, from START_RUN to a queued completion. */
 export class RunExecutor {
   constructor(private readonly options: RunExecutorOptions) {}
@@ -106,22 +124,18 @@ export class RunExecutor {
   }
 
   private async run(cmd: StartRunCommand, entry: ActiveRunEntry, startedAt: number): Promise<void> {
-    const { registry, harness, localProxy, tokenRefresher, fetchImpl, log } = this.options;
+    const { harness, localProxy, tokenRefresher, fetchImpl, log } = this.options;
     let spec: RunSpec;
     try {
-      spec = await fetchRunSpec(cmd.runSpecUrl, cmd.runToken);
+      spec = await fetchRunSpec(cmd.runSpecUrl, cmd.runToken, undefined, entry.controller.signal);
     } catch (err) {
-      log(
-        `Failed to fetch RunSpec for ${cmd.runId}: ${err instanceof Error ? err.message : String(err)}`,
-        "stderr",
-      );
-      registry.markCompleted(cmd.runId);
-      this.releaseSlot(entry);
+      const message = `Could not load the RunSpec: ${describeSpecError(err)}`;
+      log(`${message} (run ${cmd.runId})`, "stderr");
+      await this.finishWithoutSpec(cmd, entry, startedAt, message);
       return;
     }
-    if (entry.controller.signal.aborted || entry.control.isCancelled()) {
-      registry.markCompleted(cmd.runId);
-      this.releaseSlot(entry);
+    if (this.isCancelledBeforeStart(entry)) {
+      await this.finishWithoutSpec(cmd, entry, startedAt, "Run cancelled");
       return;
     }
 
@@ -162,6 +176,46 @@ export class RunExecutor {
         ? { ...outcome, status: "TIMED_OUT", exitCode: outcome.exitCode ?? 1, error: watchdog.reason }
         : outcome,
     );
+  }
+
+  private isCancelledBeforeStart(entry: ActiveRunEntry): boolean {
+    return entry.controller.signal.aborted || entry.control.isCancelled();
+  }
+
+  /**
+   * Reports a run that ended before its RunSpec loaded. Without this the control plane would keep it active
+   * for as long as the sandbox lives, since a run in a live sandbox is assumed to be executing.
+   */
+  private async finishWithoutSpec(
+    cmd: StartRunCommand,
+    entry: ActiveRunEntry,
+    startedAt: number,
+    message: string,
+  ): Promise<void> {
+    const { signal } = entry.controller;
+    const cancelled = this.isCancelledBeforeStart(entry);
+    const cancelReason =
+      entry.control.getCancelReason() ?? (signal.reason instanceof Error ? signal.reason.message : null);
+    const completeUrl = completeUrlFor(cmd.runSpecUrl);
+    entry.control.stop();
+    if (completeUrl) {
+      await this.deliverCompletion({
+        runId: cmd.runId,
+        completeUrl,
+        payload: WorkerCompletePayloadSchema.parse({
+          runId: cmd.runId,
+          status: cancelled ? "CANCELLED" : "FAILED",
+          exitCode: 1,
+          error: cancelled ? (cancelReason ?? "Run cancelled") : message,
+          durationMs: Math.max(0, Date.now() - startedAt),
+        }),
+        runToken: cmd.runToken,
+      });
+    } else {
+      this.options.log(`Cannot report run ${cmd.runId}: unexpected RunSpec URL`, "stderr");
+      this.options.registry.markCompleted(cmd.runId);
+    }
+    this.releaseSlot(entry);
   }
 
   private createWatchdog(entry: ActiveRunEntry, session: RunSession, startedAt: number): RunWatchdog {
@@ -274,29 +328,33 @@ export class RunExecutor {
   }
 
   private async finishRun(entry: ActiveRunEntry, session: RunSession, outcome: StageOutcome): Promise<void> {
-    const { registry, outbox, log, completionInlineWaitMs } = this.options;
     const { spec } = session;
     session.stop();
     await this.cleanupWorkspace(spec);
     await session.closeStreams();
-
-    // Durable delivery: held in memory + on disk and retried with backoff until
-    // the control plane acknowledges it. Wait briefly so the normal case stays
-    // ordered; during an API outage the run slot is released and delivery
-    // continues in the background (the sandbox stays alive meanwhile).
-    const delivery = outbox.enqueue({
+    await this.deliverCompletion({
       runId: spec.runId,
       completeUrl: spec.completeUrl,
       payload: session.buildCompletionPayload(outcome),
       runToken: session.runToken,
     });
-    if (!(await settlesWithin(delivery, completionInlineWaitMs))) {
-      log(`Completion for ${spec.runId} is still undelivered; retrying in the background`, "stderr");
-    }
-    if (!outbox.has(spec.runId)) {
-      registry.markCompleted(spec.runId);
-    }
     this.releaseSlot(entry);
+  }
+
+  /** Queues a completion and waits briefly for its delivery; the caller then releases the run slot. */
+  private async deliverCompletion(completion: Parameters<CompletionOutbox["enqueue"]>[0]): Promise<void> {
+    const { registry, outbox, log, completionInlineWaitMs } = this.options;
+    const { runId } = completion;
+    // Durable delivery: held in memory + on disk and retried with backoff until
+    // the control plane acknowledges it. Wait briefly so the normal case stays
+    // ordered; during an API outage the run slot is released and delivery
+    // continues in the background (the sandbox stays alive meanwhile).
+    if (!(await settlesWithin(outbox.enqueue(completion), completionInlineWaitMs))) {
+      log(`Completion for ${runId} is still undelivered; retrying in the background`, "stderr");
+    }
+    if (!outbox.has(runId)) {
+      registry.markCompleted(runId);
+    }
   }
 
   /**

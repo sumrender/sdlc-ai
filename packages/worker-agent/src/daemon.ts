@@ -107,10 +107,69 @@ async function drainCompletions(outbox: CompletionOutbox, timeoutMs: number): Pr
   await outbox.stop();
 }
 
+/** Exit code for a shutdown requested before any run was accepted: there is no state to save. */
+function stoppedDuringBootstrap(signal: AbortSignal): number {
+  const { reason } = signal;
+  systemLog(`Stopped during bootstrap (${reason instanceof Error ? reason.message : String(reason)})`, "system");
+  return 0;
+}
+
+type ShutdownHandler = (reason: string, saveHandoff: boolean) => void;
+
+/**
+ * The daemon's single shutdown request; later ones are ignored. Requests are accepted from the start, so a
+ * signal that arrives while bootstrapping aborts the bootstrap instead of being missed.
+ */
+class ShutdownRequest {
+  private readonly controller = new AbortController();
+  private handler: ShutdownHandler | null = null;
+
+  /** Aborted once, when shutdown is requested; every bootstrap step, loop and timer stops on it. */
+  get signal(): AbortSignal {
+    return this.controller.signal;
+  }
+
+  readonly request: ShutdownHandler = (reason, saveHandoff) => {
+    if (this.signal.aborted) return;
+    this.controller.abort(new Error(reason));
+    this.handler?.(reason, saveHandoff);
+  };
+
+  /** Registers the full shutdown, once there is a running daemon to shut down. */
+  onRequest(handler: ShutdownHandler): void {
+    this.handler = handler;
+  }
+}
+
 export async function runSandboxDaemon(
   envInput: NodeJS.ProcessEnv = process.env,
   deps: DaemonDeps = {},
 ): Promise<number> {
+  const shutdownRequest = new ShutdownRequest();
+  const onSignal = (sig: NodeJS.Signals): void => shutdownRequest.request(`Received ${sig}`, true);
+  const onDepAbort = (): void => shutdownRequest.request("Aborted by caller signal", false);
+  process.on("SIGTERM", onSignal);
+  process.on("SIGINT", onSignal);
+  if (deps.signal?.aborted) {
+    onDepAbort();
+  } else {
+    deps.signal?.addEventListener("abort", onDepAbort, { once: true });
+  }
+  try {
+    return await runDaemon(envInput, deps, shutdownRequest);
+  } finally {
+    process.removeListener("SIGTERM", onSignal);
+    process.removeListener("SIGINT", onSignal);
+    deps.signal?.removeEventListener("abort", onDepAbort);
+  }
+}
+
+async function runDaemon(
+  envInput: NodeJS.ProcessEnv,
+  deps: DaemonDeps,
+  shutdownRequest: ShutdownRequest,
+): Promise<number> {
+  const shutdownSignal = shutdownRequest.signal;
   const parsedEnv = parseDaemonEnv(envInput);
   if (!parsedEnv.success) {
     process.stderr.write(`[worker-daemon] Invalid sandbox environment: ${parsedEnv.error.message}\n`);
@@ -127,15 +186,13 @@ export async function runSandboxDaemon(
 
   let bootstrap: SandboxBootstrapSpec;
   try {
-    bootstrap = await fetchBootstrapSpec(specUrl, initialSandboxToken, fetchImpl);
+    bootstrap = await fetchBootstrapSpec(specUrl, initialSandboxToken, fetchImpl, shutdownSignal);
   } catch (err) {
+    if (shutdownSignal.aborted) return stoppedDuringBootstrap(shutdownSignal);
     systemLog(`Failed to load SandboxBootstrapSpec: ${err instanceof Error ? err.message : String(err)}`, "stderr");
     return 1;
   }
 
-  /** Aborted once, when shutdown starts; every loop and timer below stops on it. */
-  const shutdownController = new AbortController();
-  const shutdownSignal = shutdownController.signal;
   const tokenRefresher = new TokenRefresher({
     initialSandboxToken,
     tokenRefreshUrl: bootstrap.tokenRefreshUrl,
@@ -180,10 +237,13 @@ export async function runSandboxDaemon(
       await openCodeManager.ensureStarted();
       harness = new OpenCodeServerHarness(openCodeManager);
     }
+    // Not every step above can be interrupted. Nothing below awaits until the shutdown handler is registered.
+    shutdownSignal.throwIfAborted();
   } catch (err) {
-    systemLog(`Bootstrap failed: ${err instanceof Error ? err.message : String(err)}`, "stderr");
     await openCodeManager?.stop().catch(() => undefined);
     await localProxy.stop().catch(() => undefined);
+    if (shutdownSignal.aborted) return stoppedDuringBootstrap(shutdownSignal);
+    systemLog(`Bootstrap failed: ${err instanceof Error ? err.message : String(err)}`, "stderr");
     return 1;
   }
 
@@ -217,7 +277,7 @@ export async function runSandboxDaemon(
     timeoutMs: bootstrap.idleTimeoutSec * 1000,
     // An undelivered completion keeps the sandbox alive: idling out now would lose the result.
     isIdle: () => !shutdownSignal.aborted && registry.activeCount === 0 && outbox.size === 0,
-    onIdle: () => initiateShutdown("Idle timeout expired", true),
+    onIdle: () => shutdownRequest.request("Idle timeout expired", true),
   });
   const executor = new RunExecutor({
     registry,
@@ -252,22 +312,7 @@ export async function runSandboxDaemon(
     await localProxy.stop().catch(() => undefined);
     resolveStopped();
   };
-  /** Starts shutdown; later requests are ignored while it is in progress. */
-  const initiateShutdown = (reason: string, saveHandoff: boolean): void => {
-    if (shutdownSignal.aborted) return;
-    shutdownController.abort(new Error(reason));
-    void shutdown(reason, saveHandoff);
-  };
-
-  const onSignal = (sig: NodeJS.Signals): void => initiateShutdown(`Received ${sig}`, true);
-  const onDepAbort = (): void => initiateShutdown("Aborted by caller signal", false);
-  process.on("SIGTERM", onSignal);
-  process.on("SIGINT", onSignal);
-  if (deps.signal?.aborted) {
-    onDepAbort();
-  } else {
-    deps.signal?.addEventListener("abort", onDepAbort, { once: true });
-  }
+  shutdownRequest.onRequest((reason, saveHandoff) => void shutdown(reason, saveHandoff));
 
   // Resend completions a previous daemon process could not deliver before it exited.
   const restoredCompletions = outbox.restore();
@@ -311,7 +356,7 @@ export async function runSandboxDaemon(
         executor.control(cmd);
         break;
       case "SHUTDOWN":
-        initiateShutdown(cmd.reason, cmd.saveHandoff);
+        shutdownRequest.request(cmd.reason, cmd.saveHandoff);
         break;
     }
   };
@@ -319,9 +364,6 @@ export async function runSandboxDaemon(
 
   await stopped;
   stopHeartbeat();
-  process.removeListener("SIGTERM", onSignal);
-  process.removeListener("SIGINT", onSignal);
-  deps.signal?.removeEventListener("abort", onDepAbort);
   await commandStream.catch(() => undefined);
   return 0;
 }

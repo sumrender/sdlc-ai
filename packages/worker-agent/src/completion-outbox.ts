@@ -49,6 +49,22 @@ interface PendingEntry {
   settled: Promise<CompletionOutcome>;
 }
 
+/**
+ * The payload to send. The control plane rejects a malformed one, which would lose the result, so it is
+ * replaced by a FAILED result naming the invalid fields.
+ */
+function toDeliverablePayload(runId: string, payload: WorkerCompletePayload): WorkerCompletePayload {
+  const parsed = WorkerCompletePayloadSchema.safeParse(payload);
+  if (parsed.success) return parsed.data;
+  const fields = [...new Set(parsed.error.issues.map((issue) => issue.path.join(".") || "payload"))];
+  return WorkerCompletePayloadSchema.parse({
+    runId,
+    status: "FAILED",
+    exitCode: 1,
+    error: `Worker produced an invalid completion (${fields.join(", ")})`,
+  });
+}
+
 function fileNameFor(runId: string): string {
   return `${encodeURIComponent(runId)}.json`;
 }
@@ -118,7 +134,7 @@ export class CompletionOutbox {
 
   /**
    * Queues a completion and starts delivering it immediately. The returned
-   * promise resolves (never rejects) once it is delivered, rejected or expired,
+   * promise resolves (never rejects, and this never throws) once it is delivered, rejected or expired,
    * or with "aborted" when the outbox is stopped first (the file stays on disk).
    */
   enqueue(input: {
@@ -132,7 +148,7 @@ export class CompletionOutbox {
     if (existing) return existing.settled;
 
     const enqueuedAt = input.enqueuedAt ?? Date.now();
-    const payload = WorkerCompletePayloadSchema.parse(input.payload);
+    const payload = toDeliverablePayload(input.runId, input.payload);
     if (input.enqueuedAt === undefined) {
       this.persist({ version: 1, runId: input.runId, completeUrl: input.completeUrl, enqueuedAt, payload });
     }

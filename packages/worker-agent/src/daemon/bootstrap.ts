@@ -46,6 +46,7 @@ export async function fetchBootstrapSpec(
   specUrl: string,
   sandboxToken: string,
   fetchImpl: typeof globalThis.fetch,
+  signal: AbortSignal,
 ): Promise<SandboxBootstrapSpec> {
   let lastError: Error | null = null;
   for (let attempt = 1; attempt <= BOOTSTRAP_MAX_ATTEMPTS; attempt += 1) {
@@ -57,12 +58,13 @@ export async function fetchBootstrapSpec(
           Authorization: `Bearer ${sandboxToken}`,
           Accept: "application/json",
         },
-        signal: AbortSignal.timeout(15_000),
+        signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
       });
     } catch (err) {
       lastError = err instanceof Error ? err : new Error(String(err));
     }
 
+    signal.throwIfAborted();
     if (response) {
       if (response.ok) {
         const raw: unknown = await response.json();
@@ -77,7 +79,8 @@ export async function fetchBootstrapSpec(
     }
 
     if (attempt < BOOTSTRAP_MAX_ATTEMPTS) {
-      await sleep(500 * 2 ** (attempt - 1));
+      await sleep(500 * 2 ** (attempt - 1), signal);
+      signal.throwIfAborted();
     }
   }
   throw lastError ?? new Error("Failed to fetch SandboxBootstrapSpec");

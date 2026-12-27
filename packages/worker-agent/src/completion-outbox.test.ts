@@ -129,6 +129,18 @@ describe("CompletionOutbox", () => {
     assert.equal(api.calls.at(-1)?.auth, "Bearer secret-run-token");
   });
 
+  it("reports a run whose completion is malformed as FAILED instead of throwing", async () => {
+    const api = makeApi();
+    api.state.up = true;
+    const outbox = track(new CompletionOutbox({ stateDir: makeStateDir(), fetchImpl: api.fetchImpl, ...fast }));
+    const payload = { ...makePayload("r-1"), exitCode: 0.5 };
+    assert.equal(await outbox.enqueue({ runId: "r-1", completeUrl, payload, runToken: "tok" }), "delivered");
+    assert.equal(api.calls.length, 1);
+    assert.equal(api.calls[0]?.body.runId, "r-1");
+    assert.equal(api.calls[0]?.body.status, "FAILED");
+    assert.match(String(api.calls[0]?.body.error), /invalid completion \(exitCode\)/);
+  });
+
   it("is idempotent per run: enqueueing the same run twice sends one logical completion", async () => {
     const api = makeApi();
     const outbox = track(new CompletionOutbox({ ...fast, stateDir: makeStateDir(), fetchImpl: api.fetchImpl }));

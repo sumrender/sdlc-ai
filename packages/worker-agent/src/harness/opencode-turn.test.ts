@@ -115,6 +115,66 @@ describe("runOpenCodeTurn", () => {
     assert.equal(totalUsage.costUsd, 0.5);
   });
 
+  for (const endsOverSse of [true, false]) {
+    it(`logs text that arrives over SSE while the outcome is read only once (turn ${endsOverSse ? "ends" : "does not end"} over SSE)`, async () => {
+      let releaseMessages!: () => void;
+      const messagesGate = new Promise<void>((resolve) => (releaseMessages = resolve));
+      const server = new FakeServer(async (path) => {
+        if (path === "/api/session/ses_1") return { data: { id: "ses_1", outcome: "succeeded" } };
+        if (path === "/api/session/ses_1/message") {
+          await messagesGate;
+          return { data: [{ type: "assistant", content: [{ type: "text", text: "All done" }] }] };
+        }
+        return {};
+      });
+      await server.ensureStarted();
+      const lines: string[] = [];
+      const turn = runOpenCodeTurn(
+        turnOptions(server, { run: { repoDir: "/tmp/repo", onLine: (line) => lines.push(line) } }),
+      );
+      const { subscriber } = server;
+      subscriber?.onSseReconnect?.();
+      while (!server.paths().includes("/api/session/ses_1/message")) await tick();
+
+      subscriber?.onEvent({ type: "session.text.ended", data: { sessionID: "ses_1", assistantMessageID: "m1", ordinal: 0, text: "All done" } });
+      if (endsOverSse) {
+        subscriber?.onEvent({ type: "session.execution.succeeded", data: { sessionID: "ses_1" } });
+        await turn;
+      }
+      releaseMessages();
+      await turn;
+      for (let i = 0; i < 10; i += 1) await tick();
+      assert.equal(lines.filter((line) => line.includes("All done")).length, 1);
+    });
+  }
+
+  it("ignores a resumed session's previous outcome until the new prompt has been accepted", async () => {
+    let acceptPrompt!: () => void;
+    const promptGate = new Promise<void>((resolve) => (acceptPrompt = resolve));
+    let accepted = false;
+    const server = new FakeServer(async (path) => {
+      if (path.endsWith("/prompt")) {
+        await promptGate;
+        accepted = true;
+      }
+      if (path === "/api/session/ses_1") {
+        return { data: accepted ? { id: "ses_1" } : { id: "ses_1", outcome: "interrupted" } };
+      }
+      return {};
+    });
+    await server.ensureStarted();
+    let ended = false;
+    const turn = runOpenCodeTurn(turnOptions(server)).finally(() => (ended = true));
+    server.subscriber?.onSseReconnect?.();
+    for (let i = 0; i < 10; i += 1) await tick();
+    assert.equal(ended, false, "the previous turn's outcome must not end this one");
+    acceptPrompt();
+    for (let i = 0; i < 10; i += 1) await tick();
+    assert.equal(ended, false);
+    server.subscriber?.onEvent({ type: "session.execution.succeeded", data: { sessionID: "ses_1" } });
+    assert.equal((await turn).exitCode, 0);
+  });
+
   it("sends command skills to /command and live steers with their delivery mode", async () => {
     const server = new FakeServer();
     await server.ensureStarted();

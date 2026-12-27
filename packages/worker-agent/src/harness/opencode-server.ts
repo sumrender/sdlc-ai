@@ -466,6 +466,8 @@ export class OpenCodeServerManager {
 
 /** How many times a run may recover from a failed turn by continuing in a fresh session. */
 const MAX_SERVER_CRASH_RETRIES = 1;
+/** Below this much remaining time a fresh session could not achieve anything, so none is created. */
+const MIN_CRASH_RETRY_MS = 5_000;
 
 /**
  * `AgentHarness` backed by a long-lived `opencode serve` process.
@@ -630,11 +632,15 @@ export class OpenCodeServerHarness implements AgentHarness {
         continue;
       }
 
-      if (turnResult.serverFailed && !turnResult.timedOut && serverCrashRetries < MAX_SERVER_CRASH_RETRIES) {
+      if (
+        turnResult.serverFailed &&
+        !turnResult.timedOut &&
+        serverCrashRetries < MAX_SERVER_CRASH_RETRIES &&
+        remainingTimeoutMs > MIN_CRASH_RETRY_MS
+      ) {
         serverCrashRetries += 1;
-        // If server crashed mid-turn, try creating a fresh session once if time remains.
         const freshId = await this.createSession(options).catch(() => null);
-        if (freshId && freshId !== currentSessionId && remainingTimeoutMs > 5000) {
+        if (freshId && freshId !== currentSessionId) {
           useSession(freshId);
           currentPrompt = await buildFallbackContextPrompt(
             this.execCommand,

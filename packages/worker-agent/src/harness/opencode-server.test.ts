@@ -547,6 +547,24 @@ describe("OpenCodeServerHarness", () => {
     assert.equal(promptCalls, 2);
     assert.equal(sessionSeq, 2);
 
+    // Too little time left to retry: no session is created only to be abandoned.
+    const short = await harness.run({
+      runId: "r-no-time",
+      repoDir,
+      agentName: "sdlc-planner",
+      agentDescription: "Planner",
+      agentRolePrompt: "Plan",
+      permissionMode: "read-only",
+      model: "opencode-go/deepseek-v4-pro",
+      prompt: "Plan task",
+      llmProxyUrl: "http://127.0.0.1:9999/llm",
+      runToken: "tok-cap",
+      timeoutMs: 4_000,
+      onLine: () => undefined,
+    });
+    assert.equal(short.exitCode, 1);
+    assert.equal(sessionSeq, 3);
+
     const ac = new AbortController();
     setTimeout(() => ac.abort(new Error("external abort")), 20);
     await assert.rejects(

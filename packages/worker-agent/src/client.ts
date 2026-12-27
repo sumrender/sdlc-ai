@@ -99,6 +99,7 @@ export async function fetchRunSpec(
   specUrl: string,
   runToken: string,
   fetchImpl: typeof globalThis.fetch = globalThis.fetch,
+  signal?: AbortSignal,
 ): Promise<RunSpec> {
   let lastError: Error | null = null;
 
@@ -112,9 +113,10 @@ export async function fetchRunSpec(
           Accept: "application/json",
         },
         // Bounded so a hung connection cannot leave the run stuck before it even starts.
-        signal: AbortSignal.timeout(30_000),
+        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(30_000)]) : AbortSignal.timeout(30_000),
       });
     } catch (err) {
+      signal?.throwIfAborted();
       lastError = err instanceof Error ? err : new Error(String(err));
     }
 
@@ -135,7 +137,8 @@ export async function fetchRunSpec(
     }
 
     if (attempt < SPEC_MAX_ATTEMPTS) {
-      await sleep(500 * 2 ** (attempt - 1));
+      await sleep(500 * 2 ** (attempt - 1), signal);
+      signal?.throwIfAborted();
     }
   }
 
